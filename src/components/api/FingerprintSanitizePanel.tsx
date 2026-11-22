@@ -353,7 +353,7 @@ export default function FingerprintSanitizePanel() {
             <span className="min-w-0">
               <span className="block text-xs text-slate-700 dark:text-zinc-200">Qoder 池</span>
               <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                独立开关（qoder_sanitize，issue #158）：空完成影子风控治理管线总闸，与上方开关互不影响
+                独立开关（qoder_sanitize）：空完成影子风控治理管线总闸，与上方开关互不影响
               </span>
             </span>
           </label>

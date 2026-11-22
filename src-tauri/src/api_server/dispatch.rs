@@ -2857,6 +2857,34 @@ mod tests {
         assert!(!plain.contains("skipped:"), "{plain}");
     }
 
+    /// buddy-ai 11140 事故回归：池内账号被上游风控禁用（Forbidden）时，NoHealthy
+    /// 详情显式携带 upstream_restricted 注记——与登录失效（可重登自愈）分流，
+    /// 客户端可见「重登无效、勿重试」，不再把排障方向带偏到重新登录/OAuth
+    #[test]
+    fn t39c_no_healthy_detail_notes_upstream_restricted() {
+        let f = fixture(&[], None, None);
+        f.state.buddy_ai_pool.sync_from_wb(&[super::super::pool::WbSyncAccount {
+            uid: "g1".into(),
+            name: "intl".into(),
+            token: "tk".into(),
+            domain: "d".into(),
+            enterprise_id: String::new(),
+            global_region: true,
+            credits: Some(10.0),
+            credits_expire_at: None,
+            credits_fetched_at: None,
+            needs_relogin: false,
+            group_id: String::new(),
+        }], &["g1".to_string()]);
+        f.state
+            .buddy_ai_pool
+            .note_error("g1", super::super::ErrKind::Forbidden);
+        let msg =
+            super::super::routes::no_healthy_detail(&f.state, TargetPool::BuddyAi, "anonymous");
+        assert!(msg.contains("pool=buddy-ai healthy=0"), "{msg}");
+        assert!(msg.contains("upstream_restricted=1"), "{msg}");
+    }
+
     /// NoHealthy 详情（修复2）：Key 约束细节（绑定池/白名单条数/作用域健康数）——
     /// 白名单指向池外账号时 healthy_in_scope=0 直接暴露「约束排除致败」根因
     #[test]

@@ -698,7 +698,7 @@ export default function BuddyAiApiService() {
                 全局 API 管理「池级开关」范式——乐观更新 + 失败回滚，下一请求即生效 */}
             <div className="mt-4">
               <div className="mb-2 flex items-center gap-2">
-                <span className="text-sm font-medium">伪流式灰度（issue #213）</span>
+                <span className="text-sm font-medium">伪流式灰度</span>
                 <span className="text-xs text-slate-400">
                   仅内存热切换 · 重启网关复位为关闭
                 </span>
@@ -729,7 +729,7 @@ export default function BuddyAiApiService() {
                     启用伪流式（buddy-ai 池）
                   </span>
                   <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                    开启后客户端流式请求内部走聚合管线，成功后合成 SSE 下发；上游断流可无损换号重试（issue #213）
+                    开启后客户端流式请求内部走聚合管线，成功后合成 SSE 下发；上游断流可无损换号重试
                   </span>
                 </span>
               </label>

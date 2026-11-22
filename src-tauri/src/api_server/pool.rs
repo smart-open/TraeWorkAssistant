@@ -1262,8 +1262,14 @@ impl ApiPool {
         for e in entries.values_mut() {
             e.until = 0;
             e.hard_until = 0;
-            e.reason.clear();
             e.err_count = 0;
+            // 禁用条目的 reason 承载禁用归因（note_error_until 写入的
+            // Forbidden/SessionDead 类别），diagnose 与 503 upstream_restricted
+            // 注记依赖它——清冷却不得连带抹掉，否则 buddy-ai 11140 事故的
+            // 误导场景（Forbidden 被标回 SessionDead）复发
+            if !e.disabled {
+                e.reason.clear();
+            }
         }
         count
     }
@@ -1411,7 +1417,18 @@ impl ApiPool {
                 let reason = if e.refresh_invalid {
                     "disabled(refresh_token_invalid)".to_string()
                 } else if e.disabled {
-                    "disabled(SessionDead)".to_string()
+                    // 禁用类别按真实 reason 显示（buddy-ai 11140 事故实证的误导点）：
+                    // Forbidden=上游风控限制（重登/续期无效，防重试放大），SessionDead=
+                    // 登录失效（可重登自愈）。原硬编码把 Forbidden 禁用也标成
+                    // SessionDead，把排障方向带偏到重新登录。
+                    // 仅透出规范类别值（note_error_until 写入 kind.as_str()）——快照
+                    // 恢复路径（sync_from_wb）的 CooldownEntry.reason 是与 error_type
+                    // 独立的自由文案字段（签到侧可写任意串），非规范值一律回退
+                    // SessionDead 原口径（禁用恢复语义本就只针对 SessionDead）
+                    match e.reason.as_str() {
+                        "SessionDead" | "Forbidden" => format!("disabled({})", e.reason),
+                        _ => "disabled(SessionDead)".to_string(),
+                    }
                 } else if e.hard_until > 0 && now < e.hard_until {
                     format!("hard_credit(until_0400={}s)", e.hard_until - now)
                 } else if e.until > 0 && now < e.until {
@@ -2490,6 +2507,63 @@ mod tests {
         pool.note_error("uid_b", ErrKind::Forbidden);
         assert_eq!(pool.status_list()[1].state, "Forbidden");
         assert!(pool.pick_excluding_constrained(&HashSet::new(), None, None).unwrap().uid != "uid_b");
+    }
+
+    /// buddy-ai 11140 事故回归：diagnose 禁用原因按真实 kind 显示——Forbidden
+    /// （上游风控限制，重登无效）不得再被硬编码误标为 SessionDead（登录失效），
+    /// 否则排障方向被带偏到重新登录；reason 为空的旧快照回退原口径
+    #[test]
+    fn diagnose_disabled_reason_reflects_kind() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0), ("uid_c", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::Forbidden);
+        pool.note_error("uid_b", ErrKind::SessionDead);
+        let reason_of = |uid: &str| {
+            pool.diagnose()
+                .into_iter()
+                .find(|d| d.uid == uid)
+                .unwrap()
+                .reason
+        };
+        assert_eq!(reason_of("uid_a"), "disabled(Forbidden)");
+        assert_eq!(reason_of("uid_b"), "disabled(SessionDead)");
+        // 快照恢复路径的自由文案 reason（CooldownEntry.reason 与 error_type 独立，
+        // 签到侧可写任意串）与非空但不规范的值 → 回退 SessionDead 原口径
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_c").unwrap();
+            e.disabled = true;
+            e.reason.clear();
+        }
+        assert_eq!(reason_of("uid_c"), "disabled(SessionDead)");
+        {
+            let mut entries = safe_lock(&pool.entries);
+            entries.get_mut("uid_c").unwrap().reason = "签到接口异常".to_string();
+        }
+        assert_eq!(reason_of("uid_c"), "disabled(SessionDead)");
+    }
+
+    /// 审查修复：clear_cooldowns 不得抹掉禁用条目的归因 reason——该字段是
+    /// diagnose 与 503 upstream_restricted 注记的数据源，清掉后 Forbidden
+    /// 禁用会退回 SessionDead 误标（buddy-ai 11140 误导场景复发）
+    #[test]
+    fn clear_cooldowns_preserves_disabled_reason() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::Forbidden);
+        pool.note_error("uid_b", ErrKind::Server);
+        pool.clear_cooldowns();
+        let reason_of = |uid: &str| {
+            pool.diagnose()
+                .into_iter()
+                .find(|d| d.uid == uid)
+                .unwrap()
+                .reason
+        };
+        assert_eq!(reason_of("uid_a"), "disabled(Forbidden)");
+        // 非禁用条目 reason 照常清空（不留处置残留）
+        {
+            let entries = safe_lock(&pool.entries);
+            assert!(entries.get("uid_b").unwrap().reason.is_empty());
+        }
     }
 
     #[test]

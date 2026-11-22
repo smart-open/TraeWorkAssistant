@@ -613,6 +613,23 @@ pub(crate) fn no_healthy_detail_with_model(
     } else {
         String::new()
     };
+    // buddy-ai 11140 事故实证：池内账号被上游风控限制禁用（Forbidden）时，客户端
+    // 只见 "no healthy account"，无从分辨「登录失效（可重登自愈）」与「上游风控
+    // 限制（重登无效，重试只会放大风控）」——按 diagnose 真实禁用类别显式分流。
+    // 注意：此处依赖 pool::diagnose 的 disabled(Forbidden) reason 口径（两处同源，
+    // diagnose 由 note_error_until 写入 kind.as_str()）
+    let restricted_cnt = pool_ref
+        .diagnose()
+        .iter()
+        .filter(|d| d.reason == "disabled(Forbidden)")
+        .count();
+    let restricted_note = if restricted_cnt > 0 {
+        format!(
+            " upstream_restricted={restricted_cnt} (account restricted by upstream risk control; re-login won't help — wait for the restriction to lift or appeal, avoid retry storms)"
+        )
+    } else {
+        String::new()
+    };
     // issue #186：池空归因——healthy=0 且池内 0 账号时明示「账号未入池/被标签
     // 过滤」，与「池内有账号但全冷却/积分耗尽」（hard_note 已覆盖）区分，
     // 直接给出修复入口
@@ -635,7 +652,7 @@ pub(crate) fn no_healthy_detail_with_model(
         .map(|m| skipped_pool_note(state, pool, m))
         .unwrap_or_default();
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
     // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁

@@ -312,7 +312,7 @@ export default function QoderCheckin() {
                 tone={doneInfo.failed > 0 || doneInfo.blocked > 0 ? 'amber' : 'green'}
                 title={
                   doneInfo.blocked > 0
-                    ? '「风控拦截」恢复需用户操作：在工具内切换到该账号后打开 Qoder 客户端使用一次建立信任，再手动重试（issue #190）'
+                    ? '「风控拦截」恢复需用户操作：在工具内切换到该账号后打开 Qoder 客户端使用一次建立信任，再手动重试'
                     : undefined
                 }
               >

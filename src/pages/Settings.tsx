@@ -316,7 +316,7 @@ export default function Settings() {
             </label>
           </h3>
           <p className="mb-3 text-xs text-slate-400">
-            应用运行期间每 6 小时自动检查续期临期账号（issue #201：加密调度提升瞬态失败自愈能力；
+            应用运行期间每 6 小时自动检查续期临期账号（加密调度提升瞬态失败自愈能力；
             惰性判定：JWT 剩余 &le;48h 或 refresh_token 临期才真正刷新，减少与 TRAE IDE 的双端互踢）。
             无 refresh_token 的账号自动跳过；刷新失败 30 分钟后自动重试。
           </p>
