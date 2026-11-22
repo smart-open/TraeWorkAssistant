@@ -946,6 +946,8 @@ impl ApiPool {
                     enterprise_id: String::new(),
                     global_region: false,
                     refresh_invalid: false,
+                    reqs_since_snapshot: 0,
+                    cost_per_req: 0.0,
                 },
             );
         }

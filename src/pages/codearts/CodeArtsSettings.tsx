@@ -176,6 +176,34 @@ export default function CodeArtsSettings() {
 
           <div className="my-4 border-t border-slate-100 dark:border-zinc-800" />
 
+          <label
+            className={`flex items-start gap-2 rounded-lg border p-3 ${
+              settingsErr
+                ? 'border-amber-200 bg-amber-50/50 opacity-70 dark:border-amber-500/30 dark:bg-amber-500/5'
+                : 'border-slate-100 dark:border-zinc-800'
+            }`}
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              disabled={settingsErr}
+              checked={codeartsSettings?.diag_enabled ?? false}
+              onChange={(e) =>
+                setCodeartsSettings((s) => (s ? { ...s, diag_enabled: e.target.checked } : s))
+              }
+            />
+            <span className="text-sm">
+              诊断落盘（默认关）
+              <span className="block text-xs text-slate-400">
+                仅排查积分解析/模型目录/网关签名时临时开启：CLI 任务 codearts-diag
+                会把上游原始响应写入 data/codearts_diag.json（可能含对话内容片段）；
+                排查完成后建议关闭并删除该文件
+              </span>
+            </span>
+          </label>
+
+          <div className="my-4 border-t border-slate-100 dark:border-zinc-800" />
+
           <div className="flex items-center justify-between">
             <h3 className="font-medium">签到时刻</h3>
             <Badge tone="slate">HH:MM</Badge>

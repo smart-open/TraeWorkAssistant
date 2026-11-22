@@ -120,13 +120,33 @@ fn exchange_and_store(
     let token: Value = resp.into_json().map_err(|e| format!("STS 响应解析失败：{e}"))?;
     let creds: CodeartsCreds = oauth::credential_from_token(&token, verifier, dpop_key_pem)?;
 
-    // ② 尽力取稳定 user_id（失败不阻断登录）
-    let (user_id, domain_id) = fetch_identity(&creds).unwrap_or_default();
+    // ② 取稳定 user_id：重试 3 次（STS 偶发抖动），全失败不阻断登录但
+    // 不入池——id 派生需要稳定标识，无标识入池会在后续登录产生重复条目
+    let mut identity = (String::new(), String::new());
+    let mut identity_err = String::new();
+    for attempt in 0..3 {
+        match fetch_identity(&creds) {
+            Ok(pair) => {
+                identity = pair;
+                break;
+            }
+            Err(e) => {
+                identity_err = e;
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+            }
+        }
+    }
 
-    // ③ 入池（OAuth 账号 id 由 user_id 派生，重复登录幂等）
-    let id = codearts_common::oauth_account_id_of(&user_id, &domain_id, &creds.refresh_token);
+    // ③ 派生账号 id（OAuth 账号 id 由 user_id/domain_id 派生，重复登录幂等）
+    let id = codearts_common::oauth_account_id_of(&identity.0, &identity.1).map_err(|e| {
+        format!("{e}（身份查询失败：{identity_err}）。请检查网络后重试；已换取的凭据已丢弃，不会产生半绑定账号。")
+    })?;
+    let user_id = identity.0;
     store_oauth_account(state, &id, &creds, &user_id)?;
     let name = if user_id.is_empty() {
+        // user_id 为空但 domain_id 可用（id 已派生成功）的正常路径
         format!("CodeArts {}", &id[..id.len().min(12)])
     } else {
         user_id
@@ -260,9 +280,12 @@ pub async fn codearts_oauth_login(
     };
 
     let addr = format!("127.0.0.1:{CALLBACK_PORT}");
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .map_err(|e| format!("本地回调端口 {CALLBACK_PORT} 绑定失败（可能被占用）：{e}"))?;
+    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
+        format!(
+            "本地回调端口 {CALLBACK_PORT} 绑定失败（可能被占用，常见于另一个授权流程未退出或占用类软件）：{e}。\
+请关闭占用该端口的程序后重试；若反复失败可重启本应用。"
+        )
+    })?;
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let router = Router::new().route(oauth::REDIRECT_PATH, get(callback));
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {

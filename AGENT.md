@@ -217,7 +217,7 @@ ai-work-assistant/
 | CodeArts | `codearts_checkin_results(days?)` | 签到日志（codearts_checkin_results 表，90 天滚动） |
 | CodeArts | `codearts_credits_fetch(userId?, fresh?)` | Rust 直调 `tasks/codearts_credits.rs`：`GET /snap-manager/v1/statistics/plugin`（`SDK-HMAC-SHA256` 签名 + `agent-type` 头）查积分，缓存后回写账号池余额；每日签到最高 1000 积分（积分制套餐用户） |
 | CodeArts | `codearts_checkin_task_register(times[]) / _status / _unregister` | 应用内调度器每日签到任务 + schtasks 每日签到任务（主 exe `--task-run codearts-checkin`），双轨错峰执行 |
-| CodeArts | `codearts_settings_get()` / `codearts_settings_set(patch)` | kv("codearts_settings")：auto_checkin（启动补签）/ checkin_hhmm / 网关上游开关等（snake_case） |
+| CodeArts | `codearts_settings_get()` / `codearts_settings_set(patch)` | kv("codearts_settings")：auto_checkin（启动补签）/ checkin_hhmm / diag_enabled（诊断落盘开关，默认关，仅 codearts-diag CLI 任务读）/ 网关上游开关等（snake_case） |
 | CodeArts | `codearts_pool_status()` | 网关 CodeArts 池运行状态：账号数 / 健康态 / 模型级冷却 / 上游连通性（对齐 buddy/qoder 池状态口径） |
 | CodeArts | `api_codearts_usage_stats(days?)` | 网关用量统计独立 `UsageBucket::CodeArts` 桶按日查询（days 默认 14 clamp 1~90），与其他池分桶入库 |
 

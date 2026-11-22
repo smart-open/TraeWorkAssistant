@@ -1022,7 +1022,7 @@ pub(crate) fn run_codearts_stream(
     // 与 affinity_of（x-session-affinity 头）正交：前者是本地账号绑定，后者是
     // 上游会话亲和头。开关默认关，字段/命名空间/TTL 均已就绪，纯接线。
     let sticky_key = SessionKey::from_body(&core);
-    let sticky_uid: Option<String> = if state
+    let sticky_uid: Option<(String, bool)> = if state
         .codearts_sticky_enabled
         .load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -1031,8 +1031,9 @@ pub(crate) fn run_codearts_stream(
             if allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                 return None;
             }
-            // 账号仍在池中且可选才沿用（账号被删/冷却则忽略）
-            state.codearts_pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+            // 账号仍在池中且可选才沿用（账号被删/冷却则忽略）；explicit 一并
+            // 透传给 pick_sticky_yield（显式绑定不让位，与 Trae 池口径一致）
+            state.codearts_pool.pick_by_uid(&b.uid, false).map(|_| (b.uid, b.explicit))
         })
     } else {
         None
@@ -1048,8 +1049,8 @@ pub(crate) fn run_codearts_stream(
     loop {
         // 首轮优先粘性账号（busy 自动让位并记录 [SCHED]），其后按常规调度
         let picked = if tried.is_empty() {
-            sticky_uid.as_ref().and_then(|uid| {
-                state.codearts_pool.pick_sticky_yield(uid, allowed.as_ref(), false).map(|(p, ev)| {
+            sticky_uid.as_ref().and_then(|(uid, explicit)| {
+                state.codearts_pool.pick_sticky_yield(uid, allowed.as_ref(), false, *explicit).map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
                     }
@@ -1374,7 +1375,7 @@ pub async fn codearts_aggregate_chat(
             .map_or((None, None), |c| (c.allowed, c.dedicated));
         // 会话粘性（同流式路径）：同一对话绑定同一账号，保住上游 prompt cache
         let sticky_key = SessionKey::from_body(&peek);
-        let sticky_uid: Option<String> = if state
+        let sticky_uid: Option<(String, bool)> = if state
             .codearts_sticky_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -1382,7 +1383,8 @@ pub async fn codearts_aggregate_chat(
                 if allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                     return None;
                 }
-                state.codearts_pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                // explicit 一并透传（显式绑定不让位，与流式路径口径一致）
+                state.codearts_pool.pick_by_uid(&b.uid, false).map(|_| (b.uid, b.explicit))
             })
         } else {
             None
@@ -1395,8 +1397,8 @@ pub async fn codearts_aggregate_chat(
         loop {
             // 首轮优先粘性账号（busy 自动让位）
             let picked = if tried.is_empty() {
-                sticky_uid.as_ref().and_then(|uid| {
-                    state.codearts_pool.pick_sticky_yield(uid, allowed.as_ref(), false).map(|(p, ev)| {
+                sticky_uid.as_ref().and_then(|(uid, explicit)| {
+                    state.codearts_pool.pick_sticky_yield(uid, allowed.as_ref(), false, *explicit).map(|(p, ev)| {
                         if let Some(ev) = ev {
                             state.logger.log_sched_event(&ev);
                         }
@@ -1713,7 +1715,8 @@ mod tests {
     /// 请求级错误（参数不合法 / 非多模态 / 内容审核）与账号健康无关：
     /// 换号重试不会变，冷却账号只会白白缩小可用池 → ErrKind::None。
     #[test]
-    fn request_level_errors_do_not_penalize_account() {        for (text, want_status) in [
+    fn request_level_errors_do_not_penalize_account() {
+        for (text, want_status) in [
             ("InferHub.001001005.400 The request param is invalid", 400u16),
             ("InferHub.001001020.406 The request model is not multimodal", 400),
             ("TM.00001054 内容安全审核未通过", 400),
@@ -2492,7 +2495,8 @@ mod live_tests {
     /// 所以串行请求必须全部成功。这是本 bug 的**决定性验证**。
     #[test]
     #[ignore = "真实上游调用：cargo test -- --ignored --nocapture"]
-    fn live_serial_requests_do_not_exhaust_session_quota() {        if first_account().is_none() {
+    fn live_serial_requests_do_not_exhaust_session_quota() {
+        if first_account().is_none() {
             eprintln!("[skip] 本机无可用 CodeArts 凭据");
             return;
         }

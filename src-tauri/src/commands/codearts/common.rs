@@ -57,6 +57,11 @@ pub struct CodeartsSettings {
     pub auto_checkin: bool,
     #[serde(default = "default_checkin_hhmm")]
     pub checkin_hhmm: String,
+    /// 诊断落盘开关（`codearts-diag` CLI 任务）：默认关。诊断会把上游原始
+    /// 响应（含对话内容片段）写入 data/codearts_diag.json，仅在主动排查时
+    /// 临时打开，避免敏感内容长期驻留磁盘。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diag_enabled: bool,
 }
 
 fn default_checkin_hhmm() -> String {
@@ -65,7 +70,7 @@ fn default_checkin_hhmm() -> String {
 
 impl Default for CodeartsSettings {
     fn default() -> Self {
-        Self { auto_checkin: true, checkin_hhmm: default_checkin_hhmm() }
+        Self { auto_checkin: true, checkin_hhmm: default_checkin_hhmm(), diag_enabled: false }
     }
 }
 

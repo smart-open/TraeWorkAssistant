@@ -141,22 +141,26 @@ pub fn account_id_of(ak: &str, sk: &str) -> String {
     format!("ca-{}", &hex[..12])
 }
 
-/// OAuth 账号稳定 id：`ca-o-` + sha256(user_id) 前 12 位小写 hex。
+/// OAuth 账号稳定 id：`ca-o-` + sha256(稳定标识) 前 12 位小写 hex。
 /// OAuth 凭据是一次性的（每次登录 AK/SK 都变），不能用 AK/SK 派生 id，
-/// 改用上游稳定 user_id；无 user_id 时回退 domain_id，再回退 refresh_token
-/// （至少保证同账号重复登录幂等，不重复入池）。
-pub fn oauth_account_id_of(user_id: &str, domain_id: &str, refresh_token: &str) -> String {
+/// 改用上游稳定 user_id；无 user_id 时回退 domain_id。
+///
+/// **不再回退 refresh_token**：refresh_token 会被上游轮换，用它派生 id 会在
+/// 凭据轮换后产生新 id —— 同一账号被当成新账号重复入池（旧账号凭据失效但
+/// 池内条目残留）。user_id 与 domain_id 均缺失时返回 Err，由调用方决定重试
+/// 还是放弃入池。
+pub fn oauth_account_id_of(user_id: &str, domain_id: &str) -> Result<String, String> {
     let seed = if !user_id.trim().is_empty() {
         format!("u:{user_id}")
     } else if !domain_id.trim().is_empty() {
         format!("d:{domain_id}")
     } else {
-        format!("r:{refresh_token}")
+        return Err("无法确定账号稳定标识（user_id 与 domain_id 均为空）".into());
     };
     let mut h = Sha256::new();
     h.update(seed.as_bytes());
     let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("ca-o-{}", &hex[..12])
+    Ok(format!("ca-o-{}", &hex[..12]))
 }
 
 // ── token store（vault 收敛 + DB 占位）──────────────────────────────────────
@@ -578,5 +582,26 @@ mod tests {
         let fresh = oauth_creds(now + 6 * 3600);
         assert!(!fresh.needs_refresh(30 * 60));
         assert!(fresh.usable_now());
+    }
+
+    /// OAuth id 派生约束：user_id 优先、domain_id 兜底均稳定幂等；
+    /// 两者皆空必须报错而非回退 refresh_token（refresh_token 会轮换，
+    /// 回退它会在凭据轮换后让同一账号以新 id 重复入池）
+    #[test]
+    fn oauth_account_id_requires_stable_identity() {
+        let by_uid = oauth_account_id_of("user-1", "").unwrap();
+        let by_uid_again = oauth_account_id_of("user-1", "").unwrap();
+        assert_eq!(by_uid, by_uid_again, "同 user_id 必须派生同 id");
+        assert!(by_uid.starts_with("ca-o-"));
+
+        let by_dom = oauth_account_id_of("", "domain-1").unwrap();
+        assert_ne!(by_uid, by_dom, "user_id 与 domain_id 派生空间必须可区分");
+        assert_eq!(by_dom, oauth_account_id_of("", "domain-1").unwrap());
+
+        // user_id 优先于 domain_id：两者齐备时恒取 user_id
+        assert_eq!(oauth_account_id_of("user-1", "domain-1").unwrap(), by_uid);
+
+        assert!(oauth_account_id_of("", "").is_err(), "无稳定标识必须报错");
+        assert!(oauth_account_id_of("  ", "").is_err(), "空白 user_id 视为缺失");
     }
 }

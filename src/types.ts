@@ -2176,4 +2176,6 @@ export interface CodeartsSettings {
   auto_checkin?: boolean;
   /** 签到时刻 HH:MM（老后端缺省 10:15） */
   checkin_hhmm?: string;
+  /** 诊断落盘开关（默认关；开启后 codearts-diag 才允许写 data/codearts_diag.json） */
+  diag_enabled?: boolean;
 }

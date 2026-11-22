@@ -166,6 +166,20 @@ fn signed_post(identity: &codearts_sign::CodeartsIdentity, url: &str, body: &[u8
 
 /// 诊断入口：对所有有凭据的 CodeArts 账号抓三个端点原始响应。
 pub fn run(state: &AppState) -> i32 {
+    // 诊断会把上游原始响应（含对话内容片段）落盘，默认关闭；需在设置
+    // （codearts_settings.diag_enabled）显式打开后才允许采集。
+    let settings = crate::commands::codearts::common::load_settings(state);
+    if !settings.diag_enabled {
+        println!(
+            "{}",
+            json!({
+                "ok": false,
+                "error": "诊断落盘未开启（默认关闭，避免上游原始响应含对话内容驻留磁盘）。\
+                          请在应用内打开 CodeArts 诊断开关后重试，排查完成后建议关闭。"
+            })
+        );
+        return 1;
+    }
     // 让 codearts_catalog::resolve 能读到真实目录缓存
     crate::tasks::codearts_catalog::set_data_dir(&state.data_dir);
     let pool = crate::store::docs::codearts_pool_load(&crate::store::db(&state.data_dir));
