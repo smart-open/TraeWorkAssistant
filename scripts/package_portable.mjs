@@ -145,7 +145,9 @@ for (const [srcRel, destRaw] of Object.entries(resources)) {
 }
 
 // 3) 打包（保留内部目录结构，顶层为产品名文件夹）：tar -a 按扩展名 .zip 生成 zip
-// Windows 显式用 System32 的 bsdtar（CI PATH 里 Git 的 GNU tar 优先且行为不一）。
+// Windows 显式用 System32 的 bsdtar（CI PATH 里 Git 的 GNU tar 优先且行为不一）；
+// 2026-11 起 CI 镜像 (win25-vs2026/20261116.315) System32 不再自带 tar.exe，
+// 自动回退 PATH 里的 bsdtar（Git for Windows 自带，支持 -a 生成 zip，UTF-8 名兼容）。
 // tar 的 argv 在 Windows 走 ANSI API：CI runner（en-US，ACP 1252）编不了中文产品名
 // （「AI Work 助手」→「??」导致打开失败；本机 ACP 936 无此问题，具有迷惑性）。
 // 规避：tar 的输出路径与目录参数全部 ASCII（临时 zip 名 + "."，目录内容由
@@ -154,6 +156,7 @@ const TAR =
   process.platform === 'win32' && existsSync('C:/Windows/System32/tar.exe')
     ? 'C:/Windows/System32/tar.exe'
     : 'tar';
+console.log('tar 使用:', TAR, existsSync(TAR) ? '(存在)' : '(走 PATH)');
 const tmpZip = join(OUT_DIR, '_portable_tmp.zip');
 rmSync(tmpZip, { force: true });
 console.log('正在打包:', zipPath);
@@ -162,9 +165,10 @@ const r = spawnSync(TAR, ['-a', '-cf', tmpZip, '.'], {
   stdio: 'inherit',
 });
 rmSync(tmpRoot, { recursive: true, force: true });
+if (r.error) die(`ERROR: tar 启动失败: ${r.error.message}`);
 if (r.status !== 0) {
   rmSync(tmpZip, { force: true });
-  die('ERROR: tar 打包 zip 失败');
+  die(`ERROR: tar 打包 zip 失败 (status=${r.status}, signal=${r.signal})`);
 }
 renameSync(tmpZip, zipPath);
 const size = statSync(zipPath).size;
