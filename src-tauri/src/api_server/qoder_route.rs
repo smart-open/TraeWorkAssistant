@@ -860,7 +860,7 @@ pub(crate) fn run_qoder_stream(
     // 限定上游不含粘性账号时忽略粘性。同账号 + 同种子派生同一上游 session_id
     //（prepare_qoder_body session_id_for），粘住账号即保住上游会话侧复用
     let sticky_key = SessionKey::from_body(&peek);
-    let sticky0: Option<String> = if state
+    let sticky0: Option<(String, bool)> = if state
         .qoder_sticky_enabled
         .load(std::sync::atomic::Ordering::Relaxed)
     {
@@ -871,7 +871,10 @@ pub(crate) fn run_qoder_stream(
                 if allowed_set.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                     return None;
                 }
-                state.qoder_pool.pick_by_uid(&b.uid, free_model).map(|_| b.uid)
+                state
+                    .qoder_pool
+                    .pick_by_uid(&b.uid, free_model)
+                    .map(|_| (b.uid, b.explicit))
             })
     } else {
         None
@@ -888,18 +891,20 @@ pub(crate) fn run_qoder_stream(
         .take(128)
         .collect();
 
-    // 首选：粘性 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位）
-    let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
-        state
-            .qoder_pool
-            .pick_sticky_yield(u, allowed_set.as_ref(), free_model)
-            .map(|(p, ev)| {
-                if let Some(ev) = ev {
-                    state.logger.log_sched_event(&ev);
-                }
-                p
-            })
-    });
+    // 首选：粘性 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位；
+    // 2026-11-23：指纹绑定到期让位见 pick_sticky_yield，显式绑定不让位）
+    let mut first_pick: Option<super::pool::PickedAccount> =
+        sticky0.as_ref().and_then(|(u, explicit)| {
+            state
+                .qoder_pool
+                .pick_sticky_yield(u, allowed_set.as_ref(), free_model, *explicit)
+                .map(|(p, ev)| {
+                    if let Some(ev) = ev {
+                        state.logger.log_sched_event(&ev);
+                    }
+                    p
+                })
+        });
 
     // ── issue #158 P1-1：Qoder 池请求侧正向改写（sanitize+模板+工具别名）──
     // 池级开关默认开，UI「指纹清洗」tab 热切换；模板/别名表与 Trae 池共用
@@ -1716,7 +1721,7 @@ pub async fn qoder_aggregate_chat(
 
         // F-80-余 v2 会话粘性（同 run_qoder_stream；开关关闭恒 None 保持 v1 行为）
         let sticky_key = SessionKey::from_body(&peek);
-        let sticky0: Option<String> = if state
+        let sticky0: Option<(String, bool)> = if state
             .qoder_sticky_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -1727,7 +1732,10 @@ pub async fn qoder_aggregate_chat(
                     if allowed_set.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.qoder_pool.pick_by_uid(&b.uid, free_model).map(|_| b.uid)
+                    state
+                        .qoder_pool
+                        .pick_by_uid(&b.uid, free_model)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
@@ -1738,18 +1746,20 @@ pub async fn qoder_aggregate_chat(
             .or_else(|| peek.get("user").and_then(Value::as_str))
             .unwrap_or("-")
             .to_string();
-        // 首选：粘性 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位）
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
-            state
-                .qoder_pool
-                .pick_sticky_yield(u, allowed_set.as_ref(), free_model)
-                .map(|(p, ev)| {
-                    if let Some(ev) = ev {
-                        state.logger.log_sched_event(&ev);
-                    }
-                    p
-                })
-        });
+        // 首选：粘性 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位；
+        // 2026-11-23：指纹绑定到期让位见 pick_sticky_yield，显式绑定不让位）
+        let mut first_pick: Option<super::pool::PickedAccount> =
+            sticky0.as_ref().and_then(|(u, explicit)| {
+                state
+                    .qoder_pool
+                    .pick_sticky_yield(u, allowed_set.as_ref(), free_model, *explicit)
+                    .map(|(p, ev)| {
+                        if let Some(ev) = ev {
+                            state.logger.log_sched_event(&ev);
+                        }
+                        p
+                    })
+            });
 
         // ── issue #158 P1-1：请求侧正向改写（同 run_qoder_stream 流式路径）──
         let sanitize = state.qoder_sanitize.load(std::sync::atomic::Ordering::Relaxed);

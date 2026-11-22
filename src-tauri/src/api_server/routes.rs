@@ -2109,7 +2109,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         let sticky_key = SessionKey::from_slice(&body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<String> = if sticky_usable {
+        let sticky0: Option<(String, bool)> = if sticky_usable {
             state
                 .trae_sticky
                 .resolve(&sticky_key, now_ts() as i64)
@@ -2117,7 +2117,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                     if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                    state
+                        .pool
+                        .pick_by_uid(&b.uid, false)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
@@ -2125,10 +2128,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（Trae 上游无
         // 会话 id 复用语义，仅落库留档满足非空校验）
         let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
+        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false)
+                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2784,7 +2787,7 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
         let sticky_key = SessionKey::from_slice(&body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<String> = if sticky_usable {
+        let sticky0: Option<(String, bool)> = if sticky_usable {
             state
                 .trae_sticky
                 .resolve(&sticky_key, now_ts() as i64)
@@ -2792,17 +2795,20 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                     if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                    state
+                        .pool
+                        .pick_by_uid(&b.uid, false)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
         };
         // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（仅落库留档）
         let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
+        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false)
+                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);

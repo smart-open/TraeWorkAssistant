@@ -1420,7 +1420,7 @@ pub(crate) fn run_wb_stream(
 
     // 粘性首轮：命中绑定且账号 healthy → 锁定账号与上游会话（双段分配）；
     // 子 Key 限定上游不含粘性账号时忽略粘性
-    let sticky0: Option<(String, String)> = state
+    let sticky0: Option<(String, String, bool)> = state
         .sticky_resolve(&sticky_key, now_ts())
         .and_then(|b| {
             if allowed_set.as_ref().map_or(false, |a| !a.contains(&b.uid)) {
@@ -1434,20 +1434,21 @@ pub(crate) fn run_wb_stream(
             state
                 .route_pool()
                 .pick_by_uid(&b.uid, false)
-                .map(|_| (b.uid, b.conv_id))
+                .map(|_| (b.uid, b.conv_id, b.explicit))
         });
-    let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _)| u.clone());
+    let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
     let sticky_conv: String = sticky0
         .as_ref()
-        .map(|(_, c)| c.clone())
+        .map(|(_, c, _)| c.clone())
         .unwrap_or_default();
-    // 首选：粘性 > 专一绑定 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位）
+    // 首选：粘性 > 专一绑定 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位；
+    // 2026-11-23：指纹绑定到期让位见 pick_sticky_yield，显式绑定不让位）
     let mut first_pick: Option<PickedAccount> = sticky0
         .as_ref()
-        .and_then(|(u, _)| {
+        .and_then(|(u, _, explicit)| {
             state
                 .route_pool()
-                .pick_sticky_yield(u, allowed_set.as_ref(), false)
+                .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2171,7 +2172,7 @@ pub(crate) fn run_wb_aggregate_inner(
             .and_then(|k| k.pool_constraints(state.pool_label()))
             .map_or((None, None), |c| (c.allowed, c.dedicated));
 
-        let sticky0: Option<(String, String)> = state
+        let sticky0: Option<(String, String, bool)> = state
             .sticky_resolve(&sticky_key, now_ts())
             .and_then(|b| {
                 if allowed_set.as_ref().map_or(false, |a| !a.contains(&b.uid)) {
@@ -2185,19 +2186,19 @@ pub(crate) fn run_wb_aggregate_inner(
                 state
                     .route_pool()
                     .pick_by_uid(&b.uid, false)
-                    .map(|_| (b.uid, b.conv_id))
+                    .map(|_| (b.uid, b.conv_id, b.explicit))
             });
-        let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _)| u.clone());
+        let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
         let sticky_conv: String = sticky0
             .as_ref()
-            .map(|(_, c)| c.clone())
+            .map(|(_, c, _)| c.clone())
             .unwrap_or_default();
         let mut first_pick: Option<PickedAccount> = sticky0
             .as_ref()
-            .and_then(|(u, _)| {
+            .and_then(|(u, _, explicit)| {
                 state
                     .route_pool()
-                    .pick_sticky_yield(u, allowed_set.as_ref(), false)
+                    .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
                     .map(|(p, ev)| {
                         if let Some(ev) = ev {
                             state.logger.log_sched_event(&ev);

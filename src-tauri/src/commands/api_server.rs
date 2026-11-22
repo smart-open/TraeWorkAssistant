@@ -467,6 +467,97 @@ pub async fn do_start(
         .qoder_sticky
         .set_explicit_ttl(pool_file.qoder_sticky_ttl_secs as i64);
 
+    // 预估逼近保留阈值 → 主动余额刷新钩子（2026-11-22 快照盲窗修复）：
+    // 取号路径 select 逼近 reserve 时节流（120s 池级）触发，钩子线程异步调
+    // 各池刷新 impl（持 runtime 拨新运行池），真实余额回填后预估自动校准。
+    // 四池模板同启动保鲜块（各 impl 内部处理 disabled/空 token）；
+    // 线程化对齐 trae_jwt_refresh 回调惯例——钩子在取号路径同步调用，
+    // 不得阻塞请求
+    {
+        let app_h = app.clone();
+        shared.pool.set_credit_refresh_hook(std::sync::Arc::new(
+            move || {
+                let app = app_h.clone();
+                std::thread::spawn(move || {
+                    let st = app.state::<AppState>();
+                    let rt = app.state::<Mutex<Option<ApiServerRuntime>>>();
+                    if let Err(e) = crate::commands::accounts::refresh_remaining_credits_impl(
+                        &st,
+                        Some(rt.inner()),
+                    ) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: Trae池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            },
+        ));
+    }
+    {
+        let app_h = app.clone();
+        shared.wb_pool.set_credit_refresh_hook(std::sync::Arc::new(
+            move || {
+                let app = app_h.clone();
+                std::thread::spawn(move || {
+                    let st = app.state::<AppState>();
+                    let rt = app.state::<Mutex<Option<ApiServerRuntime>>>();
+                    if let Err(e) = crate::commands::workbuddy::wb_credits_snapshot_task(
+                        &st,
+                        Some(rt.inner()),
+                    ) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: WB池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            },
+        ));
+    }
+    {
+        let app_h = app.clone();
+        shared
+            .qoder_pool
+            .set_credit_refresh_hook(std::sync::Arc::new(move || {
+                let app = app_h.clone();
+                std::thread::spawn(move || {
+                    let st = app.state::<AppState>();
+                    let rt = app.state::<Mutex<Option<ApiServerRuntime>>>();
+                    if let Err(e) = crate::tasks::qoder_credits::run_snapshot_task(
+                        &st,
+                        Some(rt.inner()),
+                    ) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: Qoder池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            }));
+    }
+    {
+        let app_h = app.clone();
+        shared
+            .buddy_ai_pool
+            .set_credit_refresh_hook(std::sync::Arc::new(move || {
+                let app = app_h.clone();
+                std::thread::spawn(move || {
+                    let st = app.state::<AppState>();
+                    let rt = app.state::<Mutex<Option<ApiServerRuntime>>>();
+                    if let Err(e) = crate::commands::workbuddy::buddy_ai_credits_sync_impl(
+                        &st,
+                        Some(rt.inner()),
+                    ) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: buddy-ai池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            }));
+    }
+
     // 审查修复（L10）：启动闸门内二次检查——首次检查（函数开头）后即释放锁，
     // 至此处的池装配/配置装载均为耗时操作，期间并发 do_start（页面命令/托盘菜单/
     // 自启动路径）可能都通过首检导致重复启动尝试；bind 前持锁复查，已被并发
@@ -519,7 +610,11 @@ pub async fn do_start(
     //     update_credits_snapshot 三键拨新（credits/expire_at/fetched_at）——
     //     selectable 零积分与到期过滤均无新鲜度自愈，装配时 Some(0.0)/已过期的
     //     账号在充值或续期后需拨新才恢复可选（此前注释「恒 credits=None 无保鲜
-    //     需求」随三键透传已过时）。
+    //     需求」随三键透传已过时）；
+    //   buddy-ai 国际池（reserve 失效修复 2026-11-22）：此前遗漏（仅三池检查），
+    //     快照陈旧/缺余额时 reserve fail-open 直至 23:45 定时同步（mode=off 则
+    //     永不）——buddy_ai_credits_sync_impl 持 runtime 句柄时经
+    //     update_credits_snapshot 三键拨新，与调度器 credits 类任务同款调用
     // 静默失败不影响启动流程
     {
         let app2 = app.clone();
@@ -532,7 +627,8 @@ pub async fn do_start(
             let trae_stale = shared.pool.has_stale_credits();
             let wb_stale = shared.wb_pool.has_stale_credits();
             let qoder_stale = shared.qoder_pool.has_zero_or_expired_credits();
-            if !trae_stale && !wb_stale && !qoder_stale {
+            let buddy_stale = shared.buddy_ai_pool.has_stale_credits();
+            if !trae_stale && !wb_stale && !qoder_stale && !buddy_stale {
                 return;
             }
             fs_utils::app_log(&st2.data_dir, "API服务启动-积分保鲜: 检测到陈旧积分快照, 后台刷新中");
@@ -600,6 +696,26 @@ pub async fn do_start(
                     Err(e) => fs_utils::app_log(
                         &st2.data_dir,
                         &format!("API服务启动-积分保鲜: Qoder池刷新失败(不影响使用) {}", e),
+                    ),
+                }
+            }
+            if buddy_stale {
+                // 拨新在 buddy_ai_credits_sync_impl 内部经 runtime 完成（三键拨新，
+                // 持久池回写 + 运行池拨新）；disabled/空 token 账号其内部已跳过
+                match crate::commands::workbuddy::buddy_ai_credits_sync_impl(
+                    &st2,
+                    Some(rt_state.inner()),
+                ) {
+                    Ok(list) => {
+                        let n = list.len();
+                        fs_utils::app_log(
+                            &st2.data_dir,
+                            &format!("API服务启动-积分保鲜: buddy-ai池拨新完成 accounts={n}"),
+                        );
+                    }
+                    Err(e) => fs_utils::app_log(
+                        &st2.data_dir,
+                        &format!("API服务启动-积分保鲜: buddy-ai池刷新失败(不影响使用) {}", e),
                     ),
                 }
             }
