@@ -53,7 +53,8 @@ export default function CodeArtsOverview() {
     try {
       const [accs, cr, recs] = await Promise.all([
         api.codearts.accountsList().catch(() => [] as CodeartsAccountView[]),
-        api.codearts.creditsFetch().then(
+        // fresh=true 对齐 Trae·概览刷新口径（强制实时查询，跳过 10min 结果缓存）
+        api.codearts.creditsFetch(undefined, true).then(
           (r) => ({ ok: true as const, r }),
           (err: unknown) => ({ ok: false as const, err }),
         ),
