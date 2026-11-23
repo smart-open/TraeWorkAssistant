@@ -27,8 +27,6 @@ pub const PORTAL_AUTHORIZE_BASE: &str = "https://codearts.huaweicloud.com/portal
 pub const PORTAL_LOGIN_BASE: &str = "https://codearts.huaweicloud.com/portal/login";
 /// STS token 端点。
 pub const STS_TOKEN_ENDPOINT: &str = "https://sts.cn-north-4.myhuaweicloud.com/v1/oauth2/tokens";
-/// 换取身份（可选，用于稳定 user_id）。
-pub const STS_IDENTITY_ENDPOINT: &str = "https://sts.cn-north-4.myhuaweicloud.com/v5/caller-identity";
 /// 插件标识（逆向自真实 IDE 扩展）。
 const LOGIN_PLUGIN_NAME: &str = "snap_AIIDE";
 const LOGIN_PLUGIN_VERSION: &str = "5.2.0";

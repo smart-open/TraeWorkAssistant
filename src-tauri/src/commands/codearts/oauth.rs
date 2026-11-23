@@ -154,18 +154,104 @@ fn exchange_and_store(
     Ok((id, name))
 }
 
-/// 尽力拉 caller-identity 取 user_id/domain_id（用临时 security_token）。
+/// 尽力取稳定 user_id/domain_id（用刚换取的 OAuth 临时 AK/SK 签名）。
+///
+/// 为什么不用 `sts v5/caller-identity`：该端点只认 IAM token（X-Auth-Token 直查），
+/// OAuth 流程拿到的是 STS 临时 security_token 而非 IAM token，发过去恒 401
+/// （diag 模块探针注释已验证口径）。改走「真实客户端同源」的
+/// `snap-manager/v1/user/project`（SDK-HMAC-SHA256 AK/SK 签名 + x-security-token），
+/// 与 diag 探针①/积分查询同一路径——该端点对 OAuth 临时凭据同样接受。
+/// 重试逻辑在调用方（3 次），这里只做单次尝试。
 fn fetch_identity(creds: &CodeartsCreds) -> Result<(String, String), String> {
+    use crate::tasks::codearts_sign;
+
+    if !creds.is_valid() {
+        return Err("凭据无效（AK/SK 为空）".into());
+    }
+    // 指纹派生：此处尚无账号 id（登录流程先取身份后入池），用 AK 兜底派生
+    // （identity_from_creds 内部对空 id 即回退 AK），仅影响 trace/UA 形态不影响鉴权
+    let identity = codearts_sign::identity_from_creds(creds, "");
+    let url = format!(
+        "https://{}/snap-manager/v1/user/project",
+        codearts_sign::SNAP_HOST
+    );
+    let signed = codearts_sign::sign(&identity, "GET", &url, b"", &[])
+        .map_err(|e| format!("身份查询签名失败：{e}"))?;
     let agent = crate::tasks::http_agent(10);
-    let resp = agent
-        .get(oauth::STS_IDENTITY_ENDPOINT)
-        .set("X-Auth-Token", &creds.security_token)
-        .call()
-        .map_err(|e| format!("身份查询失败：{e}"))?;
-    let v: Value = resp.into_json().map_err(|e| format!("身份响应解析失败：{e}"))?;
-    let uid = v.get("user_id").and_then(Value::as_str).unwrap_or("").to_string();
-    let domain = v.get("domain_id").and_then(Value::as_str).unwrap_or("").to_string();
-    Ok((uid, domain))
+    let mut req = agent
+        .get(&url)
+        .set("Authorization", &signed.authorization)
+        .set("x-sdk-date", &signed.x_sdk_date)
+        .set("content-type", &signed.content_type);
+    if let Some(st) = &signed.x_security_token {
+        req = req.set("x-security-token", st.as_str());
+    }
+    if let Some(sha) = &signed.x_sdk_content_sha256 {
+        req = req.set("x-sdk-content-sha256", sha.as_str());
+    }
+    for (k, v) in &signed.extra {
+        req = req.set(k.as_str(), v.as_str());
+    }
+    for (k, v) in identity.client_headers() {
+        req = req.set(k, v.as_str());
+    }
+    let (status, body) = match req.call() {
+        Ok(resp) => {
+            let code = resp.status();
+            let raw = resp.into_string().unwrap_or_default();
+            (code, raw)
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let raw = resp.into_string().unwrap_or_default();
+            (code, raw)
+        }
+        Err(e) => return Err(format!("身份查询网络错误：{e}")),
+    };
+    if status != 200 {
+        return Err(format!(
+            "身份查询失败：`{url}:` status code {status}{}",
+            if body.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", body.chars().take(160).collect::<String>())
+            }
+        ));
+    }
+    // 宽容解析：snap-manager 业务信封字段名未完全取证，递归找候选键
+    // （与 diag::extract_identity 同口径）
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("身份响应解析失败：{e}（原文：{}）", body.chars().take(160).collect::<String>()))?;
+    fn find(v: &Value, keys: &[&str], depth: usize) -> String {
+        if depth > 4 {
+            return String::new();
+        }
+        if let Some(o) = v.as_object() {
+            for k in keys {
+                if let Some(s) = o.get(*k).and_then(Value::as_str) {
+                    if !s.trim().is_empty() {
+                        return s.to_string();
+                    }
+                }
+            }
+            for (_, child) in o {
+                let hit = find(child, keys, depth + 1);
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        } else if let Some(a) = v.as_array() {
+            for child in a {
+                let hit = find(child, keys, depth + 1);
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        }
+        String::new()
+    }
+    let uid = find(&v, &["user_id", "userId", "userid", "user_account_id", "account_id", "id"], 0);
+    let dom = find(&v, &["domain_id", "domainId", "domainid", "domain"], 0);
+    Ok((uid, dom))
 }
 
 /// 入池：写凭据（vault）+ 账号池记录（OAuth 来源）。
