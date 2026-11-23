@@ -302,6 +302,8 @@ function defaultSettings(): Settings {
     // 侧边栏应用显示顺序：空 = 内置默认顺序（APP_TABS 声明序），拖拽排序后写入
     app_order: [],
     buddy_ai_visible: false,
+    // CodeArts（华为云码道）默认不展示（与 buddy-ai 同构的独立 opt-in 开关）
+    codearts_visible: false,
     // buddy-ai 每日活跃打卡（阶段 3b）：调度开关默认关（显式开启制）、时刻 09:20、间隔 3s
     buddy_ai_checkin_enabled: false,
     buddy_ai_checkin_hhmm: '09:20',
@@ -959,17 +961,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       const validNotify = ['toast', 'system', 'both', 'none'];
       if (!validNotify.includes(settings.notify)) settings.notify = 'toast';
       // 侧边栏应用显示兜底：旧版本配置缺字段/脏值归一，固定应用非法回退 trae 且强制可见；
-      // buddy-ai（国际版）不参与固定应用（脏值回退 trae，与后端 state.rs 归一口径一致）
-      // 审查修复（L33）：hidden_apps 白名单对齐后端 state.rs 口径——仅 4 键且不含
-      // buddy-ai（其可见性走独立 opt-in buddy_ai_visible，不进隐藏列表）
-      const validApps: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'doubao'];
-      const pinnableApps: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'doubao'];
+      // buddy-ai / codearts（opt-in 应用）不参与固定应用、不进隐藏列表（可见性走独立开关，
+      // 与后端 state.rs 归一口径一致）
+      const validApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao'];
+      const pinnableApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao'];
       if (!pinnableApps.includes(settings.pinned_app as AppKey)) settings.pinned_app = 'trae';
       settings.hidden_apps = (settings.hidden_apps ?? []).filter(
         (a): a is AppKey => validApps.includes(a) && a !== settings.pinned_app,
       );
       // BuddyAI 显示开关缺省归一为 false（默认不展示）
       settings.buddy_ai_visible = settings.buddy_ai_visible === true;
+      // CodeArts 显示开关缺省归一为 false（默认不展示，与 buddy-ai 同口径）
+      settings.codearts_visible = settings.codearts_visible === true;
       // buddy-ai 打卡配置归一（开关默认关；时刻零值回填 09:20，与后端 state.rs 同口径）
       settings.buddy_ai_checkin_enabled = settings.buddy_ai_checkin_enabled === true;
       if (!settings.buddy_ai_checkin_hhmm?.trim()) settings.buddy_ai_checkin_hhmm = '09:20';

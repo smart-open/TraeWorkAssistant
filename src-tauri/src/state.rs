@@ -266,6 +266,9 @@ impl AppState {
             // F-80 扩展版），p3-2b 迁移列表漏了它，被误判为自定义导致 qoder.sh/
             // qoder.ai 始终未进解密白名单（运行时横幅实测确认），补上
             || s.proxy_domains == crate::models::legacy_proxy_domains_qoder_com()
+            // CodeArts（华为云码道）：API 走 snap-access/sts *.cn-north-4.myhuaweicloud.com，
+            // OAuth 门户走 codearts.huaweicloud.com——未自定义过则从上一版 13 域默认迁移补上
+            || s.proxy_domains == crate::models::legacy_proxy_domains_without_codearts()
         {
             s.proxy_domains = crate::models::default_proxy_domains();
         }
@@ -407,10 +410,13 @@ impl AppState {
             s.hidden_apps.sort_unstable();
             s.hidden_apps.dedup();
         }
+        // codearts（华为云码道）：hidden_apps 不放行——其可见性走独立 opt-in 开关
+        // codearts_visible（与 buddy-ai 同构），不进隐藏列表
         // 自定义图标归一：丢弃非法 key 与空图标名（等于未配置）；非法图标名不在此校验，
         // 前端 resolveAppIcon 未命中即回退默认图标（候选表只有前端持有，避免后端重复维护）
         // buddy-ai（BuddyAI 国际版）：图标自定义放行（应用显示面板行首入口），hidden_apps 不放行——
         // 其可见性走独立 opt-in 开关 buddy_ai_visible，不进隐藏列表
+        // codearts（华为云码道）：同 buddy-ai 口径，图标放行、可见性走 codearts_visible opt-in
         s.app_icons
             .retain(|k, v| crate::models::is_valid_app_key(k) && !v.trim().is_empty());
         // 应用显示顺序归一：仅保留合法 key + 保序去重（HashSet 全量去重——
@@ -553,6 +559,32 @@ mod tests {
         let s = st.settings();
         assert_eq!(s.notify_webhook_url, None);
         assert_eq!(s.notify_serverchan_sendkey, None);
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// proxy_domains 历届旧默认无缝迁移（CodeArts 域补齐）：持久化为上一版 13 域默认
+    /// （未含 myhuaweicloud.com / codearts.huaweicloud.com）时，读取侧自动迁移到新默认；
+    /// 用户自定义过的列表（任意非历届默认值）保持不动
+    #[test]
+    fn settings_migrates_legacy_proxy_domains_to_codearts_default() {
+        let st = tmp_state("proxy_domains");
+        let db = crate::store::db(&st.data_dir);
+        // 上一版默认（13 域，未含 CodeArts 两域）→ 读取时迁移到新默认
+        db.kv_set_raw(
+            "app_settings",
+            r#"{"proxy_domains":"trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai"}"#,
+        )
+        .unwrap();
+        let s = st.settings();
+        assert!(
+            s.proxy_domains.contains("myhuaweicloud.com") && s.proxy_domains.contains("codearts.huaweicloud.com"),
+            "旧默认应迁移补上 CodeArts 两域: {}",
+            s.proxy_domains
+        );
+        // 用户自定义过的列表不被覆盖
+        db.kv_set_raw("app_settings", r#"{"proxy_domains":"example.com,custom.org"}"#).unwrap();
+        let s2 = st.settings();
+        assert_eq!(s2.proxy_domains, "example.com,custom.org");
         let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 }

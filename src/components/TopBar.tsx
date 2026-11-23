@@ -554,6 +554,52 @@ function BuddyAiTopBar() {
   );
 }
 
+/**
+ * CodeArts 专区顶栏：证书/代理/API 网关状态 + 启停代理 / 启停网关。
+ * CodeArts 为云服务（无本地客户端），不含安装徽标与「打开应用」按钮。
+ */
+function CodeArtsTopBar() {
+  const certInstalled = useAppStore((s) => s.certInstalled);
+  const proxy = useAppStore((s) => s.proxy);
+  const apiStatus = useAppStore((s) => s.apiStatus);
+  const startProxy = useAppStore((s) => s.startProxy);
+  const stopProxy = useAppStore((s) => s.stopProxy);
+
+  return (
+    <>
+      <div className="flex items-center gap-2">
+        {certInstalled ? (
+          <Badge tone="green">
+            <ShieldCheck size={13} /> 证书已信任
+          </Badge>
+        ) : (
+          <Badge tone="amber">
+            <ShieldAlert size={13} /> 证书未安装
+          </Badge>
+        )}
+        <Badge tone={proxy.running ? 'blue' : 'slate'}>
+          <Wifi size={13} /> {proxy.running ? `代理运行中 :${proxy.port}` : '代理未启动'}
+        </Badge>
+        <Badge tone={apiStatus?.running ? 'green' : 'slate'}>
+          <Server size={13} /> {apiStatus?.running ? `API网关运行中 :${apiStatus.port}` : 'API网关未启动'}
+        </Badge>
+      </div>
+      <div className="flex items-center gap-2">
+        {proxy.running ? (
+          <button onClick={stopProxy} className="btn-outline">
+            <PowerOff size={15} /> 停止代理
+          </button>
+        ) : (
+          <button onClick={startProxy} className="btn-outline">
+            <Power size={15} /> 启动代理
+          </button>
+        )}
+        <GatewayButton />
+      </div>
+    </>
+  );
+}
+
 export default function TopBar() {
   const activeApp = useAppStore((s) => s.activeApp);
   return (
@@ -564,6 +610,8 @@ export default function TopBar() {
         <BuddyTopBar />
       ) : activeApp === 'qoder' ? (
         <QoderTopBar />
+      ) : activeApp === 'codearts' ? (
+        <CodeArtsTopBar />
       ) : activeApp === 'buddy-ai' ? (
         <BuddyAiTopBar />
       ) : (

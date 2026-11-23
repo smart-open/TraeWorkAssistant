@@ -471,13 +471,19 @@ pub struct Settings {
     /// 系统设置-应用显示面板勾选后置 true
     #[serde(default)]
     pub buddy_ai_visible: bool,
+    /// CodeArts（华为云码道）应用 Tab 显示开关（默认 false = 不展示）：
+    /// 与 buddy-ai 同构的独立 opt-in 开关——存量用户 hidden_apps 已持久化为 []，
+    /// 借道隐藏列表无法区分「默认隐藏」与「用户显式取消隐藏」；
+    /// 系统设置-应用显示面板勾选后置 true
+    #[serde(default)]
+    pub codearts_visible: bool,
 }
 
 /// 侧边栏应用合法 key 白名单（单一来源）：app_order / app_icons / hidden_apps
 /// 的写入侧（settings_set C4 校验）与读取侧（state.rs 归一）共用，杜绝多处
 /// 硬编码漂移——新增应用时仅需改此处与前端 APP_TABS
 pub fn is_valid_app_key(k: &str) -> bool {
-    matches!(k, "trae" | "buddy" | "qoder" | "doubao" | "buddy-ai")
+    matches!(k, "trae" | "buddy" | "qoder" | "doubao" | "codearts" | "buddy-ai")
 }
 
 fn default_api_port() -> u16 {
@@ -623,6 +629,13 @@ fn default_pool_enabled() -> bool {
 /// 客户端域（豆包 ttnet 原生栈）由自适应降级兜底：连续 3 次握手被客户端中止
 /// 自动转透明直通（重启代理复位）。
 pub fn default_proxy_domains() -> String {
+    "trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai,myhuaweicloud.com,codearts.huaweicloud.com".into()
+}
+
+/// 上一版默认域名列表（未含 CodeArts 两域）：CodeArts（华为云码道）的 API 走
+/// snap-access / sts *.cn-north-4.myhuaweicloud.com，OAuth 门户走 codearts.huaweicloud.com——
+/// 已持久化该旧默认的存量用户升级后无缝补上（用户自定义过则不动）
+pub fn legacy_proxy_domains_without_codearts() -> String {
     "trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai".into()
 }
 

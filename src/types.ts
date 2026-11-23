@@ -534,6 +534,13 @@ export interface Settings {
    * 系统设置-应用显示面板勾选后生效
    */
   buddy_ai_visible: boolean;
+  /**
+   * CodeArts（华为云码道）应用 Tab 显示开关（默认 false = 不展示）。
+   * 与 buddy-ai 同构的独立 opt-in 开关：存量配置 hidden_apps 已持久化为 []，
+   * 借道隐藏列表无法区分「默认隐藏」与「用户显式取消隐藏」；
+   * 系统设置-应用显示面板勾选后生效
+   */
+  codearts_visible: boolean;
   /** buddy-ai 每日活跃打卡调度开关（默认关，国际档显式开启制） */
   buddy_ai_checkin_enabled: boolean;
   /** buddy-ai 打卡调度时刻 HH:MM（默认 09:20） */

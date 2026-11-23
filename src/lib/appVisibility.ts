@@ -15,19 +15,23 @@ const POOL_TO_APP: Partial<Record<string, AppKey>> = {
   'buddy-ai': 'buddy-ai',
 };
 
-/** 固定应用归一：非法值/缺失回退 trae，buddy-ai 不参与固定 */
+/** 固定应用归一：非法值/缺失回退 trae，buddy-ai/codearts 不参与固定 */
 export function getPinnedApp(settings: Settings | null): AppKey {
   const pinned = settings?.pinned_app;
-  return ALL_APPS.includes(pinned as AppKey) && pinned !== 'buddy-ai' ? (pinned as AppKey) : 'trae';
+  return ALL_APPS.includes(pinned as AppKey) && pinned !== 'buddy-ai' && pinned !== 'codearts'
+    ? (pinned as AppKey)
+    : 'trae';
 }
 
 /**
  * 应用是否可见（系统设置「应用显示」三字段口径，与 Sidebar 一致）。
- * settings 为 null 时按默认值判定：固定 trae、buddy-ai 不显示、无隐藏列表。
+ * settings 为 null 时按默认值判定：固定 trae、buddy-ai/codearts opt-in 不显示、无隐藏列表。
  */
 export function isAppVisible(settings: Settings | null, app: AppKey): boolean {
   if (app === getPinnedApp(settings)) return true;
+  // buddy-ai / codearts 走独立 opt-in 开关（默认隐藏），不进 hidden_apps
   if (app === 'buddy-ai') return settings?.buddy_ai_visible === true;
+  if (app === 'codearts') return settings?.codearts_visible === true;
   return !(settings?.hidden_apps ?? []).includes(app);
 }
 
