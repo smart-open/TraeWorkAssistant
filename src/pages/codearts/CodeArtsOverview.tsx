@@ -11,13 +11,13 @@ import {
   LabelList,
   Legend,
 } from 'recharts';
-import { CalendarCheck, KeyRound, RefreshCw, Settings2, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, ChevronRight, Circle, RefreshCw, ShieldAlert } from 'lucide-react';
 import PageHeader from '../../components/PageHeader';
-import { StatCard } from '../../components/ui';
+import { Badge, StatCard } from '../../components/ui';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { useIsDark } from '../../lib/useIsDark';
-import type { CodeartsAccountView, CodeartsCheckinRecord, CodeartsCreditsResult } from '../../types';
+import type { CodeartsAccountView, CodeartsCheckinRecord, CodeartsCreditsResult, CodeartsSettings } from '../../types';
 
 /** 近 30 天签到趋势单日聚合点（与 Trae 概览 CheckinTrendPoint 同构：日期列 + 三态计数） */
 interface TrendPoint {
@@ -46,12 +46,16 @@ export default function CodeArtsOverview() {
   const [accounts, setAccounts] = useState<CodeartsAccountView[]>([]);
   const [credits, setCredits] = useState<CodeartsCreditsResult | null>(null);
   const [records, setRecords] = useState<CodeartsCheckinRecord[]>([]);
+  // CodeArts 设置（配置导航「开启每日自动签到」完成判定用）
+  const [settings, setSettings] = useState<CodeartsSettings | null>(null);
+  // 配置导航当前执行步骤（防连点 + 「处理中…」反馈）
+  const [busyStep, setBusyStep] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [accs, cr, recs] = await Promise.all([
+      const [accs, cr, recs, st] = await Promise.all([
         api.codearts.accountsList().catch(() => [] as CodeartsAccountView[]),
         // fresh=true 对齐 Trae·概览刷新口径（强制实时查询，跳过 10min 结果缓存）
         api.codearts.creditsFetch(undefined, true).then(
@@ -59,11 +63,13 @@ export default function CodeArtsOverview() {
           (err: unknown) => ({ ok: false as const, err }),
         ),
         api.codearts.checkinResults(30).catch(() => [] as CodeartsCheckinRecord[]),
+        api.codearts.settingsGet().catch(() => null),
       ]);
       setAccounts(accs);
       if (cr.ok) setCredits(cr.r);
       else pushToast('error', `积分查询失败：${String(cr.err)}`);
       setRecords(recs);
+      if (st) setSettings(st);
     } catch (err) {
       pushToast('error', `CodeArts 概述刷新失败：${String(err)}`);
     } finally {
@@ -165,6 +171,55 @@ export default function CodeArtsOverview() {
     );
   };
 
+  // 配置导航步骤（对齐 Trae·概览 SetupGuide：编号 + 完成态 + 行内操作；按 CodeArts
+  // 实际流程裁剪——无证书/代理步骤：AK/SK 走 API 直连，凭证有效性以积分查询成功为准）
+  const steps = [
+    {
+      key: 'account',
+      title: '添加 CodeArts 账号',
+      desc: '录入 AK/SK 或浏览器 OAuth 登录，至少添加一个账号才能签到。',
+      done: total > 0,
+      actionLabel: '去添加',
+      run: () => setView('codearts-accounts'),
+    },
+    {
+      key: 'credits',
+      title: '查询积分验证凭证',
+      desc: '积分查询成功即代表凭证有效，可用总积分实时同步到上方 KPI。',
+      done: (credits?.accounts ?? []).some((a) => a.ok),
+      actionLabel: '立即查询',
+      run: () => refresh(),
+    },
+    {
+      key: 'checkin',
+      title: '完成首次签到',
+      desc: '验证签到链路是否跑通，签到成功后积分自动累计。',
+      done: todaySignedCount > 0,
+      actionLabel: '去签到',
+      run: () => setView('codearts-checkin'),
+    },
+    {
+      key: 'auto',
+      title: '开启每日自动签到',
+      desc: '配置签到时刻与调度，计划任务到点自动执行签到。',
+      done: settings != null && settings.auto_checkin !== false,
+      actionLabel: '去设置',
+      run: () => setView('codearts-settings'),
+    },
+  ];
+  const completedSteps = steps.filter((s) => s.done).length;
+  const allDone = completedSteps === steps.length;
+
+  const runStep = async (s: (typeof steps)[number]) => {
+    if (s.done || busyStep) return;
+    setBusyStep(s.key);
+    try {
+      await s.run();
+    } finally {
+      setBusyStep(null);
+    }
+  };
+
   return (
     <div className="animate-fade-in">
       <PageHeader
@@ -245,18 +300,24 @@ export default function CodeArtsOverview() {
         )}
       </div>
 
-      {/* 积分榜 Top 榜（按单账号积分排序，Top1-3 强调色） */}
-      {top.length > 0 && (
-        <div className="mt-5 card p-5">
-          <div className="mb-4 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <h3 className="font-medium">积分榜 Top 榜</h3>
+      {/* 积分榜 Top 榜（按单账号积分排序，Top1-3 强调色；无数据保留卡片空态，不整块隐藏） */}
+      <div className="mt-5 card p-5">
+        <div className="mb-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <h3 className="font-medium">积分榜 Top 榜</h3>
+            {top.length > 0 && (
               <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-xs font-medium text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
                 Top {top.length}
               </span>
-            </div>
-            <span className="text-xs text-slate-400">按可用积分排序</span>
+            )}
           </div>
+          <span className="text-xs text-slate-400">按可用积分排序</span>
+        </div>
+        {top.length === 0 ? (
+          <div className="flex h-40 items-center justify-center px-6 text-center text-sm text-slate-400">
+            暂无积分数据：添加账号并完成积分查询后，这里按单账号积分排名展示 Top 榜。
+          </div>
+        ) : (
           <div className="h-72">
             <ResponsiveContainer>
               <BarChart data={top} margin={{ top: 24, right: 16, left: 0, bottom: 4 }} barCategoryGap="36%">
@@ -297,24 +358,50 @@ export default function CodeArtsOverview() {
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
-      {/* 配置导航（原快捷操作） */}
-      <div className="mt-5 card p-5">
-        <h3 className="font-medium">配置导航</h3>
-        <p className="mt-1 text-xs text-slate-500">按步骤完成初始化后即可每日自动签到。</p>
-        <div className="mt-4 grid gap-3 sm:grid-cols-3">
-          <button onClick={() => setView('codearts-accounts')} className="btn-outline justify-start !py-3">
-            <KeyRound size={16} /> 录入 AK/SK · 账号管理
-          </button>
-          <button onClick={() => setView('codearts-checkin')} className="btn-outline justify-start !py-3">
-            <CalendarCheck size={16} /> 前往每日签到
-          </button>
-          <button onClick={() => setView('codearts-settings')} className="btn-outline justify-start !py-3">
-            <Settings2 size={16} /> 签到时刻与调度
-          </button>
+      {/* 配置导航（对齐 Trae·概览 SetupGuide 布局：编号步骤 + 完成态 + 行内操作） */}
+      <div className="card mt-5 overflow-hidden">
+        <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3 dark:border-zinc-800">
+          <div>
+            <h3 className="font-medium">配置导航</h3>
+            <p className="text-xs text-slate-500">按步骤完成初始化，已完成的步骤无需重复处理。</p>
+          </div>
+          <Badge tone={allDone ? 'green' : 'amber'}>
+            {completedSteps}/{steps.length} 已完成
+          </Badge>
         </div>
+        <ol className="divide-y divide-slate-100 dark:divide-slate-800">
+          {steps.map((step, i) => (
+            <li key={step.key} className="flex items-center gap-3 px-4 py-3">
+              <div className={step.done ? 'text-emerald-500' : 'text-slate-300 dark:text-zinc-600'}>
+                {step.done ? <CheckCircle2 size={20} /> : <Circle size={20} />}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium text-slate-800 dark:text-zinc-100">
+                  {i + 1}. {step.title}
+                </div>
+                <div className="text-xs text-slate-500">{step.desc}</div>
+              </div>
+              {step.done ? (
+                <span className="shrink-0 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+                  已完成
+                </span>
+              ) : (
+                <button onClick={() => void runStep(step)} disabled={busyStep === step.key} className="btn-outline shrink-0">
+                  {busyStep === step.key ? '处理中…' : step.actionLabel}
+                  <ChevronRight size={14} />
+                </button>
+              )}
+            </li>
+          ))}
+        </ol>
+        {allDone && (
+          <div className="border-t border-slate-100 bg-emerald-50/60 px-4 py-3 text-sm text-emerald-700 dark:border-zinc-800 dark:bg-emerald-500/10 dark:text-emerald-300">
+            🎉 全部配置已完成，每日自动签到将按计划执行。
+          </div>
+        )}
       </div>
 
       {/* 告警提醒明细（需重登账号，引导重新录入凭证） */}
