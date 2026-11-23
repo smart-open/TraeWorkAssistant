@@ -2127,6 +2127,37 @@ export interface CodeartsAccountView {
   relogin_reason?: string;
 }
 
+/** CodeArts 导入预览（codearts_accounts_import_preview） */
+export interface CodeartsImportPreviewAccount {
+  /** 账号在文件 accounts 数组中的下标（导入时按此选择） */
+  index: number;
+  id: string;
+  name: string;
+  ak_masked: string;
+  /** manual | oauth | vault（仅展示，不含密钥） */
+  credential_source: string;
+  has_credential: boolean;
+  group_id: string | null;
+  /** 已在 CodeArts 账号池中（默认不勾选） */
+  exists: boolean;
+}
+
+export interface CodeartsImportPreview {
+  total: number;
+  accounts: CodeartsImportPreviewAccount[];
+  new_groups: { id: string; name: string; color: string; order: number }[];
+}
+
+/** CodeArts 导入报告（codearts_accounts_import） */
+export interface CodeartsImportReport {
+  total: number;
+  added: number;
+  skipped: number;
+  /** 被跳过的账号名（重复/无凭据/写盘失败），用于提示定位 */
+  skipped_names: string[];
+  groups_added: number;
+}
+
 /** 签到结果记录（checkin_results；逐账号逐日，补签/重试多轮并存） */
 export interface CodeartsCheckinRecord {
   date: string;

@@ -29,6 +29,8 @@ import type {
   CodeartsCheckinLine,
   CodeartsCheckinRecord,
   CodeartsCreditsResult,
+  CodeartsImportPreview,
+  CodeartsImportReport,
   CodeartsSettings,
   CreditRecord,
   CreditDetail,
@@ -291,8 +293,18 @@ export const api = {
       invoke('group_update', { id, ...patch }),
     remove: (id: string) => invoke('group_delete', { id }),
     move: (userId: string, groupId: string | null) => invoke('group_move', { userId, groupId }),
-    /** 共享分组列表（三池成员并集；API Key 分组绑定等跨池消费方用） */
+    /** 共享分组列表（各池成员并集；API Key 分组绑定等跨池消费方用） */
     sharedList: () => invoke<GroupView[]>('shared_groups_list'),
+    sharedCreate: (name: string, color: string) =>
+      invoke<string>('shared_groups_create', { name, color }),
+    sharedUpdate: (id: string, patch: { name?: string; color?: string; order?: number }) =>
+      invoke('shared_groups_update', {
+        id,
+        name: patch.name ?? null,
+        color: patch.color ?? null,
+        order: patch.order ?? null,
+      }),
+    sharedRemove: (id: string) => invoke('shared_groups_delete', { id }),
   },
   tags: {
     /** 共享标签列表（uids 反查自 account_tags，跨池全局） */
@@ -859,6 +871,14 @@ export const api = {
         group_id: groupId ?? null,
       }),
     accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
+    /** 导出全部账号（含 vault 明文 AK/SK；调用前必须二次确认） */
+    accountsExport: () => invoke<Record<string, unknown>>('codearts_accounts_export'),
+    /** 导入预览（解析文件、标记已存在、列出将新增分组，不写盘） */
+    importPreview: (content: string) =>
+      invoke<CodeartsImportPreview>('codearts_accounts_import_preview', { content }),
+    /** 导入账号；only = 仅导入指定文件下标，缺省全量 */
+    importAccounts: (content: string, only?: number[]) =>
+      invoke<CodeartsImportReport>('codearts_accounts_import', { content, only: only ?? null }),
     checkinStart: (opts?: { user_ids?: string[]; skip_checked_in?: boolean }) =>
       invoke('codearts_checkin_start', {
         user_ids: opts?.user_ids ?? null,

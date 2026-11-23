@@ -13,9 +13,12 @@ export function computePoolBadges(defs: GroupView[]): Record<string, string[]> {
   const out: Record<string, string[]> = {};
   for (const g of defs) {
     const pools: string[] = [];
-    if (g.uids.some((u) => !u.startsWith('wb-') && !u.startsWith('qd-'))) pools.push('Trae');
+    if (g.uids.some((u) => !u.startsWith('wb-') && !u.startsWith('qd-') && !u.startsWith('ca-'))) {
+      pools.push('Trae');
+    }
     if (g.uids.some((u) => u.startsWith('wb-'))) pools.push('Buddy');
     if (g.uids.some((u) => u.startsWith('qd-'))) pools.push('Qoder');
+    if (g.uids.some((u) => u.startsWith('ca-'))) pools.push('CodeArts');
     out[g.id] = pools;
   }
   return out;

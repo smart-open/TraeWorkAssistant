@@ -74,7 +74,7 @@ fn uids_by_gid_all(state: &AppState) -> std::collections::HashMap<String, Vec<St
     // Buddy / Qoder：行文档 group_id 字段（读失败留痕后按空池处理——列表只读展示
     // 与原 pool_members 的 fail-open 口径一致，B5 的 fail-closed 仅约束删除路径；
     // 但按 log_dedup_dropped 先例，静默跳过须 app_log 落痕）
-    for table in ["wb_accounts", "qoder_accounts", "buddy_ai_accounts"] {
+    for table in ["wb_accounts", "qoder_accounts", "buddy_ai_accounts", "codearts_accounts"] {
         match store.rows_all(table) {
             Ok(rows) => {
                 for (_, data) in rows {
@@ -227,6 +227,7 @@ pub(crate) fn delete_inner(
     store.rows_all("wb_accounts")?;
     store.rows_all("qoder_accounts")?;
     store.rows_all("buddy_ai_accounts")?;
+    store.rows_all("codearts_accounts")?;
     // ①a Trae 成员回落：直接删 group_members 行（缺失 = 未分组，幂等）
     store.with_conn(|c| {
         c.execute("DELETE FROM group_members WHERE group_id = ?1", [id])?;
@@ -320,6 +321,24 @@ pub(crate) fn delete_inner(
         }
         if changed {
             crate::store::docs::doubao_pool_save(&store, &pool)?;
+        }
+    }
+    // ①f CodeArts 成员回落（持 codearts_pool_lock；group_id 为 String，"" 即未分组）：
+    // 与 ①d/①e 同理，防 codearts_accounts.group_id 悬空指向已删分组
+    {
+        let _guard = state.codearts_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = crate::store::docs::codearts_pool_load_checked(&store)?;
+        let mut changed = false;
+        if let Some(arr) = pool.get_mut("accounts").and_then(serde_json::Value::as_array_mut) {
+            for a in arr.iter_mut() {
+                if a.get("group_id").and_then(|v| v.as_str()) == Some(id) {
+                    a["group_id"] = serde_json::json!("");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            crate::store::docs::codearts_pool_save(&store, &pool)?;
         }
     }
     // ③ 清引用：api_pool 三池分组筛选 + api_keys.allowed_groups
