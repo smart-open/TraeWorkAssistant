@@ -120,8 +120,8 @@ fn exchange_and_store(
     let token: Value = resp.into_json().map_err(|e| format!("STS 响应解析失败：{e}"))?;
     let creds: CodeartsCreds = oauth::credential_from_token(&token, verifier, dpop_key_pem)?;
 
-    // ② 取稳定 user_id：重试 3 次（STS 偶发抖动），全失败不阻断登录但
-    // 不入池——id 派生需要稳定标识，无标识入池会在后续登录产生重复条目
+    // ② 取稳定 user_id：重试 3 次（STS 偶发抖动），全失败不入池——
+    // id 派生需要稳定标识，无标识入池会在后续登录产生重复条目
     let mut identity = (String::new(), String::new());
     let mut identity_err = String::new();
     for attempt in 0..3 {
@@ -137,6 +137,15 @@ fn exchange_and_store(
                 }
             }
         }
+    }
+    if identity.0.is_empty() && identity.1.is_empty() {
+        // 诊断落盘：把三路探针原始响应写进数据目录，供排查真实字段名
+        dump_identity_debug(&state.data_dir, &creds);
+        return Err(format!(
+            "无法确定账号稳定标识（user_id 与 domain_id 均为空；身份查询失败：{identity_err}）。\
+             已将三路探针原始响应写入 data\\codearts_identity_debug.json，请把该文件发给开发者。\
+             已换取的凭据已丢弃，不会产生半绑定账号。"
+        ));
     }
 
     // ③ 派生账号 id（OAuth 账号 id 由 user_id/domain_id 派生，重复登录幂等）
@@ -291,6 +300,70 @@ fn parse_identity_body(body: &str) -> Result<(String, String), String> {
     let uid = find(&v, &["user_id", "userId", "userid", "user_account_id", "account_id", "id"], 0);
     let dom = find(&v, &["domain_id", "domainId", "domainid", "domain"], 0);
     Ok((uid, dom))
+}
+
+/// 身份排查诊断：三路探针（user/project / member/roles / STS caller-identity）
+/// 原始响应落盘 `data\codearts_identity_debug.json`（凭据字段脱敏，仅写响应体）。
+fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds) {
+    use crate::tasks::codearts_sign;
+    use serde_json::json;
+
+    let identity = codearts_sign::identity_from_creds(creds, "");
+    let base = format!("https://{}", codearts_sign::SNAP_HOST);
+    let probe = |url: &str| -> serde_json::Value {
+        let signed = match codearts_sign::sign(&identity, "GET", url, b"", &[]) {
+            Ok(s) => s,
+            Err(e) => return json!({ "sign_error": e }),
+        };
+        let agent = crate::tasks::http_agent(10);
+        let mut req = agent
+            .get(url)
+            .set("Authorization", &signed.authorization)
+            .set("x-sdk-date", &signed.x_sdk_date)
+            .set("content-type", &signed.content_type);
+        if let Some(st) = &signed.x_security_token {
+            req = req.set("x-security-token", st.as_str());
+        }
+        if let Some(sha) = &signed.x_sdk_content_sha256 {
+            req = req.set("x-sdk-content-sha256", sha.as_str());
+        }
+        for (k, v) in &signed.extra {
+            req = req.set(k.as_str(), v.as_str());
+        }
+        for (k, v) in identity.client_headers() {
+            req = req.set(k, v.as_str());
+        }
+        let (status, body) = match req.call() {
+            Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+            Err(e) => (0u16, format!("NET_ERR: {e}")),
+        };
+        json!({ "status": status, "body": body.chars().take(3000).collect::<String>() })
+    };
+    // STS 端点只认 IAM token（X-Auth-Token 直查）；OAuth STS 临时 token
+    // 预期 401，落盘仅为完整性对照
+    let sts_status = {
+        let agent = crate::tasks::http_agent(10);
+        match agent
+            .get("https://sts.cn-north-4.myhuaweicloud.com/v5/caller-identity")
+            .set("X-Auth-Token", &creds.security_token)
+            .call()
+        {
+            Ok(resp) => resp.status(),
+            Err(ureq::Error::Status(code, _)) => code,
+            Err(_) => 0,
+        }
+    };
+    let out = json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "user_project": probe(&format!("{base}/snap-manager/v1/user/project")),
+        "member_roles": probe(&format!("{base}/snap-manager/v1/member/roles")),
+        "sts_caller_identity_status": sts_status,
+    });
+    let path = data_dir.join("codearts_identity_debug.json");
+    if let Ok(s) = serde_json::to_string_pretty(&out) {
+        let _ = std::fs::write(&path, s);
+    }
 }
 
 /// 入池：写凭据（vault）+ 账号池记录（OAuth 来源）。
