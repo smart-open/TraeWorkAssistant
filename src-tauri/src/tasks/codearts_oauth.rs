@@ -120,6 +120,52 @@ pub fn portal_result_url(ok: bool) -> String {
     )
 }
 
+/// 解析华为云 STS security_token（自编码二进制），提取 (user_id, domain_id)。
+///
+/// STS 颁发的临时凭据 security_token 是自描述的：每字节编码为 2 个字母（a-p，
+/// 字符 → nibble = c - 'a'），明文布局：
+/// `version(1B) + policy_len(2B BE) + policy(policy_len) + project_id(32) +
+/// domain_id(32) + user_id(32) + start_time(8B BE) + end_time(8B BE)`。
+/// 口径对齐 esdk-obs-browserjs `SecurityToken.decodeSecurityToken`；
+/// 华为云 IAM domain_id/user_id 恒为 32 位小写 hex，据此校验解析正确性。
+/// 非 STS 自编码格式（含 a-p 之外字符 / 长度不足 / 偏移处非 hex）返回空串，
+/// 调用方走网络探针兜底。user_id 为全 0（纯 agency 场景）时只回 domain_id。
+pub fn identity_from_security_token(token: &str) -> (String, String) {
+    let t = token.as_bytes();
+    // 最短合法长度：3 字节头 + 32+32+32 身份字段 + 8+8 时间戳 = 115 字节
+    if t.len() % 2 != 0 || t.len() < 2 * 115 {
+        return (String::new(), String::new());
+    }
+    let mut raw = Vec::with_capacity(t.len() / 2);
+    for pair in t.chunks_exact(2) {
+        let hi = pair[0].wrapping_sub(b'a');
+        let lo = pair[1].wrapping_sub(b'a');
+        if hi > 15 || lo > 15 {
+            return (String::new(), String::new());
+        }
+        raw.push((hi << 4) | lo);
+    }
+    let policy_len = ((raw[1] as usize) << 8) | raw[2] as usize;
+    let base = 3 + policy_len;
+    if base + 96 > raw.len() {
+        return (String::new(), String::new());
+    }
+    let is_hex_id = |r: &[u8]| r.len() == 32 && r.iter().all(|&b| b.is_ascii_hexdigit());
+    let domain = String::from_utf8_lossy(&raw[base + 32..base + 64]).into_owned();
+    let user = String::from_utf8_lossy(&raw[base + 64..base + 96]).into_owned();
+    // domain 必须是 32 位 hex（校验失败即布局不符，防把策略文本误切为 ID）
+    if !is_hex_id(domain.as_bytes()) {
+        return (String::new(), String::new());
+    }
+    // user_id 允许全 0（agency token 无 IAM user），仅保留有效值
+    let user = if is_hex_id(user.as_bytes()) && user.chars().any(|c| c != '0') {
+        user
+    } else {
+        String::new()
+    };
+    (user, domain)
+}
+
 /// 解析 STS token 响应为统一凭据。extra 携带换 token 用的 verifier / dpop key。
 /// STS 凭据字段：`credentials.{access_key_id,secret_access_key,security_token,expiration}`。
 pub fn credential_from_token(token: &Value, verifier: &str, dpop_key_pem: &str) -> Result<CodeartsCreds, String> {
@@ -247,5 +293,61 @@ mod tests {
         assert_eq!(c.refresh_token, "RT");
         assert!(c.is_oauth());
         assert!(c.expires_at > 0);
+    }
+
+    #[test]
+    fn security_token_identity_decode_roundtrip() {
+        // 按布局手工构造 token：3B 头 + 160B 策略 + project(32) + domain(32) + user(32) + 16B 时间
+        let domain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab1"; // 32 位 hex 形态
+        let user = "cccccccccccccccccccccccccccccccd";
+        let mut raw: Vec<u8> = vec![1, 0, 160]; // version=1, policy_len=160
+        raw.extend(vec![0x7b; 160]); // policy 体（占位任意字节）
+        raw.extend(b"0000000000000000000000000000p001"); // project 32
+        raw.extend(domain.as_bytes());
+        raw.extend(user.as_bytes());
+        raw.extend(vec![0u8; 16]); // 起止时间戳
+        let token: String = raw.iter().map(|b| {
+            let (hi, lo) = (b >> 4, b & 0x0f);
+            [(b'a' + hi) as char, (b'a' + lo) as char].into_iter().collect::<String>()
+        }).collect();
+        let (u, d) = identity_from_security_token(&token);
+        assert_eq!(d, domain);
+        assert_eq!(u, user);
+    }
+
+    #[test]
+    fn security_token_identity_rejects_non_encoded_or_short() {
+        // 非 a-p 编码（含其它字符）应拒绝
+        assert_eq!(identity_from_security_token("zzzz"), (String::new(), String::new()));
+        // 过短应拒绝
+        assert_eq!(identity_from_security_token("abcd"), (String::new(), String::new()));
+        // domain 段非 hex 应拒绝（防策略体误切）
+        let mut raw: Vec<u8> = vec![1, 0, 8];
+        raw.extend(vec![0x7b; 8]);
+        raw.extend(b"not-hex-not-hex-not-hex-not-hx");
+        raw.extend(vec![0u8; 64]);
+        let t: String = raw.iter().map(|b| {
+            let (hi, lo) = (b >> 4, b & 0x0f);
+            [(b'a' + hi) as char, (b'a' + lo) as char].into_iter().collect::<String>()
+        }).collect();
+        assert_eq!(identity_from_security_token(&t), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn security_token_all_zero_user_yields_domain_only() {
+        let domain = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab2";
+        let mut raw: Vec<u8> = vec![1, 0, 16];
+        raw.extend(vec![0x7b; 16]);
+        raw.extend(vec![b'0'; 32]); // project 全 0
+        raw.extend(domain.as_bytes());
+        raw.extend(vec![b'0'; 32]); // user 全 0（agency）
+        raw.extend(vec![0u8; 16]);
+        let t: String = raw.iter().map(|b| {
+            let (hi, lo) = (b >> 4, b & 0x0f);
+            [(b'a' + hi) as char, (b'a' + lo) as char].into_iter().collect::<String>()
+        }).collect();
+        let (u, d) = identity_from_security_token(&t);
+        assert_eq!(d, domain);
+        assert!(u.is_empty());
     }
 }

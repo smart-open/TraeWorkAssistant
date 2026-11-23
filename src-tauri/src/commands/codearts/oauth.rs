@@ -120,11 +120,16 @@ fn exchange_and_store(
     let token: Value = resp.into_json().map_err(|e| format!("STS 响应解析失败：{e}"))?;
     let creds: CodeartsCreds = oauth::credential_from_token(&token, verifier, dpop_key_pem)?;
 
-    // ② 取稳定 user_id/domain_id：优先从 STS token 响应自身解析（华为云 OAuth
-    // STS 响应常带 subject/federation/domain 等身份字段；避免额外网络探针），
-    // 拿不到才走 snap-manager 签名探针；仍拿不到不入池（id 派生需稳定标识）
-    let mut identity = identity_from_sts_token(&token);
+    // ② 取稳定 user_id/domain_id：优先解码 STS security_token（自编码二进制，
+    // 内嵌 project/domain/user 三段 32 位 hex——见 tasks::codearts_oauth::
+    // identity_from_security_token；零网络请求），失败再走 snap-manager 探针；
+    // 仍拿不到不入池（id 派生需稳定标识）
+    let mut identity = crate::tasks::codearts_oauth::identity_from_security_token(&creds.security_token);
     let mut identity_err = String::new();
+    if identity.0.is_empty() && identity.1.is_empty() {
+        // token 解不出（非自编码格式）：再试 STS 响应字段与 snap-manager 探针
+        identity = identity_from_sts_token(&token);
+    }
     if identity.0.is_empty() && identity.1.is_empty() {
         for attempt in 0..3 {
             match fetch_identity(&creds) {
@@ -150,18 +155,21 @@ fn exchange_and_store(
              已换取的凭据已丢弃，不会产生半绑定账号。"
         ));
     }
+    // user_id 缺失但 domain_id 可用（agency token / 响应只给 domain）：domain 派生
+    // 稳定标识即可——同一 domain 下本项目仅入池一个 OAuth 账号，无重复风险
+    let (uid, domain_id) = identity;
+    let stable_id = if !uid.is_empty() { uid.clone() } else { domain_id.clone() };
 
     // ③ 派生账号 id（OAuth 账号 id 由 user_id/domain_id 派生，重复登录幂等）
-    let id = codearts_common::oauth_account_id_of(&identity.0, &identity.1).map_err(|e| {
+    let id = codearts_common::oauth_account_id_of(&stable_id, &domain_id).map_err(|e| {
         format!("{e}（身份查询失败：{identity_err}）。请检查网络后重试；已换取的凭据已丢弃，不会产生半绑定账号。")
     })?;
-    let user_id = identity.0;
-    store_oauth_account(state, &id, &creds, &user_id)?;
-    let name = if user_id.is_empty() {
+    store_oauth_account(state, &id, &creds, &stable_id)?;
+    let name = if uid.is_empty() {
         // user_id 为空但 domain_id 可用（id 已派生成功）的正常路径
         format!("CodeArts {}", &id[..id.len().min(12)])
     } else {
-        user_id
+        uid
     };
     Ok((id, name))
 }
