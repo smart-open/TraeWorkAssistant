@@ -207,7 +207,7 @@ fn fetch_identity(creds: &CodeartsCreds) -> Result<(String, String), String> {
         }
         Err(e) => return Err(format!("身份查询网络错误：{e}")),
     };
-    if status != 200 {
+    if !(200..300).contains(&status) {
         return Err(format!(
             "身份查询失败：`{url}:` status code {status}{}",
             if body.is_empty() {
@@ -217,9 +217,48 @@ fn fetch_identity(creds: &CodeartsCreds) -> Result<(String, String), String> {
             }
         ));
     }
-    // 宽容解析：snap-manager 业务信封字段名未完全取证，递归找候选键
-    // （与 diag::extract_identity 同口径）
-    let v: Value = serde_json::from_str(&body)
+    // 空响应体（user/project 偶发 200 空体）：降级探针② member/roles（同域业务信封，
+    // 与 diag 探针②同源），仍拿不到才报错
+    if body.trim().is_empty() {
+        let url2 = format!("https://{}/snap-manager/v1/member/roles", codearts_sign::SNAP_HOST);
+        let signed2 = codearts_sign::sign(&identity, "GET", &url2, b"", &[])
+            .map_err(|e| format!("身份查询签名失败：{e}"))?;
+        let mut req2 = agent
+            .get(&url2)
+            .set("Authorization", &signed2.authorization)
+            .set("x-sdk-date", &signed2.x_sdk_date)
+            .set("content-type", &signed2.content_type);
+        if let Some(st) = &signed2.x_security_token {
+            req2 = req2.set("x-security-token", st.as_str());
+        }
+        if let Some(sha) = &signed2.x_sdk_content_sha256 {
+            req2 = req2.set("x-sdk-content-sha256", sha.as_str());
+        }
+        for (k, v) in &signed2.extra {
+            req2 = req2.set(k.as_str(), v.as_str());
+        }
+        for (k, v) in identity.client_headers() {
+            req2 = req2.set(k, v.as_str());
+        }
+        let (status2, body2) = match req2.call() {
+            Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+            Err(e) => return Err(format!("身份查询网络错误：{e}")),
+        };
+        if !(200..300).contains(&status2) || body2.trim().is_empty() {
+            return Err(format!(
+                "身份查询失败：user/project 与 member/roles 均未返回有效身份（status {status}/{status2}，body 空）"
+            ));
+        }
+        return parse_identity_body(&body2);
+    }
+    parse_identity_body(&body)
+}
+
+/// 从 snap-manager 业务信封里宽容解析 user_id/domain_id（候选键递归，
+/// 与 diag::extract_identity 同口径）。
+fn parse_identity_body(body: &str) -> Result<(String, String), String> {
+    let v: Value = serde_json::from_str(body)
         .map_err(|e| format!("身份响应解析失败：{e}（原文：{}）", body.chars().take(160).collect::<String>()))?;
     fn find(v: &Value, keys: &[&str], depth: usize) -> String {
         if depth > 4 {

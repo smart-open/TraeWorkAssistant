@@ -226,7 +226,7 @@ export default function CodeArtsAccounts() {
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> 刷新
             </button>
             <button className="btn-outline" onClick={() => void startOAuth()} disabled={oauthRunning}>
-              <KeyRound size={15} /> 华为云登录
+              <KeyRound size={15} /> OAuth 登录
             </button>
             <button className="btn-primary" onClick={() => setShowImport(true)}>
               <UserPlus size={15} /> 录入 AK/SK
@@ -245,7 +245,7 @@ export default function CodeArtsAccounts() {
             <EmptyState
               icon={<Users size={26} />}
               title="暂无 CodeArts 账号"
-              hint="点击右上角「华为云登录」在浏览器授权（推荐，凭据自动续期），或「录入 AK/SK」手工入池。"
+              hint="点击右上角「OAuth 登录」在浏览器授权（推荐，凭据自动续期），或「录入 AK/SK」手工入池。"
             />
           </div>
         )
