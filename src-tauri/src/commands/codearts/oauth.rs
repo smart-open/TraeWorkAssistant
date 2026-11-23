@@ -214,14 +214,18 @@ fn identity_from_sts_token(token: &Value) -> (String, String) {
     (uid, dom)
 }
 
-/// 尽力取稳定 user_id/domain_id（用刚换取的 OAuth 临时 AK/SK 签名）。
+/// 尽力取稳定 user_id/domain_id（用刚换取的 OAuth 临时 AK/SK 做 SDK 签名）。
 ///
-/// 为什么不用 `sts v5/caller-identity`：该端点只认 IAM token（X-Auth-Token 直查），
-/// OAuth 流程拿到的是 STS 临时 security_token 而非 IAM token，发过去恒 401
-/// （diag 模块探针注释已验证口径）。改走「真实客户端同源」的
-/// `snap-manager/v1/user/project`（SDK-HMAC-SHA256 AK/SK 签名 + x-security-token），
-/// 与 diag 探针①/积分查询同一路径——该端点对 OAuth 临时凭据同样接受。
-/// 重试逻辑在调用方（3 次），这里只做单次尝试。
+/// 方案对齐社区验证实现（codearts2api / EchoBird）：
+/// ① `GET {sts}/v5/caller-identity`——**必须 SDK-HMAC-SHA256 签名**（AK/SK +
+///    x-security-token 参与签名），响应 `{account_id, principal_id, principal_urn}`：
+///    domain_id=account_id、user_id=principal_id。此前 401 是因为裸发
+///    `X-Auth-Token: <security_token>`（该端点不认这种用法）；
+/// ② `GET {snap}/snap-manager/v1/current/user`——社区验证端点，响应直接
+///    `{user_id, user_name, domain_id}`；
+/// ③ `GET {snap}/snap-manager/v1/user/project`——本应用 diag 探针①同源（兜底，
+///    新账号偶发 200 空体）。
+/// 重试逻辑在调用方（3 次），这里只做单次尝试（三路顺序探）。
 fn fetch_identity(creds: &CodeartsCreds) -> Result<(String, String), String> {
     use crate::tasks::codearts_sign;
 
@@ -231,15 +235,72 @@ fn fetch_identity(creds: &CodeartsCreds) -> Result<(String, String), String> {
     // 指纹派生：此处尚无账号 id（登录流程先取身份后入池），用 AK 兜底派生
     // （identity_from_creds 内部对空 id 即回退 AK），仅影响 trace/UA 形态不影响鉴权
     let identity = codearts_sign::identity_from_creds(creds, "");
-    let url = format!(
-        "https://{}/snap-manager/v1/user/project",
-        codearts_sign::SNAP_HOST
-    );
-    let signed = codearts_sign::sign(&identity, "GET", &url, b"", &[])
-        .map_err(|e| format!("身份查询签名失败：{e}"))?;
     let agent = crate::tasks::http_agent(10);
+
+    let mut errs: Vec<String> = Vec::new();
+
+    // ── 探针①：STS caller-identity（SDK 签名；响应键 account_id/principal_id）
+    {
+        let url = "https://sts.cn-north-4.myhuaweicloud.com/v5/caller-identity/";
+        let (status, body) = signed_get(&agent, &identity, url)?;
+        if (200..300).contains(&status) && !body.trim().is_empty() {
+            match parse_caller_identity(&body) {
+                Ok(pair) if !pair.0.is_empty() || !pair.1.is_empty() => return Ok(pair),
+                Ok(_) => errs.push(format!(
+                    "caller-identity 响应无身份键（{}）",
+                    body.chars().take(120).collect::<String>()
+                )),
+                Err(e) => errs.push(format!("caller-identity 解析失败：{e}")),
+            }
+        } else {
+            errs.push(format!("caller-identity status {status}"));
+        }
+    }
+
+    // ── 探针②：snap-manager current/user（社区验证端点）
+    {
+        let url = format!("https://{}/snap-manager/v1/current/user", codearts_sign::SNAP_HOST);
+        let (status, body) = signed_get(&agent, &identity, &url)?;
+        if (200..300).contains(&status) && !body.trim().is_empty() {
+            match parse_identity_body(&body) {
+                Ok(pair) if !pair.0.is_empty() || !pair.1.is_empty() => return Ok(pair),
+                Ok(_) => errs.push("current/user 响应无身份键".into()),
+                Err(e) => errs.push(format!("current/user 解析失败：{e}")),
+            }
+        } else {
+            errs.push(format!("current/user status {status}"));
+        }
+    }
+
+    // ── 探针③：user/project（diag 探针①同源，历史账号可能带身份）
+    {
+        let url = format!("https://{}/snap-manager/v1/user/project", codearts_sign::SNAP_HOST);
+        let (status, body) = signed_get(&agent, &identity, &url)?;
+        if (200..300).contains(&status) && !body.trim().is_empty() {
+            match parse_identity_body(&body) {
+                Ok(pair) if !pair.0.is_empty() || !pair.1.is_empty() => return Ok(pair),
+                Ok(_) => errs.push("user/project 响应无身份键".into()),
+                Err(e) => errs.push(format!("user/project 解析失败：{e}")),
+            }
+        } else {
+            errs.push(format!("user/project status {status}"));
+        }
+    }
+
+    Err(errs.join("；"))
+}
+
+/// 签名 GET 公共段（Authorization/x-sdk-date/x-security-token/client 头全带）。
+fn signed_get(
+    agent: &ureq::Agent,
+    identity: &crate::tasks::codearts_sign::CodeartsIdentity,
+    url: &str,
+) -> Result<(u16, String), String> {
+    use crate::tasks::codearts_sign;
+    let signed = codearts_sign::sign(identity, "GET", url, b"", &[])
+        .map_err(|e| format!("签名失败：{e}"))?;
     let mut req = agent
-        .get(&url)
+        .get(url)
         .set("Authorization", &signed.authorization)
         .set("x-sdk-date", &signed.x_sdk_date)
         .set("content-type", &signed.content_type);
@@ -255,64 +316,27 @@ fn fetch_identity(creds: &CodeartsCreds) -> Result<(String, String), String> {
     for (k, v) in identity.client_headers() {
         req = req.set(k, v.as_str());
     }
-    let (status, body) = match req.call() {
-        Ok(resp) => {
-            let code = resp.status();
-            let raw = resp.into_string().unwrap_or_default();
-            (code, raw)
-        }
-        Err(ureq::Error::Status(code, resp)) => {
-            let raw = resp.into_string().unwrap_or_default();
-            (code, raw)
-        }
-        Err(e) => return Err(format!("身份查询网络错误：{e}")),
-    };
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "身份查询失败：`{url}:` status code {status}{}",
-            if body.is_empty() {
-                String::new()
-            } else {
-                format!("（{}）", body.chars().take(160).collect::<String>())
-            }
-        ));
-    }
-    // 空响应体（user/project 偶发 200 空体）：降级探针② member/roles（同域业务信封，
-    // 与 diag 探针②同源），仍拿不到才报错
-    if body.trim().is_empty() {
-        let url2 = format!("https://{}/snap-manager/v1/member/roles", codearts_sign::SNAP_HOST);
-        let signed2 = codearts_sign::sign(&identity, "GET", &url2, b"", &[])
-            .map_err(|e| format!("身份查询签名失败：{e}"))?;
-        let mut req2 = agent
-            .get(&url2)
-            .set("Authorization", &signed2.authorization)
-            .set("x-sdk-date", &signed2.x_sdk_date)
-            .set("content-type", &signed2.content_type);
-        if let Some(st) = &signed2.x_security_token {
-            req2 = req2.set("x-security-token", st.as_str());
-        }
-        if let Some(sha) = &signed2.x_sdk_content_sha256 {
-            req2 = req2.set("x-sdk-content-sha256", sha.as_str());
-        }
-        for (k, v) in &signed2.extra {
-            req2 = req2.set(k.as_str(), v.as_str());
-        }
-        for (k, v) in identity.client_headers() {
-            req2 = req2.set(k, v.as_str());
-        }
-        let (status2, body2) = match req2.call() {
-            Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
-            Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
-            Err(e) => return Err(format!("身份查询网络错误：{e}")),
-        };
-        if !(200..300).contains(&status2) || body2.trim().is_empty() {
-            return Err(format!(
-                "身份查询失败：user/project 与 member/roles 均未返回有效身份（status {status}/{status2}，body 空）"
-            ));
-        }
-        return parse_identity_body(&body2);
-    }
-    parse_identity_body(&body)
+    Ok(match req.call() {
+        Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
+        Err(ureq::Error::Status(code, resp)) => (code, resp.into_string().unwrap_or_default()),
+        Err(e) => return Err(format!("网络错误：{e}")),
+    })
+}
+
+/// 解析 caller-identity 响应：`{account_id, principal_id, principal_urn}`。
+/// domain_id=account_id、user_id=principal_id（对齐 codearts2api 口径）。
+fn parse_caller_identity(body: &str) -> Result<(String, String), String> {
+    let v: Value = serde_json::from_str(body)
+        .map_err(|e| format!("{e}（原文：{}）", body.chars().take(160).collect::<String>()))?;
+    let account = v
+        .get("account_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let principal = v
+        .get("principal_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Ok((principal.to_string(), account.to_string()))
 }
 
 /// 从 snap-manager 业务信封里宽容解析 user_id/domain_id（候选键递归，

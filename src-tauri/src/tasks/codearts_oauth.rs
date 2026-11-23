@@ -123,47 +123,91 @@ pub fn portal_result_url(ok: bool) -> String {
 /// 解析华为云 STS security_token（自编码二进制），提取 (user_id, domain_id)。
 ///
 /// STS 颁发的临时凭据 security_token 是自描述的：每字节编码为 2 个字母（a-p，
-/// 字符 → nibble = c - 'a'），明文布局：
+/// 字符 → nibble = c - 'a'）。明文布局（esdk-obs-browserjs 口径）：
 /// `version(1B) + policy_len(2B BE) + policy(policy_len) + project_id(32) +
-/// domain_id(32) + user_id(32) + start_time(8B BE) + end_time(8B BE)`。
-/// 口径对齐 esdk-obs-browserjs `SecurityToken.decodeSecurityToken`；
-/// 华为云 IAM domain_id/user_id 恒为 32 位小写 hex，据此校验解析正确性。
-/// 非 STS 自编码格式（含 a-p 之外字符 / 长度不足 / 偏移处非 hex）返回空串，
-/// 调用方走网络探针兜底。user_id 为全 0（纯 agency 场景）时只回 domain_id。
+/// domain_id(32) + user_id(32) + start_time(8B) + end_time(8B)`。
+/// 华为云 IAM domain_id/user_id 恒为 32 位小写 hex，据此自适应校验：
+/// 头部长度 / 是否含 project_id 段在不同 STS 版本间有差异，逐候选偏移扫描，
+/// 命中「两个连续 32 字节 hex 段」即认定身份区。非自编码格式或未命中返回空。
+/// user_id 全 0（agency token）时只回 domain_id。
 pub fn identity_from_security_token(token: &str) -> (String, String) {
+    // 双假设解码：① a-p 自编码（OBS SDK 口径）；② base64url（新版 STS 可能
+    // 直接下发 base64 编码的 policy 结构）。解码后统一走身份区扫描。
+    for raw in [decode_ap_encoded(token), decode_b64url(token)].into_iter().flatten() {
+        if let Some(hit) = scan_identity(&raw) {
+            return hit;
+        }
+    }
+    (String::new(), String::new())
+}
+
+/// a-p 自编码：每字节 = 2 个字母，nibble = 字符 - 'a'。
+fn decode_ap_encoded(token: &str) -> Option<Vec<u8>> {
     let t = token.as_bytes();
-    // 最短合法长度：3 字节头 + 32+32+32 身份字段 + 8+8 时间戳 = 115 字节
-    if t.len() % 2 != 0 || t.len() < 2 * 115 {
-        return (String::new(), String::new());
+    if t.len() % 2 != 0 || t.len() < 2 * 83 {
+        return None;
     }
     let mut raw = Vec::with_capacity(t.len() / 2);
     for pair in t.chunks_exact(2) {
         let hi = pair[0].wrapping_sub(b'a');
         let lo = pair[1].wrapping_sub(b'a');
         if hi > 15 || lo > 15 {
-            return (String::new(), String::new());
+            return None;
         }
         raw.push((hi << 4) | lo);
     }
-    let policy_len = ((raw[1] as usize) << 8) | raw[2] as usize;
-    let base = 3 + policy_len;
-    if base + 96 > raw.len() {
-        return (String::new(), String::new());
+    Some(raw)
+}
+
+/// base64url（含标准 base64 变体容错）解码。
+fn decode_b64url(token: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    if token.len() < 111 {
+        return None;
     }
-    let is_hex_id = |r: &[u8]| r.len() == 32 && r.iter().all(|&b| b.is_ascii_hexdigit());
-    let domain = String::from_utf8_lossy(&raw[base + 32..base + 64]).into_owned();
-    let user = String::from_utf8_lossy(&raw[base + 64..base + 96]).into_owned();
-    // domain 必须是 32 位 hex（校验失败即布局不符，防把策略文本误切为 ID）
-    if !is_hex_id(domain.as_bytes()) {
-        return (String::new(), String::new());
+    let cleaned = token.trim_end_matches('=');
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(cleaned)
+        .ok()
+        .or_else(|| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned).ok())
+        .filter(|r| r.len() >= 83)
+}
+
+/// 在解码后的字节流里扫描身份区：候选起点（policy_len 3B/2B 头 ± project 段）
+/// 处找「domain 32 位 hex 非全零 + 相邻 32B」结构，返回 (user_id, domain_id)。
+fn scan_identity(raw: &[u8]) -> Option<(String, String)> {
+    let is_hex32 = |r: &[u8]| r.len() == 32 && r.iter().all(|&b| b.is_ascii_hexdigit());
+    let is_zero32 = |r: &[u8]| r.iter().all(|&b| b == b'0');
+    let mut candidates = Vec::new();
+    if raw.len() >= 3 {
+        let plen = ((raw[1] as usize) << 8) | raw[2] as usize;
+        candidates.push(3 + plen); // 3B 头 + policy
+        candidates.push(3 + plen + 32); // 3B 头 + policy + project_id
     }
-    // user_id 允许全 0（agency token 无 IAM user），仅保留有效值
-    let user = if is_hex_id(user.as_bytes()) && user.chars().any(|c| c != '0') {
-        user
-    } else {
-        String::new()
-    };
-    (user, domain)
+    if raw.len() >= 2 {
+        let plen = ((raw[0] as usize) << 8) | raw[1] as usize;
+        candidates.push(2 + plen); // 2B 头变体
+        candidates.push(2 + plen + 32);
+    }
+    for &base in &candidates {
+        // 需要至少 domain(32)+user(32) 连续可读
+        if base.checked_add(64).map(|e| e > raw.len()).unwrap_or(true) {
+            continue;
+        }
+        let dom = &raw[base..base + 32];
+        let usr = &raw[base + 32..base + 64];
+        // domain 必须 32 位 hex（非全 0），user 允许全 0（agency）
+        if is_hex32(dom) && !is_zero32(dom) {
+            let domain = String::from_utf8_lossy(dom).into_owned();
+            let user = if is_hex32(usr) && !is_zero32(usr) {
+                String::from_utf8_lossy(usr).into_owned()
+            } else {
+                String::new()
+            };
+            return Some((user, domain));
+        }
+    }
+    None
 }
 
 /// 解析 STS token 响应为统一凭据。extra 携带换 token 用的 verifier / dpop key。
