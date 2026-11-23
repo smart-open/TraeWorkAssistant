@@ -120,30 +120,33 @@ fn exchange_and_store(
     let token: Value = resp.into_json().map_err(|e| format!("STS 响应解析失败：{e}"))?;
     let creds: CodeartsCreds = oauth::credential_from_token(&token, verifier, dpop_key_pem)?;
 
-    // ② 取稳定 user_id：重试 3 次（STS 偶发抖动），全失败不入池——
-    // id 派生需要稳定标识，无标识入池会在后续登录产生重复条目
-    let mut identity = (String::new(), String::new());
+    // ② 取稳定 user_id/domain_id：优先从 STS token 响应自身解析（华为云 OAuth
+    // STS 响应常带 subject/federation/domain 等身份字段；避免额外网络探针），
+    // 拿不到才走 snap-manager 签名探针；仍拿不到不入池（id 派生需稳定标识）
+    let mut identity = identity_from_sts_token(&token);
     let mut identity_err = String::new();
-    for attempt in 0..3 {
-        match fetch_identity(&creds) {
-            Ok(pair) => {
-                identity = pair;
-                break;
-            }
-            Err(e) => {
-                identity_err = e;
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(800));
+    if identity.0.is_empty() && identity.1.is_empty() {
+        for attempt in 0..3 {
+            match fetch_identity(&creds) {
+                Ok(pair) => {
+                    identity = pair;
+                    break;
+                }
+                Err(e) => {
+                    identity_err = e;
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                    }
                 }
             }
         }
     }
     if identity.0.is_empty() && identity.1.is_empty() {
-        // 诊断落盘：把三路探针原始响应写进数据目录，供排查真实字段名
-        dump_identity_debug(&state.data_dir, &creds);
+        // 诊断落盘：把探针原始响应 + 脱敏 STS 响应写进数据目录，供排查真实字段名
+        dump_identity_debug(&state.data_dir, &creds, &token);
         return Err(format!(
             "无法确定账号稳定标识（user_id 与 domain_id 均为空；身份查询失败：{identity_err}）。\
-             已将三路探针原始响应写入 data\\codearts_identity_debug.json，请把该文件发给开发者。\
+             已将探针原始响应与 STS 响应写入 data\\codearts_identity_debug.json，请把该文件发给开发者。\
              已换取的凭据已丢弃，不会产生半绑定账号。"
         ));
     }
@@ -161,6 +164,46 @@ fn exchange_and_store(
         user_id
     };
     Ok((id, name))
+}
+
+/// 从 STS token 响应递归找身份候选键（与 fetch_identity 的宽容口径一致）。
+/// 华为云 OAuth STS 响应常见形态：顶层 subject/sub/user_id/domain_id/federation_user 等。
+fn identity_from_sts_token(token: &Value) -> (String, String) {
+    fn find(v: &Value, keys: &[&str], depth: usize) -> String {
+        if depth > 5 {
+            return String::new();
+        }
+        if let Some(o) = v.as_object() {
+            for k in keys {
+                if let Some(s) = o.get(*k).and_then(Value::as_str) {
+                    if !s.trim().is_empty() {
+                        return s.to_string();
+                    }
+                }
+            }
+            for (_, child) in o {
+                let hit = find(child, keys, depth + 1);
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        } else if let Some(a) = v.as_array() {
+            for child in a {
+                let hit = find(child, keys, depth + 1);
+                if !hit.is_empty() {
+                    return hit;
+                }
+            }
+        }
+        String::new()
+    }
+    let uid = find(
+        token,
+        &["user_id", "userId", "userid", "user_uid", "sub", "subject", "federation_user", "user_name", "username"],
+        0,
+    );
+    let dom = find(token, &["domain_id", "domainId", "domainid", "domain_name", "domain"], 0);
+    (uid, dom)
 }
 
 /// 尽力取稳定 user_id/domain_id（用刚换取的 OAuth 临时 AK/SK 签名）。
@@ -302,11 +345,38 @@ fn parse_identity_body(body: &str) -> Result<(String, String), String> {
     Ok((uid, dom))
 }
 
-/// 身份排查诊断：三路探针（user/project / member/roles / STS caller-identity）
-/// 原始响应落盘 `data\codearts_identity_debug.json`（凭据字段脱敏，仅写响应体）。
-fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds) {
+/// 身份排查诊断：探针原始响应 + 脱敏 STS 响应落盘
+/// `data\codearts_identity_debug.json`（凭据字段脱敏，仅写结构与身份候选）。
+fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token: &Value) {
     use crate::tasks::codearts_sign;
     use serde_json::json;
+
+    // STS 响应脱敏：递归抹掉敏感值（ak/sk/token/secret 等），保留键集与短值
+    fn scrub(v: &Value, depth: usize) -> Value {
+        const SENSITIVE: [&str; 8] = [
+            "access_key_id", "secret_access_key", "security_token", "refresh_token",
+            "access_token", "id_token", "secret", "password",
+        ];
+        if depth > 5 {
+            return Value::Null;
+        }
+        if let Some(o) = v.as_object() {
+            let mut m = serde_json::Map::new();
+            for (k, val) in o {
+                if SENSITIVE.contains(&k.as_str()) {
+                    let len = val.as_str().map(|s| s.len()).unwrap_or(0);
+                    m.insert(k.clone(), json!(if len > 0 { format!("<{len} chars>") } else { "<empty>".to_string() }));
+                } else {
+                    m.insert(k.clone(), scrub(val, depth + 1));
+                }
+            }
+            Value::Object(m)
+        } else if let Some(a) = v.as_array() {
+            Value::Array(a.iter().map(|x| scrub(x, depth + 1)).collect())
+        } else {
+            v.clone()
+        }
+    }
 
     let identity = codearts_sign::identity_from_creds(creds, "");
     let base = format!("https://{}", codearts_sign::SNAP_HOST);
@@ -356,6 +426,7 @@ fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds) {
     };
     let out = json!({
         "ts": chrono::Utc::now().to_rfc3339(),
+        "sts_token_response_scrubbed": scrub(token, 0),
         "user_project": probe(&format!("{base}/snap-manager/v1/user/project")),
         "member_roles": probe(&format!("{base}/snap-manager/v1/member/roles")),
         "sts_caller_identity_status": sts_status,
