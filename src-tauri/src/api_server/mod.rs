@@ -103,6 +103,9 @@ pub struct ApiSharedState {
     /// 伪流式等待期 keep-alive 间隔秒（issue #213，0 = 关闭）：聚合期间周期性
     /// 向客户端下发 SSE 注释帧防中间层空闲超时断连
     pub pseudo_keepalive_secs: std::sync::atomic::AtomicU64,
+    /// 伪流式首字降级阈值秒（issue #213 P3-3，默认 10 对齐 F-34，0 = 关闭）：
+    /// 流式路径首字等待超时时改投聚合内核（慢首字 ≠ 账号故障，不冷却）
+    pub pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64,
     /// 免费活动模型倍率覆盖（issue #111/#156，默认开）：开启时 Qwen3.8-Flash /
     /// DeepSeek-Flash 目录倍率按 0 处理——展示 0× + 取号豁免零积分过滤；上游
     /// 活动结束后关闭恢复官方同步倍率（api_pool.json.qoder_flash_free_rate 持久化）
@@ -262,6 +265,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+        pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
         qoder_flash_free_rate: std::sync::atomic::AtomicBool::new(true),
         wb_sticky: wb_sticky::StickyStore::default(),
         buddy_ai_sticky: wb_sticky::StickyStore::default(),
@@ -328,6 +332,12 @@ impl ApiSharedState {
     pub fn retry_budget(&self, buddy_ai: bool) -> u32 {
         let v = if buddy_ai { &self.buddy_ai_retry_budget } else { &self.wb_retry_budget };
         v.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 伪流式首字降级阈值秒（issue #213 P3-3）：0 = 关闭降级
+    pub fn ttft_fallback_secs(&self) -> u64 {
+        self.pseudo_ttft_fallback_secs
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 记录一次请求用量并原子落盘；写盘失败静默忽略，不影响主流程。
@@ -1014,6 +1024,37 @@ pub fn is_transport_cut(code: i64, msg: &str) -> bool {
     code == TRANSPORT_CUT_CODE || msg.starts_with(TRANSPORT_CUT_MSG_PREFIX)
 }
 
+/// 传输掐断分类（issue #213 P3-2）：按哨兵 msg 派生 cut_kind，日志侧分类计数用。
+/// tls_decrypt = rustls 解密失败（收到用当前密钥解不开的 TLS record——中间盒
+/// 注入明文/record 截断拼接嫌疑，纯 TCP RST 报 ConnectionReset 不会进此桶）；
+/// decode = hyper 分块解码失败（流体截断族）；other = 其余传输层形态
+pub fn transport_cut_kind(msg: &str) -> &'static str {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("decrypt") {
+        "tls_decrypt"
+    } else if m.contains("decoding chunks") {
+        "decode"
+    } else {
+        "other"
+    }
+}
+
+/// cut 日志 note 装饰（issue #213 P3-2）：原 msg 后附 `[cut_kind=…]` 后缀，
+/// 日志按分类 grep 计数（api_*.log 的 error= 行）。流式路径请用
+/// [`transport_cut_note_sent`] 附 sent 标记区分首字前/中途被掐
+pub fn transport_cut_note(msg: &str) -> String {
+    format!("{msg} [cut_kind={}]", transport_cut_kind(msg))
+}
+
+/// cut 日志 note 装饰（流式路径版）：附 `[cut_kind=… sent=…]`——sent=true 即
+/// 中途被掐（用户可见卡死），false 即首字前被掐（换号重试层无感吞掉）
+pub fn transport_cut_note_sent(msg: &str, sent_any: bool) -> String {
+    format!(
+        "{msg} [cut_kind={} sent={sent_any}]",
+        transport_cut_kind(msg)
+    )
+}
+
 /// 从 wb_upstream 读错误共享槽构建传输掐断哨兵（issue #158 P2-2）：
 /// 竞速桥接/tracked 行源路径的读错误被 Box 擦拭类型后，wb_sse 层只见桥
 /// EOF，路由层在 EOF 兜底处经此取出上抛。槽空返回 None（正常完成）
@@ -1189,6 +1230,7 @@ mod inflight_tests {
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
             listen_host: std::sync::Mutex::new("127.0.0.1".to_string()),
             custom_upstream_sticky: Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: Mutex::new(std::collections::HashMap::new()),
@@ -1302,5 +1344,60 @@ mod classify_tests {
         );
         assert_eq!(ErrKind::PaidRestricted.as_str(), "PaidRestricted");
         assert!(!ErrKind::PaidRestricted.unbinds_sticky());
+    }
+}
+
+#[cfg(test)]
+mod transport_cut_kind_tests {
+    use super::*;
+
+    /// issue #213 P3-2：cut 分类——rustls 解密失败 / hyper 解码失败 / 其余形态
+    #[test]
+    fn t01_cut_kind_classification() {
+        assert_eq!(
+            transport_cut_kind(
+                "transport cut: cannot decrypt peer's message: invalid AEAD tag",
+            ),
+            "tls_decrypt"
+        );
+        assert_eq!(
+            transport_cut_kind("transport cut: Error while decoding chunks"),
+            "decode"
+        );
+        // 大小写混合形态（is_transport_cut_text 已 lowercase，此处防御直调）
+        assert_eq!(
+            transport_cut_kind("transport cut: CANNOT DECRYPT PEER'S MESSAGE"),
+            "tls_decrypt"
+        );
+        // 既有 h2/RST 形态归 other（此前一直存在，非 #213 新形态）
+        assert_eq!(
+            transport_cut_kind("transport cut: http2 stream error RST_STREAM"),
+            "other"
+        );
+    }
+
+    /// issue #213 P3-2：note 装饰——后缀含分类与 sent 标记，原文保留可 grep
+    #[test]
+    fn t02_cut_note_decorated() {
+        let msg = "transport cut: cannot decrypt peer's message";
+        let note = transport_cut_note(msg);
+        assert!(note.starts_with(msg));
+        assert!(note.contains("[cut_kind=tls_decrypt]"));
+        let note_sent = transport_cut_note_sent(msg, true);
+        assert!(note_sent.contains("[cut_kind=tls_decrypt sent=true]"));
+        let note_pre = transport_cut_note_sent(msg, false);
+        assert!(note_pre.contains("[cut_kind=tls_decrypt sent=false]"));
+    }
+
+    /// issue #213 P3-3：首字降级阈值默认 10（0 = 关闭），热切换访问器直读
+    #[test]
+    fn t03_ttft_fallback_default_10() {
+        let dir = std::env::temp_dir().join(format!("twa_ttft_{}", std::process::id()));
+        let state = test_shared_state(dir);
+        assert_eq!(state.ttft_fallback_secs(), 10);
+        state
+            .pseudo_ttft_fallback_secs
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(state.ttft_fallback_secs(), 0);
     }
 }

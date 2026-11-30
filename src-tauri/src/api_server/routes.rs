@@ -838,7 +838,20 @@ fn cooldown_key_candidates(state: &ApiSharedState, model: &str) -> Vec<String> {
     let mut keys = vec![model.to_string()];
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
-    let routed = wb_model_route::resolve(&cfg, &catalog, model).model;
+    // PR #234 口径对齐：dispatch 实际路由已含 ⓪ Intl 直连层（buddy-ai 开启时
+    // 真实模型原样透传、不再被系列通配改写），本诊断归一必须同口径，否则直连
+    // 模型会被算出旧映射键、503 归因误把无关池的冷却算进来
+    let intl_catalog = wb_catalog::buddy_ai_load(&state.data_dir);
+    let intl_on = state
+        .buddy_ai_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let routed = wb_model_route::resolve_with_intl(
+        &cfg,
+        &catalog,
+        if intl_on { Some(&intl_catalog) } else { None },
+        model,
+    )
+    .model;
     if !routed.is_empty() && !keys.contains(&routed) {
         keys.push(routed);
     }
@@ -3495,7 +3508,7 @@ fn race_trae_first_byte(
                 upstream_hdr,
             })
         }
-        Err(()) => Err(()),
+        Err(_) => Err(()),
     }
 }
 
@@ -4125,6 +4138,7 @@ mod tests {
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
             listen_host: std::sync::Mutex::new("127.0.0.1".to_string()),
             custom_upstream_sticky: std::sync::Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: std::sync::Mutex::new(std::collections::HashMap::new()),

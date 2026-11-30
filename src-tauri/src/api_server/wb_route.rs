@@ -990,7 +990,7 @@ fn race_first_byte(
     tried: &HashSet<String>,
     allowed: Option<&HashSet<String>>,
     dedicated: Option<&str>,
-) -> Result<RaceWin, ()> {
+) -> Result<RaceWin, wb_upstream::FirstByteFail> {
     let hedge_ms = state.route_hedge_ms();
     // issue #138 P1：大 body 跳过首字对冲——对冲需 converted.to_vec() 全量快照
     // 并按 hedge 账号整包重建请求，大包下内存瞬时翻倍，得不偿失（默认 256KiB）
@@ -1069,13 +1069,13 @@ fn race_first_byte(
                 read_slot: out.read_slot,
             })
         }
-        Err(()) => {
+        Err(fail) => {
             // 审查修复（L2）：双败时对冲侧同样记 Server 错误（主侧由调用方按
             // picked.uid 记，与本处对齐）——失败请求留失败痕迹，账单可解释
             if let Some(huid) = hedge_uid_cell.borrow().as_deref() {
                 state.route_pool().note_error(huid, ErrKind::Server);
             }
-            Err(())
+            Err(fail)
         }
     }
 }
@@ -1747,7 +1747,49 @@ pub(crate) fn run_wb_stream(
                         dedicated.as_deref(),
                     ) {
                         Ok(w) => w,
-                        Err(()) => {
+                        Err(fail) => {
+                            // issue #213 P3-3：TTFT 首字超时降级——首字等待超时
+                            //（F-34，上游零字节）说明请求慢/上游通道差，而非账号
+                            // 故障：不再按 Server 错误冷却账号烧池，改投聚合内核
+                            // 完成剩余生命周期（客户端零流出恒可无损换号，聚合自带
+                            // 逐轮首字超时 + 预算重开）。0 = 关闭降级，保持既有语义
+                            //（冷却 + 换号继续流式）。伪流式开关开时流式路径不会被
+                            // 走到，与此无交互。
+                            //
+                            // 审查修复（3.9.7）：降级只认 FirstByteFail::Timeout——
+                            // Dead（首行前 IO/EOF，连接即败）是账号侧故障信号，混入
+                            // 降级会导致真坏账号不冷却、聚合还可能粘性重选同一账号
+                            // 多付一个首字窗口。Dead 保持原冷却换号语义。
+                            if matches!(fail, wb_upstream::FirstByteFail::Timeout)
+                                && state.ttft_fallback_secs() > 0
+                            {
+                                state.logger.log_sched_event(&format!(
+                                    "ttft_fallback 首字超时降级 → 聚合内核 uid={} model={} pool={} secs={}",
+                                    picked.uid,
+                                    model,
+                                    state.pool_label(),
+                                    state.ttft_fallback_secs(),
+                                ));
+                                // guard/记账全量移交聚合内核（含耗尽收尾与 fallback 移交，
+                                // 不落双账）；本函数直接返回，外层 ticker 随闭包结束退出
+                                let _ = run_wb_aggregate_inner(
+                                    state,
+                                    body_vec,
+                                    model,
+                                    key_id,
+                                    true, // 客户端视角仍是流式请求（记账口径与流式一致）
+                                    start_ts,
+                                    guard,
+                                    encoded,
+                                    fallback.to_vec(),
+                                    AggregateSink::Sse {
+                                        tx: tx.clone(),
+                                        proto,
+                                        chat_id: chat_id.to_string(),
+                                    },
+                                );
+                                return;
+                            }
                             state.route_pool().note_error(&picked.uid, ErrKind::Server);
                             note_model_failure(state, model);
                             break;
@@ -1804,7 +1846,9 @@ pub(crate) fn run_wb_stream(
                                     state.logger.log_request_ttfb(
                                         state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
                                         duration_ms, Some(ttfb_ms), &key_name,
-                                        &state.route_pool().name_of(win_uid), Some(&msg),
+                                        &state.route_pool().name_of(win_uid),
+                                        // issue #213 P3-2：附 cut_kind 分类 + sent 标记（中途被掐）
+                                        Some(&super::transport_cut_note_sent(&msg, true)),
                                     );
                                     return;
                                 }
@@ -2427,7 +2471,10 @@ pub(crate) fn run_wb_aggregate_inner(
                             dedicated.as_deref(),
                         ) {
                             Ok(w) => w,
-                            Err(()) => {
+                            Err(_) => {
+                                // 聚合路径无 TTFT 降级：Timeout/Dead 两形态均按原语义
+                                // 冷却换号（Timeout 冷却是本降级机制要逃离的既有行为，
+                                // 流式路径才降级，聚合本就是降级终点）
                                 state.route_pool().note_error(&picked.uid, ErrKind::Server);
                                 note_model_failure(&state, &model);
                                 break;
@@ -2500,7 +2547,9 @@ pub(crate) fn run_wb_aggregate_inner(
                                     state.logger.log_request_ttfb(
                                         state.pool_label(), "POST", "/v2/chat/completions", &model, stream, 200, win_uid,
                                         duration_ms, Some(ttfb_ms), &key_name,
-                                        &state.route_pool().name_of(win_uid), Some(&msg),
+                                        // issue #213 P3-2：附 cut_kind 分类（聚合路径客户端零流出）
+                                        &state.route_pool().name_of(win_uid),
+                                        Some(&super::transport_cut_note(&msg)),
                                     );
                                     // PR #162：cut_hits 计入轮换耗尽归因（与流式路径同口径）
                                     cut_hits += 1;
@@ -3444,10 +3493,15 @@ pub async fn wb_tool_exec_chat(
                         let read_slot = wb_upstream::new_read_err_slot();
                         let lines = match wb_upstream::lines_with_first_byte_timeout_tracked(reader, read_slot.clone()) {
                             Ok(l) => l,
-                            Err(()) => {
+                            Err(fail) => {
                                 state.route_pool().note_error(&picked.uid, ErrKind::Server);
                                 note_model_failure(&state, &model);
-                                break Err("上游首字超时".to_string());
+                                break Err(match fail {
+                                    wb_upstream::FirstByteFail::Timeout => "上游首字超时".to_string(),
+                                    wb_upstream::FirstByteFail::Dead => {
+                                        "上游连接失败（首行前 IO 错误/EOF）".to_string()
+                                    }
+                                });
                             }
                         };
                         last_ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
@@ -3463,7 +3517,9 @@ pub async fn wb_tool_exec_chat(
                                 state.logger.log_request_ttfb(
                                     state.pool_label(), "POST", "/v1/responses", &model, stream, 200, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64, last_ttfb_ms, &key_name,
-                                    &state.route_pool().name_of(&picked.uid), Some(&msg),
+                                    // issue #213 P3-2：附 cut_kind 分类（代执行聚合路径）
+                                    &state.route_pool().name_of(&picked.uid),
+                                    Some(&super::transport_cut_note(&msg)),
                                 );
                                 *safe_lock(&state.last_error) =
                                     Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));

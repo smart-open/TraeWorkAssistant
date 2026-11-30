@@ -6,7 +6,7 @@
 
 **Windows / macOS 桌面端 + Docker Web 版** 多账号签到与管理一站式工作台
 
-![Version](https://img.shields.io/badge/version-3.9.1-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tauri](https://img.shields.io/badge/Tauri-2-orange) ![React](https://img.shields.io/badge/React-18-61dafb) ![Rust](https://img.shields.io/badge/Rust-1.85+-de3502) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Docker-lightgrey)
+![Version](https://img.shields.io/badge/version-3.9.7-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tauri](https://img.shields.io/badge/Tauri-2-orange) ![React](https://img.shields.io/badge/React-18-61dafb) ![Rust](https://img.shields.io/badge/Rust-1.85+-de3502) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Docker-lightgrey)
 
 **GitHub**：[github.com/smart-open](https://github.com/smart-open) · **个人博客**：[blog.sopenai.cn](https://blog.sopenai.cn/)
 
@@ -83,20 +83,21 @@
 
 1. **Qoder CN** —— 每日 100 Credits 签到 + 登录奖励 + 免费模型，三者叠加且可直接进网关当上游算力，确定性最高
 2. **Trae（Trae CN）** —— 签到积分 + 超低倍率档模型（0.06 起），多账号轮换 + 网关调度放大明显
-3. **WorkBuddy / CodeBuddy** —— 免费版 500 积分/月打底 + 签到裂变包 / 成长中心活动叠加，可进网关
-4. **MiniMax Code**（未接入）—— 每日签到 400 积分手笔不小（第 4/7 天更多），网页登录态可复用，值得观察
-5. **ModelScope 魔搭**（未接入）—— 每日免费推理额度登录即发、量级可观，但无签到端点、只能保活 + 巡检
-6. **Qoder 国际版**（未接入）—— 每日单活动 100 Credits + 0 系数免费模型，方案已留档
-7. **智谱清言 / ZCode**（未接入）—— 登录领积分 / 活动领额度，网页接口可操作，量级中等
-8. **Cline / LobsterAI / 讯飞 Loomy**（未接入）—— 有免费额度 / 积分体系，具体数额待实测
-9. **豆包** —— 对话免费但无积分制，不可资产化（签到仅保活价值）
+3. **CodeArts（华为云码道，国内站）** —— 每日签到最高 1000 积分（积分制套餐用户，数额随套餐浮动），可进网关上游资产化
+4. **WorkBuddy / CodeBuddy** —— 免费版 500 积分/月打底 + 签到裂变包 / 成长中心活动叠加，可进网关
+5. **MiniMax Code**（未接入）—— 每日签到 400 积分手笔不小（第 4/7 天更多），网页登录态可复用，值得观察
+6. **ModelScope 魔搭**（未接入）—— 每日免费推理额度登录即发、量级可观，但无签到端点、只能保活 + 巡检
+7. **Qoder 国际版**（未接入）—— 每日单活动 100 Credits + 0 系数免费模型，方案已留档
+8. **智谱清言 / ZCode**（未接入）—— 登录领积分 / 活动领额度，网页接口可操作，量级中等
+9. **Cline / LobsterAI / 讯飞 Loomy**（未接入）—— 有免费额度 / 积分体系，具体数额待实测
+10. **豆包** —— 对话免费但无积分制，不可资产化（签到仅保活价值）
 
 ## 核心功能
 
-- **账号管理**：多账号录入/编辑/OAuth 登录（含 WorkBuddy 扫码、Qoder OAuth 设备流 / PAT 导入）、分组管理、设备 ID 隔离、**本机 Trae 账号自动发现**、WorkBuddy/CodeBuddy auth 文件扫描入池、豆包抓包凭证回写、Qoder IDE 登录态扫描入池
+- **账号管理**：多账号录入/编辑/OAuth 登录（含 WorkBuddy 扫码、Qoder OAuth 设备流 / PAT 导入）、分组管理、设备 ID 隔离、**本机 Trae 账号自动发现**、WorkBuddy/CodeBuddy auth 文件扫描入池、豆包抓包凭证回写、Qoder IDE 登录态扫描入池、CodeArts AK/SK 手工录入或华为云浏览器 OAuth（PKCE+DPoP，凭据自动续期）入池
 - **登录态切换**：按目标应用独立切换——保存当前登录态 → 恢复目标账号 → 启动；Trae 系精准备份核心文件，豆包 chromium 布局含快照版本校验 + 单代回滚 + 防误覆盖守卫，WorkBuddy/CodeBuddy authfile 布局，Qoder 快照恢复自动注入账号绑定设备指纹；支持「一键以账号打开」
-- **一键签到**：批量签到、按分组/手动勾选、跳过已签/过期、实时进度；WorkBuddy 成长中心自动化（旅行/盲盒/任务领奖）；Qoder 每日双活动（签到 + 登录奖励）与档期月历；豆包/WorkBuddy 定时保活与续期
-- **积分看板**：Trae / Buddy / Qoder 三平台统一看板（KPI / 趋势 / 日热度 / 到期日历互不混装）；排行、三线趋势图、今日新增统计；WorkBuddy 积分三件套 + 官方用量 + 本地 Token 统计（缓存命中率/热力图）；Qoder 积分包逐包明细
+- **一键签到**：批量签到、按分组/手动勾选、跳过已签/过期、实时进度；WorkBuddy 成长中心自动化（旅行/盲盒/任务领奖）；Qoder 每日双活动（签到 + 登录奖励）与档期月历；CodeArts 每日签到领积分（无签到任务自动跳过）；豆包/WorkBuddy 定时保活与续期
+- **积分看板**：Trae / Buddy / Qoder / CodeArts 四平台统一看板（KPI / 趋势 / 日热度 / 到期日历互不混装）；排行、三线趋势图、今日新增统计；WorkBuddy 积分三件套 + 官方用量 + 本地 Token 统计（缓存命中率/热力图）；Qoder 积分包逐包明细；CodeArts 官网用量同步与积分明细、到期日历池状态徽标
 - **本地代理**：MITM 代理自动捕获 JWT / 豆包凭证、注入独立设备 ID；**自动串联已有系统代理（VPN）作为上游**，停止时原样还原系统代理
 - **API 网关**：内嵌 OpenAI / Anthropic / Codex Responses 三协议兼容 API 服务——Trae 账号池 + WorkBuddy 池 + Qoder 池 + CodeArts 池 + 自定义 OpenAI 兼容模型多池调度（smart 智能策略/优先级/模型级覆盖、每池独立开关与调度参数）、会话粘性、慢请求竞速对冲、指纹清洗、`ck_` 子 Key、四段模型路由、生图双端点、web_search 工具代执行
 - **定时任务**：Windows 计划任务 + 应用内调度器双轨，后台自动签到 / 保活 / 续期 / 额度巡检 / 模型目录同步
@@ -141,7 +142,7 @@ flowchart LR
 | 模块 | 职责 |
 | --- | --- |
 | `api_server/` | 三协议兼容 API 网关：多池调度（smart / 优先级 / 模型级覆盖）、会话粘性、慢请求首字节竞速对冲、请求指纹清洗、`ck_` 子 Key、用量统计 |
-| `tasks/` | 签到与保活任务族（Trae / WorkBuddy / 豆包 / Qoder）、错误分类冷却状态机、账号池调度（`expire_first` / `credit_first` / `random`）、应用内调度器 |
+| `tasks/` | 签到与保活任务族（Trae / WorkBuddy / 豆包 / Qoder / CodeArts）、错误分类冷却状态机、账号池调度（`expire_first` / `credit_first` / `random`）、应用内调度器 |
 | `switcher/` | 登录态切换器：按应用档案表驱动 icube / chromium / authfile / electron_root 四类布局管线，Qoder 设备指纹覆写 |
 | `device_proxy/` | MITM 代理：捕获登录态与凭证回写账号库、注入独立设备 ID、串联系统代理（VPN） |
 | `store/` | SQLite 持久化（kv 文档表 + 行文档实体表 + 列化流水表三形态，schema 版本化迁移） |
@@ -163,7 +164,7 @@ flowchart LR
 │   ├── aiwork.sqlite            # 全量状态库（WAL）
 │   │                            #   账号 / 分组 / 积分 / 设备映射 / 签到结果 /
 │   │                            #   API 池与 Key / 模型目录 / 用量统计 /
-│   │                            #   WorkBuddy / 豆包 / Qoder 状态
+│   │                            #   WorkBuddy / 豆包 / Qoder / CodeArts 状态
 │   ├── backup/                  # 首次升级时旧版 JSON 数据自动迁入 SQLite 后的备份
 │   ├── certs/                   # MITM 自签 CA 证书
 │   ├── profiles*/               # 各应用登录态快照（按账号 ID 分目录 + .bak 单代回滚）
@@ -206,7 +207,7 @@ node scripts/package_portable.mjs   # 便携版 zip（AI Work 助手_<版本>_x6
 
 ### 📌 各自资源请使用各自的客户端
 
-> **Trae 的资源用 Trae 客户端**、**WorkBuddy / CodeBuddy 的资源用 WorkBuddy / CodeBuddy 客户端**、**Qoder 的资源用 Qoder 客户端**、**豆包的资源用豆包客户端**。
+> **Trae 的资源用 Trae 客户端**、**WorkBuddy / CodeBuddy 的资源用 WorkBuddy / CodeBuddy 客户端**、**Qoder 的资源用 Qoder 客户端**、**豆包的资源用豆包客户端**、**CodeArts 的资源用华为云账号（码道控制台 / 浏览器登录态）**。
 >
 > 各应用的登录态、权益与额度同官方客户端强绑定，请勿跨客户端混用资源（如用 A 客户端消费 B 应用的额度）——上游风控识别到客户端与资源不匹配时，会以空响应 / 指纹拦截乃至账号封禁处置，风险自担。
 

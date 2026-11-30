@@ -1580,6 +1580,7 @@ mod tests {
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
             codearts_pool: super::super::pool::ApiPool::new(),
             codearts_enabled: AtomicBool::new(false),
             codearts_identity: None,

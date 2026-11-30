@@ -1017,6 +1017,13 @@ pub struct ApiPoolFile {
     /// buddy-ai 档换号重试预算（issue #213 阶段2 同构，独立配置）
     #[serde(default)]
     pub buddy_ai_retry_budget: u32,
+    /// 伪流式首字降级阈值秒（issue #213 P3-3）：流式路径首字等待超时（F-34，
+    /// 上游 10s 零字节）时——若本值 > 0 且伪流式开关关，该请求终止流式轮换
+    /// 改投聚合内核合成 SSE（客户端零流出，无拼接风险；慢首字 ≠ 账号故障，
+    /// 不冷却账号）；0 = 关闭降级（保持既有换号语义）。伪流式开关开时本值
+    /// 不参与判定（流式路径不会被走到）
+    #[serde(default = "default_pseudo_ttft_fallback_secs")]
+    pub pseudo_ttft_fallback_secs: u64,
     /// Qwen3.8-Flash 免费活动倍率覆盖（资源调度页模型目录开关，默认开）：
     /// 开启时该模型目录/兜底倍率按 0 处理——/v1/models 展示 0× + 取号豁免
     /// 零积分过滤（issue #111：上游免费活动期 billable=false 不扣分，但
@@ -1106,6 +1113,11 @@ fn default_pseudo_keepalive_secs() -> u64 {
     5
 }
 
+/// 伪流式首字降级阈值秒默认值（issue #213 P3-3）：与 F-34 首字超时 10s 对齐
+fn default_pseudo_ttft_fallback_secs() -> u64 {
+    10
+}
+
 /// Default 与 serde default 对齐（derive Default 的数值字段会落 0，与旧版
 /// api_pool.json 缺字段的语义不一致：F-76③ 对冲默认 15s、F-77 并发默认 1、
 /// F-76② 池粘性 300s / 会话粘性 1800s）
@@ -1159,6 +1171,7 @@ impl Default for ApiPoolFile {
             pseudo_keepalive_secs: default_pseudo_keepalive_secs(),
             wb_retry_budget: 0,
             buddy_ai_retry_budget: 0,
+            pseudo_ttft_fallback_secs: default_pseudo_ttft_fallback_secs(),
             codearts_enabled: false,
             codearts_strategy: String::new(),
             codearts_enabled_uids: Vec::new(),

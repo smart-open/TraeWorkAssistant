@@ -1326,18 +1326,21 @@ export const api = {
     sanitizeSwitchesGet: () => invoke<SanitizeSwitches>('sanitize_switches_get'),
     sanitizeSwitchSet: (pool: 'wb' | 'qoder', enabled: boolean) =>
       invoke<void>('sanitize_switch_set', { pool, enabled }),
-    // ---- 池级伪流式开关 / 重试预算 / keep-alive 间隔（issue #213：仅内存热切换）----
-    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度；默认关，重启复位
+    // ---- 池级伪流式开关 / 重试预算 / keep-alive 间隔（issue #213：持久化保存，重启保留）----
+    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立配置；持久化值作启动默认
     pseudoStreamSwitchesGet: () => invoke<PseudoStreamSwitches>('pseudo_stream_switches_get'),
     pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai', enabled: boolean) =>
       invoke<void>('pseudo_stream_switch_set', { pool, enabled }),
-    // 池级换号重试预算：0 = 旧行为（重试机会 = 池内账号数）；重启复位为配置文件值
+    // 池级换号重试预算：0 = 旧行为（重试机会 = 池内账号数）；持久化保存，重启保留
     retryBudgetsGet: () => invoke<RetryBudgets>('retry_budgets_get'),
     retryBudgetSet: (pool: 'wb' | 'buddy_ai', value: number) =>
       invoke<void>('retry_budget_set', { pool, value }),
-    // 伪流式等待期 keep-alive 间隔秒数：0–60，0 = 关闭；重启复位为配置文件值
+    // 伪流式等待期 keep-alive 间隔秒数：0–60，0 = 关闭；持久化保存，重启保留
     pseudoKeepaliveGet: () => invoke<number>('pseudo_keepalive_get'),
     pseudoKeepaliveSet: (secs: number) => invoke<void>('pseudo_keepalive_set', { secs }),
+    // 伪流式首字降级阈值秒（issue #213 P3-3）：0–60，0 = 关闭降级；持久化保存，重启保留
+    pseudoTtftFallbackGet: () => invoke<number>('pseudo_ttft_fallback_get'),
+    pseudoTtftFallbackSet: (secs: number) => invoke<void>('pseudo_ttft_fallback_set', { secs }),
   },
   updater: {
     check: () => invoke<UpdateCheckResult>('update_check'),

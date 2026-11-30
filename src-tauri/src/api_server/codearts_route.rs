@@ -969,6 +969,7 @@ fn race_codearts_first_byte(
     if hedge_ms == 0 || body.len() > super::routes::HEDGE_SKIP_BODY_BYTES {
         let read_slot = wb_upstream::new_read_err_slot();
         return wb_upstream::lines_with_first_byte_timeout_tracked(reader, read_slot.clone())
+            .map_err(|_| ()) // CodeArts 无 TTFT 降级：Timeout/Dead 均按原故障语义
             .map(|lines| CodeArtsRaceWin {
                 lines,
                 uid: primary_uid.to_string(),
@@ -1317,6 +1318,7 @@ pub(crate) fn run_codearts_stream(
                     }
                 }
                 last_err = e.msg;
+                attempted.push(state.codearts_pool.name_of(&picked.uid));
                 continue;
             }
         };
@@ -1534,6 +1536,7 @@ pub(crate) fn run_codearts_stream(
                                     win_uid, model, st, body.chars().take(200).collect::<String>()));
                                 exhausted_status = cs as i64;
                                 last_err = format!("upstream status={st}");
+                                attempted.push(state.codearts_pool.name_of(&win_uid));
                                 break;
                             }
                         }
@@ -1711,6 +1714,7 @@ pub async fn codearts_aggregate_chat(
                         }
                     }
                     last_err = e.msg;
+                    attempted.push(state.codearts_pool.name_of(&picked.uid));
                     continue;
                 }
             };
@@ -1856,6 +1860,7 @@ pub async fn codearts_aggregate_chat(
                                             note_failure(&state, &model, &picked.uid, k, Some(&body));
                                             exhausted_status = cs as i64;
                                             last_err = format!("upstream status={st}");
+                                            attempted.push(state.codearts_pool.name_of(&picked.uid));
                                             break;
                                         }
                                     }

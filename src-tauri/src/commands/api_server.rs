@@ -225,16 +225,25 @@ pub async fn do_start(
     // 专属默认，PR #187；与 pool_set 热应用逻辑一致）
     let wb_strategy = crate::api_server::pool::PoolStrategy::resolve_wb(&pool_file.strategy, &pool_file.wb_strategy);
     let wb_healthy = wb_pool.diagnose().iter().filter(|d| d.reason.starts_with("healthy")).count();
+    // issue #213 P3-1b：启动行附伪流式状态（pseudo_stream/budget 为 wb/buddy_ai 两档
+    // 各自值，斜杠分隔；keepalive/ttft_fallback 为全局秒数）——日志侧即可确认配置生效，
+    // 不必翻设置页
     fs_utils::app_log(
         &state.data_dir,
         &format!(
-            "API服务启动-WB上游池: enabled={} accounts={} healthy={} strategy={} whitelist={} (total_accounts={})",
+            "API服务启动-WB上游池: enabled={} accounts={} healthy={} strategy={} whitelist={} (total_accounts={}) pseudo_stream={}/{} budget={}/{} keepalive={}s ttft_fallback={}s",
             pool_file.wb_enabled,
             wb_pool.count(),
             wb_healthy,
             wb_strategy.as_str(),
             wb_uids_len,
             wb_accounts_total,
+            pool_file.wb_pseudo_stream,
+            pool_file.buddy_ai_pseudo_stream,
+            pool_file.wb_retry_budget,
+            pool_file.buddy_ai_retry_budget,
+            pool_file.pseudo_keepalive_secs,
+            pool_file.pseudo_ttft_fallback_secs,
         ),
     );
     wb_pool.set_strategy(wb_strategy);
@@ -374,6 +383,7 @@ pub async fn do_start(
         wb_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.wb_retry_budget),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.buddy_ai_retry_budget),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(pool_file.pseudo_keepalive_secs),
+        pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(pool_file.pseudo_ttft_fallback_secs),
         // Qwen3.8-Flash 免费活动倍率覆盖（issue #111，api_pool.json，serde default 兼容旧文件）
         qoder_flash_free_rate: std::sync::atomic::AtomicBool::new(pool_file.qoder_flash_free_rate),
         wb_sticky: crate::api_server::wb_sticky::StickyStore::load(&state.data_dir),
@@ -1764,6 +1774,7 @@ fn merge_pool_set(
         pseudo_keepalive_secs: existing.pseudo_keepalive_secs,
         wb_retry_budget: existing.wb_retry_budget,
         buddy_ai_retry_budget: existing.buddy_ai_retry_budget,
+        pseudo_ttft_fallback_secs: existing.pseudo_ttft_fallback_secs,
         // CodeArts 全套配置：pool_set 命令在 merge 后追加应用（同 buddy-ai 先例，
         // merge_pool_set 纯函数签名不动，存量单测零改动）
         codearts_enabled: existing.codearts_enabled,
@@ -2242,11 +2253,26 @@ pub fn sanitize_switch_set(
 
 // ==================== 伪流式开关 / 重试预算 / keep-alive 间隔（issue #213 S7） ====================
 
+/// issue #213 P3-1a：伪流式相关配置持久化写回（api_pool kv）。
+/// 持久化值作启动默认、运行时仍可临时改（Atomic 即时生效）、重启回持久化值。
+/// 必须整函数持 POOL_CFG_LOCK：读盘最新值 → 字段覆写 → 整文档写回，与
+/// pool_set / shared_groups / tags 三个写点互斥（B1 审查口径），防并发覆盖丢配置。
+fn persist_pseudo_pool_fields(
+    data_dir: &std::path::Path,
+    apply: impl FnOnce(&mut ApiPoolFile),
+) -> Result<(), String> {
+    let _cfg = POOL_CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pf = load_pool_file(data_dir);
+    apply(&mut pf);
+    crate::store::db(data_dir).kv_set("api_pool", &pf)
+}
+
 /// 池级伪流式开关视图（issue #213）：`wb_pseudo_stream`（Buddy CN 档）与
-/// `buddy_ai_pseudo_stream`（BuddyAI Intl 档独立灰度）。默认关（现状流式直连）；
-/// 服务未运行时返回错误（与 sanitize_switches_get 同口径）
+/// `buddy_ai_pseudo_stream`（BuddyAI Intl 档独立灰度）。运行中回内存热切换值；
+/// 服务未运行时回读持久化值（P3-1a：UI 可见启动默认，不再置灰误显默认关）
 #[tauri::command]
 pub fn pseudo_stream_switches_get(
+    state: State<'_, AppState>,
     runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
 ) -> Result<serde_json::Value, String> {
     let guard = safe_lock(&runtime);
@@ -2261,38 +2287,69 @@ pub fn pseudo_stream_switches_get(
                 .buddy_ai_pseudo_stream
                 .load(std::sync::atomic::Ordering::Relaxed),
         })),
-        None => Err("API 服务未运行，开关不可用".into()),
+        None => {
+            let pf = load_pool_file(&state.data_dir);
+            Ok(serde_json::json!({
+                "wb": pf.wb_pseudo_stream,
+                "buddy_ai": pf.buddy_ai_pseudo_stream,
+            }))
+        }
     }
 }
 
-/// 池级伪流式开关热切换：仅改内存 AtomicBool，下一请求即生效，无持久化
-/// （对齐 sanitize_switch_set 范式——开关属灰度手段，重启复位默认关）
+/// 池级伪流式开关切换（issue #213 P3-1a）：内存 AtomicBool 即时生效 +
+/// api_pool 持久化写回（重启保留）；持久化值作启动默认，运行时可随时改。
+/// 服务未运行时仅持久化（启动即按该值装载），不再硬性拒绝
 #[tauri::command]
 pub fn pseudo_stream_switch_set(
+    state: State<'_, AppState>,
     runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
     pool: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let guard = safe_lock(&runtime);
-    let Some(rt) = guard.as_ref() else {
-        return Err("API 服务未运行，开关不可用".into());
+    let (label, data_dir) = {
+        let guard = safe_lock(&runtime);
+        match guard.as_ref() {
+            Some(rt) => {
+                let flag = match pool.as_str() {
+                    "wb" => &rt.shared.wb_pseudo_stream,
+                    "buddy_ai" => &rt.shared.buddy_ai_pseudo_stream,
+                    other => return Err(format!("未知伪流式开关池: {other}")),
+                };
+                flag.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                (if pool == "wb" { "wb" } else { "buddy-ai" }, rt.shared.data_dir.clone())
+            }
+            None => {
+                // 服务未运行也要校验 pool（审查修复）：未知池此前会静默假成功
+                //（不写任何字段却返回 Ok + 落「已切换」日志失真）
+                if pool != "wb" && pool != "buddy_ai" {
+                    return Err(format!("未知伪流式开关池: {pool}"));
+                }
+                (
+                    if pool == "wb" { "wb" } else { "buddy-ai" },
+                    state.data_dir.clone(),
+                )
+            }
+        }
     };
-    let (flag, label) = match pool.as_str() {
-        "wb" => (&rt.shared.wb_pseudo_stream, "wb"),
-        "buddy_ai" => (&rt.shared.buddy_ai_pseudo_stream, "buddy-ai"),
-        other => return Err(format!("未知伪流式开关池: {other}")),
-    };
-    flag.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    let pool_key = pool.clone();
+    persist_pseudo_pool_fields(&data_dir, move |pf| match pool_key.as_str() {
+        "wb" => pf.wb_pseudo_stream = enabled,
+        "buddy_ai" => pf.buddy_ai_pseudo_stream = enabled,
+        _ => {}
+    })?;
     crate::fs_utils::app_log(
-        &rt.shared.data_dir,
-        &format!("伪流式开关热切换：pool={label} enabled={enabled}（仅内存生效，重启回落 pool_file 配置值）"),
+        &data_dir,
+        &format!("伪流式开关切换：pool={label} enabled={enabled}（即时生效，已持久化，重启保留）"),
     );
     Ok(())
 }
 
-/// 池级换号重试预算视图（issue #213 阶段2）：0 = 旧行为（重试机会 = 池内账号数）
+/// 池级换号重试预算视图（issue #213 阶段2）：0 = 旧行为（重试机会 = 池内账号数）。
+/// 运行中回内存热切换值；服务未运行时回读持久化值（P3-1a，同伪流式开关口径）
 #[tauri::command]
 pub fn retry_budgets_get(
+    state: State<'_, AppState>,
     runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
 ) -> Result<serde_json::Value, String> {
     let guard = safe_lock(&runtime);
@@ -2301,14 +2358,22 @@ pub fn retry_budgets_get(
             "wb": rt.shared.retry_budget(false),
             "buddy_ai": rt.shared.retry_budget(true),
         })),
-        None => Err("API 服务未运行，配置不可用".into()),
+        None => {
+            let pf = load_pool_file(&state.data_dir);
+            Ok(serde_json::json!({
+                "wb": pf.wb_retry_budget,
+                "buddy_ai": pf.buddy_ai_retry_budget,
+            }))
+        }
     }
 }
 
-/// 池级换号重试预算热切换：仅改内存 AtomicU32，下一请求即生效，无持久化
-/// （与 hedge 阈值同档；pool ∈ {"wb", "buddy_ai"}）
+/// 池级换号重试预算设置（issue #213 P3-1a）：内存 AtomicU32 即时生效 +
+/// api_pool 持久化写回（重启保留）；与 hedge 阈值同档；pool ∈ {"wb", "buddy_ai"}。
+/// 服务未运行时仅持久化（启动即按该值装载）
 #[tauri::command]
 pub fn retry_budget_set(
+    state: State<'_, AppState>,
     runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
     pool: String,
     value: u32,
@@ -2316,31 +2381,49 @@ pub fn retry_budget_set(
     // clamp 对齐前端 UI（BuddyApiService/BuddyAiApiService 0-16）：防御直调
     // invoke 设置超大值使换号轮数失去上限（budget_exhausted 恒 false）
     let value = value.min(16);
-    let guard = safe_lock(&runtime);
-    let Some(rt) = guard.as_ref() else {
-        return Err("API 服务未运行，配置不可用".into());
+    let data_dir = {
+        let guard = safe_lock(&runtime);
+        match guard.as_ref() {
+            Some(rt) => {
+                match pool.as_str() {
+                    "wb" => rt
+                        .shared
+                        .wb_retry_budget
+                        .store(value, std::sync::atomic::Ordering::Relaxed),
+                    "buddy_ai" => rt
+                        .shared
+                        .buddy_ai_retry_budget
+                        .store(value, std::sync::atomic::Ordering::Relaxed),
+                    other => return Err(format!("未知重试预算池: {other}")),
+                }
+                rt.shared.data_dir.clone()
+            }
+            None => {
+                if pool != "wb" && pool != "buddy_ai" {
+                    return Err(format!("未知重试预算池: {pool}"));
+                }
+                state.data_dir.clone()
+            }
+        }
     };
-    match pool.as_str() {
-        "wb" => rt
-            .shared
-            .wb_retry_budget
-            .store(value, std::sync::atomic::Ordering::Relaxed),
-        "buddy_ai" => rt
-            .shared
-            .buddy_ai_retry_budget
-            .store(value, std::sync::atomic::Ordering::Relaxed),
-        other => return Err(format!("未知重试预算池: {other}")),
-    }
+    let pool_key = pool.clone();
+    persist_pseudo_pool_fields(&data_dir, move |pf| match pool_key.as_str() {
+        "wb" => pf.wb_retry_budget = value,
+        "buddy_ai" => pf.buddy_ai_retry_budget = value,
+        _ => {}
+    })?;
     crate::fs_utils::app_log(
-        &rt.shared.data_dir,
-        &format!("重试预算热切换：pool={pool} budget={value}（仅内存生效，网关重启复位为配置文件值）"),
+        &data_dir,
+        &format!("重试预算设置：pool={pool} budget={value}（即时生效，已持久化，重启保留）"),
     );
     Ok(())
 }
 
-/// 伪流式等待期 keep-alive 间隔秒回显（0 = 关闭）
+/// 伪流式等待期 keep-alive 间隔秒回显（0 = 关闭）。
+/// 运行中回内存热切换值；服务未运行时回读持久化值（P3-1a，同伪流式开关口径）
 #[tauri::command]
 pub fn pseudo_keepalive_get(
+    state: State<'_, AppState>,
     runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
 ) -> Result<u64, String> {
     let guard = safe_lock(&runtime);
@@ -2349,28 +2432,80 @@ pub fn pseudo_keepalive_get(
             .shared
             .pseudo_keepalive_secs
             .load(std::sync::atomic::Ordering::Relaxed)),
-        None => Err("API 服务未运行，配置不可用".into()),
+        None => Ok(load_pool_file(&state.data_dir).pseudo_keepalive_secs),
     }
 }
 
-/// 伪流式等待期 keep-alive 间隔热切换（秒；clamp 0–60，0 = 关闭）；
-/// 仅改内存 AtomicU64，下一伪流式请求即生效，无持久化
+/// 伪流式等待期 keep-alive 间隔设置（秒；clamp 0–60，0 = 关闭）；
+/// 内存 AtomicU64 即时生效 + api_pool 持久化写回（issue #213 P3-1a，重启保留）。
+/// 服务未运行时仅持久化（启动即按该值装载）
 #[tauri::command]
 pub fn pseudo_keepalive_set(
+    state: State<'_, AppState>,
     runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
     secs: u64,
 ) -> Result<(), String> {
-    let guard = safe_lock(&runtime);
-    let Some(rt) = guard.as_ref() else {
-        return Err("API 服务未运行，配置不可用".into());
-    };
     let clamped = secs.clamp(0, 60);
-    rt.shared
-        .pseudo_keepalive_secs
-        .store(clamped, std::sync::atomic::Ordering::Relaxed);
+    let data_dir = {
+        let guard = safe_lock(&runtime);
+        match guard.as_ref() {
+            Some(rt) => {
+                rt.shared
+                    .pseudo_keepalive_secs
+                    .store(clamped, std::sync::atomic::Ordering::Relaxed);
+                rt.shared.data_dir.clone()
+            }
+            None => state.data_dir.clone(),
+        }
+    };
+    persist_pseudo_pool_fields(&data_dir, |pf| pf.pseudo_keepalive_secs = clamped)?;
     crate::fs_utils::app_log(
-        &rt.shared.data_dir,
-        &format!("伪流式 keep-alive 间隔热切换：secs={clamped}（仅内存生效，网关重启复位为配置文件值）"),
+        &data_dir,
+        &format!("伪流式 keep-alive 间隔设置：secs={clamped}（即时生效，已持久化，重启保留）"),
+    );
+    Ok(())
+}
+
+/// 伪流式首字降级阈值秒回显（issue #213 P3-3；0 = 关闭降级）。
+/// 运行中回内存热切换值；服务未运行时回读持久化值（同伪流式开关口径）
+#[tauri::command]
+pub fn pseudo_ttft_fallback_get(
+    state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+) -> Result<u64, String> {
+    let guard = safe_lock(&runtime);
+    match guard.as_ref() {
+        Some(rt) => Ok(rt.shared.ttft_fallback_secs()),
+        None => Ok(load_pool_file(&state.data_dir).pseudo_ttft_fallback_secs),
+    }
+}
+
+/// 伪流式首字降级阈值设置（秒；clamp 0–60，0 = 关闭降级）：内存 AtomicU64
+/// 即时生效 + api_pool 持久化写回（issue #213 P3-3，重启保留）。
+/// 服务未运行时仅持久化（启动即按该值装载）
+#[tauri::command]
+pub fn pseudo_ttft_fallback_set(
+    state: State<'_, AppState>,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+    secs: u64,
+) -> Result<(), String> {
+    let clamped = secs.clamp(0, 60);
+    let data_dir = {
+        let guard = safe_lock(&runtime);
+        match guard.as_ref() {
+            Some(rt) => {
+                rt.shared
+                    .pseudo_ttft_fallback_secs
+                    .store(clamped, std::sync::atomic::Ordering::Relaxed);
+                rt.shared.data_dir.clone()
+            }
+            None => state.data_dir.clone(),
+        }
+    };
+    persist_pseudo_pool_fields(&data_dir, |pf| pf.pseudo_ttft_fallback_secs = clamped)?;
+    crate::fs_utils::app_log(
+        &data_dir,
+        &format!("伪流式首字降级阈值设置：secs={clamped}（即时生效，已持久化，重启保留；0 = 关闭降级）"),
     );
     Ok(())
 }
@@ -3217,6 +3352,19 @@ mod legacy_migration_tests {
         let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
         assert_eq!(pf.wb_account_concurrency_limit, u32::MAX);
     }
+
+    #[test]
+    fn pseudo_ttft_fallback_defaults_to_10_when_missing() {
+        // issue #213 P3-3：旧版 api_pool.json 缺该字段 → serde default 10（0 =
+        // 显式关闭降级，不得因缺字段静默关闭）；None（无记录）同样全默认
+        let raw = r#"{ "wb_enabled": true }"#;
+        let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
+        assert_eq!(pf.pseudo_ttft_fallback_secs, 10);
+        let none = load_pool_file_with_legacy_migration(None);
+        assert_eq!(none.pseudo_ttft_fallback_secs, 10);
+        let bad = load_pool_file_with_legacy_migration(Some("not-json".into()));
+        assert_eq!(bad.pseudo_ttft_fallback_secs, 10);
+    }
 }
 
 #[cfg(test)]
@@ -3274,6 +3422,7 @@ mod pool_merge_tests {
             pseudo_keepalive_secs: 7,
             wb_retry_budget: 3,
             buddy_ai_retry_budget: 4,
+            pseudo_ttft_fallback_secs: 12,
             codearts_enabled: false,
             codearts_strategy: String::new(),
             codearts_enabled_uids: Vec::new(),
@@ -3340,6 +3489,8 @@ mod pool_merge_tests {
         assert_eq!(m.pseudo_keepalive_secs, 7);
         assert_eq!(m.wb_retry_budget, 3);
         assert_eq!(m.buddy_ai_retry_budget, 4);
+        // issue #213 P3-3：首字降级阈值未传 → 原样保留（merge 不消费）
+        assert_eq!(m.pseudo_ttft_fallback_secs, 12);
     }
 
     #[test]

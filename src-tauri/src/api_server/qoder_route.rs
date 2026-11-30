@@ -518,7 +518,8 @@ fn race_qoder_first_byte(
     if hedge_ms == 0 || converted_len > super::routes::HEDGE_SKIP_BODY_BYTES {
         // P2-2：tracked 变体——行源被 Box 擦拭类型后读错误须经共享槽跨层读取
         let read_slot = new_read_err_slot();
-        let lines = lines_with_first_byte_timeout_tracked(primary_reader, read_slot.clone())?;
+        let lines = lines_with_first_byte_timeout_tracked(primary_reader, read_slot.clone())
+            .map_err(|_| ())?;
         return Ok(QoderRaceWin {
             lines,
             uid: primary_uid.to_string(),
@@ -589,9 +590,10 @@ fn race_qoder_first_byte(
                 read_slot: out.read_slot,
             })
         }
-        Err(()) => {
+        Err(_) => {
             // 审查修复（L2）：双败时对冲侧同样记 Server 错误（主侧由调用方按
-            // picked.uid 记，与本处对齐）——镜像 wb_route::race_first_byte
+            // picked.uid 记，与本处对齐）——镜像 wb_route::race_first_byte；
+            // Qoder 无 TTFT 降级，Timeout/Dead 均按原故障语义
             if let Some(huid) = hedge_uid_cell.borrow().as_deref() {
                 state.qoder_pool.note_error(huid, ErrKind::Server);
             }

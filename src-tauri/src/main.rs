@@ -494,6 +494,9 @@ fn main() {
             commands::api_server::retry_budget_set,
             commands::api_server::pseudo_keepalive_get,
             commands::api_server::pseudo_keepalive_set,
+            // 伪流式首字降级阈值（issue #213 P3-3）
+            commands::api_server::pseudo_ttft_fallback_get,
+            commands::api_server::pseudo_ttft_fallback_set,
             commands::api_server::api_unified_models,
             commands::api_server::dispatch_policy_get,
             commands::api_server::dispatch_policy_set,
