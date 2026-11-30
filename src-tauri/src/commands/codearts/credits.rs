@@ -21,7 +21,12 @@ pub async fn codearts_credits_fetch(
 }
 
 /// 积分每日快照历史（365 天）。
+/// 返回 {snapshots:[...]} 包装形状——与 workbuddy/qoder 的 *_credits_history_list
+/// 同一契约（wb 侧注释「形状与 usage_fallback 读取侧一致」）；此前返裸数组，
+/// 三平台契约分裂，前端被迫按平台特判。
 #[tauri::command]
-pub fn codearts_credits_history_list(state: State<AppState>) -> Vec<serde_json::Value> {
-    crate::store::docs::codearts_credits_history_load(&crate::store::db(&state.data_dir))
+pub fn codearts_credits_history_list(state: State<AppState>) -> Result<serde_json::Value, String> {
+    let snapshots =
+        crate::store::docs::codearts_credits_history_load(&crate::store::db(&state.data_dir));
+    Ok(serde_json::json!({ "snapshots": snapshots }))
 }

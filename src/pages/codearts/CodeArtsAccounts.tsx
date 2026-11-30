@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarCheck,
+  ClipboardPaste,
   Download,
   HelpCircle,
   KeyRound,
   Loader2,
+  LogIn,
   Pencil,
-  PlayCircle,
   RefreshCw,
   ShieldAlert,
+  Tag,
   Tags,
   Trash2,
   Upload,
@@ -19,23 +22,50 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import PageHeader from '../../components/PageHeader';
 import { Badge, EmptyState, Modal } from '../../components/ui';
 import { api } from '../../lib/tauri';
+import { cn } from '../../lib/cn';
 import { GroupSelect } from '../accounts/GroupSelect';
 import { GroupsModal, computePoolBadges } from '../accounts/GroupsModal';
+import { AccountTagsEditModal, TagsModal } from '../accounts/TagsModal';
+import { TagChips } from '../accounts/TagSelect';
 import { useAppStore } from '../../store';
-import type { CodeartsAccountView, CodeartsImportPreview, GroupView } from '../../types';
+import type { CodeartsAccountView, CodeartsCheckinRecord, CodeartsImportPreview, GroupView, TagView } from '../../types';
 import { listen } from '@tauri-apps/api/event';
 
 /**
  * codearts-accounts 账号管理：账号列表 + AK/SK 手工录入 + 华为云 OAuth 登录
- * （PKCE+DPoP，系统浏览器授权不抢占窗口）+ 改名/备注/分组 + 单账号重试签到
- * + 帮助 / 导出账号（含明文凭据，强确认）/ 导入账号（预览勾选）/ 分组管理。
+ * （PKCE+DPoP，系统浏览器授权不抢占窗口）+ 改名/备注/分组 + 今日签到状态列
+ * + 标签管理（各池共享）+ 帮助 / 导出账号（含明文凭据，强确认）/ 导入账号（预览勾选）
+ * / 分组管理。
  */
 type ConfirmTarget = { kind: 'remove'; account: CodeartsAccountView } | null;
 
+/** 今日签到结果按账号去重：同账号多条取优先级最高状态（success > already > fail）。 */
+const dedupTodayStatus = (records: CodeartsCheckinRecord[]): Map<string, CodeartsCheckinRecord> => {
+  const todayKey = new Date().toLocaleDateString('sv-SE');
+  const rank = (st: string) => (st === 'success' ? 3 : st === 'already' ? 2 : st === 'fail' ? 1 : 0);
+  const best = new Map<string, CodeartsCheckinRecord>();
+  for (const r of records) {
+    if (r.date !== todayKey || !r.user_id) continue;
+    const prev = best.get(r.user_id);
+    if (!prev || rank(r.status) > rank(prev.status)) best.set(r.user_id, r);
+  }
+  return best;
+};
+
+/** OAuth 凭据是否临近到期（<1h 提示，续期在到期前 30min 自动触发） */
+const credExpiring = (ts: number) => ts - Date.now() / 1000 < 3600;
+
+/** 凭据到期时间格式化（相对描述优先，精确时间兜底） */
+const fmtCredExpiry = (ts: number): string => {
+  const left = ts - Date.now() / 1000;
+  if (left <= 0) return '凭据已到期（待续期）';
+  if (left < 3600) return `凭据 ${Math.max(1, Math.round(left / 60))} 分钟后到期`;
+  if (left < 86400) return `凭据 ${Math.round(left / 3600)} 小时后到期`;
+  return `凭据有效期至 ${new Date(ts * 1000).toLocaleString('sv-SE', { hour12: false })}`;
+};
+
 export default function CodeArtsAccounts() {
   const pushToast = useAppStore((s) => s.pushToast);
-  const startCodeartsCheckin = useAppStore((s) => s.startCodeartsCheckin);
-  const checkinRunning = useAppStore((s) => s.codeartsCheckin.running);
   const [accounts, setAccounts] = useState<CodeartsAccountView[]>([]);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,6 +80,10 @@ export default function CodeArtsAccounts() {
   const [oauthRunning, setOauthRunning] = useState(false);
   const [oauthMsg, setOauthMsg] = useState('');
   const [oauthUrl, setOauthUrl] = useState('');
+  // 粘贴兜底：本地回调端口被占时，把浏览器回调链接粘贴回来换取凭据
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasteCode, setPasteCode] = useState('');
+  const [pasteBusy, setPasteBusy] = useState(false);
   // 编辑弹框（改名/备注/分组）
   const [editing, setEditing] = useState<CodeartsAccountView | null>(null);
   const [editName, setEditName] = useState('');
@@ -59,7 +93,6 @@ export default function CodeArtsAccounts() {
   // 破坏性操作确认（禁 window.confirm）
   const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
   // 帮助 / 分组管理
   const [helpOpen, setHelpOpen] = useState(false);
   const [groupOpen, setGroupOpen] = useState(false);
@@ -73,23 +106,47 @@ export default function CodeArtsAccounts() {
   const [importPreviewData, setImportPreviewData] = useState<CodeartsImportPreview | null>(null);
   const [importSelected, setImportSelected] = useState<Set<number>>(new Set());
   const [fileImporting, setFileImporting] = useState(false);
+  // 标签管理（各池共享标签体系，与 Trae/Buddy/Qoder 账号页同款）
+  const [tags, setTags] = useState<TagView[]>([]);
+  const [tagMap, setTagMap] = useState<Record<string, string[]>>({});
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [tagEditing, setTagEditing] = useState<CodeartsAccountView | null>(null);
+  // 今日签到状态映射（user_id → 优先级最高记录），表格列渲染用
+  const [todayStatus, setTodayStatus] = useState<Map<string, CodeartsCheckinRecord>>(new Map());
+
+  const refreshTags = useCallback(async () => {
+    try {
+      const [list, map] = await Promise.all([api.tags.list(), api.tags.map()]);
+      setTags(list);
+      setTagMap(map);
+    } catch {
+      // 标签读取失败不阻塞账号列表展示
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [accs, gs] = await Promise.all([
+      const [accs, gs, today] = await Promise.all([
         api.codearts.accountsList(),
         api.groups.sharedList().catch(() => [] as GroupView[]),
+        // 今日签到结果：按账号去重取优先级最高状态（success > already > fail）
+        api.codearts
+          .checkinResults(1)
+          .then(dedupTodayStatus)
+          .catch(() => new Map<string, CodeartsCheckinRecord>()),
       ]);
       setAccounts(accs);
       setGroups(gs);
+      setTodayStatus(today);
     } catch (err) {
       pushToast('error', `读取账号失败：${String(err)}`);
     } finally {
       setLoading(false);
     }
+    void refreshTags();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [refreshTags]);
 
   useEffect(() => {
     void refresh();
@@ -108,6 +165,8 @@ export default function CodeArtsAccounts() {
           if (disposed) return;
           setOauthMsg(e.payload.message || '正在处理…');
           if (e.payload.auth_url) setOauthUrl(e.payload.auth_url);
+          // manual 阶段 = 回环端口被占（粘贴兜底模式）：弹出粘贴框
+          if (e.payload.stage === 'manual') setPasteOpen(true);
         },
       ),
       listen<{ ok: boolean; id: string; name: string; message: string }>(
@@ -128,15 +187,28 @@ export default function CodeArtsAccounts() {
       if (disposed) { a(); b(); return; }
       unprog = a; undone = b;
     });
-    // 5 分钟看门狗：回填卡住时解除运行态
-    const timer = window.setTimeout(() => setOauthRunning(false), 300_000);
+    // OAuth 事件监听（progress/done）与看门狗拆成两个 effect：监听器挂载一次；
+    // 看门狗仅在 oauthRunning 会话进行中启动（见下方 effect）
     return () => {
       disposed = true;
-      window.clearTimeout(timer);
       unprog?.(); undone?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 5 分钟看门狗：回填卡住时解除运行态，并停掉后端回环服务器（否则监听端口
+  // 与下一次登录互斥占用；修复前只复位前端按钮态，后端 FLOW 残留）。
+  // 仅在 OAuth 会话进行中（oauthRunning）才启动计时，避免页面挂载 5 分钟后
+  // 无条件取消——会误杀用户第 4 分钟才发起、或华为云授权页停留超 5 分钟的会话
+  useEffect(() => {
+    if (!oauthRunning) return;
+    const timer = window.setTimeout(() => {
+      setOauthRunning(false);
+      void api.codearts.oauthCancel().catch(() => { /* 看门狗尽力而为 */ });
+    }, 300_000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [oauthRunning]);
 
   const startOAuth = async () => {
     setOauthRunning(true);
@@ -154,6 +226,37 @@ export default function CodeArtsAccounts() {
   const cancelOAuth = async () => {
     try { await api.codearts.oauthCancel(); } catch { /* 忽略 */ }
     setOauthRunning(false);
+  };
+
+  // 粘贴兜底提交：整段回调 URL 或裸授权码换取凭据入池
+  const submitPasteCode = async () => {
+    const code = pasteCode.trim();
+    if (!code) {
+      pushToast('warn', '请粘贴浏览器地址栏中的完整回调链接或授权码');
+      return;
+    }
+    setPasteBusy(true);
+    try {
+      await api.codearts.oauthSubmitCode(code);
+      setPasteOpen(false);
+      setPasteCode('');
+      pushToast('success', 'CodeArts 登录成功（手动粘贴）');
+      void refresh();
+    } catch (err) {
+      // 后端材料一次性（slot.take 先于校验消费）：失败后粘贴框内的重试必然
+      // 报「没有待粘贴的登录会话」，须引导用户重新点登录发起完整流程
+      pushToast('error', `粘贴换取失败：${String(err)}——请重新点击「登录」后再粘贴`);
+      setPasteOpen(false);
+      setPasteCode('');
+    } finally {
+      setPasteBusy(false);
+    }
+  };
+
+  // 行内「重新登录」：复用 startOAuth（同账号 OAuth 重登会覆盖凭据并清除需重登徽标）
+  const reloginOAuth = () => {
+    setPasteOpen(false);
+    void startOAuth();
   };
 
   const importAccount = async () => {
@@ -222,20 +325,6 @@ export default function CodeArtsAccounts() {
     }
   };
 
-  // 单账号重试签到：仅对该账号发起一轮，跳过今日已签
-  const retryCheckin = async (a: CodeartsAccountView) => {
-    if (checkinRunning || retryingId) return;
-    setRetryingId(a.id);
-    try {
-      await startCodeartsCheckin({ user_ids: [a.id], skip_checked_in: true });
-      pushToast('info', `已发起「${a.name || a.id}」签到重试，结果请以签到页进度为准`);
-    } catch (err) {
-      pushToast('error', `发起签到重试失败：${String(err)}`);
-    } finally {
-      setRetryingId(null);
-    }
-  };
-
   // ── 导出 / 导入 ──────────────────────────────────────────────────────────
 
   const exportAccounts = () => {
@@ -253,7 +342,11 @@ export default function CodeArtsAccounts() {
     try {
       const payload = await api.codearts.accountsExport();
       const content = JSON.stringify(payload, null, 2);
-      const fileStamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+      // 本地时间戳（toISOString 是 UTC，北京时间晚上导出文件名会「早一天」）：
+      // YYYYMMDD-HHmmss 本地时区格式化
+      const now = new Date();
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      const fileStamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}-${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
       const filePath = await save({
         defaultPath: `codearts-accounts-${fileStamp}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -344,7 +437,7 @@ export default function CodeArtsAccounts() {
     <div className="animate-fade-in">
       <PageHeader
         title="CodeArts · 账号管理"
-        desc="华为云 OAuth 登录 / AK/SK 手工录入 · 改名/备注/分组 · 单账号签到重试"
+        desc="华为云 OAuth 登录 / AK/SK 手工录入 · 改名/备注/分组/标签 · 今日签到状态"
         leftExtra={
           <button
             onClick={() => setHelpOpen(true)}
@@ -362,8 +455,19 @@ export default function CodeArtsAccounts() {
             <button className="btn-outline" onClick={() => void startOAuth()} disabled={oauthRunning}>
               <KeyRound size={15} /> OAuth 登录
             </button>
-            <button className="btn-primary" onClick={() => setShowImport(true)}>
+            {/* 录入 AK/SK 与其他操作按钮统一 outline 风格（primary 仅保留弹框主操作） */}
+            <button className="btn-outline" onClick={() => setShowImport(true)}>
               <UserPlus size={15} /> 录入 AK/SK
+            </button>
+            <button
+              className="btn-outline"
+              onClick={() => {
+                setTagsOpen(true);
+                void refreshTags();
+              }}
+              title="管理账号标签（各池共享）"
+            >
+              <Tags size={15} /> 标签管理
             </button>
             <button
               className="btn-outline"
@@ -451,13 +555,15 @@ export default function CodeArtsAccounts() {
                 />
               </div>
             ) : (
-          <table className="w-full min-w-[760px] text-sm">
+          <table className="w-full min-w-[900px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
                 <th className="px-4 py-2 text-left">账号</th>
                 <th className="px-4 py-2 text-left">AK</th>
                 <th className="px-4 py-2 text-left">分组</th>
+                <th className="px-4 py-2 text-left">标签</th>
                 <th className="px-4 py-2 text-left">凭证</th>
+                <th className="px-4 py-2 text-left">今日签到状态</th>
                 <th className="px-4 py-2 text-right">积分余额</th>
                 <th className="px-4 py-2 text-right">操作</th>
               </tr>
@@ -488,10 +594,46 @@ export default function CodeArtsAccounts() {
                     />
                   </td>
                   <td className="px-4 py-3">
+                    <TagChips
+                      tagIds={tagMap[a.id]}
+                      allTags={tags}
+                      onEdit={() => setTagEditing(a)}
+                    />
+                  </td>
+                  <td className="px-4 py-3">
                     <div className="flex flex-col gap-1">
-                      <Badge tone={a.has_credential ? 'green' : 'red'}>
-                        {a.has_credential ? '已录入' : '无凭证'}
-                      </Badge>
+                      <div className="flex items-center gap-1">
+                        <Badge tone={a.has_credential ? 'green' : 'red'}>
+                          {a.has_credential ? '已录入' : '无凭证'}
+                        </Badge>
+                        {/* 凭证来源徽标：manual=手工 AK/SK / oauth=浏览器授权（老后端缺省不显示） */}
+                        {a.credential_source === 'oauth' && (
+                          <Badge tone="brand" title="华为云浏览器授权登录（自动续期）">
+                            OAuth
+                          </Badge>
+                        )}
+                        {a.credential_source === 'manual' && (
+                          <Badge tone="slate" title="手工录入的长期 AK/SK">
+                            AK/SK
+                          </Badge>
+                        )}
+                      </div>
+                      {/* OAuth 凭据到期/续期状态（cred_expires_at 为 Unix 秒） */}
+                      {a.credential_source === 'oauth' && a.cred_expires_at ? (
+                        <span
+                          className={cn(
+                            'text-xs',
+                            credExpiring(a.cred_expires_at) ? 'text-amber-500' : 'text-slate-400',
+                          )}
+                          title={
+                            credExpiring(a.cred_expires_at)
+                              ? '凭据即将到期，将在下次任务时自动续期'
+                              : '凭据有效期至（到期前自动续期）'
+                          }
+                        >
+                          {fmtCredExpiry(a.cred_expires_at)}
+                        </span>
+                      ) : null}
                       {a.needs_relogin && (
                         <span
                           className="inline-flex items-center gap-1 text-xs text-amber-500"
@@ -502,30 +644,47 @@ export default function CodeArtsAccounts() {
                       )}
                     </div>
                   </td>
+                  {/* 今日签到状态：来自当日签到结果（success/already/fail），无记录 = 未签 */}
+                  <td className="px-4 py-3">
+                    {(() => {
+                      const rec = todayStatus.get(a.id);
+                      if (!rec) return <span className="text-xs text-slate-400">未签</span>;
+                      if (rec.status === 'success') return <Badge tone="green">签到成功</Badge>;
+                      if (rec.status === 'already') return <Badge tone="brand">已签到</Badge>;
+                      return (
+                        <span
+                          className="inline-flex items-center gap-1 text-xs text-rose-500"
+                          title={rec.message || '签到失败'}
+                        >
+                          <AlertTriangle size={12} /> 签到失败
+                        </span>
+                      );
+                    })()}
+                  </td>
                   <td className="px-4 py-3 text-right tabular-nums text-xs">
                     {a.credits_balance != null ? a.credits_balance.toLocaleString() : '-'}
                   </td>
                   <td className="px-4 py-3 text-right">
                     <div className="flex justify-end gap-1">
+                      {/* 行内重登：仅 OAuth 来源或需重登账号显示。
+                          注意：启动的是全局 OAuth 登录流程，覆盖哪个账号取决于
+                          浏览器当前登录的华为云账号（后端按本次登录返回的 user_id
+                          匹配已有账号，未命中则新增）——与本行账号不一致时不会覆盖本行 */}
+                      {(a.needs_relogin || a.credential_source === 'oauth') && (
+                        <button
+                          className="btn-ghost !px-2 !py-1 text-xs text-amber-600 dark:text-amber-400"
+                          title="发起华为云浏览器授权登录（覆盖浏览器当前登录账号的凭据并清除需重登标记；若浏览器登录的不是本行账号，将落到对应账号或新增）"
+                          onClick={reloginOAuth}
+                        >
+                          <LogIn size={14} /> 重登
+                        </button>
+                      )}
                       <button
                         className="btn-ghost !px-2 !py-1 text-xs"
                         title="改名/备注"
                         onClick={() => openEdit(a)}
                       >
                         <Pencil size={14} /> 编辑
-                      </button>
-                      <button
-                        className="btn-ghost !px-2 !py-1 text-xs"
-                        title="对该账号重试签到"
-                        disabled={checkinRunning || retryingId === a.id}
-                        onClick={() => void retryCheckin(a)}
-                      >
-                        {retryingId === a.id ? (
-                          <Loader2 size={14} className="animate-spin" />
-                        ) : (
-                          <PlayCircle size={14} />
-                        )}{' '}
-                        重试签到
                       </button>
                       <button
                         className="btn-ghost !px-2 !py-1 text-xs text-rose-500"
@@ -877,11 +1036,11 @@ export default function CodeArtsAccounts() {
 
           <section className="rounded-lg border border-slate-200 p-3 dark:border-zinc-700">
             <h3 className="mb-1 flex items-center gap-1.5 font-semibold">
-              <PlayCircle size={15} className="text-amber-500" /> 签到与重试
+              <CalendarCheck size={15} className="text-amber-500" /> 今日签到状态
             </h3>
             <p className="text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
-              页面提供单账号「重试签到」，仅对该账号发起一轮且跳过今日已签，适合个别账号失败后补签；
-              批量签到请到「CodeArts · 签到」页执行。
+              「今日签到状态」列展示当日最近一次签到结果（成功 / 已签 / 失败 / 未签），
+              失败时悬停可查看原因；批量手动签到请到「CodeArts · 签到」页执行。
             </p>
           </section>
 
@@ -896,6 +1055,68 @@ export default function CodeArtsAccounts() {
           </section>
         </div>
       </Modal>
+
+      {/* 标签管理（各池共享标签体系，与 Trae/Buddy/Qoder 账号页同款） */}
+      <TagsModal
+        open={tagsOpen}
+        onClose={() => setTagsOpen(false)}
+        tags={tags}
+        onCreate={async (name, color) => {
+          try {
+            await api.tags.create(name, color);
+            await refreshTags();
+            pushToast('success', `标签「${name}」已创建`);
+          } catch (err) {
+            pushToast('error', `创建标签失败：${String(err)}`);
+            throw err;
+          }
+        }}
+        onRename={async (id, name) => {
+          try {
+            await api.tags.update(id, { name });
+            await refreshTags();
+            pushToast('success', '标签已重命名');
+          } catch (err) {
+            pushToast('error', `重命名标签失败：${String(err)}`);
+            throw err;
+          }
+        }}
+        onRecolor={async (id, color) => {
+          try {
+            await api.tags.update(id, { color });
+            await refreshTags();
+            pushToast('success', '标签颜色已更新');
+          } catch (err) {
+            pushToast('error', `修改标签颜色失败：${String(err)}`);
+            throw err;
+          }
+        }}
+        onDelete={async (id) => {
+          try {
+            await api.tags.remove(id);
+            await refreshTags();
+            pushToast('info', '标签已删除，所有账号的该标签绑定已一并清理');
+          } catch (err) {
+            pushToast('error', `删除标签失败：${String(err)}`);
+            throw err;
+          }
+        }}
+      />
+
+      {/* 账号标签编辑（全量覆盖式提交；uid 为 CodeArts 池账号 id） */}
+      <AccountTagsEditModal
+        open={!!tagEditing}
+        onClose={() => setTagEditing(null)}
+        accountName={tagEditing?.name || tagEditing?.id || ''}
+        tags={tags}
+        selected={tagEditing ? (tagMap[tagEditing.id] ?? []) : []}
+        onSave={async (tagIds) => {
+          if (!tagEditing) return;
+          await api.tags.setAccountTags(tagEditing.id, tagIds);
+          setTagMap((prev) => ({ ...prev, [tagEditing.id]: tagIds }));
+          pushToast('success', '标签已保存');
+        }}
+      />
 
       {/* 华为云 OAuth 授权进度（系统浏览器已打开，本弹框只展示状态，不抢占焦点） */}
       {oauthRunning && (
@@ -928,6 +1149,35 @@ export default function CodeArtsAccounts() {
           </div>
         </Modal>
       )}
+
+      {/* 粘贴兜底：回环端口被占时手动粘贴回调链接换取凭据 */}
+      <Modal open={pasteOpen} onClose={() => setPasteOpen(false)} title="手动粘贴授权结果">
+        <div className="space-y-3 text-sm">
+          <p className="text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
+            本地回调端口（17389）被占用，无法自动接收授权结果。请在浏览器完成华为云授权后，
+            授权页会跳转到一个无法打开的地址（<code className="rounded bg-slate-100 px-1 dark:bg-zinc-800">127.0.0.1:17389/?code=…</code>），
+            把<b>浏览器地址栏里的完整链接</b>（或其中的授权码）粘贴到下方，即可完成登录。
+          </p>
+          <textarea
+            className="h-24 w-full resize-none rounded-md border border-slate-300 bg-white p-2 font-mono text-xs outline-none focus:ring-1 focus:ring-brand-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            placeholder="https://oidc.myhuaweicloud.com/… 或直接粘贴 code= 后面的授权码"
+            value={pasteCode}
+            onChange={(e) => setPasteCode(e.target.value)}
+            autoFocus
+          />
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button className="btn-outline" onClick={() => setPasteOpen(false)}>取消</button>
+            <button
+              className="btn-primary inline-flex items-center gap-1.5"
+              disabled={pasteBusy || !pasteCode.trim()}
+              onClick={() => void submitPasteCode()}
+            >
+              {pasteBusy ? <Loader2 size={14} className="animate-spin" /> : <ClipboardPaste size={14} />}
+              完成登录
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

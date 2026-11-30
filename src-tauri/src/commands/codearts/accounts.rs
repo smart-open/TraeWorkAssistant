@@ -32,6 +32,11 @@ pub struct CodeartsAccountView {
     pub needs_relogin: bool,
     /// 需重登原因（静态描述，不含凭证）
     pub relogin_reason: String,
+    /// 凭证来源："manual"=手工 AK/SK / "oauth"=华为云 OAuth 登录（空串按 manual 展示）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub credential_source: String,
+    /// 凭据到期时间戳（秒，0=未知/手动 AK/SK 长期有效；前端格式化展示续期状态）
+    pub cred_expires_at: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
@@ -51,6 +56,8 @@ fn view_of(a: &CodeartsAccount, has_credential: bool, tags: Vec<String>) -> Code
         added_at: a.added_at,
         needs_relogin: a.needs_relogin,
         relogin_reason: a.relogin_reason.clone(),
+        credential_source: a.credential_source.clone(),
+        cred_expires_at: a.cred_expires_at,
         tags,
     }
 }
@@ -98,12 +105,17 @@ pub fn codearts_account_import_ak_sk(
     codearts_common::save_token(&state.data_dir, &id, &CodeartsCreds::new(ak, sk))?;
     let display_name = name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("CodeArts {}", &masked.chars().rev().take(4).collect::<String>()));
+        .unwrap_or_else(|| format!("CodeArts {}", &masked.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()));
     with_pool_mut(&state, |pool| {
         if let Some(existing) = pool.iter_mut().find(|a| a.id == id) {
             existing.name = display_name.clone();
             existing.ak_masked = masked.clone();
             existing.has_credential = true;
+            existing.credential_source = "manual".into();
+            existing.cred_expires_at = 0;
+            // 手工重录 AK/SK 视为用户主动修复凭证：清除需重登徽标
+            existing.needs_relogin = false;
+            existing.relogin_reason = String::new();
             if let Some(g) = group_id.as_deref() {
                 existing.group_id = g.to_string();
             }
@@ -114,6 +126,7 @@ pub fn codearts_account_import_ak_sk(
                 ak_masked: masked.clone(),
                 group_id: group_id.clone().unwrap_or_default(),
                 has_credential: true,
+                credential_source: "manual".into(),
                 added_at: chrono::Utc::now().timestamp(),
                 ..Default::default()
             });
@@ -137,6 +150,8 @@ pub fn codearts_account_import_ak_sk(
         added_at: chrono::Utc::now().timestamp(),
         needs_relogin: false,
         relogin_reason: String::new(),
+        credential_source: "manual".into(),
+        cred_expires_at: 0,
         tags: Vec::new(),
     })
 }
@@ -512,7 +527,7 @@ pub fn codearts_accounts_import(
         pending.push(CodeartsAccount {
             id: e.id.clone(),
             name: if e.name.is_empty() {
-                format!("CodeArts {}", &e.ak_masked.chars().rev().take(4).collect::<String>())
+                format!("CodeArts {}", &e.ak_masked.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())
             } else {
                 e.name.clone()
             },
@@ -525,6 +540,9 @@ pub fn codearts_accounts_import(
                 .unwrap_or_default(),
             note: e.note.clone(),
             has_credential: true,
+            // 导入来源沿用凭据记录的 credential_source（OAuth 导出文件回灌保 OAuth 身份）
+            credential_source: e.creds.credential_source.clone(),
+            cred_expires_at: e.creds.expires_at,
             credits_balance: e.credits_balance,
             credits_fetched_at: None,
             credits_expire_at: e.credits_expire_at,

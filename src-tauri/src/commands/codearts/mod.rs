@@ -8,9 +8,11 @@ pub mod checkin;
 pub mod common;
 pub mod credits;
 pub mod oauth;
+pub mod usage;
 
 pub use accounts::*;
 pub use checkin::*;
 pub use common::*;
 pub use credits::*;
 pub use oauth::*;
+pub use usage::*;

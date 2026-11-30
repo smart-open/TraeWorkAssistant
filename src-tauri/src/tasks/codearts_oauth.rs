@@ -16,7 +16,7 @@ use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use sha2::Digest as _;
 use serde_json::{json, Value};
 
-use super::codearts_common::CodeartsCreds;
+use super::codearts_common::{CodeartsCreds, TRANSIENT_ERR_TAG};
 
 /// OAuth client id（等于插件 URI scheme，逆向自真实 IDE 扩展）。
 pub const CLIENT_ID: &str = "codearts-agent";
@@ -213,12 +213,17 @@ fn scan_identity(raw: &[u8]) -> Option<(String, String)> {
 /// 解析 STS token 响应为统一凭据。extra 携带换 token 用的 verifier / dpop key。
 /// STS 凭据字段：`credentials.{access_key_id,secret_access_key,security_token,expiration}`。
 pub fn credential_from_token(token: &Value, verifier: &str, dpop_key_pem: &str) -> Result<CodeartsCreds, String> {
-    let c = token.get("credentials").ok_or("STS 响应缺少 credentials")?;
+    // 字段缺失属上游响应结构异常（网关降级/接口变更），打暂态标记交调度器冷却重试——
+    // 重试无解的 refresh_token 被拒类错误走 HTTP 4xx 分支（无前缀→永久失效），
+    // 两条路径语义互不重叠。密钥本体损坏（DPoP 签名失败）在调用方无标，保持永久语义。
+    let c = token
+        .get("credentials")
+        .ok_or_else(|| format!("{TRANSIENT_ERR_TAG} STS 响应缺少 credentials 字段"))?;
     let s = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let ak = s("access_key_id");
     let sk = s("secret_access_key");
     if ak.is_empty() || sk.is_empty() {
-        return Err("STS 凭据缺少 access_key_id/secret_access_key".into());
+        return Err(format!("{TRANSIENT_ERR_TAG} STS 凭据缺少 access_key_id/secret_access_key"));
     }
     // expiration 可能是 RFC3339 或毫秒时间戳；统一为 Unix 秒
     let expires_at = parse_expiration(c.get("expiration"))
@@ -264,11 +269,31 @@ pub fn refresh_credential(creds: &CodeartsCreds) -> Result<CodeartsCreds, String
         .map_err(|e| match e {
             ureq::Error::Status(code, r) => {
                 let text = r.into_string().unwrap_or_default();
-                format!("CodeArts 续期失败（HTTP {code}）：{}", text.chars().take(200).collect::<String>())
+                // 408/429/5xx = 网关/服务端暂时故障（断流/限流/抖动）：打暂态标签，
+                // ensure_fresh_creds 按暂态语义交调度器冷却重试，不误判永久失效。
+                // 其余 4xx（refresh_token 被拒 invalid_grant 等）保持无前缀，
+                // 由上层按永久失效处理（重试无解，需重新登录）。
+                if code == 408 || code == 429 || code >= 500 {
+                    format!(
+                        "{TRANSIENT_ERR_TAG} CodeArts 续期失败（HTTP {code}）：{}",
+                        text.chars().take(200).collect::<String>()
+                    )
+                } else {
+                    format!("CodeArts 续期失败（HTTP {code}）：{}", text.chars().take(200).collect::<String>())
+                }
             }
-            other => format!("CodeArts 续期网络错误：{other}"),
+            // 网络抖动（断网/DNS/超时）：必须打暂态标记——否则旧凭据恰好已过期时
+            // ensure_fresh_creds 会把本次失败误升级为 NEEDS_RELOGIN（永久失效），
+            // 一个健康账号因一次网络抖动被判死。HTTP 4xx（refresh_token 被拒）
+            // 保持无前缀，由上层按永久失效处理。
+            other => format!("{TRANSIENT_ERR_TAG} CodeArts 续期网络错误：{other}"),
         })?;
-    let token: Value = resp.into_json().map_err(|e| format!("续期响应解析失败：{e}"))?;
+    // HTTP 200 但 body 非 JSON（中间盒/网关拦截页返回 HTML）：属上游暂时异常，
+    // 必须打暂态标记——否则旧凭据恰好已过期时 ensure_fresh_creds 会把本次失败
+    // 误升级为 NEEDS_RELOGIN（永久失效），健康账号因一次网关错误页被判死。
+    let token: Value = resp
+        .into_json()
+        .map_err(|e| format!("{TRANSIENT_ERR_TAG} 续期响应解析失败：{e}"))?;
     let mut next = credential_from_token(&token, &creds.code_verifier, &creds.dpop_key_pem)?;
     // STS 可能不返回新 refresh_token，沿用旧的
     if next.refresh_token.is_empty() {

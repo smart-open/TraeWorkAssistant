@@ -39,7 +39,7 @@ pub const STATS_PLUGIN_PATH: &str = "/snap-manager/v1/statistics/plugin";
 
 /// AK/SK 凭据（长期有效 or OAuth 临时凭据）。
 /// OAuth 模式 security_token 非空，签名时额外参与头集。
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CodeartsIdentity {
     pub ak: String,
     pub sk: String,
@@ -53,6 +53,20 @@ pub struct CodeartsIdentity {
     ///
     /// 由账号稳定 id 摘要派生（不含明文），进程重启、凭据轮转都不变，同账号恒同值。
     pub fingerprint: CodeartsFingerprint,
+}
+
+/// 手写脱敏 Debug：ak/sk/security_token 只显「有/无」，绝不把密钥片段打进日志
+///（对齐 CodeartsCreds 的脱敏 Debug 红线）。
+impl std::fmt::Debug for CodeartsIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mask = |s: &str| if s.is_empty() { "" } else { "**" };
+        f.debug_struct("CodeartsIdentity")
+            .field("ak", &mask(&self.ak))
+            .field("sk", &mask(&self.sk))
+            .field("security_token", &mask(&self.security_token))
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
 }
 
 /// 账号级客户端指纹（对齐真实 CodeArts Agent 客户端的标识头集合）。

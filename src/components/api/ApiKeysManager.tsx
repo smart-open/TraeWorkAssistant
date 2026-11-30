@@ -409,7 +409,7 @@ export default function ApiKeysManager({
   useEffect(() => {
     void loadKeys();
     generateKeyValue();
-    // 上游账号候选（服务未运行时为空列表）：Trae 池 + Buddy 池 + BuddyAI 国际池 + Qoder 池 + CodeArts 池 + CodeArts 池
+    // 上游账号候选（服务未运行时为空列表）：Trae 池 + Buddy 池 + BuddyAI 国际池 + Qoder 池 + CodeArts 池
     api.apiServer
       .poolStatus()
       .then(setPoolStatus)

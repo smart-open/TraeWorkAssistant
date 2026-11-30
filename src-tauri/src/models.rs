@@ -338,6 +338,12 @@ pub struct Settings {
     /// Trae 模型列表同步触发时刻 HH:MM（默认 05:40）
     #[serde(default = "default_trae_models_sync_hhmm")]
     pub trae_models_sync_hhmm: String,
+    /// CodeArts 模型目录每日同步开关（CodeArts 资源调度页，默认开；无账号时调度静默跳过）
+    #[serde(default = "default_true")]
+    pub codearts_catalog_sync_enabled: bool,
+    /// CodeArts 模型目录同步触发时刻 HH:MM（默认 05:58，错峰各池目录同步）
+    #[serde(default = "default_codearts_catalog_sync_hhmm")]
+    pub codearts_catalog_sync_hhmm: String,
     // ── 通知渠道（F-19；全部应用共用，系统设置页通知渠道面板维护） ──
     /// 通知总开关（默认开；关闭后所有事件渠道静默）
     #[serde(default = "default_true")]
@@ -611,6 +617,10 @@ fn default_qoder_sessions_compact_days() -> String {
 fn default_trae_models_sync_hhmm() -> String {
     "05:40".into()
 }
+/// CodeArts 模型目录同步默认时刻（错峰 Trae 05:40 / Buddy 05:45 / Qoder 05:50 / buddy-ai 05:55）
+fn default_codearts_catalog_sync_hhmm() -> String {
+    "05:58".into()
+}
 fn default_notify() -> String {
     "toast".into()
 }
@@ -629,6 +639,13 @@ fn default_pool_enabled() -> bool {
 /// 客户端域（豆包 ttnet 原生栈）由自适应降级兜底：连续 3 次握手被客户端中止
 /// 自动转透明直通（重启代理复位）。
 pub fn default_proxy_domains() -> String {
+    "trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai,myhuaweicloud.com,codearts.huaweicloud.com,huaweicloud.com".into()
+}
+
+/// 上一版默认域名列表（未含 huaweicloud.com 宽后缀）：huaweicloud.com 覆盖
+/// 华为云控制台/门户全部子域（codearts.huaweicloud.com 已由宽后缀命中，条目
+/// 保留无害）——已持久化该旧默认的存量用户升级后无缝补上（用户自定义过则不动）
+pub fn legacy_proxy_domains_without_huaweicloud() -> String {
     "trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai,myhuaweicloud.com,codearts.huaweicloud.com".into()
 }
 

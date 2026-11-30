@@ -282,6 +282,9 @@ function defaultSettings(): Settings {
     qoder_catalog_sync_hhmm: '05:50',
     trae_models_sync_enabled: true,
     trae_models_sync_hhmm: '05:40',
+    // CodeArts 模型目录每日同步（CodeArts 资源调度页可改；05:58 错峰其余目录任务）
+    codearts_catalog_sync_enabled: true,
+    codearts_catalog_sync_hhmm: '05:58',
     // 通知渠道（F-19，Trae/Buddy 全平台共用）：总开关与事件通知默认开，渠道留空 = 关闭
     notify_enabled: true,
     notify_on_checkin: true,
@@ -860,9 +863,16 @@ export const useAppStore = create<AppState>((set, get) => ({
           doneRev: s.codeartsCheckin.doneRev + 1,
         },
       }));
+      // 后端 failed 计数含「无签到任务」（failed_empty_campaigns，scheduler
+      // 重试判定同样扣减该值），确定性空任务不是失败：完成口径按扣除后呈现，
+      // 全为空任务时走中性 success 而非 warn（对齐 Qoder skipped 口径）
+      const realFailed = done.failed - done.empty;
+      const parts = [`成功 ${done.ok}`, `已签 ${done.already}`];
+      if (done.empty > 0) parts.push(`无任务 ${done.empty}`);
+      if (realFailed > 0) parts.push(`失败 ${realFailed}`);
       get().pushToast(
-        done.failed > 0 ? 'warn' : 'success',
-        `CodeArts 签到完成：成功 ${done.ok}，已签 ${done.already}，失败 ${done.failed}`,
+        realFailed > 0 ? 'warn' : 'success',
+        `CodeArts 签到完成：${parts.join('，')}`,
       );
       return;
     }

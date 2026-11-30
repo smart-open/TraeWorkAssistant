@@ -25,6 +25,15 @@ pub struct CodeartsAccount {
     /// token store 中有可用凭证（由列表组装时按需计算，持久化亦保留便于快照）
     #[serde(default)]
     pub has_credential: bool,
+    /// 凭证来源："manual"=手工 AK/SK 入池 / "oauth"=华为云 OAuth 登录。
+    /// 入池时写入；列表展示来源徽标与文案区分（OAuth 账号没有 AK/SK 概念）。
+    /// 旧池记录缺省空串（按 manual 兜底展示）。
+    #[serde(default)]
+    pub credential_source: String,
+    /// 凭据到期时间戳（秒，0=未知/长期）。OAuth 凭据在 save_token 后由登录链路
+    /// 回填，前端展示续期状态；manual AK/SK 恒 0（长期有效）。
+    #[serde(default)]
+    pub cred_expires_at: i64,
     #[serde(default)]
     pub credits_balance: Option<f64>,
     #[serde(default)]
@@ -57,6 +66,19 @@ pub struct CodeartsSettings {
     pub auto_checkin: bool,
     #[serde(default = "default_checkin_hhmm")]
     pub checkin_hhmm: String,
+    /// Token 定时续期开关（默认开）：调度器 codearts-refresh 每 6 小时惰性兜底
+    /// 刷新临期 OAuth 凭证（lazy 7h 窗口；真正是否刷新由到期时间判定，轮换次数不增加）。
+    /// 关闭后仅签到/同步等任务内部各自的刷新链路仍生效
+    #[serde(default = "default_true")]
+    pub token_renew_enabled: bool,
+    /// 官方用量数据同步模式（对齐各平台积分同步五模式，默认 daily）：
+    /// off/hourly/every_hours/daily——同步官网每日用量明细
+    ///（SyncUserDailyIndicators：Token/缓存/会话等官方源数据，积分看板官方源 tab 数据源）
+    #[serde(default = "default_usage_sync_mode")]
+    pub usage_sync_mode: String,
+    /// 官方用量同步 daily 模式触发时刻 HH:MM（默认 23:50，错峰积分快照 23:40）
+    #[serde(default = "default_usage_sync_hhmm")]
+    pub usage_sync_hhmm: String,
     /// 诊断落盘开关（`codearts-diag` CLI 任务）：默认关。诊断会把上游原始
     /// 响应（含对话内容片段）写入 data/codearts_diag.json，仅在主动排查时
     /// 临时打开，避免敏感内容长期驻留磁盘。
@@ -68,9 +90,24 @@ fn default_checkin_hhmm() -> String {
     "10:15".into()
 }
 
+fn default_usage_sync_mode() -> String {
+    "daily".into()
+}
+
+fn default_usage_sync_hhmm() -> String {
+    "23:50".into()
+}
+
 impl Default for CodeartsSettings {
     fn default() -> Self {
-        Self { auto_checkin: true, checkin_hhmm: default_checkin_hhmm(), diag_enabled: false }
+        Self {
+            auto_checkin: true,
+            checkin_hhmm: default_checkin_hhmm(),
+            token_renew_enabled: true,
+            usage_sync_mode: default_usage_sync_mode(),
+            usage_sync_hhmm: default_usage_sync_hhmm(),
+            diag_enabled: false,
+        }
     }
 }
 

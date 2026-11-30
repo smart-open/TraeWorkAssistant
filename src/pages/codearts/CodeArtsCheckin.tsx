@@ -196,10 +196,19 @@ export default function CodeArtsCheckin() {
             {running ? (
               <Badge tone="blue">运行中</Badge>
             ) : doneInfo ? (
-              <Badge tone={doneInfo.failed > 0 ? 'amber' : 'green'}>
-                完成：成功 {doneInfo.ok} · 已签 {doneInfo.already} · 失败 {doneInfo.failed}
-                {earned > 0 && ` · 获得 ${earned} 积分`}
-              </Badge>
+              (() => {
+                // done.failed 含「无签到任务」（empty），确定性空任务不是失败：
+                // 徽标口径按扣除后呈现（对齐 store toast）
+                const realFailed = doneInfo.failed - doneInfo.empty;
+                return (
+                  <Badge tone={realFailed > 0 ? 'amber' : 'green'}>
+                    完成：成功 {doneInfo.ok} · 已签 {doneInfo.already}
+                    {doneInfo.empty > 0 && ` · 无任务 ${doneInfo.empty}`}
+                    {realFailed > 0 && ` · 失败 ${realFailed}`}
+                    {earned > 0 && ` · 获得 ${earned} 积分`}
+                  </Badge>
+                );
+              })()
             ) : null}
           </div>
           <div className="space-y-1">

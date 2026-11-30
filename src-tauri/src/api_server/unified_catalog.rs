@@ -154,6 +154,9 @@ fn vendor_of(canonical: &str) -> &'static str {
         ("space-bunny", "MiniMax"),
         ("spacebunny", "MiniMax"),
         ("mimo", "小米"),
+        // 2026-11-24：CodeArts 目录实测模型 openpangu-2.0-flash/pro、openpangu-2.1-pro，
+        // 供应商为华为盘古（OpenPangu 系列）
+        ("openpangu", "华为盘古"),
     ] {
         if canonical.starts_with(prefix) {
             return vendor;
@@ -482,6 +485,11 @@ pub fn unified_models_ex(
     let mut qoder_ctx: HashMap<String, u64> = HashMap::new();
     let mut qoder_mt: HashMap<String, u64> = HashMap::new();
     let mut qoder_img: HashMap<String, bool> = HashMap::new();
+    // CodeArts 侧候选值（同 qoder 模式）：context_length/supports_image 由末段
+    // 按命中侧（hit == codearts）选定——合并时无条件覆盖会把禁用态目录的残留
+    // 声明拖进多源条目
+    let mut codearts_ctx: HashMap<String, u64> = HashMap::new();
+    let mut codearts_img: HashMap<String, bool> = HashMap::new();
     // 自定义模型供应商（canonical → 用户填写值；聚合末段优先于系列推断）
     let mut custom_vendor: HashMap<String, String> = HashMap::new();
 
@@ -930,11 +938,13 @@ pub fn unified_models_ex(
                     if let Some(r) = crate_rate {
                         u.rate = Some(r);
                     }
+                    // 候选记入 map，由末段按命中侧选定（镜像 qoder 模式）：
+                    // CodeArts 池禁用或未命中时，目录残留声明不得覆盖多源条目
                     if let Some(c) = crate_ctx {
-                        u.context_length = Some(c);
+                        codearts_ctx.insert(canonical.clone(), c);
                     }
                     if let Some(img) = crate_img {
-                        u.supports_image = Some(img);
+                        codearts_img.insert(canonical.clone(), img);
                     }
                     if !crate_efforts.is_empty() {
                         u.efforts = super::efforts::declared_union(&[
@@ -1052,6 +1062,16 @@ pub fn unified_models_ex(
                 u.supports_image = Some(*img);
             }
         }
+        // context_length/supports_image 命中 codearts → CodeArts 目录声明
+        // （同 qoder 模式：禁用或未命中时残留声明不拖低多源条目）
+        if hit == Some("codearts") {
+            if let Some(c) = codearts_ctx.get(&canonical) {
+                u.context_length = Some(*c);
+            }
+            if let Some(img) = codearts_img.get(&canonical) {
+                u.supports_image = Some(*img);
+            }
+        }
         // display：L1 人工 label 绝对最高优先（§3.2，覆盖双源展示名）；
         // 未人工维护时命中 buddy → 取 WB 展示名，命中 trae → 保持 Trae 侧（已含 L2 label）
         if let Some(label) = l1.get(&canonical).and_then(|m| m.label.clone()) {
@@ -1074,6 +1094,38 @@ pub fn unified_models_ex(
         }
         // L1 人工维护标记统一按覆盖层判定
         u.manual = l1.contains_key(&canonical);
+        // L1 人工 meta 作用于 CodeArts 源（CodeArts 资源调度页编辑弹框，§6.1 同款）：
+        // rate/efforts/context/max_tokens/image 人工值覆盖目录同步值（源6合并时目录值
+        // 已在，此处人工有值才覆盖，None = 未设置交由目录兜底）；meta.enabled=false
+        // → CodeArts 源级静态禁用（issue #145 同语义：目录保留条目，dispatch 不路由）。
+        // 仅纯 codearts 单源条目整体覆盖；多源条目的 codearts 侧只影响其源标记
+        //（disabled），顶层字段按命中侧口径已在上方处理，不在此重复覆盖。
+        if u.sources.len() == 1 && u.sources[0].pool == "codearts" {
+            if let Some(l) = l1.get(&canonical) {
+                if l.rate.is_some() {
+                    u.rate = l.rate;
+                }
+                if let Some(e) = l.efforts.as_ref().filter(|e| !e.is_empty()) {
+                    u.efforts = e.clone();
+                }
+                if l.context_length.is_some() {
+                    u.context_length = l.context_length;
+                }
+                if l.max_tokens.is_some() {
+                    u.max_tokens = l.max_tokens;
+                }
+                if l.supports_image.is_some() {
+                    u.supports_image = l.supports_image;
+                }
+            }
+            if let Some(src) = u.sources.first_mut() {
+                src.disabled = l1
+                    .get(&canonical)
+                    .and_then(|l| l.enabled)
+                    .map_or(false, |e| !e);
+                src.rate = u.rate;
+            }
+        }
         // 供应商：自定义模型用户填写值优先，否则按模型名系列推断（未知空串 → 前端显示 —）
         u.vendor = custom_vendor
             .get(&canonical)
@@ -1837,5 +1889,15 @@ mod tests {
         // 显式 true：与未设置同语义，不禁用
         let ds = find(&list, "DeepSeek-V4-Flash");
         assert!(ds.sources.iter().all(|s| !s.disabled));
+    }
+
+    /// vendor_of 系列推断：CodeArts 实测模型 openpangu-* → 华为盘古；
+    /// 未知前缀仍为空串（前端显示 —）
+    #[test]
+    fn t23_vendor_of_openpangu_is_huawei_pangu() {
+        assert_eq!(vendor_of("openpangu-2.0-flash"), "华为盘古");
+        assert_eq!(vendor_of("openpangu-2.1-pro"), "华为盘古");
+        assert_eq!(vendor_of("openpangu"), "华为盘古");
+        assert_eq!(vendor_of("unknown-model-x"), "");
     }
 }

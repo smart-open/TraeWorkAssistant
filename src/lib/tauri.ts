@@ -25,10 +25,15 @@ import type {
   DeviceConflictGroup,
   CodeBuddyEnvCheck,
   CodeartsAccountView,
-  CodeartsCheckinDone,
   CodeartsCheckinLine,
   CodeartsCheckinRecord,
+  CodeartsCreditsSnapshot,
   CodeartsCreditsResult,
+  CodeartsCreditsHistoryResult,
+  CodeartsSessionsResult,
+  CodeartsUsageDailyRow,
+  CodeartsUsageStatus,
+  CodeartsUsageSyncResult,
   CodeartsImportPreview,
   CodeartsImportReport,
   CodeartsSettings,
@@ -868,7 +873,9 @@ export const api = {
         id,
         name: name ?? null,
         note: note ?? null,
-        group_id: groupId ?? null,
+        // undefined = 保持不变（null）；null/'' = 清空为未分组（''，后端 group_id="" 即未分组）
+        // 此前 null 直接透传，后端 if let Some 语义保留原值——选「未分组」永远无效还假成功
+        groupId: groupId === undefined ? null : groupId || '',
       }),
     accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
     /** 导出全部账号（含 vault 明文 AK/SK；调用前必须二次确认） */
@@ -894,12 +901,40 @@ export const api = {
         user_id: userId ?? null,
         fresh: fresh ?? null,
       }),
-    creditsHistoryList: () => invoke<unknown>('codearts_credits_history_list'),
+    creditsHistoryList: () => invoke<CodeartsCreditsHistoryResult>('codearts_credits_history_list'),
+    /** 官网每日用量增量同步（SyncUserDailyIndicators，天×账号×模型粒度落库；fresh=强制回溯 30 天） */
+    usageSync: (userId?: string, fresh?: boolean) =>
+      invoke<CodeartsUsageSyncResult>('codearts_usage_sync', {
+        user_id: userId ?? null,
+        fresh: fresh ?? null,
+      }),
+    /** 官网每日用量明细查询（落库缓存，纯本地零网络；会话明细官方源） */
+    usageDailyQuery: (opts: { start: string; end: string; userId?: string | null; model?: string | null }) =>
+      invoke<CodeartsUsageDailyRow[]>('codearts_usage_daily_query', {
+        start: opts.start,
+        end: opts.end,
+        user_id: opts.userId ?? null,
+        model: opts.model ?? null,
+      }),
+    /** 官网每日用量同步状态（是否已有落库 + 最早日期 + 上次同步点） */
+    usageStatus: () => invoke<CodeartsUsageStatus>('codearts_usage_status'),
+    /** 会话明细（官方源：每日用量按「天×账号×模型」聚合行模拟，纯落库零网络） */
+    usageSessions: (opts: { start: string; end: string; userId?: string | null; model?: string | null; page?: number; pageSize?: number }) =>
+      invoke<CodeartsSessionsResult>('codearts_usage_sessions_query', {
+        start: opts.start,
+        end: opts.end,
+        user_id: opts.userId ?? null,
+        model: opts.model ?? null,
+        page: opts.page ?? null,
+        page_size: opts.pageSize ?? null,
+      }),
     settingsGet: () => invoke<CodeartsSettings>('codearts_settings_get'),
     settingsSet: (patch: CodeartsSettings) => invoke('codearts_settings_set', { patch }),
     /** 华为云浏览器 OAuth 登录（PKCE+DPoP）；返回授权 URL 供手动兜底 */
     oauthLogin: () => invoke<string>('codearts_oauth_login'),
     oauthCancel: () => invoke('codearts_oauth_cancel'),
+    /** 手动粘贴兜底：回环端口被占时把浏览器回调 URL（或裸授权码）粘贴回来换凭据入池 */
+    oauthSubmitCode: (code: string) => invoke('codearts_oauth_submit_code', { code }),
   },
   oauth: {
     getLoginUrl: () => invoke<OAuthLoginUrl>('oauth_get_login_url'),

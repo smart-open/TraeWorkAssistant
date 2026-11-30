@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use crate::fs_utils;
 use crate::state::AppState;
 
-use super::codearts_common::{self, CodeartsCreds, TRANSIENT_ERR_TAG};
+use super::codearts_common::{self, CodeartsCreds, NEEDS_RELOGIN_TAG, TRANSIENT_ERR_TAG};
 use super::codearts_sign::{
     self, CodeartsIdentity, OPS_CLAIM_PATH, OPS_CONFIRM_PATH, OPS_DELIVERY_PATH, SNAP_HOST,
 };
@@ -198,7 +198,14 @@ fn process_account(
 ) -> (String, String, Option<f64>, String) {
     let uid = s_of(acct.get("id"));
     if !creds.is_valid() {
-        return ("fail".into(), "未配置有效的 AK/SK（请在账号管理中重新录入）".into(), None, FAIL_PERMANENT.into());
+        // 按凭证来源区分文案：OAuth 账号没有 AK/SK 概念，报「未配置 AK/SK」会误导
+        let src = s_of(acct.get("credential_source"));
+        let hint = if src == "oauth" {
+            "华为云凭据缺失或已过期（请在账号管理中重新登录）"
+        } else {
+            "未配置有效的 AK/SK（请在账号管理中重新录入）"
+        };
+        return ("fail".into(), hint.into(), None, FAIL_PERMANENT.into());
     }
     let identity = crate::tasks::codearts_sign::identity_from_creds(creds, &uid);
 
@@ -215,7 +222,10 @@ fn process_account(
         return ("fail".into(), format!("{TRANSIENT_ERR_TAG} 网络不可达（活动列表）"), None, String::new());
     }
     if status != 200 {
-        return ("fail".into(), format!("活动列表不可用（HTTP {status}）"), None, String::new());
+        // 5xx = 服务端暂时故障（与 4xx 配置类区分）：归 blocked 口径，
+        // 调度器按暂态冷却重试，结果页可见「上游繁忙」而非笼统失败
+        let fk = if status >= 500 { FAIL_BLOCKED.into() } else { String::new() };
+        return ("fail".into(), format!("活动列表不可用（HTTP {status}）"), None, fk);
     }
     let Some(b) = body.filter(|b| b.is_object()) else {
         let head: String = raw.chars().take(120).collect();
@@ -273,6 +283,10 @@ fn process_account(
                 }
                 if cs == 0 {
                     last_fail = Some((format!("{TRANSIENT_ERR_TAG} 网络不可达（claim）"), String::new()));
+                    continue;
+                }
+                if cs >= 500 {
+                    last_fail = Some((format!("claim 服务端错误（HTTP {cs}）"), FAIL_BLOCKED.into()));
                     continue;
                 }
                 let cbody = cb.filter(|b| b.is_object());
@@ -379,6 +393,28 @@ pub fn run_checkin_round(
     opts: &CodeartsCheckinOpts,
     sink: &mut dyn FnMut(&Value),
 ) -> Value {
+    // 跨进程互斥（对齐 qoder_checkin::run_checkin_round）：schtasks CLI
+    //（--task-run codearts-checkin）与应用内调度器默认同刻触发，双进程并发
+    // 会重复 claim/confirm 并互相消耗一次性 refresh_token。抢锁失败幂等跳过
+    //（done 带 skipped_busy，调度器据此不记当日已跑）。
+    let (_cross, lock_fail) =
+        codearts_common::CrossProcLock::try_acquire(&state.data_dir, "checkin", 3_000);
+    let Some(_cross) = _cross else {
+        let reason = lock_fail;
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("[codearts] 签到未执行（{reason}），本轮幂等跳过"),
+        );
+        let done = json!({
+            "type": "done", "ok": 0, "already": 0, "failed": 0,
+            "failed_empty_campaigns": 0, "failed_permanent": 0, "failed_blocked": 0,
+            "skipped_busy": true,
+        });
+        sink(&json!({ "type": "start", "total": 0 }));
+        sink(&done);
+        return done;
+    };
+
     let db = crate::store::db(&state.data_dir);
     let pool = crate::store::docs::codearts_pool_load(&db);
     let mut accounts: Vec<Value> = pool
@@ -412,14 +448,47 @@ pub fn run_checkin_round(
             let n = s_of(fs_utils::dig(acct, &["name", "nickname"]));
             if n.is_empty() { uid.clone() } else { n }
         };
-        let creds = match codearts_common::ensure_fresh_creds(&state.data_dir, &uid) {
-            Ok(c) => c,
-            Err(e) => {
-                fs_utils::app_log(&state.data_dir, &format!("[codearts] 账号 {uid} 凭证读取失败: {e}"));
-                CodeartsCreds::default()
+        let (creds, cred_err): (CodeartsCreds, Option<String>) =
+            match codearts_common::ensure_fresh_creds(&state.data_dir, &uid) {
+                Ok(c) => (c, None),
+                Err(e) => {
+                    fs_utils::app_log(&state.data_dir, &format!("[codearts] 账号 {uid} 凭证读取失败: {e}"));
+                    // 真实原因透传到进度行/结果页（此前被吞成 default 凭据，
+                    // 统一误报「未配置有效的 AK/SK」，OAuth 账号实际是续期失败）
+                    if codearts_common::is_needs_relogin_err(&e) {
+                        (CodeartsCreds::default(), Some(e))
+                    } else if codearts_common::is_transient_err(&e) {
+                        (CodeartsCreds::default(), Some(e))
+                    } else {
+                        (CodeartsCreds::default(), Some(format!("凭证读取失败：{e}")))
+                    }
+                }
+            };
+        let (st, msg, reward, fail_kind) = match cred_err {
+            Some(e) if !codearts_common::is_transient_err(&e) && codearts_common::is_needs_relogin_err(&e) => {
+                // 命中永久失效：即时回写池 needs_relogin 徽标（此前只写 message，
+                // 看板徽标要等 6h 兜底刷新链路才落库，看板/调度跳过滞后）
+                codearts_common::mark_needs_relogin(
+                    state,
+                    &uid,
+                    e.trim_start_matches(NEEDS_RELOGIN_TAG),
+                );
+                (
+                    "fail".to_string(),
+                    format!("{NEEDS_RELOGIN_TAG} OAuth 凭据已失效，请在账号管理中重新登录（{}）", e.trim_start_matches(NEEDS_RELOGIN_TAG)),
+                    None,
+                    FAIL_PERMANENT.into(),
+                )
             }
+            Some(e) if codearts_common::is_transient_err(&e) => (
+                "fail".to_string(),
+                e,
+                None,
+                FAIL_BLOCKED.into(),
+            ),
+            Some(e) => ("fail".to_string(), e, None, String::new()),
+            None => process_account(state, &agent, acct, &creds),
         };
-        let (st, msg, reward, fail_kind) = process_account(state, &agent, acct, &creds);
 
         // done 累计（账号维度）
         match st.as_str() {

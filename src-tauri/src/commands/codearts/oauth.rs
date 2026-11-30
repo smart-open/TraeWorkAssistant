@@ -14,9 +14,26 @@ use crate::tasks::codearts_oauth as oauth;
 
 /// 本地回环端口（与 Trae 的 17388 错开；≥10000 满足真实插件要求）。
 const CALLBACK_PORT: u16 = 17389;
+/// 回环服务器空闲看门狗：距最近回调请求超过该时长即 graceful shutdown（对齐
+/// commands/oauth_loopback.rs 的 Trae 先例），被放弃的登录不再无限期占用端口。
+const IDLE_TIMEOUT_SECS: u64 = 300;
+/// 看门狗巡检间隔
+const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 /// 当前进行中的登录会话（全局单例，重入先取消旧的）。
 static FLOW: OnceLock<Mutex<Option<FlowHandle>>> = OnceLock::new();
-static OAUTH_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 手动粘贴兜底会话：回环端口绑定失败时保存 PKCE/DPoP 材料，
+/// 用户在浏览器完成授权后把回调 URL（或 code）粘贴回来换取凭据。
+/// 成功消费或重新发起登录时清除。
+static MANUAL_SESSION: OnceLock<Mutex<Option<ManualSession>>> = OnceLock::new();
+
+struct ManualSession {
+    verifier: String,
+    dpop_key_pem: String,
+    redirect_uri: String,
+    /// 本次登录的 ticket_id（授权 URL 的 state 同源值）：手动粘贴回调 URL 时
+    /// 比对，防本机其他进程/页面注入伪造 code（登录 CSRF）
+    ticket_id: String,
+}
 
 struct FlowHandle {
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -494,6 +511,12 @@ fn store_oauth_account(
     if let Some(a) = accounts.iter_mut().find(|a| a.id == id) {
         a.ak_masked = ak_masked;
         a.has_credential = true;
+        a.credential_source = "oauth".into();
+        a.cred_expires_at = creds.expires_at;
+        // 重登同账号：清除 needs_relogin 徽标（修复：此前未清，徽标与
+        // relogin_reason 一直挂着，前端持续提示"需重新登录"）
+        a.needs_relogin = false;
+        a.relogin_reason = String::new();
         a.note = if user_id.is_empty() { a.note.clone() } else { format!("OAuth · {user_id}") };
     } else {
         accounts.push(crate::commands::codearts::common::CodeartsAccount {
@@ -501,6 +524,8 @@ fn store_oauth_account(
             name: if user_id.is_empty() { "CodeArts OAuth".into() } else { format!("CodeArts {user_id}") },
             ak_masked,
             has_credential: true,
+            credential_source: "oauth".into(),
+            cred_expires_at: creds.expires_at,
             note: format!("OAuth · {}", if user_id.is_empty() { "—" } else { user_id }),
             added_at: chrono::Utc::now().timestamp(),
             ..Default::default()
@@ -515,9 +540,6 @@ pub async fn codearts_oauth_login(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    if OAUTH_CANCEL.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        // 上次取消标志消费掉
-    }
     stop_loopback();
     let st = state.inner().clone();
 
@@ -538,6 +560,17 @@ pub async fn codearts_oauth_login(
     let redirect_cb = redirect_uri.clone();
     let app_cb = app.clone();
     let st_cb = st.clone();
+    let ticket_cb = ticket_id.clone();
+    // 看门狗活动时间戳：回调到达即刷新（任意请求，含校验失败分支）
+    let last_active = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+        chrono::Utc::now().timestamp(),
+    ));
+    let last_active_cb = last_active.clone();
+    // 终态事件一次令牌：回调成功/失败与看门狗超时两条路径竞争同一终态
+    // codearts-oauth-done——用户在超时判定瞬间恰好完成授权时，先到者赢
+    // （swap），后到者静默，杜绝 done(false)+done(true) 双终态。
+    let done_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_once_cb = done_once.clone();
 
     let callback = move |Query(params): Query<HashMap<String, String>>| {
         let app = app_cb.clone();
@@ -545,8 +578,33 @@ pub async fn codearts_oauth_login(
         let verifier = verifier_cb.clone();
         let dpop = dpop_cb.clone();
         let redirect = redirect_cb.clone();
+        let ticket = ticket_cb.clone();
+        let last_active = last_active_cb.clone();
         async move {
-            let code = params.get("code").cloned();
+            // 终态事件经一次令牌（见 done_once）：本流程内 done 只发第一条，
+            // 与看门狗超时路径互斥（借用捕获 app，闭包后仍可继续使用 app）
+            let emit_done = |ok: bool, id: &str, name: &str, message: &str| {
+                if !done_once_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    done(&app, ok, id, name, message);
+                }
+            };
+            last_active.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed);
+            // 回调 CSRF 校验：比对回调 URL 的防串扰标记与本次登录发起时生成的
+            // ticket_id。授权 URL 经 build_authorize_url 携带 `ticket_id=` 参数
+            // （华为云 portal 回调原样回传该参数）；标准 OAuth `state=` 参数若
+            // 同时存在也接受——两参数语义等价，任一匹配即放行，兼容两种回传形态。
+            // 都不匹配拒绝入池——本机任意进程都能向 127.0.0.1 回调端口发伪造 code。
+            let marker_ok = ["state", "ticket_id"].iter().any(|k| {
+                params.get(*k).map(|s| s.as_str()) == Some(ticket.as_str())
+            });
+            // 回调完全不带防串扰标记（如用户直接访问回调端口）时按旧版行为放行
+            // code——伪造 code 会在 token exchange 处被官方拒绝，不产生凭据风险
+            let has_marker = params.contains_key("state") || params.contains_key("ticket_id");
+            let code = if !has_marker || marker_ok {
+                params.get("code").cloned()
+            } else {
+                None
+            };
             let ok = code.is_some();
             if let Some(code) = code {
                 let data_dir_for_log = st.data_dir.clone();
@@ -558,20 +616,24 @@ pub async fn codearts_oauth_login(
                 match result {
                     Ok(Ok((id, name))) => {
                         progress(&app, "done", "授权完成，凭据已入池", None);
-                        done(&app, true, &id, &name, "CodeArts 登录成功");
+                        emit_done(true, &id, &name, "CodeArts 登录成功");
                     }
                     Ok(Err(e)) => {
                         crate::fs_utils::app_log(&data_dir_for_log, &format!("CodeArts OAuth 入池失败: {e}"));
                         progress(&app, "error", "凭据换取失败，请重试", None);
-                        done(&app, false, "", "", &e);
+                        emit_done(false, "", "", &e);
                     }
                     Err(e) => {
-                        done(&app, false, "", "", &format!("后台任务失败：{e}"));
+                        emit_done(false, "", "", &format!("后台任务失败：{e}"));
                     }
                 }
+            } else if has_marker && !marker_ok {
+                // 防串扰标记不匹配：可能旧授权页残留回调或伪造注入，不消费会话
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（state/ticket_id 不匹配），拒绝换取");
+                emit_done(false, "", "", "回调校验失败（state/ticket_id 不匹配），请重新发起登录");
             } else {
                 let msg = params.get("error_description").cloned().unwrap_or_else(|| "授权未返回 code".into());
-                done(&app, false, "", "", &msg);
+                emit_done(false, "", "", &msg);
             }
             stop_loopback();
             // 重定向回 portal 结果页（与真实 IDE 插件一致）；失败时若重定向目标不可达，
@@ -581,26 +643,99 @@ pub async fn codearts_oauth_login(
     };
 
     let addr = format!("127.0.0.1:{CALLBACK_PORT}");
-    let listener = tokio::net::TcpListener::bind(&addr).await.map_err(|e| {
-        format!(
-            "本地回调端口 {CALLBACK_PORT} 绑定失败（可能被占用，常见于另一个授权流程未退出或占用类软件）：{e}。\
-请关闭占用该端口的程序后重试；若反复失败可重启本应用。"
-        )
-    })?;
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(_) => {
+            // 端口被占：不再直接报错终止——保存 PKCE/DPoP 材料进手动兜底会话，
+            // 授权页照常打开；用户完成授权后浏览器会落在打不开的 127.0.0.1:17389
+            // 回调页，整段 URL 复制回来经 codearts_oauth_submit_code 换取凭据。
+            // 此前仅报错终止且注释声称"前端提示手动粘贴"但无任何兜底 UI（空头支票）。
+            {
+                let mut slot = MANUAL_SESSION
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *slot = Some(ManualSession {
+                    verifier: verifier.clone(),
+                    dpop_key_pem: dpop_key.clone(),
+                    redirect_uri: redirect_uri.clone(),
+                    ticket_id: ticket_id.clone(),
+                });
+            }
+            let auth_url = oauth::build_authorize_url(CALLBACK_PORT, &ticket_id, &challenge);
+            let url = auth_url.clone();
+            let _ = tokio::task::spawn_blocking(move || open_in_browser(&url))
+                .await
+                .map_err(|e| format!("浏览器打开任务失败：{e}"))?;
+            progress(&app, "manual", "本地回调端口被占用，已打开授权页——完成授权后请把浏览器地址栏的回调链接粘贴回来", Some(&auth_url));
+            return Ok(auth_url);
+        }
+    };
+    // 回环绑定成功：清除残留的手动兜底会话（新流程无需粘贴）
+    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = None;
+    }
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let router = Router::new().route(oauth::REDIRECT_PATH, get(callback));
+    // 空闲看门狗：用户发起登录后一直不完成授权时，5 分钟后自动停掉回环服务器
+    // 释放 17389 端口（此前仅 stop_loopback 一条路径能停，端口可被无限期占用，
+    // 后续登录全部落入手动粘贴兜底）。shutdown 与空闲超时任一先到即退出。
+    // 空闲超时属终态：必须补发 codearts-oauth-done（ok=false）——前端监听该事件
+    // 收尾登录弹层，此前只关服务器不发事件，UI 会一直悬在「等待授权」（虽有
+    // 前端 5 分钟看门狗兜底取消，但两端时钟错位时仍会长时间假等待）。
+    let last_active_watch = last_active.clone();
+    let done_once_watch = done_once.clone();
+    // 看门狗赢得终态令牌后置位：done(false) 事件延后到服务器真正停机再补发
+    //（见下方 join 任务）——先发事件再关机时，前端收到失败事件会立即重开登录，
+    // 而旧服务器尚未完成 graceful shutdown，新登录 bind 17389 失败会被误推进
+    // 手动粘贴兜底分支。
+    let idle_timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let idle_timed_out_watch = idle_timed_out.clone();
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-        let _ = shutdown_rx.changed().await;
+        tokio::select! {
+            _ = shutdown_rx.changed() => {}
+            _ = async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(IDLE_CHECK_INTERVAL_SECS)).await;
+                    if chrono::Utc::now().timestamp()
+                        - last_active_watch.load(std::sync::atomic::Ordering::Relaxed)
+                        >= IDLE_TIMEOUT_SECS as i64
+                    {
+                        // 只登记终态归属，done(false) 延后到停机后补发（idle_timed_out）
+                        if !done_once_watch.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            idle_timed_out_watch.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        break;
+                    }
+                }
+            } => {}
+        }
     });
+    let app_done = app.clone();
     let join = tokio::spawn(async move {
         if let Err(e) = server.await {
             eprintln!("[codearts-oauth] 回环服务器异常: {e}");
+        }
+        // 服务器已停（graceful shutdown 完成、17389 已释放）才补发看门狗超时
+        // 终态事件——回调路径先到时 done_once 已被占用，idle_timed_out 恒为
+        // false，天然互斥不双发。join 句柄随后 detach，事件由后台任务送达。
+        if idle_timed_out.load(std::sync::atomic::Ordering::SeqCst) {
+            done(
+                &app_done,
+                false,
+                "",
+                "",
+                &format!(
+                    "登录超时（{} 分钟无回调），本地回调已停止；可重新发起登录",
+                    IDLE_TIMEOUT_SECS / 60
+                ),
+            );
         }
     });
     if let Ok(mut slot) = flow_slot().lock() {
         *slot = Some(FlowHandle { shutdown: shutdown_tx });
     }
-    // shut down the unused join handle at end (server owns it)
+    // join 句柄用完即弃（detach）：停机 + 补发终态事件由后台任务自行完成
     drop(join);
 
     let auth_url = oauth::build_authorize_url(CALLBACK_PORT, &ticket_id, &challenge);
@@ -616,7 +751,88 @@ pub async fn codearts_oauth_login(
 /// 取消登录（停回环服务器）。
 #[tauri::command]
 pub fn codearts_oauth_cancel() -> Result<(), String> {
-    OAUTH_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
     stop_loopback();
+    // 取消同时清掉手动粘贴兜底会话：残留的 PKCE 材料 + ticket_id 会让下一次
+    // 登录用新 ticket 校验失败（CSRF 防线虽兜住注入，但用户粘贴合法回调也
+    // 换不到凭据，还提示「state 不匹配」莫名其妙）
+    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = None;
+    }
     Ok(())
+}
+
+/// 手动粘贴兜底：回环端口被占时，用户在浏览器完成授权后把回调 URL（或裸 code）
+/// 粘贴回来，用 MANUAL_SESSION 里保存的 PKCE/DPoP 材料换取凭据入池。
+/// 输入宽容：接受完整回调 URL（含 code= 与可选 state）或 32+ 位裸授权码。
+#[tauri::command]
+pub async fn codearts_oauth_submit_code(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<(), String> {
+    let raw = code.trim().to_string();
+    if raw.is_empty() {
+        return Err("粘贴内容为空".into());
+    }
+    // 从整段 URL 提取 code 参数；否则视为裸授权码
+    let extracted = if raw.contains("code=") {
+        raw.split(['?', '&'])
+            .find_map(|seg| seg.strip_prefix("code="))
+            .map(str::to_string)
+            .ok_or_else(|| "无法从粘贴内容中解析授权码".to_string())?
+    } else {
+        raw.clone()
+    };
+    let extracted = extracted.trim().to_string();
+    if extracted.len() < 8 {
+        return Err("授权码过短，请确认粘贴的是完整回调链接或授权码".into());
+    }
+    // state/ticket_id 校验（与自动回调同口径）：URL 带 state 时必须与本次登录
+    // 发起时的 ticket_id 一致，防本机其他进程/页面注入伪造 code。URL 不带
+    // state（用户只粘裸 code 或上游省略）时放行——材料本就一次性、consumed 后失效。
+    // 先在校验中 peek 材料，校验通过后才 take 消费：粘错链接（state 不匹配）时
+    // 保留 PKCE 材料，用户可直接重粘正确链接而不必重新走完整登录流程。
+    // MutexGuard 非 Send：校验/取出全部在 await 之前的独立作用域内完成，
+    // session 材料按值移出，后续 spawn_blocking 不再触碰锁。
+    let session = {
+        let mut slot = MANUAL_SESSION
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = slot.as_ref().ok_or_else(|| {
+            "当前没有待粘贴的登录会话（端口未被占用时无需手动粘贴，直接等待自动回调即可）".to_string()
+        })?;
+        let marker = raw
+            .split(['?', '&'])
+            .find_map(|seg| {
+                seg.strip_prefix("state=")
+                    .or_else(|| seg.strip_prefix("ticket_id="))
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(st) = marker {
+            if st != session.ticket_id {
+                return Err("回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接".into());
+            }
+        }
+        slot.take().expect("session 刚刚校验过存在")
+    };
+    let st = state.inner().clone();
+    let result = tokio::task::spawn_blocking(move || {
+        exchange_and_store(&st, &extracted, &session.verifier, &session.dpop_key_pem, &session.redirect_uri)
+    })
+    .await
+    .map_err(|e| format!("入池任务失败：{e}"))?;
+    match result {
+        Ok((id, name)) => {
+            progress(&app, "done", "手动粘贴授权完成，凭据已入池", None);
+            done(&app, true, &id, &name, "CodeArts 登录成功");
+            Ok(())
+        }
+        Err(e) => {
+            // 换取失败：材料已被消费，提示重新发起登录（PKCE verifier 一次性）
+            crate::fs_utils::app_log(&state.data_dir, &format!("CodeArts OAuth 手动粘贴换取失败: {e}"));
+            done(&app, false, "", "", &format!("手动粘贴换取失败：{e}（请重新发起登录）"));
+            Err(e)
+        }
+    }
 }

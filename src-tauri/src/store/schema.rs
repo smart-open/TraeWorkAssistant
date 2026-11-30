@@ -341,6 +341,26 @@ const DDL: &[&str] = &[
         preview     TEXT NOT NULL DEFAULT ''
     )",
     "CREATE INDEX IF NOT EXISTS idx_codearts_sessions_date ON codearts_sessions(date)",
+    // CodeArts 官网每日用量（SyncUserDailyIndicators 增量同步落库）：
+    // 天×账号×模型×功能模块粒度，含 token 三项 + 积分消耗 + 智能体时长。
+    // pk_id 为官方记录唯一键（幂等 OR REPLACE）；看板「会话明细/Token 统计」官方源读取。
+    "CREATE TABLE IF NOT EXISTS codearts_usage_daily (
+        pk_id           TEXT PRIMARY KEY,
+        dt              TEXT NOT NULL,
+        user_id         TEXT NOT NULL,
+        user_name       TEXT NOT NULL DEFAULT '',
+        model_id        TEXT NOT NULL DEFAULT '',
+        model_name      TEXT NOT NULL DEFAULT '',
+        service_function TEXT NOT NULL DEFAULT '',
+        input_tokens    INTEGER NOT NULL DEFAULT 0,
+        output_tokens   INTEGER NOT NULL DEFAULT 0,
+        total_tokens    INTEGER NOT NULL DEFAULT 0,
+        credits         REAL    NOT NULL DEFAULT 0,
+        agent_duration  INTEGER NOT NULL DEFAULT 0,
+        synced_at       TEXT NOT NULL DEFAULT ''
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_codearts_usage_daily_dt ON codearts_usage_daily(dt)",
+    "CREATE INDEX IF NOT EXISTS idx_codearts_usage_daily_uid ON codearts_usage_daily(user_id)",
     // P6 流水迁出：会话粘性绑定（原 kv wb_sticky_sessions；过期项落库前清理）
     "CREATE TABLE IF NOT EXISTS sticky_bindings (
         key        TEXT PRIMARY KEY,

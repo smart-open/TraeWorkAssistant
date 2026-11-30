@@ -3,7 +3,9 @@
 //! （quota_total/签到缓存）+ 运维历史。
 //! 端点（2026-11-17 magpie-doubao-work-auth 交叉验证修正）：
 //! - POST /alice/user/launch                     body {} → data.ug_campaign_info.campaign_group_code
-//!   （账号实际投放的活动组；为空 = 未投放签到活动，任何提交必然失败）
+//!   （**2026-11-28 实测：v3 活动全量迁移后 launch 的 campaign_group_code 对已投账号
+//!   也显式返回空串，且客户端签到链路已完全不调 launch**——空串不再具有 magpie 期
+//!   「未投放」语义，仅作分组提示；活动有无以 v3/detail 的任务面为唯一真值）
 //! - POST /alice/ug/campaign/v3/detail/          body {"campaign_group_code": group}
 //!   → data.progress.total_amount（累计获得额度 = 「总额度」口径）、
 //!     data.tasks[] task_kind=="daily_signin" 的 daily_checkin（今日已签/连续天数/上次日期）
@@ -22,6 +24,12 @@
 //! msToken/a_bogus 为一次性反爬 token（CLI 无法生成），实测仅稳定 query 参数 + Cookie 即可通过。
 //! 红线：凭证等同密码，仅本地使用；仅执行官方签到动作，不做代刷、不做失败重试刷接口
 //! （高频无效写请求正是风控最敏感的模式，magpie 同款保守原则）。
+//! 2026-11-25 风控硬化（对齐 DoubaoWork-Daily 失败分类与 pending 原子预标记哲学）：
+//! ① 业务码/限流确定性拒绝当日停手（claim_rejected 标记覆盖到 Err 业务码路径）；
+//! ② IP/设备级风控信号（HTTP 429 / 710022004）整批熔断，剩余账号本轮不提交；
+//! ③ 提交计数先写后发（消除「已发请求但计数未落盘崩溃 → 重跑再提」窗口）；
+//! ④ 账号顺序洗牌 + 间隔扩档 3s+0~3s（打破导入顺序=提交顺序的批量指纹）；
+//! ⑤ Cookie 补 sessionid_ss 同值副本 + 拦截设备 Cookie 中的跨账号会话键。
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -35,7 +43,10 @@ use super::http_agent;
 
 const TIMEOUT_SECS: u64 = 15;
 const HISTORY_MAX: usize = 400;
-/// 签到活动 scene / campaign_group_code 兜底值（实际以 launch 返回为准，修复⑤）
+/// 签到活动 scene / campaign_group_code 兜底值（v3 活动口径下的规范 scene——2026-11-28
+/// 抓包实锤：客户端 v3/detail body 即 {"campaign_group_code":"pc_incentive_task_mvp_v3"}、
+/// landing/checkin body 即 {"scene":"pc_incentive_task_mvp_v3"}；launch 返回仅在
+/// 非空时优先采用）
 const SCENE: &str = "pc_incentive_task_mvp_v3";
 /// detail 端点（含稳定 query 参数；msToken/a_bogus 省略）
 const DETAIL_URL: &str = "https://www.doubao.com/alice/ug/campaign/v3/detail/?version_code=20800&language=zh&device_platform=web&aid=497858&real_aid=497858&pc_version=2.33.5&samantha_web=1&web_platform=desktop&use-olympus-account=1";
@@ -53,12 +64,11 @@ const LAUNCH_URL: &str = "https://www.doubao.com/alice/user/launch?version_code=
 const REFERER: &str = "https://www.doubao.com/pc/agent-explore";
 /// 抓包 UA：桌面客户端自带 SamanthaDoubao 标识（区别于纯浏览器请求）
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 SamanthaDoubao/2.33.5";
-/// 批量模式下账号间隔基准（修复④：800ms → 2s + 0~2s 随机抖动，防上游频控/风控画像）。
-/// 审查 #5：nanos % 2000 非密码学随机（零依赖取舍，本仓无 rand crate），但实际间隔
-/// = 2s 基准 + 上一账号 run_one 网络耗时（天然波动大）+ 抖动，三重叠加后节拍画像
-/// 难度已显著高于原固定间隔；更显著的画像信号（固定下限/串行模式）为批量语义固有，
-/// 不在此处理
-const ACCOUNT_GAP_MS: u64 = 2000;
+/// 批量模式下账号间隔基准（修复④：800ms → 2s → 2026-11-25 扩档 3s + 0~3s 随机抖动，
+/// 防上游频控/风控画像）。审查 #5：nanos % 3000 非密码学随机（零依赖取舍，本仓无
+/// rand crate），但实际间隔 = 3s 基准 + 上一账号 run_one 网络耗时（天然波动大）+ 抖动
+/// + 2026-11-25 账号顺序洗牌（导入顺序 ≠ 提交顺序），批量节拍画像难度进一步抬升
+const ACCOUNT_GAP_MS: u64 = 3000;
 /// 修复④（重试策略收敛，设计文档 §0.3）：每账号每日提交上限 2 次（首发 + 非确定性
 /// 失败重试后的一次补提兜底），超限只读不发 claim 写请求——高频无效写请求正是风控
 /// 最敏感的模式
@@ -73,7 +83,9 @@ fn cookie_of(
     ms_token: Option<&str>,
     device_cookies: &[(String, String)],
 ) -> String {
-    let mut cookie = format!("sessionid={sid}");
+    // 2026-11-25 对齐客户端 Cookie 形态：sessionid_ss 是 sessionid 的安全副本，
+    // 客户端登录后同值双写——只发 sessionid 单键本身就是可画像的「非客户端形态」
+    let mut cookie = format!("sessionid={sid}; sessionid_ss={sid}");
     if let Some(sg) = sid_guard.filter(|s| !s.is_empty()) {
         cookie.push_str(&format!("; sid_guard={sg}"));
     }
@@ -81,12 +93,15 @@ fn cookie_of(
         cookie.push_str(&format!("; msToken={mt}"));
     }
     // 设备级 Cookie 追加（抓包对齐 2026-11-06）：会话键不追加（本账号会话为准），
-    // 设备键值对来自本账号 profile 的客户端抓包
+    // 设备键值对来自本账号 profile 的客户端抓包。
+    // 2026-11-25 对齐 DoubaoWork-Daily session_cookie_shape 启发：sessionid_ss 是
+    // sessionid 的安全副本（通常同值），同属会话凭证——probe 设备 Cookie 可能携带
+    // 其他账号的 sessionid_ss（跨账号抓包残留），写入会污染本账号会话，统一拦截
     for (k, v) in device_cookies {
         if k.is_empty() || v.is_empty() {
             continue;
         }
-        if matches!(k.as_str(), "sessionid" | "sid_guard" | "msToken") {
+        if matches!(k.as_str(), "sessionid" | "sessionid_ss" | "sid_guard" | "msToken") {
             continue;
         }
         cookie.push_str(&format!("; {k}={v}"));
@@ -350,12 +365,15 @@ fn campaign_group_store(sid: &str, group: &str) {
 }
 
 /// 修复⑤：launch 现取账号实际投放的活动组（magpie campaignGroup 同形）。
-/// 返回 Ok(Some(空串)) = 服务端**显式**返回空 campaign_group_code = 未投放签到活动
-/// （此时任何 detail/claim 都注定失败，调用方直接短路）；
+/// 返回 Ok(Some(空串)) = 服务端**显式**返回空 campaign_group_code——magpie 期曾把
+/// 它当「未投放签到活动」短路，**2026-11-28 该语义已被上游推翻**：v3 活动
+/// （pc_incentive_task_mvp_v3）全量迁移后 launch 对已投放账号同样显式回空串，
+/// 且客户端签到链路（landing/report→get→v3/detail→checkin）已完全不调 launch
+/// （当日 20:30 抓包实锤，UA SamanthaDoubao/2.37.18）。空串不再具有投放判定语义，
+/// 调用方一律回退 SCENE 走 detail 二次判定；
 /// Ok(None) = data.ug_campaign_info / campaign_group_code **字段缺失**（响应形态变化/
-/// 接口升级信号）——语义与「显式空串」不同，调用方不得据此判未投放，应回退 SCENE
-/// 继续 detail 二次判定（审查 #1：unwrap_or_default 把两者折叠成空串会让形态变化的
-/// 账号被统一误判「未投放」）；Err → 网络层/信封层失败，同样回退 SCENE。
+/// 接口升级信号），同样回退 SCENE；
+/// Err → 网络层/信封层失败，同样回退 SCENE。
 fn campaign_group_from_launch(
     agent: &ureq::Agent,
     sid: &str,
@@ -374,7 +392,8 @@ fn campaign_group_from_launch(
     };
     // 字段缺失或存在但非字符串（null/数字——unwrap_or_default 会把 null 折叠成空串，
     // 进而被误判「未投放」短路）→ 同口径回退 SCENE 走 detail 二次判定；
-    // 显式空串（含纯空白）仍返回 Some("") 判「未投放」（magpie 口径不变）
+    // 显式空串（含纯空白）仍返回 Some("")——2026-11-28 起调用方对其同样回退 SCENE
+    // （v3 迁移后空串不再具有 magpie 期「未投放」语义，见函数头注）
     let Some(code) = info
         .get("campaign_group_code")
         .and_then(Value::as_str)
@@ -530,8 +549,14 @@ pub fn run_one(
         })
     };
 
-    // ① launch：账号实际投放的活动组（修复⑤）；显式空串 = 未投放 → skip（不发 detail/claim）
-    // 审查 #8：未投放/task_status≠2 是确定性不可签到（非故障），归 skip 不归 fail——
+    // ① launch：账号实际投放的活动组（修复⑤）。2026-11-28 修复：v3 活动全量迁移后
+    // launch 对已投放账号也显式回空串（客户端签到链路已完全不调 launch，当日抓包实锤），
+    // magpie 期「显式空串 = 未投放 → 短路 skip」口径已失效——当晚三账号全部被误跳过
+    // （朱天伟2/朱羽程落「launch 活动组为空」，朱天伟客户端捕获签到成功后覆盖了同款
+    // skip 行）。现空串与字段缺失/网络失败同口径：回退 SCENE 继续 detail——活动有无
+    // 以 detail 任务面为唯一真值（checked_in_today/has_signin_task/task_status），
+    // 真无任务的账号由 ④ task_status 门槛 skip，不会发任何写请求
+    // 审查 #8：未投放/task_status 不可签是确定性不可签到（非故障），归 skip 不归 fail——
     // fail 会触发调度器当日冷却重试，对确定性账号每日反复整批重跑 + probe 保活
     // （开客户端抓包）纯属无效开销；skip 落库与运维历史照常，仅不进重试链
     let skip = |message: String, detail: Option<&Value>| {
@@ -552,9 +577,11 @@ pub fn run_one(
                 g
             }
             Ok(Some(_)) => {
-                return skip("该账号当前未投放签到活动（launch 活动组为空）——跳过提交，请确认账号在豆包客户端能看到签到入口".into(), None);
+                // 显式空串：v3 迁移后不再具有「未投放」语义（2026-11-28 实锤，见
+                // campaign_group_from_launch 头注）——回退 SCENE 走 detail 二次判定
+                SCENE.to_string()
             }
-            // 字段缺失（Ok(None)）或网络/信封失败（Err）：回退 SCENE 常量继续 detail——
+            // 字段缺失（Ok(None)）或网络/信封失败（Err）：同样回退 SCENE 常量继续 detail——
             // detail 自身能反映任务有无（has_signin_task/task_status），launch 层面的
             // 不确定不改变签到流程（审查 #1：字段缺失 ≠ 未投放，不得据此短路）
             Ok(None) | Err(_) => SCENE.to_string(),
@@ -573,7 +600,15 @@ pub fn run_one(
         device_cookies,
     ) {
         Ok(body) => parse_detail(&body),
-        Err(e) => return fail(format!("detail 查询：{e}"), None),
+        Err(e) => {
+            let mut o = fail(format!("detail 查询：{e}"), None);
+            // 2026-11-25：detail 查询即遇限流/风控 → 携带熔断信号停整批；未提交过
+            // （计数未消耗），不落当日拒绝标记，下轮冷却重试可正常提交
+            if is_risk_stop_signal(&e) {
+                o["risk_stop"] = json!(true);
+            }
+            return o;
+        }
     };
     let checked_in_today = detail
         .get("checked_in_today")
@@ -661,17 +696,19 @@ pub fn run_one(
             }),
         )
     };
-    let claim_res = post_json(agent, &submit_url, sid, sg, ms, &submit_body, ua_s, device_cookies);
-    // 修复④：提交类请求无论成败（含 pending/业务码/网络层失败）完成后计数 +1——
-    // 上限口径是「已发出的提交尝试」；写失败落日志（计数丢失会让超限防线失效）
+    // 2026-11-25 对齐 DoubaoWork-Daily pending 原子预标记哲学：计数**先写后发**——
+    // 消除「提交已发出但进程在计数落盘前崩溃/被杀 → 调度重跑再提一次」的窗口；
+    // 上限口径是「已发出的提交尝试」，预写后即使本次请求未送达也只是少计一次机会
+    //（上限 2 内保守方向），不会多提；写失败落日志（计数丢失会让超限防线失效）
     if let Err(e) = crate::store::db(data_dir)
         .kv_set(&claim_submit_count_key(uid, &day), &(submit_count + 1))
     {
         crate::fs_utils::app_log(
             data_dir,
-            &format!("[doubao-checkin] 当日提交计数写入失败（超限防线可能失效）: {e}"),
+            &format!("[doubao-checkin] 当日提交计数预写失败（超限防线可能失效）: {e}"),
         );
     }
+    let claim_res = post_json(agent, &submit_url, sid, sg, ms, &submit_body, ua_s, device_cookies);
     match claim_res {
         Ok(body) => {
             let (is_success, is_already, is_pending, bmsg) = parse_claim_outcome(&body);
@@ -748,12 +785,14 @@ pub fn run_one(
                 Some(&detail),
             );
             o["claim_rejected"] = json!(true);
-            return o;
+            o
         }
         Err(e) => {
-            // 业务码失败 → detail 复查兜底：部分活动侧业务码实际对应「已签/活动未覆盖」
+            // 业务码失败 → detail 复查兜底：部分活动侧业务码实际对应「已签/活动未覆盖」。
+            // 2026-11-25：复查自身遇限流（429/710022004）→ 同样熔断整批——原错误为业务码、
+            // 复查为限流说明正处于活跃风控窗口，继续提交剩余账号只会扩大风控面
             if e.starts_with("接口返回异常 code=") {
-                if let Ok(re_body) = post_json(
+                match post_json(
                     agent,
                     DETAIL_URL,
                     sid,
@@ -763,40 +802,84 @@ pub fn run_one(
                     ua_s,
                     device_cookies,
                 ) {
-                    let re = parse_detail(&re_body);
-                    if re.get("checked_in_today").and_then(Value::as_bool).unwrap_or(false) {
-                        return json!({
-                            "uid": uid, "name": name, "status": "already", "reward": Value::Null,
-                            "continuous_days": re.get("continuous_days").cloned().unwrap_or(Value::Null),
-                            "total_amount": re.get("total_amount").cloned().unwrap_or(Value::Null),
-                            "last_checkin_date": re.get("last_checkin_date").cloned().unwrap_or(Value::Null),
-                            "message": format!("{e}；复查 detail 今日已签 → 按已签处理"),
-                            "day": day,
-                        });
+                    Ok(re_body) => {
+                        let re = parse_detail(&re_body);
+                        if re.get("checked_in_today").and_then(Value::as_bool).unwrap_or(false) {
+                            return json!({
+                                "uid": uid, "name": name, "status": "already", "reward": Value::Null,
+                                "continuous_days": re.get("continuous_days").cloned().unwrap_or(Value::Null),
+                                "total_amount": re.get("total_amount").cloned().unwrap_or(Value::Null),
+                                "last_checkin_date": re.get("last_checkin_date").cloned().unwrap_or(Value::Null),
+                                "message": format!("{e}；复查 detail 今日已签 → 按已签处理"),
+                                "day": day,
+                            });
+                        }
+                        let has_task = re.get("has_signin_task").and_then(Value::as_bool).unwrap_or(false);
+                        // 2026-11-21 排障：发奖端点 710010702 两层嫌疑——①抓包参数缺失/过期
+                        // （回退内置参数的形态已知被拒）；②账号级风控（客户端手动签到同报
+                        // 「签到失败」即为②，伪装 system error，通常 24h 内过期）。文案分层明示
+                        let probe_hint = if probe_own_fresh(data_dir, sid) {
+                            String::new()
+                        } else {
+                            // 文案覆盖两级回退（本账号键缺失时 load_campaign_probe 仍可能
+                            // 命中全局兜底 probe，未必是内置参数——2026-11-21 二轮审查修正）
+                            "本账号抓包参数缺失/已过期（本次使用回退参数：全局兜底或内置稳定参数，\
+                             设备指纹不对齐时发奖端点大概率被拒）——\
+                             请在豆包设置开启「签到前自动抓包」或开代理后用「以账号打开」刷新参数再重试；"
+                                .to_string()
+                        };
+                        let hint = if has_task {
+                            "detail 有 daily_signin 任务但提交被拒——若客户端能手动签到，\
+                             请开启代理后在豆包客户端点一次（日志会捕获并按日落库）；\
+                             若客户端同样报「签到失败」，为账号级风控（通常 24h 内过期后自愈，勿反复重试提交）"
+                        } else {
+                            "detail 无 daily_signin 任务项 → 该账号未加入当前签到活动（活动组不匹配或无资格）"
+                        };
+                        // 2026-11-25 失败分类对齐 DoubaoWork-Daily（确定性拒绝当日停手）：
+                        // 业务码拒绝（710010702 账号级风控伪装 system error、710010202 参数错、
+                        // 710012001 登录失效等）当日重提必然复现——落当日拒绝标记 + 结构化
+                        // 标记，调度冷却重跑时只读复查不再提交（此前会白耗每日第 2 次提交，
+                        // 正是风控最敏感的无效写请求模式）
+                        claim_rejected_mark(data_dir, uid, &day);
+                        let mut o = fail(format!("{e}；{probe_hint}{hint}"), Some(&re));
+                        o["claim_rejected"] = json!(true);
+                        if is_risk_stop_signal(&e) {
+                            o["risk_stop"] = json!(true);
+                        }
+                        return o;
                     }
-                    let has_task = re.get("has_signin_task").and_then(Value::as_bool).unwrap_or(false);
-                    // 2026-11-21 排障：发奖端点 710010702 两层嫌疑——①抓包参数缺失/过期
-                    // （回退内置参数的形态已知被拒）；②账号级风控（客户端手动签到同报
-                    // 「签到失败」即为②，伪装 system error，通常 24h 内过期）。文案分层明示
-                    let probe_hint = if probe_own_fresh(data_dir, sid) {
-                        String::new()
-                    } else {
-                        // 文案覆盖两级回退（本账号键缺失时 load_campaign_probe 仍可能
-                        // 命中全局兜底 probe，未必是内置参数——2026-11-21 二轮审查修正）
-                        "本账号抓包参数缺失/已过期（本次使用回退参数：全局兜底或内置稳定参数，\
-                         设备指纹不对齐时发奖端点大概率被拒）——\
-                         请在豆包设置开启「签到前自动抓包」或开代理后用「以账号打开」刷新参数再重试；"
-                            .to_string()
-                    };
-                    let hint = if has_task {
-                        "detail 有 daily_signin 任务但提交被拒——若客户端能手动签到，\
-                         请开启代理后在豆包客户端点一次（日志会捕获并按日落库）；\
-                         若客户端同样报「签到失败」，为账号级风控（通常 24h 内过期后自愈，勿反复重试提交）"
-                    } else {
-                        "detail 无 daily_signin 任务项 → 该账号未加入当前签到活动（活动组不匹配或无资格）"
-                    };
-                    return fail(format!("{e}；{probe_hint}{hint}"), Some(&re));
+                    Err(re_err) => {
+                        // 复查自身失败（网络/限流）：业务码拒绝本身已属当日停手——
+                        // 落当日拒绝标记 + claim_rejected；复查错误或原错误任一为
+                        // 限流/风控信号即熔断停整批（原错误业务码 + 复查限流 =
+                        // 活跃风控窗口；原错误即风控码 + 复查网络失败同理，此前
+                        // 漏查原错误导致该组合熔断失效、剩余账号继续提交）
+                        claim_rejected_mark(data_dir, uid, &day);
+                        let mut o = fail(
+                            format!("签到提交：{e}；detail 复查：{re_err}——当日停手，请打开豆包客户端确认签到状态"),
+                            Some(&detail),
+                        );
+                        o["claim_rejected"] = json!(true);
+                        if is_risk_stop_signal(&e) || is_risk_stop_signal(&re_err) {
+                            o["risk_stop"] = json!(true);
+                        }
+                        return o;
+                    }
                 }
+            }
+            // 网络层限流（HTTP 429）同属熔断信号：当日拒绝标记 + 停手文案
+            if is_risk_stop_signal(&e) {
+                claim_rejected_mark(data_dir, uid, &day);
+                let mut o = fail(
+                    format!(
+                        "签到提交：{e}——触发限流/风控，当日停手防止风险升级；\
+                         请在豆包客户端完成人工验证后手动签到（代理开着会自动捕获落库）"
+                    ),
+                    Some(&detail),
+                );
+                o["claim_rejected"] = json!(true);
+                o["risk_stop"] = json!(true);
+                return o;
             }
             fail(format!("签到提交：{e}"), Some(&detail))
         }
@@ -1068,6 +1151,32 @@ fn split_claim_rejected_fails(outcomes: &[Value]) -> (usize, usize) {
     (rejected, failed - rejected)
 }
 
+/// 风控熔断信号（2026-11-25 对齐 DoubaoWork-Daily 限流停手分类）：HTTP 429（网关/IP
+/// 限流）与 710022004（风控验证码）是设备/IP 级风控信号——继续提交剩余账号只会扩大
+/// 风控面（连坐封号），run_batch 据此整批熔断停手
+fn is_risk_stop_signal(err: &str) -> bool {
+    err.starts_with("HTTP 429") || err.contains("code=710022004")
+}
+
+/// 零依赖 Fisher-Yates 洗牌（纳秒熵 + LCG，本仓无 rand crate）：批量提交顺序与
+/// 导入顺序解耦，打破「多账号同 IP 固定顺序连续签到」的可画像脚本指纹
+fn shuffle_targets<T>(targets: &mut [T]) {
+    if targets.len() < 2 {
+        return;
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    for i in (1..targets.len()).rev() {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let j = (seed >> 33) as usize % (i + 1);
+        targets.swap(i, j);
+    }
+}
+
 /// 修复②：pending「确认中」10 分钟后 detail-only 复查（设计文档 §0.3 修复②口径）。
 /// 选 std::thread::spawn + sleep（仓内 buddy_ai SSE 读线程 / probe 等待同款先例，
 /// 最小侵入；调度器侧无更自然挂载点——tick 粒度与 10 分钟延迟不匹配）。复查只读
@@ -1209,7 +1318,7 @@ pub fn run_batch(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<Val
             return Ok(json!({ "ok": true, "skipped": "其他进程正在执行签到，本轮跳过", "reason": fail.describe() }));
         }
     };
-    let targets = collect_targets(state)?;
+    let mut targets = collect_targets(state)?;
     // probe 自动保活（方案 A，2026-11-06）：probe 缺失/过期 → 自动开客户端抓包对齐；
     // 失败仅记日志，签到照常走既有 probe 链（缺失回退内置稳定参数——该形态大概率被
     // 上游风控拒）。2026-11-07 可观测性：错误透传到返回值/汇总 Err，前端批量签到
@@ -1229,16 +1338,28 @@ pub fn run_batch(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<Val
     }
 
     let agent = http_agent(TIMEOUT_SECS);
+    // 2026-11-25 风控硬化：账号顺序洗牌——固定「导入顺序=提交顺序」是可被上游画像的
+    // 批量指纹（多账号同 IP 固定顺序连续签到是典型脚本形态）
+    shuffle_targets(&mut targets);
     let mut outcomes: Vec<Value> = Vec::new();
+    // 2026-11-25 限流熔断：出现 IP/设备级风控信号（HTTP 429 / 710022004）立即停止本轮
+    // 剩余账号提交——连续提交只会扩大风控面（连坐封号）；未提交账号不落任何当日记录
+    //（下轮冷却重试正常补签），已发请求结果照常落库
+    let mut risk_stopped = false;
+    let mut deferred: Vec<(&str, &str)> = Vec::new();
     for (i, (uid, sid, sg, name)) in targets.iter().enumerate() {
+        if risk_stopped {
+            deferred.push((uid.as_str(), name.as_str()));
+            continue;
+        }
         if i > 0 {
-            // 修复④：2s 基准 + 0~2s 随机抖动（固定短间隔是可被上游画像的机器节拍）。
+            // 修复④：3s 基准 + 0~3s 随机抖动（固定短间隔是可被上游画像的机器节拍）。
             // 零依赖原则：用纳秒取模做伪随机（本仓无 rand crate）
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos() as u64)
                 .unwrap_or(0);
-            std::thread::sleep(Duration::from_millis(ACCOUNT_GAP_MS + nanos % 2000));
+            std::thread::sleep(Duration::from_millis(ACCOUNT_GAP_MS + nanos % 3000));
         }
         // 回退语义由 load_campaign_probe 内部保证（本账号键 → 全局键两级回退）；
         // 外层再 or_else 全局快照属死分支，且命中时取的是循环前更旧快照
@@ -1252,6 +1373,13 @@ pub fn run_batch(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<Val
             .unwrap_or(false)
         {
             spawn_pending_recheck(state, uid, sid, sg.as_deref(), name, probe.clone());
+        }
+        if outcome
+            .get("risk_stop")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            risk_stopped = true;
         }
         outcomes.push(outcome);
     }
@@ -1312,6 +1440,38 @@ pub fn run_batch(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<Val
     // Ok——Err 会让调度器当日反复重跑整批，对已确定性拒绝的账号纯属再次提交（触碰
     // 「不做失败重试刷接口」红线），失败已在结果明细/summary 中体现
     let (claim_rejected_fails, other_fails) = split_claim_rejected_fails(&outcomes);
+    // 2026-11-25 限流熔断：本轮出现过 IP/设备级风控信号 → 强制 Err 进调度冷却重试链
+    //（即使失败全部为确定性拒绝——熔断未提交的账号没有任何当日记录，必须由下轮补签；
+    // 提交类风控账号已落当日拒绝标记，重试轮只读复查不再提交；detail 查询即被限流的
+    // 账号未消耗提交次数、未落拒绝标记，重试轮正常补签）
+    if risk_stopped {
+        let risk_fails = outcomes
+            .iter()
+            .filter(|o| {
+                o.get("status").and_then(Value::as_str) == Some("fail")
+                    && o.get("risk_stop").and_then(Value::as_bool).unwrap_or(false)
+            })
+            .count();
+        // deferred 为空（最后一个账号才触发熔断）时不拼「另有 N 个未提交」残句；
+        // 列表超 5 个改计数式表述（审查 L-1：超长文案污染 CLI 退出输出与失败通知）
+        let deferred_part = if deferred.is_empty() {
+            "本轮已无未提交账号".to_string()
+        } else if deferred.len() > 5 {
+            format!("另有 {} 个账号本轮未提交", deferred.len())
+        } else {
+            let list = deferred
+                .iter()
+                .map(|(u, n)| format!("{n}({u})"))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!("另有 {} 个账号本轮未提交：{list}", deferred.len())
+        };
+        return Err(format!(
+            "豆包签到：{success} 成功 / {already} 已领 / {failed} 失败（含 {risk_fails} 个风控停手）；\
+             触发限流/风控已熔断停手，{deferred_part}——\
+             将自动冷却重试；若持续失败，请在豆包客户端完成人工验证后保持代理开启"
+        ));
+    }
     if failed > 0 && other_fails > 0 {
         // 审查 L-1：汇总串逐条钳制（单行化 + 120 字截断）——超长多行错误文案会污染
         // CLI `--task-run` 退出输出与失败通知；errors 数组保原始完整供前端展示
@@ -1395,6 +1555,30 @@ pub fn checkin_single(state: &AppState, app: Option<&tauri::AppHandle>, uid: &st
     // 回退语义由 load_campaign_probe 内部保证（本账号键 → 全局键两级回退，与
     // run_batch 同口径）；外层再 or_else 全局查询属死分支（内部已试过全局键）
     let probe = load_campaign_probe(&state.data_dir, Some(sid));
+    // 跨进程轮次锁（审查 M7 修复，对齐 run_batch）：claim 提交是当日全局计数，
+    // 手动 × 调度并发会双份提交/互相消耗奖励。probe 保活留在锁外（可能拉起
+    // 抓包耗时长，且只读缓存不触碰提交状态）；Busy/机制失败均幂等跳过，
+    // 锁内实现同受修复④约束（拒绝标记/提交上限双保险兜住漏网并发）。
+    let _round = {
+        use crate::tasks::qoder_common::CrossProcLockFail;
+        match crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(
+            &state.data_dir,
+            "doubao",
+            "checkin-round",
+            0,
+        ) {
+            (Some(g), _) => Some(g),
+            (None, fail) => {
+                let fail = fail.unwrap_or(CrossProcLockFail::Busy);
+                return Ok(json!({
+                    "ok": true,
+                    "skipped": "签到进行中，请稍后重试",
+                    "outcome": null,
+                    "reason": fail.describe(),
+                }));
+            }
+        }
+    };
     // 手动触发与调度路径同受修复④约束：当日拒绝标记/每日提交上限在 run_one 内生效
     let outcome = run_one(&agent, &state.data_dir, uid, sid, sg.as_deref(), name, probe.as_ref());
     // 修复②：确认中 → 10 分钟后 detail-only 复查（与 run_batch 同款后台线程）
@@ -1483,15 +1667,53 @@ mod doubao_checkin_tests {
             ("ttwid".to_string(), "tt1".to_string()),
             ("msToken".to_string(), "should_skip".to_string()),
             ("sessionid".to_string(), "should_skip".to_string()),
+            ("sessionid_ss".to_string(), "should_skip".to_string()),
             (String::new(), "empty_key".to_string()),
         ];
         let c = cookie_of("sid-1", Some("sg-1"), Some("ms-1"), &dc);
         assert!(c.starts_with("sessionid=sid-1"));
+        assert!(c.contains("sessionid_ss=sid-1"), "sessionid_ss 应同值双写本账号 sid");
         assert!(c.contains("sid_guard=sg-1"));
         assert!(c.contains("msToken=ms-1"));
         assert!(c.contains("ttwid=tt1"));
         assert!(!c.contains("should_skip"));
         assert!(!c.contains("empty_key"));
+    }
+
+    // ── 2026-11-25 风控硬化（对齐 DoubaoWork-Daily 失败分类）──
+
+    #[test]
+    fn risk_stop_信号分类() {
+        assert!(is_risk_stop_signal("HTTP 429"));
+        assert!(is_risk_stop_signal("接口返回异常 code=710022004：触发风控验证码"));
+        assert!(!is_risk_stop_signal("接口返回异常 code=710010702：system error"));
+        assert!(!is_risk_stop_signal("接口返回异常 code=710012001：登录失效"));
+        assert!(!is_risk_stop_signal("请求失败: connection closed"));
+        assert!(!is_risk_stop_signal("HTTP 500"));
+    }
+
+    #[test]
+    fn shuffle_全量保留_仅重排() {
+        let mut t: Vec<(String, String, Option<String>, String)> = (0..16)
+            .map(|i| (format!("u{i}"), format!("s{i}"), None, format!("n{i}")))
+            .collect();
+        let mut before: Vec<String> = t.iter().map(|(u, ..)| u.clone()).collect();
+        shuffle_targets(&mut t);
+        let mut after: Vec<String> = t.iter().map(|(u, ..)| u.clone()).collect();
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(before, after, "洗牌只重排不增删");
+    }
+
+    #[test]
+    fn 分流_风控停手账号归确定性拒绝() {
+        // risk_stop 账号带 claim_rejected 标记 → 进 rejected 桶（仅当无熔断未提交
+        // 账号时 run_batch 才返 Ok 关闭重试链；有 deferred 账号时强制 Err 补签）
+        let outcomes = vec![
+            json!({"uid": "u1", "status": "fail", "claim_rejected": true, "risk_stop": true}),
+            json!({"uid": "u2", "status": "success"}),
+        ];
+        assert_eq!(split_claim_rejected_fails(&outcomes), (1, 0));
     }
 
     #[test]
@@ -1600,7 +1822,8 @@ mod doubao_checkin_tests {
 
     // ── campaign_group_from_launch 返回语义（审查 #1：缺失 ≠ 显式空串）──
     // 注：网络请求函数不直接单测（依赖 ureq Agent），此处验证返回类型契约——
-    // Ok(Some("")) = 显式空串（未投放短路）、Ok(None) = 字段缺失（回退 SCENE）。
+    // Ok(Some("")) = 显式空串（2026-11-28 起调用方不再据此短路，回退 SCENE 走
+    // detail 判定）、Ok(None) = 字段缺失（回退 SCENE）。
     // launch 解析逻辑由 probe_detail 集成路径覆盖（campaign_group_code 缺失回退）。
 
     #[test]
@@ -1740,7 +1963,7 @@ mod doubao_checkin_tests {
     }
 
     #[test]
-    fn 分流_混合网络失败_维持Err() {
+    fn 分流_混合网络失败_维持err() {
         let outcomes = vec![
             json!({"uid": "u1", "status": "fail", "claim_rejected": true}),
             json!({"uid": "u2", "status": "fail", "message": "签到提交：请求失败"}),

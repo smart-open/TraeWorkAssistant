@@ -22,6 +22,7 @@ pub mod codearts_diag;
 pub mod codearts_oauth;
 pub mod codearts_refresh;
 pub mod codearts_sign;
+pub mod codearts_usage;
 pub mod doubao_chats;
 pub mod doubao_checkin;
 pub mod doubao_probe;
@@ -326,6 +327,8 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         }
         // CodeArts 积分快照（调度器/CLI 共用）
         "codearts-credits-snapshot" => codearts_credits::run_snapshot_task(state),
+        // CodeArts 官方用量数据同步（调度器/CLI 共用；空池空转，全失败返 Err）
+        "codearts-usage-sync" => codearts_usage::run_usage_sync_task(state),
         // CodeArts 诊断：抓真实端点原始响应到 data/codearts_diag.json（仅排查用）
         "codearts-diag" => Ok(serde_json::json!({ "exit": codearts_diag::run(state) })),
         // CodeArts 模型目录每日同步（调度器/CLI 共用；空池/无凭证空转）

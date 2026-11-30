@@ -8,7 +8,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
     expect(matchPreset(null, { strategy: 'smart' })).toBeUndefined();
     expect(
       matchPreset(
-        { strategy: '', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '' },
+        { strategy: '', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '', codearts_strategy: '' },
         null,
       ),
     ).toBeUndefined();
@@ -16,26 +16,26 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
   });
 
   it('默认配置（全空策略 + 智能调度）不命中预设：Buddy 池空串 = fair_rotation 专属默认，不在预设集内（自定义组合）', () => {
-    // api_pool.json 默认全空串：trae/qoder/buddyAi 跟随 expire_first，但 Buddy 池
+    // api_pool.json 默认全空串：trae/qoder/buddyAi/codearts 跟随 expire_first，但 Buddy 池
     // 空串 = fair_rotation（WB 专属默认，与后端 resolve_wb 同口径）→ 无预设命中
     const hit = matchPreset(
-      { strategy: '', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '' },
+      { strategy: '', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '', codearts_strategy: '' },
       { strategy: 'smart' },
     );
     expect(hit).toBeUndefined();
   });
 
   it('Buddy 池空串 = fair_rotation（与后端 resolve_wb 同口径），其余池空串跟随 Trae 池', () => {
-    // Buddy 空串（fair_rotation）与 Qoder/BuddyAI 空串（跟随 expire_first）→ 自定义
+    // Buddy 空串（fair_rotation）与 Qoder/BuddyAI/CodeArts 空串（跟随 expire_first）→ 自定义
     expect(
       matchPreset(
-        { strategy: 'expire_first', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '' },
+        { strategy: 'expire_first', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '', codearts_strategy: '' },
         { strategy: 'smart' },
       ),
     ).toBeUndefined();
-    // Buddy 显式 weighted + Qoder/BuddyAI 空串（跟随 weighted）→ 命中「智能均衡」
+    // Buddy 显式 weighted + Qoder/BuddyAI/CodeArts 空串（跟随 weighted）→ 命中「智能均衡」
     const hit = matchPreset(
-      { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: '', buddy_ai_strategy: '' },
+      { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: '', buddy_ai_strategy: '', codearts_strategy: '' },
       { strategy: 'smart' },
     );
     expect(hit?.key).toBe('balanced');
@@ -49,19 +49,27 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
         wb_strategy: 'expire_first',
         qoder_strategy: 'expire_first',
         buddy_ai_strategy: 'expire_first',
+        codearts_strategy: 'expire_first',
       },
       { strategy: 'smart' },
     );
     expect(hit?.key).toBe('fresh');
   });
 
-  it('Qoder/BuddyAI 池空串跟随 Trae 池生效值（跟随 weighted 命中「智能均衡」；Buddy 池不在此列）', () => {
+  it('Qoder/BuddyAI/CodeArts 池空串跟随 Trae 池生效值（跟随 expire_first 命中「积分保鲜」；Buddy 空串=fair_rotation 需显式对齐）', () => {
+    // 与上一用例（跟随 weighted）互为独立变体：Trae 基准改为 expire_first，
+    // Buddy 空串不跟随（fair_rotation）必须显式 expire_first 才能命中
     const hit = matchPreset(
-      { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: '', buddy_ai_strategy: '' },
+      { strategy: 'expire_first', wb_strategy: 'expire_first', qoder_strategy: '', buddy_ai_strategy: '', codearts_strategy: '' },
       { strategy: 'smart' },
     );
-    expect(hit?.key).toBe('balanced');
-    expect(hit?.recommended).toBe(true);
+    expect(hit?.key).toBe('fresh');
+    // Buddy 缺显式对齐时 fair_rotation 不等于 expire_first → 不命中
+    const miss = matchPreset(
+      { strategy: 'expire_first', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: '', codearts_strategy: '' },
+      { strategy: 'smart' },
+    );
+    expect(miss).toBeUndefined();
   });
 
   it('固定优先级组合命中「固定优先」', () => {
@@ -71,6 +79,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
         wb_strategy: 'expire_first',
         qoder_strategy: 'expire_first',
         buddy_ai_strategy: 'expire_first',
+        codearts_strategy: 'expire_first',
       },
       { strategy: 'priority' },
     );
@@ -85,6 +94,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
           wb_strategy: 'p2c',
           qoder_strategy: 'weighted',
           buddy_ai_strategy: 'weighted',
+          codearts_strategy: 'weighted',
         },
         { strategy: 'smart' },
       ),
@@ -96,6 +106,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
           wb_strategy: 'random',
           qoder_strategy: 'random',
           buddy_ai_strategy: 'random',
+          codearts_strategy: 'random',
         },
         { strategy: 'priority' },
       ),
@@ -110,6 +121,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
           wb_strategy: 'random',
           qoder_strategy: 'random',
           buddy_ai_strategy: 'random',
+          codearts_strategy: 'random',
         },
         { strategy: 'smart' },
       ),
@@ -125,6 +137,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
           wb_strategy: 'weighted',
           qoder_strategy: 'p2c',
           buddy_ai_strategy: 'weighted',
+          codearts_strategy: 'weighted',
         },
         { strategy: 'smart' },
       ),
@@ -132,21 +145,21 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
     // 各池全部 p2c → 命中「低延迟优先」
     expect(
       matchPreset(
-        { strategy: 'p2c', wb_strategy: 'p2c', qoder_strategy: 'p2c', buddy_ai_strategy: 'p2c' },
+        { strategy: 'p2c', wb_strategy: 'p2c', qoder_strategy: 'p2c', buddy_ai_strategy: 'p2c', codearts_strategy: 'p2c' },
         { strategy: 'smart' },
       )?.key,
     ).toBe('fast');
-    // qoder_strategy 显式独立配 weighted，其余空（Buddy=fair_rotation、BuddyAI 跟随 weighted）→ 自定义组合
+    // qoder_strategy 显式独立配 weighted，其余空（Buddy=fair_rotation、BuddyAI/CodeArts 跟随 weighted）→ 自定义组合
     expect(
       matchPreset(
-        { strategy: 'weighted', wb_strategy: '', qoder_strategy: 'weighted', buddy_ai_strategy: '' },
+        { strategy: 'weighted', wb_strategy: '', qoder_strategy: 'weighted', buddy_ai_strategy: '', codearts_strategy: '' },
         { strategy: 'smart' },
       ),
     ).toBeUndefined();
-    // Buddy 显式配 weighted、qoder 显式配 weighted，BuddyAI 空（跟随 weighted）→ 命中「智能均衡」
+    // Buddy 显式配 weighted、qoder 显式配 weighted，BuddyAI/CodeArts 空（跟随 weighted）→ 命中「智能均衡」
     expect(
       matchPreset(
-        { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: 'weighted', buddy_ai_strategy: '' },
+        { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: 'weighted', buddy_ai_strategy: '', codearts_strategy: '' },
         { strategy: 'smart' },
       )?.key,
     ).toBe('balanced');
@@ -161,6 +174,7 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
           wb_strategy: 'weighted',
           qoder_strategy: 'weighted',
           buddy_ai_strategy: 'credit_first',
+          codearts_strategy: 'weighted',
         },
         { strategy: 'smart' },
       ),
@@ -168,20 +182,50 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
     // buddy_ai_strategy 显式独立配 weighted，Buddy/Qoder 显式 weighted → 命中「智能均衡」
     expect(
       matchPreset(
-        { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: 'weighted', buddy_ai_strategy: 'weighted' },
+        { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: 'weighted', buddy_ai_strategy: 'weighted', codearts_strategy: 'weighted' },
         { strategy: 'smart' },
       )?.key,
     ).toBe('balanced');
     // BuddyAI 独立配 weighted，Buddy 空串（fair_rotation）→ 自定义组合（Buddy 不再跟随 Trae）
     expect(
       matchPreset(
-        { strategy: 'weighted', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: 'weighted' },
+        { strategy: 'weighted', wb_strategy: '', qoder_strategy: '', buddy_ai_strategy: 'weighted', codearts_strategy: '' },
         { strategy: 'smart' },
       ),
     ).toBeUndefined();
   });
 
-  it('预设定义完整：5 组且互不重复、均含名称与说明与四池策略', () => {
+  it('CodeArts 池内策略纳入匹配（codearts_strategy 可配）：偏离预设即自定义组合', () => {
+    // 各池中仅 CodeArts 池独立配了 credit_first（其余 weighted）→ 不再命中「智能均衡」
+    expect(
+      matchPreset(
+        {
+          strategy: 'weighted',
+          wb_strategy: 'weighted',
+          qoder_strategy: 'weighted',
+          buddy_ai_strategy: 'weighted',
+          codearts_strategy: 'credit_first',
+        },
+        { strategy: 'smart' },
+      ),
+    ).toBeUndefined();
+    // codearts_strategy 空串跟随 Trae 池生效值（weighted）→ 命中「智能均衡」
+    expect(
+      matchPreset(
+        { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: 'weighted', buddy_ai_strategy: 'weighted', codearts_strategy: '' },
+        { strategy: 'smart' },
+      )?.key,
+    ).toBe('balanced');
+    // CodeArts 独立配 p2c（其余 weighted）→ 自定义组合
+    expect(
+      matchPreset(
+        { strategy: 'weighted', wb_strategy: 'weighted', qoder_strategy: 'weighted', buddy_ai_strategy: 'weighted', codearts_strategy: 'p2c' },
+        { strategy: 'smart' },
+      ),
+    ).toBeUndefined();
+  });
+
+  it('预设定义完整：5 组且互不重复、均含名称与说明与五池策略', () => {
     expect(DISPATCH_PRESETS).toHaveLength(5);
     const keys = new Set(DISPATCH_PRESETS.map((p) => p.key));
     expect(keys.size).toBe(5);
@@ -189,9 +233,9 @@ describe('matchPreset（调度策略收口：预设匹配）', () => {
       expect(p.name).toBeTruthy();
       expect(p.desc).toBeTruthy();
       expect(['smart', 'priority']).toContain(p.inter);
-      // 每组预设的池内策略四池齐备且为合法取值（白名单与后端 PoolStrategy::parse
+      // 每组预设的池内策略五池齐备且为合法取值（白名单与后端 PoolStrategy::parse
       // 合法值同步，勿漏 fair_rotation）
-      for (const s of [p.trae, p.buddy, p.qoder, p.buddyAi]) {
+      for (const s of [p.trae, p.buddy, p.qoder, p.buddyAi, p.codearts]) {
         expect(['expire_first', 'credit_first', 'random', 'weighted', 'p2c', 'fair_rotation']).toContain(s);
       }
     }

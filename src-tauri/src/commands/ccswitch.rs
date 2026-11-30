@@ -324,7 +324,7 @@ fn ensure_ccswitch_key(data_dir: &std::path::Path) -> Result<String, String> {
             {
                 e.enabled = true;
             }
-            crate::api_server::api_keys::save(data_dir, &file);
+            crate::api_server::api_keys::save(data_dir, &file)?;
         }
         return Ok(key);
     }
@@ -351,7 +351,7 @@ fn ensure_ccswitch_key(data_dir: &std::path::Path) -> Result<String, String> {
     };
     let key = entry.key.clone();
     file.keys.push(entry);
-    crate::api_server::api_keys::save(data_dir, &file);
+    crate::api_server::api_keys::save(data_dir, &file)?;
     Ok(key)
 }
 

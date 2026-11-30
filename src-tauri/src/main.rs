@@ -693,8 +693,13 @@ fn main() {
             commands::codearts::codearts_checkin_task_unregister,
             commands::codearts::codearts_credits_fetch,
             commands::codearts::codearts_credits_history_list,
+            commands::codearts::codearts_usage_sync,
+            commands::codearts::codearts_usage_daily_query,
+            commands::codearts::codearts_usage_status,
+            commands::codearts::codearts_usage_sessions_query,
             commands::codearts::codearts_oauth_login,
             commands::codearts::codearts_oauth_cancel,
+            commands::codearts::codearts_oauth_submit_code,
             tasks::scheduler::scheduler_status,
         ])
         .setup(|app| {

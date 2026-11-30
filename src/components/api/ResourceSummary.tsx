@@ -1,7 +1,7 @@
 /**
  * 全局 API 管理 · 资源总览与调度策略中心（unified-api-gateway-design §5.2/§5.3）
  * 「调度策略中心」卡集中三块（任务7，从资源角度整体设计）：
- *  ① 最佳组合预设：5 组专家组合（池间 + Trae / Buddy / Qoder / BuddyAI 国际 池内策略）一键应用，
+ *  ① 最佳组合预设：5 组专家组合（池间 + Trae / Buddy / Qoder / BuddyAI 国际 / CodeArts 池内策略）一键应用，
  *     当前命中组合高亮（Qoder 与 Trae/Buddy 同等参与池间调度，默认序尾部可上移；
  *     BuddyAI 国际池由后端对缺失池自动补尾参与候选序）；
  *  ② 池间调度策略：smart / priority + 优先级序编辑 + 跨池回退（dispatch_policy_get/set 即时生效）；
@@ -315,7 +315,7 @@ function DispatchCenterCard({
       {/* ① 最佳组合预设 */}
       <div className="mb-3">
         <div className="mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-          最佳组合预设（池间 + Trae / Buddy / Qoder / BuddyAI 国际 池内策略 一键应用）
+          最佳组合预设（池间 + Trae / Buddy / Qoder / BuddyAI 国际 / CodeArts 池内策略 一键应用）
         </div>
         <div className="flex flex-wrap gap-1.5">
           {DISPATCH_PRESETS.map((p) => {
@@ -332,7 +332,7 @@ function DispatchCenterCard({
                     buddy: p.buddy,
                     qoder: p.qoder,
                     buddyAi: p.buddyAi,
-                    codearts: (p as { codearts?: string }).codearts,
+                    codearts: p.codearts,
                   })
                 }
                 className={`flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors disabled:opacity-50 ${
@@ -351,14 +351,14 @@ function DispatchCenterCard({
           {activePreset ? activePreset.desc : '当前为手动组合；选择预设可一键对齐推荐配置'}
         </p>
         <p className="mt-1 text-[11px] text-slate-400 dark:text-zinc-500">
-          Qoder 池与 BuddyAI 国际池和 Trae / Buddy 同等地位参与策略调度（存量配置未列出的池由网关自动补至候选序尾部，可在「固定优先级」中上移）。
+          Qoder / CodeArts / BuddyAI 国际池与 Trae / Buddy 同等地位参与策略调度（存量配置未列出的池由网关自动补至候选序尾部，可在「固定优先级」中上移）。
         </p>
       </div>
 
       {/* ② 池间调度策略 */}
       <div className="border-t border-slate-100 pt-3 dark:border-zinc-800">
         <div className="mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-          池间调度（仅作用于多源同名模型 Trae/Buddy/Qoder/BuddyAI 国际；自定义模型命中即直达不受影响）
+          池间调度（仅作用于多源同名模型 Trae/Buddy/Qoder/BuddyAI 国际/CodeArts；自定义模型命中即直达不受影响）
         </div>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs">
           <label className="flex items-center gap-2">

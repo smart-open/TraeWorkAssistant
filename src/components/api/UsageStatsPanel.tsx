@@ -1,11 +1,11 @@
 /**
  * 全局 API 管理 · 用量统计（unified-api-gateway-design §5.2/§5.3）
  * days（Trae 桶）/ wb_days（Buddy 桶）/ buddy_ai_days（BuddyAI 桶）/
- * custom_days（自定义模型桶）/ qoder_days（Qoder 桶）
- * 五桶聚合，参数化资源池筛选（全部/Trae/Buddy/BuddyAI/Qoder/自定义）；
+ * custom_days（自定义模型桶）/ qoder_days（Qoder 桶）/ codearts_days（CodeArts 桶）
+ * 六桶聚合，参数化资源池筛选（全部/Trae/Buddy/BuddyAI/Qoder/CodeArts/自定义）；
  * 含模型分布 Top5（按所选池聚合）。
  * 数据源：api_usage_stats / api_wb_usage_stats / api_buddy_ai_usage_stats /
- * api_custom_usage_stats / api_qoder_usage_stats
+ * api_custom_usage_stats / api_qoder_usage_stats / api_codearts_usage_stats
  * （落盘数据，服务未运行也可查看，口径与键名不变 §9.6）。
  */
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';

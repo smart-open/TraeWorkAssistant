@@ -89,26 +89,40 @@ export default function CodeArtsOverview() {
       ? credits.accounts.reduce((s, a) => s + (a.total ?? 0), 0)
       : credits?.total_balance ?? null;
 
-  // 今日获得积分：checkin_results 中今日 success 记录的 reward 求和（已签/失败无收益）
+  // 今日获得积分 / 今日已签数：按账号去重（一账号一天多次签到只计 1 次；
+  // 同账号同日多条记录取优先级最高状态 success > already > fail）
+  const dedupedRecords = useMemo<CodeartsCheckinRecord[]>(() => {
+    const best = new Map<string, CodeartsCheckinRecord>();
+    const rank = (st: string) => (st === 'success' ? 3 : st === 'already' ? 2 : st === 'fail' ? 1 : 0);
+    for (const r of records) {
+      if (!r.user_id) continue;
+      const key = `${r.date}|${r.user_id}`;
+      const prev = best.get(key);
+      if (!prev || rank(r.status) > rank(prev.status)) best.set(key, r);
+    }
+    return [...best.values()];
+  }, [records]);
+
   const todayKey = new Date().toLocaleDateString('sv-SE'); // 本地时区 YYYY-MM-DD（records.date 同格式）
   const todayReward = useMemo(
     () =>
-      records
-        .filter((r) => r.date === todayKey && r.status === 'success')
+      dedupedRecords
+        .filter((r) => r.date === todayKey)
         .reduce((s, r) => s + (r.reward ?? 0), 0),
-    [records, todayKey],
+    [dedupedRecords, todayKey],
   );
-  const todaySignedCount = records.filter((r) => r.date === todayKey && r.status !== 'fail').length;
+  const todaySignedCount = dedupedRecords.filter((r) => r.date === todayKey && r.status !== 'fail').length;
 
   // 告警提醒：需重登账号数（OAuth 凭据永久失效）+ 积分查询失败账号数
   const reloginWarned = accounts.filter((a) => a.needs_relogin).length;
   const creditFailed = credits ? credits.accounts.filter((a) => !a.ok).length : 0;
   const alertCount = reloginWarned + creditFailed;
 
-  // 近 30 天签到结果：按日期聚合 success/already/fail 三态计数（与 Trae 概览同口径）
+  // 近 30 天签到结果：按日期 × 账号去重后聚合 success/already/fail 三态计数
+  // （账号级别统计：一个账号当天签到多次只记 1 次，取优先级最高状态）
   const trends = useMemo<TrendPoint[]>(() => {
     const byDate = new Map<string, TrendPoint>();
-    for (const r of records) {
+    for (const r of dedupedRecords) {
       let point = byDate.get(r.date);
       if (!point) {
         point = { date: r.date, ok: 0, already: 0, failed: 0 };
@@ -128,7 +142,7 @@ export default function CodeArtsOverview() {
       out.push(byDate.get(key) ?? { date: key, ok: 0, already: 0, failed: 0 });
     }
     return out;
-  }, [records]);
+  }, [dedupedRecords]);
 
   // 积分榜 Top 榜：按单账号积分降序取前 10（credits_fetch 实时数据优先，账号名兜底）
   const top = useMemo<TopPoint[]>(() => {

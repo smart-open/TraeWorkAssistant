@@ -269,6 +269,9 @@ impl AppState {
             // CodeArts（华为云码道）：API 走 snap-access/sts *.cn-north-4.myhuaweicloud.com，
             // OAuth 门户走 codearts.huaweicloud.com——未自定义过则从上一版 13 域默认迁移补上
             || s.proxy_domains == crate::models::legacy_proxy_domains_without_codearts()
+            // huaweicloud.com 宽后缀：覆盖华为云控制台/门户全部子域——未自定义过
+            // 则从上一版 15 域默认（含 CodeArts 两域但无宽后缀）迁移补上
+            || s.proxy_domains == crate::models::legacy_proxy_domains_without_huaweicloud()
         {
             s.proxy_domains = crate::models::default_proxy_domains();
         }
@@ -562,24 +565,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 
-    /// proxy_domains 历届旧默认无缝迁移（CodeArts 域补齐）：持久化为上一版 13 域默认
-    /// （未含 myhuaweicloud.com / codearts.huaweicloud.com）时，读取侧自动迁移到新默认；
-    /// 用户自定义过的列表（任意非历届默认值）保持不动
+    /// proxy_domains 历届旧默认无缝迁移（CodeArts 域 + huaweicloud.com 宽后缀补齐）：
+    /// 持久化为历届旧默认（未含 myhuaweicloud.com / codearts.huaweicloud.com /
+    /// huaweicloud.com）时，读取侧自动迁移到新默认；用户自定义过的列表（任意非
+    /// 历届默认值）保持不动
     #[test]
     fn settings_migrates_legacy_proxy_domains_to_codearts_default() {
         let st = tmp_state("proxy_domains");
         let db = crate::store::db(&st.data_dir);
-        // 上一版默认（13 域，未含 CodeArts 两域）→ 读取时迁移到新默认
+        // 上一版默认（15 域，未含 huaweicloud.com 宽后缀）→ 读取时迁移到新默认
+        db.kv_set_raw(
+            "app_settings",
+            r#"{"proxy_domains":"trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai,myhuaweicloud.com,codearts.huaweicloud.com"}"#,
+        )
+        .unwrap();
+        let s = st.settings();
+        assert!(
+            s.proxy_domains.contains("myhuaweicloud.com")
+                && s.proxy_domains.contains("codearts.huaweicloud.com")
+                && s.proxy_domains.contains("huaweicloud.com"),
+            "旧默认应迁移补上 huaweicloud.com 宽后缀: {}",
+            s.proxy_domains
+        );
+        // 更早的 13 域默认（未含 CodeArts 两域）同样迁移补齐
         db.kv_set_raw(
             "app_settings",
             r#"{"proxy_domains":"trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,qoder.com.cn,qoder.sh,qoder.cn,qoder.ai"}"#,
         )
         .unwrap();
-        let s = st.settings();
+        let s1 = st.settings();
         assert!(
-            s.proxy_domains.contains("myhuaweicloud.com") && s.proxy_domains.contains("codearts.huaweicloud.com"),
-            "旧默认应迁移补上 CodeArts 两域: {}",
-            s.proxy_domains
+            s1.proxy_domains.contains("myhuaweicloud.com") && s1.proxy_domains.contains("huaweicloud.com"),
+            "13 域旧默认应迁移补上 CodeArts 两域与宽后缀: {}",
+            s1.proxy_domains
         );
         // 用户自定义过的列表不被覆盖
         db.kv_set_raw("app_settings", r#"{"proxy_domains":"example.com,custom.org"}"#).unwrap();

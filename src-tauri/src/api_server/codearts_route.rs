@@ -299,25 +299,62 @@ fn codearts_agent() -> ureq::Agent {
         .build()
 }
 
+/// identity 解析失败的分类错误：文案与结论在改写**前**一并判定。
+/// 修复前 identity_of 把带标签错误改写成用户文案，外层再 is_transient_err(&文案)
+/// 恒 false → 网络抖动也被记 SessionDead 解绑粘性（与调用点注释意图相反）。
+pub(crate) struct IdentityErr {
+    /// 用户可读文案（已剥内部标签前缀，不含密钥片段）
+    pub msg: String,
+    /// true = 凭证永久失效（SessionDead + 解绑粘性）；false = 暂态/配置类，仅换号重试
+    pub permanent: bool,
+}
+
 /// identity 回调解析 AK/SK → 构造 CodeartsIdentity（零明文日志）
 fn identity_of(
     state: &ApiSharedState,
     uid: &str,
-) -> Result<CodeartsIdentity, String> {
-    let cb = state.codearts_identity.as_ref().ok_or_else(|| {
-        "CodeArts 凭证解析回调未注入".to_string()
+) -> Result<CodeartsIdentity, IdentityErr> {
+    let cb = state.codearts_identity.as_ref().ok_or_else(|| IdentityErr {
+        // 回调未注入是进程级配置问题（非账号级凭证失效）：按暂态语义处理，
+        // 不进 SessionDead 标记/解绑粘性循环——此前 permanent=true 会把遍历到的
+        // 全池账号逐个记死并解绑，重启后自愈的配置错误被放大成整池标死
+        msg: "CodeArts 凭证解析回调未注入（网关初始化异常，请重启应用）".to_string(),
+        permanent: false,
     })?;
     let creds: CodeartsCreds = cb(uid).map_err(|e| {
         // 永久失效（refresh_token 被拒/已过期）：转成用户可读提示，
-        // 而不是把内部 STS5.1806 原文甩给客户端（用户看不懂要重登）
+        // 而不是把内部 STS5.1806 原文甩给客户端（用户看不懂要重登）。
+        // 分类结论在此处定格（permanent），外层不再对改写后的文案做字符串判定。
         if crate::tasks::codearts_common::is_needs_relogin_err(&e) {
-            format!("CodeArts 账号凭证已失效，请在「CodeArts 账号管理」重新登录（原 refresh_token 已被使用或拒绝）")
+            IdentityErr {
+                msg: "CodeArts 账号凭证已失效，请在「CodeArts 账号管理」重新登录（原 refresh_token 已被使用或拒绝）".to_string(),
+                permanent: true,
+            }
+        } else if crate::tasks::codearts_common::is_transient_err(&e) {
+            // 暂态（续期网络抖动/服务端 5xx）：剥掉内部 [codearts-transient]
+            // 前缀再透传，保持暂态语义（客户端按可重试错误处理）。
+            IdentityErr {
+                msg: "CodeArts 凭证续期暂未成功（网络波动或服务繁忙），请稍后重试".to_string(),
+                permanent: false,
+            }
         } else {
-            e
+            // 未分类错误原文可能含内部 URL/账号标识——仅落 app_log 供排障，
+            // 对外给通用文案（暂态语义，换号重试）；此前把原文透传给网关客户端
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!("[codearts] identity 未分类错误（uid={uid}）: {e}"),
+            );
+            IdentityErr {
+                msg: "CodeArts 凭证解析失败，请稍后重试或检查账号凭证".to_string(),
+                permanent: false,
+            }
         }
     })?;
     if !creds.is_valid() {
-        return Err("CodeArts AK/SK 为空或失效，请重新登录或录入 AK/SK".into());
+        return Err(IdentityErr {
+            msg: "CodeArts AK/SK 为空或失效，请重新登录或录入 AK/SK".into(),
+            permanent: true,
+        });
     }
     Ok(codearts_sign::identity_from_creds(&creds, uid))
 }
@@ -785,12 +822,15 @@ fn note_failure(
 
 /// 对冲账号的上下文租约：在途计数 + CodeArts 会话名额（后者是码道独有）。
 /// 构造即登记（计数 +1 + heartbeat busy），Drop 即归还（计数 -1 + idle）——
-/// 建连失败、双败、竞速胜出移交后 settle 三条路径都恰好释放一次。
+/// 建连失败（闭包内 `?` 提前返回）、双败、竞速胜出移交后 settle 三条路径都
+/// 恰好释放一次（对齐 wb_route::HedgeLease 的 P0 泄漏修复模式）。
 struct CodeArtsHedgeLease {
     uid: String,
     counter: Arc<std::sync::atomic::AtomicU32>,
-    /// 对冲请求的会话名额；随租约存活，Drop 时 idle 注销上游并发槽
-    _slot: SessionSlot,
+    /// 对冲请求的会话名额；竞速败者路径随租约立即 idle 注销，接管路径被
+    /// settle 取出移交调用方持有到流结束（流中保持 busy 登记，推理完成才 idle——
+    /// 此前 settle 无条件 Drop 会给正在流式输出中的会话提前注销名额）
+    slot: Option<SessionSlot>,
 }
 
 impl Drop for CodeArtsHedgeLease {
@@ -844,20 +884,26 @@ fn race_codearts_first_byte(
         let picked = state2.codearts_pool.pick_excluding_constrained(
             &[primary_uid.to_string()].into_iter().collect(), None, None,
         )?;
-        // 对冲账号的 AK/SK 按 uid 重新解析（不能复用主账号的 identity）
+        // 对冲账号的 AK/SK 按 uid 重新解析（不能复用主账号的 identity）；
+        // 解析失败直接放弃对冲（Err(..) 也按 None 处理：对冲本就是可选增益）
         let hedge_identity = identity_of(&state2, &picked.uid).ok()?;
         // 会话名额：对冲独有，绝不复用主请求的 session_id
         let slot = SessionSlot::acquire(&hedge_identity, &data_dir2)?;
         let counter = state2.codearts_pool.inflight_handle(&picked.uid);
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // 建连失败时租约随闭包局部变量 Drop（计数 -1 + slot idle）
+        // 构造即登记：建连失败随闭包局部租约 Drop（计数 -1 + slot idle）。
+        // 此前租约在 send 成功后才构造，`?` 早退路径 fetch_add 无对应 fetch_sub，
+        // 上游抖动期间每次对冲建连失败都给该账号永久 +1 在途计数（静默缩池）。
+        let lease = CodeArtsHedgeLease {
+            uid: picked.uid,
+            counter,
+            slot: Some(slot),
+        };
         let reader = send_signed_request(
-            &codearts_agent(), &hedge_identity, &body2, Some(slot.id()), Some(&affinity2),
+            &codearts_agent(), &hedge_identity, &body2, lease.slot.as_ref().map(|s| s.id()), Some(&affinity2),
         )
         .ok()?;
-        Some((reader, CodeArtsHedgeLease {
-            uid: picked.uid, counter, _slot: slot,
-        }))
+        Some((reader, lease))
     };
     let out = wb_upstream::lines_with_first_byte_hedged(reader, hedge_ms, spawn_backup)
         .map_err(|_| ())?;
@@ -876,12 +922,16 @@ fn race_codearts_first_byte(
 }
 
 /// 竞速收尾：败者补记错误（primary_failed/hedge_failed），对冲租约释放，
-/// 接管时把 in-flight guard 重绑到对冲账号。返回 (生效 uid, 是否接管)。
+/// 接管时把 in-flight guard 重绑到对冲账号（主账号 -1、对冲账号 +1，流计数随流
+/// 存续——此前不重绑，胜者整段流式期间在途欠计数、并发上限对其失效）。接管路径
+/// 把对冲会话名额交还调用方持有到流结束（流中 busy，完成才 idle）；败者路径名额
+/// 立即 idle 注销。返回 (guard, 生效 uid, 是否接管, 接管时存活的对冲名额)。
 fn settle_codearts_hedge(
     state: &Arc<ApiSharedState>,
     win: &mut CodeArtsRaceWin,
     primary_uid: &str,
-) -> (String, bool) {
+    mut guard: InflightGuard,
+) -> (InflightGuard, String, bool, Option<SessionSlot>) {
     let effective_uid = win.uid.clone();
     let takeover = effective_uid != primary_uid;
     if win.primary_failed {
@@ -892,15 +942,30 @@ fn settle_codearts_hedge(
             state.codearts_pool.note_error(&lease.uid, ErrKind::Server);
         }
     }
-    if let Some(lease) = win.hedge.take() {
+    // take 移交所有权：接管先重绑流计数再释放租约（竞速窗口计数 -1 恰好一次）。
+    // 字段逐个取出（lease 实现 Drop 不能整体解构 move）：uid/counter/slot 拿走后
+    // 剩空壳 Drop 只做 counter 减一——与接管路径语义一致（重绑后由 bind_account
+    // 侧持有计数），败者路径 slot 随作用域 Drop 注销名额
+    let Some(mut lease) = win.hedge.take() else {
+        return (guard, effective_uid, takeover, None);
+    };
+    let hedge_uid = lease.uid.clone();
+    let counter = lease.counter.clone();
+    let slot = lease.slot.take();
+    drop(lease);
+    if takeover {
         state.logger.log_sched_event(&format!(
-            "hedge_{} primary={} effective={}",
-            if takeover { "takeover" } else { "lost" },
-            primary_uid, lease.uid
+            "hedge_takeover primary={} hedge={}", primary_uid, hedge_uid
         ));
-        drop(lease); // 计数 -1 + slot idle（SessionSlot Drop）
+        guard = guard.bind_account(counter);
+        (guard, effective_uid, true, slot)
+    } else {
+        state.logger.log_sched_event(&format!(
+            "hedge_lost primary={} hedge={}", primary_uid, hedge_uid
+        ));
+        // 败者：会话名额立即 idle 注销（Drop slot）
+        (guard, effective_uid, false, None)
     }
-    (effective_uid, takeover)
 }
 
 /// 请求阶段（观测口径）
@@ -1083,9 +1148,10 @@ pub(crate) fn run_codearts_stream(
         let identity = match identity_of(state, &picked.uid) {
             Ok(id) => id,
             Err(e) => {
-                // 暂态错误（vault 抖动等）不标记账号永久失效，仅换号重试；
-                // 凭证解析永久失败才记 SessionDead，避免一次抖动禁用健康账号
-                if !crate::tasks::codearts_common::is_transient_err(&e) {
+                // 分类结论在 identity_of 内定格（改写文案前）：暂态（vault 抖动/
+                // 续期网络错误）不标记账号永久失效，仅换号重试；凭证解析永久失败
+                // 才记 SessionDead，避免一次抖动禁用健康账号
+                if e.permanent {
                     state.codearts_pool.note_error(&picked.uid, ErrKind::SessionDead);
                     // 账号永久失效：解绑会话粘性，让后续请求改选其他账号
                     if state.codearts_sticky_enabled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1093,7 +1159,7 @@ pub(crate) fn run_codearts_stream(
                         state.codearts_sticky.save(&state.data_dir);
                     }
                 }
-                last_err = e;
+                last_err = e.msg;
                 continue;
             }
         };
@@ -1115,7 +1181,14 @@ pub(crate) fn run_codearts_stream(
                 match retry_decision(status, &resp_body, *attempt) {
                     RetryAction::RetrySame { delay_ms } => {
                         *attempt += 1;
+                        // 先归还上游会话名额再退避入睡（对齐下方排队路径的 drop(slot.take())）：
+                        // 名额每账号仅 3 个，握着睡等于替上游占着并发槽，还会把同账号
+                        // 其他请求挤成 TM.00001041
+                        drop(slot.take());
                         std::thread::sleep(Duration::from_millis(delay_ms.min(60_000)));
+                        // 不在此处重新登记名额（对齐聚合路径）：循环顶部会 acquire，
+                        // 此处多取一次 = 每次退避多做 busy→idle 两次心跳且瞬时多占
+                        // 一个并发名额
                         // 同号重试：把账号移出 tried 才可能被再次选中
                         tried.remove(&picked.uid);
                         continue;
@@ -1201,8 +1274,11 @@ pub(crate) fn run_codearts_stream(
                     break;
                 }
             };
-            // 竞速收尾：败者补记错误、释放对冲租约；接管时生效 uid 切到对冲账号
-            let (win_uid, _took_over) = settle_codearts_hedge(state, &mut win, &picked.uid);
+            // 竞速收尾：败者补记错误、释放对冲租约；接管时生效 uid 切到对冲账号，
+            // guard 重绑对冲账号（流计数随流存续），对冲名额由 hedge_slot 持有到流结束
+            let (guard2, win_uid, _took_over, hedge_slot) =
+                settle_codearts_hedge(state, &mut win, &picked.uid, guard);
+            guard = guard2;
             let read_slot = win.read_slot.clone();
             // 竞速胜者行源是 Box<dyn Iterator>，桥接为 InterruptibleLines
             // 供 stream_forward_ex 消费（读错误经 read_slot 单独合并）
@@ -1210,6 +1286,9 @@ pub(crate) fn run_codearts_stream(
             let (error_info, sent_any, failed_inline, up_usage) = wb_sse::stream_forward_ex(
                 lines, tx, proto, chat_id, &model_id, &HashSet::new(), None,
             );
+            // 流结束：接管路径的对冲会话名额在此 idle 注销（stream_forward_ex 同步
+            // 消费完行源，此后名额不再承载推理；排队退避等路径不再占用对冲名额）
+            drop(hedge_slot);
             // 胜者行源读错误（h2 RST 等掐断）合并进错误归因
             let cut = super::transport_cut_from_slot(&read_slot);
             let error_info = match (cut, error_info) {
@@ -1426,12 +1505,15 @@ pub async fn codearts_aggregate_chat(
             let identity = match identity_of(&state, &picked.uid) {
                 Ok(id) => id,
                 Err(e) => {
-                    state.codearts_pool.note_error(&picked.uid, ErrKind::SessionDead);
-                    if state.codearts_sticky_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-                        state.codearts_sticky.unbind_uid(&picked.uid);
-                        state.codearts_sticky.save(&state.data_dir);
+                    // 分类结论在 identity_of 内定格：暂态仅换号重试，永久才记 SessionDead
+                    if e.permanent {
+                        state.codearts_pool.note_error(&picked.uid, ErrKind::SessionDead);
+                        if state.codearts_sticky_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                            state.codearts_sticky.unbind_uid(&picked.uid);
+                            state.codearts_sticky.save(&state.data_dir);
+                        }
                     }
-                    last_err = e;
+                    last_err = e.msg;
                     continue;
                 }
             };
@@ -1449,6 +1531,10 @@ pub async fn codearts_aggregate_chat(
                     match retry_decision(status, &resp_body, *attempt) {
                         RetryAction::RetrySame { delay_ms } => {
                             *attempt += 1;
+                            // 先归还上游会话名额再退避入睡（对齐流式路径）：
+                            // 名额每账号仅 3 个，握着睡等于替上游占着并发槽，
+                            // 还会把同账号其他请求挤成 TM.00001041
+                            drop(slot.take());
                             std::thread::sleep(Duration::from_millis(delay_ms.min(60_000)));
                             tried.remove(&picked.uid);
                             continue;

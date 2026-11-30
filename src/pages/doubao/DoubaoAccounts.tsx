@@ -589,10 +589,16 @@ export default function DoubaoAccounts() {
     // 函数式更新按 uid 置位：连续操作不同账号时忙碌态互不覆盖
     setCheckinRunningFor((m) => ({ ...m, [a.user_id]: true }));
     try {
-      // 返回契约：single → { ok, outcome: { status, message, ... }, finished_at }
+      // 返回契约：single → { ok, outcome: { status, message, ... } | null, skipped?, finished_at }
       const r = (await api.doubao.checkinRun(a.user_id)) as {
-        outcome?: { status?: string; message?: string };
+        outcome?: { status?: string; message?: string } | null;
+        skipped?: string;
       };
+      if (r.skipped) {
+        // 跨进程轮次锁未取得（调度/另一进程正在签到）：如实提示而非假成功
+        pushToast('info', `账号 ${a.name} 签到跳过：${r.skipped}`);
+        return;
+      }
       const o = r.outcome;
       if (o?.status === 'fail') {
         pushToast('error', `账号 ${a.name} 签到失败：${o.message ?? '未知错误'}`);

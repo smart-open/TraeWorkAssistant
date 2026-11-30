@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use crate::state::AppState;
 
-use super::codearts_common;
+use super::codearts_common::{self, NEEDS_RELOGIN_TAG};
 use super::codearts_sign::{self, MODEL_BUILTIN_PATH, SNAP_HOST};
 
 /// kv 缓存键（整表文档）
@@ -33,13 +33,27 @@ fn canonical(s: &str) -> String {
     s.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 读缓存目录（缺失/损坏回退空表）
+/// 读缓存目录（缺失/损坏回退空表）。speed 条目（官网「智速模式」产品包装，
+/// 非可推理模型）在读取侧同步剔除——旧版本落库的缓存无需重新同步即生效。
 pub fn load_catalog(data_dir: &std::path::Path) -> Vec<Value> {
     let v: Value = crate::store::db(data_dir).kv_get(CATALOG_KEY);
     v.get("models")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|a| {
+            a.iter()
+                .filter(|m| !is_excluded_entry(m))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+/// 上游 builtinModels 中需要剔除的条目：`speed`（「智速模式」）是官网产品包装
+/// 形态而非真实可推理模型，目录展示与 dispatch 解析都应跳过。
+fn is_excluded_entry(m: &Value) -> bool {
+    let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+    let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+    canonical(id) == "speed" || canonical(name) == "智速模式"
 }
 
 /// 写缓存目录（原子整表替换 + 时间戳）
@@ -142,6 +156,7 @@ pub fn parse_models(payload: &Value) -> Vec<Value> {
         a.iter()
             .filter(|v| v.is_object())
             .filter_map(|v| normalize_entry(v))
+            .filter(|m| !is_excluded_entry(m))
             .collect()
     })
     .unwrap_or_default()
@@ -240,6 +255,10 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
     let token_store = crate::store::docs::codearts_token_store_load(&crate::store::db(&state.data_dir));
     let url = model_builtin_url();
     let mut last_err: Option<String> = None;
+    // NEEDS_RELOGIN 属单账号状态：即时回写该账号池徽标，但目录是全局缓存，
+    // 任一健康账号成功即可收口——失效账号 continue 后继续尝试后续账号；
+    // 仅当遍历完仍无成功时按 last_err 判定 permanent（当日不再重试）。
+    // 此前的 permanent_fail 短路 break 会阻断池中排在失效账号之后的健康账号。
     for a in &accounts {
         let Some(id) = a.get("id").and_then(Value::as_str) else {
             continue;
@@ -247,11 +266,31 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
         let creds = match codearts_common::ensure_fresh_creds(&state.data_dir, id) {
             Ok(c) => c,
             Err(e) => {
+                if codearts_common::is_needs_relogin_err(&e) {
+                    // 永久失效：即时回写池徽标（对齐 usage/credits 链路口径）
+                    codearts_common::mark_needs_relogin(
+                        state,
+                        id,
+                        e.trim_start_matches(NEEDS_RELOGIN_TAG),
+                    );
+                    last_err = Some(e);
+                    continue;
+                }
                 last_err = Some(format!("凭证读取失败: {e}"));
                 continue;
             }
         };
         if !creds.is_valid() {
+            // 修复（模型目录无数据排查）：AK/SK 未录入曾静默 continue，全部账号
+            // 未配凭证时返回 Ok(skipped) 被前端当成功 toast「已同步（0 个）」，
+            // 真实原因被吞——现计入 last_err 透传；文案按凭证来源区分（OAuth
+            // 账号没有 AK/SK 概念，统一报 AK/SK 会误导用户去找不存在的入口）。
+            let src = a.get("credential_source").and_then(Value::as_str).unwrap_or("");
+            last_err = Some(if src == "oauth" {
+                format!("账号 {id} 华为云凭据缺失或已过期（请在账号管理中重新登录）")
+            } else {
+                format!("账号 {id} 未配置有效 AK/SK（请在账号管理中重新录入）")
+            });
             continue;
         }
         // token store 占位行存在 = 已录入凭证（vault 读取失败时 effective_creds 空，已跳过）
@@ -260,6 +299,7 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
             .and_then(|t| t.get(id))
             .is_some();
         if !has_cred {
+            last_err = Some(format!("账号 {id} 凭证记录缺失（请在账号管理中重新录入）"));
             continue;
         }
         let identity = crate::tasks::codearts_sign::identity_from_creds(&creds, id);
@@ -331,7 +371,17 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
         }
     }
     match last_err {
+        // 遍历完仍无成功：若最后失败原因是永久失效（needs_relogin），当日不再重试
+        Some(e) if codearts_common::is_needs_relogin_err(&e) => {
+            Ok(json!({
+                "ok": false,
+                "permanent": true,
+                "message": e.trim_start_matches(NEEDS_RELOGIN_TAG).to_string(),
+            }))
+        }
         Some(e) => Err(e),
+        // 账号存在但全部无凭证/无 id 的兜底：凭证缺失路径已计入 last_err（上方修复），
+        // 此分支仅剩畸形账号行（缺 id）触达，保持 Ok 跳过语义
         None => Ok(json!({ "ok": true, "skipped": "无可用 CodeArts 凭证" })),
     }
 }
@@ -374,6 +424,45 @@ mod tests {
         assert_eq!(got[0]["max_tokens"], 65536);
         assert_eq!(got[0]["rate"], 0.7);
         assert_eq!(got[0]["supports_image"], false);
+    }
+
+    /// speed（「智速模式」）是官网产品包装而非真实模型：解析侧剔除不落库
+    #[test]
+    fn parse_models_excludes_speed_entry() {
+        let payload = json!({"builtinModels":[
+            {"model_id":"openpangu-2.0-pro","model_name":"OpenPangu-2.0-Pro",
+             "context_window":524288,"max_tokens":65535,
+             "credit":[{"ratio":"0.05","ratio_display":"0.7x"}],"supports_images":false},
+            {"model_id":"speed","model_name":"智速模式","context_window":1048576,
+             "max_tokens":65536,"credit":[{"ratio":"0.05","ratio_display":"0.18x"}],
+             "supports_images":false}
+        ]});
+        let got = parse_models(&payload);
+        assert_eq!(got.len(), 1, "speed 条目应被剔除");
+        assert_eq!(got[0]["id"], "openpangu-2.0-pro");
+    }
+
+    /// 读取侧过滤：旧版本落库的缓存含 speed 条目时，load 即剔除（无需重新同步）
+    #[test]
+    fn load_catalog_filters_legacy_speed_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "twa_ccat_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let doc = json!({"models":[
+            {"id":"speed","name":"智速模式","upstream_key":"speed","rate":0.18},
+            {"id":"openpangu-2.0-flash","name":"OpenPangu-2.0-Flash","upstream_key":"openpangu-2.0-flash","rate":0.32}
+        ],"updated_at":1});
+        crate::store::db(&dir).kv_set(CATALOG_KEY, &doc).unwrap();
+        let models = load_catalog(&dir);
+        assert_eq!(models.len(), 1, "speed 条目读取时剔除");
+        assert_eq!(models[0]["id"], "openpangu-2.0-flash");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

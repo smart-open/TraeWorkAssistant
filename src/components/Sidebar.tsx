@@ -73,6 +73,7 @@ const CODEARTS_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'codearts-overview', label: '概述', icon: LayoutDashboard },
   { key: 'codearts-accounts', label: '账号管理', icon: Users },
   { key: 'codearts-checkin', label: '每日签到', icon: PlayCircle },
+  { key: 'codearts-credits', label: '积分看板', icon: Coins },
   { key: 'codearts-api-service', label: '资源调度', icon: Server },
   { key: 'codearts-settings', label: '环境配置', icon: Settings },
 ];

@@ -471,7 +471,22 @@ pub async fn do_start(
             let app = app.clone();
             std::sync::Arc::new(move |acct_id: &str| {
                 let st = app.state::<AppState>();
-                crate::tasks::codearts_common::ensure_fresh_creds(&st.data_dir, acct_id)
+                match crate::tasks::codearts_common::ensure_fresh_creds(&st.data_dir, acct_id) {
+                    Ok(c) => Ok(c),
+                    Err(e) => {
+                        // api_server 侧无 AppState 直引，凭证永久失效在此回写池徽标：
+                        // 此前仅网关内部记 SessionDead，看板 needs_relogin 徽标与调度
+                        // 跳过要等 6h 兜底刷新链路才落库（GUI/CLI 双链路语义不一致）
+                        if crate::tasks::codearts_common::is_needs_relogin_err(&e) {
+                            crate::tasks::codearts_common::mark_needs_relogin(
+                                &st,
+                                acct_id,
+                                e.trim_start_matches(crate::tasks::codearts_common::NEEDS_RELOGIN_TAG),
+                            );
+                        }
+                        Err(e)
+                    }
+                }
             })
         }),
         codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(
@@ -2700,7 +2715,7 @@ pub fn api_keys_save(
              出于安全要求必须启用至少一个 API Key 且不可关闭鉴权"
         ));
     }
-    crate::api_server::api_keys::save(&state.data_dir, &file);
+    crate::api_server::api_keys::save(&state.data_dir, &file)?;
     Ok(())
 }
 

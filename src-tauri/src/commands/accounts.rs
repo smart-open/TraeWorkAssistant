@@ -1726,6 +1726,8 @@ pub fn cooldown_clear_all(
                 let mut n = rt.shared.pool.clear_cooldowns();
                 n += rt.shared.wb_pool.clear_cooldowns();
                 n += rt.shared.buddy_ai_pool.clear_cooldowns();
+                // CodeArts 池内存冷却同口径清理（CodeArts 资源调度页「清除冷却」覆盖六池）
+                n += rt.shared.codearts_pool.clear_cooldowns();
                 // 模型级冷却两表（F-34，CN/Intl 独立实例）
                 for tbl in [
                     &rt.shared.model_cooldowns,

@@ -16,6 +16,8 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::state::AppState;
+
 /// 暂态错误标记：网关/调度侧据此区分「网络/5xx 暂态失败」与「凭证永久失效」，
 /// 避免一次抖动把本可自愈的账号永久禁用（对齐 qoder_common::TRANSIENT_ERR_TAG）。
 pub const TRANSIENT_ERR_TAG: &str = "[codearts-transient]";
@@ -33,6 +35,47 @@ pub fn is_transient_err(e: &str) -> bool {
 /// 判断是否凭据永久失效需重登（与 is_transient_err 互斥）
 pub fn is_needs_relogin_err(e: &str) -> bool {
     e.starts_with(NEEDS_RELOGIN_TAG)
+}
+
+/// 标记账号需重新登录（回写池 needs_relogin 徽标 + 原因落库）。
+///
+/// 各任务（签到/用量/积分/目录/刷新）识别出 NEEDS_RELOGIN_TAG 时统一调用此函数：
+/// 修复前只有 codearts_refresh 一条链路回写徽标，其余任务命中后只写 message，
+/// 看板徽标与调度跳过最长滞后 6h 才生效。此处持有 codearts_pool_lock 与
+/// refresh 链路同一把锁，保证并发写不互相覆盖。
+pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
+    let _guard = state
+        .codearts_pool_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let db = crate::store::db(&state.data_dir);
+    let mut pool = crate::store::docs::codearts_pool_load_checked(&db)
+        .unwrap_or_else(|_| crate::store::docs::codearts_pool_load(&db));
+    let mut changed = false;
+    if let Some(accounts) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
+        for a in accounts.iter_mut() {
+            if a.get("id").and_then(Value::as_str) == Some(acct_id) {
+                // 幂等守卫：已标 needs_relogin 且原因相同则跳过——新调用点在每请求的
+                // identity 失败路径上，凭证失效期间高并发会每请求触发一次
+                // 读池 JSON→整表写回（池锁串行化 + SQLite 写放大）
+                let already = a.get("needs_relogin").and_then(Value::as_bool) == Some(true);
+                let same_reason = a.get("relogin_reason").and_then(Value::as_str) == Some(reason);
+                if already && same_reason {
+                    continue;
+                }
+                a["needs_relogin"] = json!(true);
+                a["relogin_reason"] = json!(reason);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = crate::store::docs::codearts_pool_save(&db, &pool);
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("[codearts] 账号 {acct_id} 已标记需重新登录（{reason}）"),
+        );
+    }
 }
 
 /// CodeArts 凭据（手写 Debug 脱敏，避免 derive 把任何密钥片段打进日志）。
@@ -251,9 +294,20 @@ pub fn effective_creds(
 /// 手工 AK/SK（无 refresh 材料）与未到期凭据直接返回。所有上游热路径统一走此函数，
 /// 确保 OAuth 账号无需再次打开浏览器。
 pub fn ensure_fresh_creds(data_dir: &std::path::Path, account_id: &str) -> Result<CodeartsCreds, String> {
+    ensure_fresh_creds_with_lead(data_dir, account_id, 30 * 60)
+}
+
+/// `ensure_fresh_creds` 的可调提前量版本：`lead_secs` 为续期窗口（距到期多少秒
+/// 内开始续期）。调度器兜底刷新任务传 7h（窗口 > 6h 调度间隔保证必命中），否则
+/// 兜底任务拿 30min 窗口去撞 6h 间隔，形同虚设。
+pub fn ensure_fresh_creds_with_lead(
+    data_dir: &std::path::Path,
+    account_id: &str,
+    lead_secs: i64,
+) -> Result<CodeartsCreds, String> {
     // 快路径：未到续期窗口的绝大多数请求不进临界区
     let initial = effective_creds(data_dir, account_id)?;
-    if !initial.is_oauth() || !initial.needs_refresh(30 * 60) {
+    if !initial.is_oauth() || !initial.needs_refresh(lead_secs) {
         return Ok(initial);
     }
     // 按账号串行化续期（H-1 同构）：并发请求排队后重读，后到者直接拿刚写入的新凭据，
@@ -261,9 +315,35 @@ pub fn ensure_fresh_creds(data_dir: &std::path::Path, account_id: &str) -> Resul
     let lock = refresh_lock_for(account_id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let creds = effective_creds(data_dir, account_id)?;
-    if !creds.needs_refresh(30 * 60) {
+    if !creds.needs_refresh(lead_secs) {
         return Ok(creds);
     }
+    // 跨进程续期互斥：GUI 与 CLI 计划任务同刻续期同账号时，双方各持陈旧快照、
+    // 用同一 refresh_token 各自轮换——先到者成功消耗 token，后到者被上游拒绝并
+    // 误标 needs_relogin（STS5.1806 事故同型，只是发生在轮换 API 上）。
+    // 抢锁失败 → 重读 vault（他进程可能刚轮换完写回，vault 侧 mtime 重载会拿到
+    // 新 refresh_token）：能用就直接用；仍需续期且已过期 → 按暂态交调度器重试。
+    let (cross, lock_fail) = CrossProcLock::try_acquire(
+        data_dir,
+        &format!("renew-{account_id}"),
+        8_000,
+    );
+    if cross.is_none() {
+        let again = effective_creds(data_dir, account_id)?;
+        if !again.needs_refresh(lead_secs) {
+            return Ok(again);
+        }
+        if again.usable_now() {
+            return Ok(again);
+        }
+        return Err(format!(
+            "{TRANSIENT_ERR_TAG} 续期锁被其他进程持有（{lock_fail}），稍后重试"
+        ));
+    }
+    // 跨进程锁拿到后必须重读凭据（而非沿用锁前快照）：等待间隙他进程可能已
+    // 轮换 refresh_token 并写回 vault——旧 refresh_token 已被上游一次性消耗，
+    // 拿旧值续期必 invalid_grant，且旧凭据恰好过期时会被误标永久失效。
+    let creds = effective_creds(data_dir, account_id)?;
     if creds.refresh_token.is_empty() || creds.code_verifier.is_empty() || creds.dpop_key_pem.is_empty() {
         return Err(format!("{NEEDS_RELOGIN_TAG} CodeArts OAuth 凭据缺少续期材料，请重新登录"));
     }
@@ -276,8 +356,14 @@ pub fn ensure_fresh_creds(data_dir: &std::path::Path, account_id: &str) -> Resul
         Ok(next) => match save_token(data_dir, account_id, &next) {
             Ok(()) => Ok(next),
             Err(e) => {
-                crate::fs_utils::app_log(data_dir, &format!("CodeArts 续期凭据写入失败（本轮用旧凭据）: {e}"));
-                Ok(creds)
+                // 旧 refresh_token 已被上游一次性消耗，vault 里残存的是作废旧值：
+                // 沿用旧凭据下次续期必败。新凭据至少本进程内存可用（本进程后续
+                // 请求可跑），vault 故障告警交由用户排查（重新录入可恢复）。
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!("CodeArts 续期凭据写入 vault 失败（本轮内存沿用新凭据，请检查加密存储）: {e}"),
+                );
+                Ok(next)
             }
         },
         Err(e) => {
@@ -288,8 +374,13 @@ pub fn ensure_fresh_creds(data_dir: &std::path::Path, account_id: &str) -> Resul
                     &format!("CodeArts 续期失败但旧凭据仍有效（剩余 {left}s），本轮沿用: {e}"),
                 );
                 Ok(creds)
+            } else if is_transient_err(&e) {
+                // 已过期 + 暂态失败（网络抖动/服务端 5xx）：不能升级为永久失效——
+                // 一次断网不等于 refresh_token 失效，网络恢复后续期即可自愈。
+                // 保持暂态语义交调度器 30min 冷却重试（错误原文已带 TRANSIENT 前缀）。
+                Err(e)
             } else {
-                // 确实已过期且续期失败（refresh_token 被拒/一次性轮换已消耗）：
+                // 确实已过期且续期被永久拒绝（refresh_token 被拒/一次性轮换已消耗）：
                 // 重试无解，标记永久失效让上层提示重新登录，而不是当暂态反复重试
                 Err(format!("{NEEDS_RELOGIN_TAG} {e}；请重新登录 CodeArts 账号"))
             }
@@ -435,9 +526,15 @@ impl LockFail {
 }
 
 /// 跨进程锁持有句柄（RAII：Drop 释放；进程崩溃由 OS 回收 Mutex）。
+/// 显式 !Send（PhantomData，对齐 qoder_common 同名结构）：ReleaseMutex 要求由
+/// 获得所有权的线程调用，跨线程释放是静默失败（返回 false 不报错）→ 后续
+/// 竞争者全部假 busy。句柄绝不可移动到其他线程；未来若需跨线程，须改为
+/// 线程内重新获取而非移动。
 #[cfg(windows)]
 pub struct CrossProcLock {
     handle: windows_sys::Win32::Foundation::HANDLE,
+    /// 仅占类型（零大小），使 Self 不实现 Send
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 #[cfg(windows)]
@@ -476,7 +573,7 @@ impl CrossProcLock {
         let waited = unsafe { WaitForSingleObject(handle, wait_ms.min(u32::MAX as u64) as u32) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
             // ABANDONED：前持有进程崩溃，所有权已转移给本进程——正常获取
-            (Some(Self { handle }), String::new())
+            (Some(Self { handle, _not_send: std::marker::PhantomData }), String::new())
         } else {
             let fail = if waited == WAIT_TIMEOUT {
                 LockFail::Busy

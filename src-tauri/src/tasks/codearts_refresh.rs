@@ -22,35 +22,8 @@ use super::codearts_common;
 /// 比用时惰性 30min 提前得多，留足重试余量。
 const LAZY_HOURS: i64 = 7;
 
-/// 标记账号需重新登录（对照 qoder_common::mark_needs_relogin 同语义落库）：
-/// refresh_token 一次性轮换下被服务端拒绝即不可恢复，重试无解——回写池
-/// needs_relogin 后，看板徽标与调度跳过即时生效（用户重登后自然恢复）。
-fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
-    let _guard = state
-        .codearts_pool_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let db = crate::store::db(&state.data_dir);
-    let mut pool = crate::store::docs::codearts_pool_load_checked(&db)
-        .unwrap_or_else(|_| crate::store::docs::codearts_pool_load(&db));
-    let mut changed = false;
-    if let Some(accounts) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
-        for a in accounts.iter_mut() {
-            if a.get("id").and_then(Value::as_str) == Some(acct_id) {
-                a["needs_relogin"] = json!(true);
-                a["relogin_reason"] = json!(reason);
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        let _ = crate::store::docs::codearts_pool_save(&db, &pool);
-        crate::fs_utils::app_log(
-            &state.data_dir,
-            &format!("[codearts] 账号 {acct_id} 已标记需重新登录（{reason}）"),
-        );
-    }
-}
+/// 标记账号需重新登录：已提取到 codearts_common::mark_needs_relogin（pub），
+/// 供签到/用量/积分/目录各任务命中 NEEDS_RELOGIN 时共用落库。
 
 /// 单账号续期结果分类（供计数与提示）
 enum RenewOutcome {
@@ -88,12 +61,19 @@ fn renew_account(state: &AppState, acct_id: &str) -> RenewOutcome {
     {
         return RenewOutcome::Permanent("凭据缺少续期材料（refresh_token/verifier/DPoP key）".into());
     }
-    // 进程内互斥（`ensure_fresh_creds` 用同一把锁，避免与请求热路径并发刷新）
-    let creds = match codearts_common::ensure_fresh_creds(data_dir, acct_id) {
+    // 进程内互斥（`ensure_fresh_creds` 用同一把锁，避免与请求热路径并发刷新）。
+    // 传与门槛一致的 7h 窗口（否则内部 30min 窗口小于外部 6h 间隔，兜底落空）。
+    let creds = match codearts_common::ensure_fresh_creds_with_lead(data_dir, acct_id, lead) {
         Ok(c) => c,
         Err(e) => {
-            // ensure_fresh_creds 仅在「旧凭据也已过期」时才 Err（未过期时沿用旧凭据）
-            if initial.usable_now() {
+            // ensure_fresh_creds 仅在「旧凭据也已过期」时才 Err（未过期时沿用旧凭据）。
+            // 错误分类：暂态（网络抖动/续期锁争抢）绝不能 mark_needs_relogin 永久写池——
+            // 修复前不看标签一律按 Permanent 处理，一次断网/锁竞争把健康账号永久禁用。
+            if codearts_common::is_transient_err(&e) {
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!("[codearts] 账号 {acct_id} 凭证刷新暂态失败（30min 后重试）: {e}"),
+                );
                 return RenewOutcome::Transient;
             }
             return RenewOutcome::Permanent(e);
@@ -150,7 +130,7 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
             RenewOutcome::Transient => transient += 1,
             RenewOutcome::Permanent(reason) => {
                 permanent += 1;
-                mark_needs_relogin(state, id, &reason);
+                codearts_common::mark_needs_relogin(state, id, &reason);
             }
         }
     }

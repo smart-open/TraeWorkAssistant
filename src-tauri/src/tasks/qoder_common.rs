@@ -1415,9 +1415,14 @@ pub fn account_id_of(token: &str) -> String {
 //（签到/刷新均幂等，无损失）；锁名含 data_dir 短哈希（便携版多数据目录互不误伤）。
 
 /// 跨进程锁持有句柄（RAII：Drop 释放；进程崩溃由 OS 回收 Mutex）
+/// 审查 L9：显式 !Send（PhantomData）——ReleaseMutex 要求由**获得所有权的线程**
+/// 调用，跨线程释放是静默失败（返回 false 不报错），句柄绝不可移动到其他线程。
+/// 现有调用点均在获取线程内持锁；未来若需跨线程，须改用线程内重新获取而非移动。
 #[cfg(windows)]
 pub struct CrossProcLock {
     handle: windows_sys::Win32::Foundation::HANDLE,
+    /// 仅占类型（零大小），使 Self 不实现 Send
+    _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 /// 跨进程锁获取失败原因（可观测：创建失败 ≠ 真被占用——2026-10-04 排查教训：
@@ -1490,7 +1495,7 @@ impl CrossProcLock {
         let waited = unsafe { WaitForSingleObject(handle, wait_ms) };
         if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
             // WAIT_ABANDONED：前持有进程崩溃退出，所有权已转移给本进程——正常获取
-            (Some(Self { handle }), None)
+            (Some(Self { handle, _not_send: std::marker::PhantomData }), None)
         } else {
             // WAIT_TIMEOUT（对方持有中）/WAIT_FAILED：释放句柄后放弃
             let fail = if waited == WAIT_TIMEOUT {
@@ -2146,12 +2151,64 @@ mod tests {
         println!("C(messages 图块): {ans_c} {}", if ans_c.contains("红") { "✅" } else { "❌" });
     }
 
+    /// 探针 ④（issue #229）：hmodel(HungerG) 能否直走 agent_chat_generation。
+    /// 背景：HungerG 只出现在客户端 modelConfigs 缓存的 assistant 场景（priceFactor=0/
+    /// tags=["free"]/isDefault/isNew/1M ctx/thinking low|high|max），但推理网关
+    /// model/list 12 个场景数组均无此 key。本探针直接以 x-model-key=hmodel 发一条
+    /// 最短消息（免费模型零消耗）：200+SSE → 网关接受该 key，可进目录；业务错误码
+    /// → 上游不认（模型仅客户端侧开放，走别的端点），仅兜底表收录展示。
+    /// 运行：cargo test probe_hmodel_agent_chat -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn probe_hmodel_agent_chat() {
+        let state = crate::state::AppState::new().expect("构造 AppState 失败");
+        let acct_id = probe_first_account(&state);
+        let agent = probe_agent();
+        let (creds, _r, note) = ensure_fresh(&state, &agent, &acct_id, 24);
+        println!("acct = {acct_id}, ensure_fresh = {note}");
+        assert!(!creds.access_token.is_empty(), "无可用凭证（vault 被锁或池空）");
+        let config = json!({"is_reasoning": true, "is_vl": true});
+        let body = super::super::qoder_upstream::build_upstream_body(
+            "hmodel", &config,
+            &[json!({"role": "user", "content": "回复一个字：好"})],
+            None, None,
+            &super::super::qoder_upstream::ThinkingChoice { enable: None, effort: None },
+            &creds.uid, None,
+        );
+        let body_bytes = body.to_string().into_bytes();
+        let reader = match super::super::qoder_upstream::make_qoder_request(
+            &creds, &body_bytes, "hmodel", "system",
+        ) {
+            Ok(r) => r,
+            Err((code, msg, _ra)) => {
+                println!("[hmodel] HTTP {code}: {}", msg.chars().take(800).collect::<String>());
+                return;
+            }
+        };
+        use std::io::BufRead;
+        let buffered = std::io::BufReader::new(reader);
+        let mut lines = 0usize;
+        for line in buffered.lines() {
+            match line {
+                Ok(l) if l.is_empty() => continue,
+                Ok(l) => {
+                    println!("<< {}", &l.chars().take(300).collect::<String>());
+                    lines += 1;
+                }
+                Err(e) => { println!("<read-err> {e}"); break; }
+            }
+            if lines >= 6 { println!("…(探针截断，主动断开)"); break; }
+        }
+    }
+
     /// 探针 ③（p3-2d）：model/list 真 COSY 签名全量重抓。
-    /// 背景：抓包日志预览此前截断 8KB，model/list（解压 67856B）只拿到前 12%，
-    /// MiniMax-M2.7 与 chat 数组外的其余配置段缺失；256KB 上限修复后需重抓，
-    /// 但代理通道要求手动开 GUI——本探针直接用 token store 真凭证 +
-    /// build_cosy_headers 真签名（GET 空体）打 gateway，全量 JSON 落盘
-    /// `<仓库根>/temp/qoder_model_list_full.json` 供 qoder_upstream 目录核对。
+    /// 背景：抓包日志预览此前截断 8KB，model/list（解压 67856B）只拿到前 12%；
+    /// 256KB 上限修复后需重抓，但代理通道要求手动开 GUI——本探针直接用 token
+    /// store 真凭证 + build_cosy_headers 真签名（GET 空体）打 gateway，全量 JSON
+    /// 落盘 `<仓库根>/temp/qoder_model_list_full.json` 供 qoder_upstream 目录核对。
+    /// （最新重抓 2026-11-27：68052B，CN 兜底表已据此对齐——qmodel_latest→Qwen4-Max、
+    /// kmodel_latest→Kimi-K3.1-Pro、mmodel→MiniMax-M3.1-Flash 等，见 qoder_upstream
+    /// fallback() CN 表注释；Global 表快照基准仍 2026-10-01 待重抓。）
     /// 运行：cargo test probe_gateway_model_list_signed_full -- --ignored --nocapture
     #[test]
     #[ignore]

@@ -98,6 +98,8 @@ function renderView(view: string) {
       return <QoderSettings />;
     case 'codearts-overview':
       return <CodeArtsOverview />;
+    case 'codearts-credits':
+      return <CreditsDashboard key="codearts" platform="codearts" />;
     case 'codearts-accounts':
       return <CodeArtsAccounts />;
     case 'codearts-checkin':

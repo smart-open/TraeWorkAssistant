@@ -83,10 +83,14 @@ const TASKS: &[SchedTask] = &[
     //（§2.2 调度设计结论；settings.qoder_checkin_hhmm 可改，任务配置页）
     SchedTask { key: "qoder-checkin", name: "Qoder 每日签到", hhmm: "10:15", kind: "fix" },
     // CodeArts 每日签到（华为云码道，积分制套餐用户每日最高 1000 积分）：
-    // 默认 10:20 错峰 Qoder；开关/时刻由 codearts_settings 独立维护
-    SchedTask { key: "codearts-checkin", name: "CodeArts 每日签到", hhmm: "10:20", kind: "fix" },
+    // 默认 10:15（与 codearts_settings.checkin_hhmm 默认一致，settings 可改错峰）
+    SchedTask { key: "codearts-checkin", name: "CodeArts 每日签到", hhmm: "10:15", kind: "fix" },
     // CodeArts 积分数据同步：每日 23:40 落快照（与 Trae/Qoder 同款 credits 模式）
     SchedTask { key: "codearts-credits-snapshot", name: "CodeArts 积分数据同步", hhmm: "23:40", kind: "credits" },
+    // CodeArts 官方用量数据同步（每日拉官网 SyncUserDailyIndicators 明细落库，积分看板
+    // 官方源 tab 数据源）：默认 daily 23:50 错峰积分快照 23:40；模式/时刻由
+    // codearts_settings.usage_sync_mode/usage_sync_hhmm 独立维护（环境配置页任务配置）
+    SchedTask { key: "codearts-usage-sync", name: "CodeArts 官方用量数据同步", hhmm: "23:50", kind: "credits" },
     // Buddy 国际版每日活跃打卡（阶段 3b，§4.5 补篇）：网页会话 + 沙箱 ACP 跑完一轮
     // → completed 后服务端自动入账 30/50 积分（无 claim 端点）；默认 09:20 可改
     //（settings.buddy_ai_checkin_hhmm）；开关独立（buddy_ai_checkin_enabled，默认关）
@@ -185,6 +189,24 @@ enum SchedPlan {
 /// credits 类任务的同步模式（空/未知值按各平台默认处理——every_hours 每2小时
 /// （issue #82 会话明细定时落盘），state::settings 已归一空值，此处兜底未知值）
 fn credits_sync_mode(st: &AppState, key: &str) -> String {
+    // CodeArts 官方用量同步：模式存 codearts_settings（off/hourly/every_hours/daily）；
+    // 独立 early-return（local String 无法以 &str 并入下方 match），非法值归一 every_hours
+    if key == "codearts-usage-sync" {
+        let m = crate::commands::codearts::load_settings(st).usage_sync_mode;
+        return match m.trim() {
+            // 仅接受前端四档（off/hourly/every_hours/daily）——every_days 无配套
+            // 间隔配置（credits_sync_days 未列本任务），接受会落 EveryDays(1)
+            // 语义漂移（随机时刻、忽略 usage_sync_hhmm）
+            "off" | "hourly" | "daily" | "every_hours" => m.trim().to_string(),
+            _ => "every_hours".to_string(),
+        };
+    }
+    // CodeArts 积分快照：恒每日（该平台无 hourly/every_hours 档位，23:40 恒开，
+    // 见 run_codearts_credits_snapshot 注释）；走下方 match 会被 Trae 的
+    // trae_credits_sync_mode 误吞，独立 early-return 兜底。
+    if key == "codearts-credits-snapshot" {
+        return "daily".to_string();
+    }
     let s = st.settings();
     let raw = match key {
         "wb-credits-snapshot" => s.wb_credits_sync_mode.as_str(),
@@ -201,6 +223,12 @@ fn credits_sync_mode(st: &AppState, key: &str) -> String {
 
 /// credits 类任务 every_hours 模式的间隔小时数：非法/越界回退 2（1..=24）
 fn credits_sync_hours(st: &AppState, key: &str) -> i64 {
+    // CodeArts 官方用量同步：codearts_settings 无独立间隔字段（前端固定「每 2 小时」），
+    // 必须显式固定为 2——落 default 分支会误读 Trae 的 trae_credits_sync_hours，
+    // 用户改 Trae 间隔会把 CodeArts 用量同步静默拖慢
+    if key == "codearts-usage-sync" {
+        return 2;
+    }
     let s = st.settings();
     let raw = match key {
         "wb-credits-snapshot" => s.wb_credits_sync_hours.as_str(),
@@ -262,6 +290,8 @@ fn board_platform(key: &str) -> Option<&'static str> {
         // T3 审查修复：buddy-ai 积分同步任务写入 buddy_ai_credits_cache 与池快照
         // 后，BuddyAi 看板同款联动（此前缺映射致看板数据滞后到下次手动刷新）
         "buddy-ai-credits-sync" => Some("buddy-ai"),
+        // CodeArts 官方用量同步落库后积分看板（官方源 tab）静默重读
+        "codearts-usage-sync" => Some("codearts"),
         _ => None,
     }
 }
@@ -447,6 +477,7 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "trae-credits-snapshot" => Some(st.settings().trae_credits_sync_hhmm),
         "qoder-checkin" => Some(st.settings().qoder_checkin_hhmm),
         "codearts-checkin" => Some(crate::commands::codearts::load_settings(st).checkin_hhmm),
+        "codearts-usage-sync" => Some(crate::commands::codearts::load_settings(st).usage_sync_hhmm),
         "buddy-ai-checkin" => Some(st.settings().buddy_ai_checkin_hhmm),
         "buddy-ai-renew" => Some(st.settings().buddy_ai_renew_hhmm),
         "buddy-ai-credits-sync" => Some(st.settings().buddy_ai_credits_sync_hhmm),
@@ -455,6 +486,7 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "wb-catalog-sync" => Some(st.settings().wb_catalog_sync_hhmm),
         "trae-models-sync" => Some(st.settings().trae_models_sync_hhmm),
         "qoder-catalog-sync" => Some(st.settings().qoder_catalog_sync_hhmm),
+        "codearts-catalog-sync" => Some(st.settings().codearts_catalog_sync_hhmm),
         "doubao-checkin" => Some(st.settings().doubao_checkin_hhmm),
         "doubao-sync" => Some(st.settings().doubao_sync_hhmm),
         _ => None,
@@ -497,8 +529,11 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "codearts-checkin" => crate::commands::codearts::load_settings(st).auto_checkin,
         // CodeArts 积分快照：每日一次恒开（无独立模式开关）
         "codearts-credits-snapshot" => true,
-        // CodeArts 凭证兜底续期：每 6h 恒开（无独立开关；空池空转，永久失败落 needs_relogin）
-        "codearts-refresh" => true,
+        // CodeArts 凭证兜底续期：每 6h 惰性刷新（默认开，环境配置页任务配置可关；
+        // 空池空转，永久失败落 needs_relogin）
+        "codearts-refresh" => crate::commands::codearts::load_settings(st).token_renew_enabled,
+        // CodeArts 官方用量数据同步：usage_sync_mode=off 即关闭（默认 daily）
+        "codearts-usage-sync" => credits_sync_mode(st, key) != "off",
         // Buddy 国际版每日活跃打卡（阶段 3b）：独立开关（默认关，国际档显式开启制）
         "buddy-ai-checkin" => crate::commands::workbuddy::buddy_ai_checkin_enabled(st),
         // Buddy 国际版凭证兜底续期（2026-10-16，默认开，任务配置页可关）
@@ -524,8 +559,8 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "buddy-ai-catalog-sync" => st.settings().buddy_ai_catalog_sync_enabled,
         "trae-models-sync" => st.settings().trae_models_sync_enabled,
         "qoder-catalog-sync" => st.settings().qoder_catalog_sync_enabled,
-        // CodeArts 模型目录同步：默认开（与其余 models 任务同款，空池内部静默跳过）
-        "codearts-catalog-sync" => true,
+        // CodeArts 模型目录同步（CodeArts 资源调度页可改；空池内部静默跳过）
+        "codearts-catalog-sync" => st.settings().codearts_catalog_sync_enabled,
         // 其余任务幂等且低风险，恒开（Trae 签到 run_round 自带状态核验）
         _ => true,
     }
@@ -881,6 +916,9 @@ fn run_task(
         }
         // CodeArts 积分快照（与 CLI 同款；空池空转）
         "codearts-credits-snapshot" => super::codearts_credits::run_snapshot_task(st),
+        // CodeArts 官方用量数据同步（每日拉官网用量明细落库，积分看板官方源数据源；
+        // 空池空转，全失败返 Err 冷却重试）
+        "codearts-usage-sync" => super::codearts_usage::run_usage_sync_task(st),
         // CodeArts OAuth 凭证 6h 兜底刷新（与 CLI 同款；跨进程锁防 refresh_token 争抢，
         // 暂态失败返 Err 交调度器 30 分钟冷却重试，永久失败落 needs_relogin 徽标）
         "codearts-refresh" => super::codearts_refresh::run_task(st),
@@ -1473,6 +1511,49 @@ mod tests {
             crate::tasks::doubao_keepalive_skip_reason(&st).as_deref(),
             Some("无豆包账号")
         );
+    }
+
+    /// CodeArts 官方用量同步调度计划：默认 daily 23:50；模式存 codearts_settings——
+    /// off 关闭 / every_hours 每 N 小时 / daily 时刻可改；非法模式回退 every_hours
+    #[test]
+    fn codearts_usage_sync_plan() {
+        let st = temp_state("ca_usage");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-usage-sync").unwrap();
+        let set = |v: Value| {
+            crate::store::db(&st.data_dir).kv_set("codearts_settings", &v).unwrap();
+        };
+        // 默认（无 kv）：daily 模式，时刻取任务默认 23:50
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "23:50"));
+        assert!(enabled(&st, "codearts-usage-sync"));
+        // off → Skip 且 enabled=false
+        set(json!({ "usage_sync_mode": "off" }));
+        assert!(!enabled(&st, "codearts-usage-sync"));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
+        // every_hours 每 2 小时（默认间隔，本任务未提供 hours 配置）；非法模式回退 every_hours
+        set(json!({ "usage_sync_mode": "every_hours", "usage_sync_hhmm": "09:00" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(2)));
+        set(json!({ "usage_sync_mode": "weekly" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(2)));
+        // daily 时刻可改；非法时刻回退任务默认
+        set(json!({ "usage_sync_mode": "daily", "usage_sync_hhmm": "06:30" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "06:30"));
+        set(json!({ "usage_sync_mode": "daily", "usage_sync_hhmm": "99:99" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "23:50"));
+    }
+
+    /// CodeArts 凭证续期开关（codearts_settings.token_renew_enabled）：默认开；
+    /// 显式关闭后 Skip 且 enabled=false
+    #[test]
+    fn codearts_refresh_plan() {
+        let st = temp_state("ca_refresh");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-refresh").unwrap();
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        assert!(enabled(&st, "codearts-refresh"));
+        crate::store::db(&st.data_dir)
+            .kv_set("codearts_settings", &json!({ "token_renew_enabled": false }))
+            .unwrap();
+        assert!(!enabled(&st, "codearts-refresh"));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
     }
 
     /// 豆包额度巡检空池跳过（issue #147）：`{"ok":true,"skipped":...}` 惯例，不返 Err

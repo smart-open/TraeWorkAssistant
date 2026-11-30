@@ -27,6 +27,7 @@ export type ViewKey =
   | 'qoder-accounts'
   | 'qoder-checkin'
   | 'qoder-credits'
+  | 'codearts-credits'
   | 'qoder-api-service'
   | 'qoder-settings'
   // CodeArts（华为云码道，国内站）应用页面（AK/SK 录入 + 签到 + 积分 + 网关资源调度）
@@ -216,6 +217,12 @@ export interface UsageSessionsResult {
   rows: UsageSessionView[];
   /** 区间内出现过的模型清单（筛选下拉用） */
   models: string[];
+}
+
+/** CodeArts 会话明细查询结果（官方每日用量落库；天×账号×模型聚合行模拟会话） */
+export interface CodeartsSessionsResult extends UsageSessionsResult {
+  /** 是否已有官网每日用量落库数据（false 时展示同步引导空态） */
+  has_data?: boolean;
 }
 
 // ---- F-08 双应用账号自动发现 ----
@@ -494,6 +501,10 @@ export interface Settings {
   trae_models_sync_enabled: boolean;
   /** Trae 模型列表同步触发时刻 HH:MM（默认 05:40） */
   trae_models_sync_hhmm: string;
+  /** CodeArts 模型目录每日同步开关（CodeArts 资源调度页，默认开；无账号时调度静默跳过） */
+  codearts_catalog_sync_enabled: boolean;
+  /** CodeArts 模型目录同步触发时刻 HH:MM（默认 05:58） */
+  codearts_catalog_sync_hhmm: string;
   // ── 通知渠道（F-19；Trae/Buddy 全平台共用，系统设置页通知渠道面板维护） ──
   /** 通知总开关（默认开；关闭后所有事件渠道静默） */
   notify_enabled: boolean;
@@ -2118,6 +2129,8 @@ export interface CodeartsAccountView {
   has_credential: boolean;
   credits_balance?: number | null;
   credits_fetched_at?: string | null;
+  /** 套餐到期 Unix 秒（积分统计 end_date；长期有效/未查询缺省） */
+  credits_expire_at?: number | null;
   /** 共享标签 tag id 列表（老后端缺省 undefined） */
   tags?: string[];
   added_at?: string | null;
@@ -2125,6 +2138,10 @@ export interface CodeartsAccountView {
   needs_relogin?: boolean;
   /** 需重登原因（静态描述，不含凭证） */
   relogin_reason?: string;
+  /** 凭证来源：manual=手工 AK/SK / oauth=华为云 OAuth（空串或老后端缺省均不显示来源徽标） */
+  credential_source?: string;
+  /** 凭据到期 Unix 秒（OAuth 续期材料；0/缺省=未知或长期有效） */
+  cred_expires_at?: number;
 }
 
 /** CodeArts 导入预览（codearts_accounts_import_preview） */
@@ -2179,13 +2196,14 @@ export interface CodeartsCheckinLine {
   reward?: number;
 }
 
-/** 签到完成汇总（done 事件归约产物；empty/blocked 老后端缺省 0） */
+/** 签到完成汇总（done 事件归约产物；原始事件 empty/blocked 老后端可缺省，
+ * 归约时经 num() 兜底恒为数字，故此处必填） */
 export interface CodeartsCheckinDone {
   ok: number;
   already: number;
   failed: number;
-  empty?: number;
-  blocked?: number;
+  empty: number;
+  blocked: number;
 }
 
 /** 单账号积分（credits_fetch 结果内 accounts[]；缺字段一律兜底） */
@@ -2194,7 +2212,38 @@ export interface CodeartsCreditAccount {
   name?: string;
   ok: boolean;
   total?: number | null;
+  /** 套餐拆分（对齐官方「套餐与用量」页；后端 2026-11-23 起下发，老缓存缺省 null） */
+  used?: number | null;
+  /** 订购套餐（usageBasicPackageCredit）总额/剩余 */
+  basic_amount?: number | null;
+  basic_remain?: number | null;
+  /** 活动福利（usageBonusPackageCredit）总额/剩余 */
+  bonus_amount?: number | null;
+  bonus_remain?: number | null;
+  /** 即将到期额度（官方「xx 积分即将到期」口径） */
+  expiring?: number | null;
+  /** 账号级套餐到期 Unix 秒（积分统计 end_date） */
+  credits_expire_at?: number | null;
   message?: string;
+}
+
+/** CodeArts 积分每日快照（codearts_credits_history；pk=date 同日覆盖） */
+export interface CodeartsCreditsSnapshot {
+  date: string;
+  ts?: number;
+  /** 全池剩余合计 */
+  total?: number | null;
+  /** 当日签到奖励合计（无签到流水恒 0） */
+  earned?: number | null;
+  /** 当日消耗合计（首日/账号数变动日 null → 差分不可比，不计入趋势） */
+  consumed?: number | null;
+  /** 逐账号明细（uid → 剩余/套餐拆分；供按账号筛选推导） */
+  accounts?: { user_id: string; total?: number | null; basic_remain?: number | null; bonus_remain?: number | null; expiring?: number | null }[];
+}
+
+/** CodeArts 积分历史（credits_history_list；{snapshots} 包装形状与 Buddy/Qoder 同契约） */
+export interface CodeartsCreditsHistoryResult {
+  snapshots: CodeartsCreditsSnapshot[];
 }
 
 /** 积分查询结果（credits_fetch） */
@@ -2214,6 +2263,64 @@ export interface CodeartsSettings {
   auto_checkin?: boolean;
   /** 签到时刻 HH:MM（老后端缺省 10:15） */
   checkin_hhmm?: string;
+  /** Token 定时续期开关（默认开）：codearts-refresh 每 6 小时惰性兜底刷新临期凭证 */
+  token_renew_enabled?: boolean;
+  /** 官方用量数据同步模式（默认 daily）：off/hourly/every_hours/daily */
+  usage_sync_mode?: string;
+  /** 官方用量同步 daily 模式触发时刻 HH:MM（默认 23:50） */
+  usage_sync_hhmm?: string;
   /** 诊断落盘开关（默认关；开启后 codearts-diag 才允许写 data/codearts_diag.json） */
   diag_enabled?: boolean;
+}
+
+/** CodeArts 官网每日用量单账号同步行（codearts_usage_sync） */
+export interface CodeartsUsageSyncAccountRow {
+  user_id: string;
+  name: string;
+  ok: boolean;
+  /** 落库行数 */
+  rows?: number;
+  /** 失败原因（OAuth 失效/无凭据/网络/HTTP 状态均透传） */
+  message?: string;
+  /** 凭据形态（oauth=OAuth 账号续期失败 / none=无凭据） */
+  source?: string;
+  http_status?: number;
+}
+
+/** CodeArts 官网每日用量同步结果 */
+export interface CodeartsUsageSyncResult {
+  ok: boolean;
+  accounts: CodeartsUsageSyncAccountRow[];
+  ok_count: number;
+  total_rows: number;
+  fetched_at_ms?: number;
+  message?: string;
+}
+
+/** CodeArts 官网每日用量明细行（天×账号×模型；会话明细官方源数据） */
+export interface CodeartsUsageDailyRow {
+  pk_id: string;
+  date: string;
+  user_id: string;
+  user_name: string;
+  model_id: string;
+  model: string;
+  service_function: string;
+  /** 输入 token */
+  pt: number;
+  /** 输出 token */
+  ct: number;
+  /** 总 token */
+  tokens: number;
+  /** 积分消耗 */
+  credits: number;
+  /** 智能体时长（秒） */
+  agent_duration: number;
+}
+
+/** CodeArts 官网每日用量同步状态 */
+export interface CodeartsUsageStatus {
+  has_data: boolean;
+  min_date: string | null;
+  last_sync_end: string | null;
 }

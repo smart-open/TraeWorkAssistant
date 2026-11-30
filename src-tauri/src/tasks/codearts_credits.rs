@@ -53,11 +53,29 @@ fn metric_of<'a>(metrics: &'a [Value], keys: &[&str]) -> Option<(f64, &'a Value)
     None
 }
 
+/// 解析后的积分统计（对齐官方「套餐与用量」页：总额/已用/剩余 + 订购套餐/活动福利拆分 + 即将到期）。
+struct ParsedStats {
+    total: Option<f64>,
+    used: Option<f64>,
+    remain: Option<f64>,
+    /// 订购套餐（usageBasicPackageCredit）总额
+    basic_amount: Option<f64>,
+    /// 订购套餐剩余
+    basic_remain: Option<f64>,
+    /// 活动福利（usageBonusPackageCredit）总额
+    bonus_amount: Option<f64>,
+    /// 活动福利剩余
+    bonus_remain: Option<f64>,
+    /// 即将到期额度（package_credit_expiring_amount，官方「xx 积分即将到期」口径）
+    expiring: Option<f64>,
+    msg: String,
+}
+
 /// 解析积分统计响应为余额行数据。
-/// 返回 (总额, 已用, 剩余, 到期 Unix 秒, message)。
+/// 返回 (ParsedStats, 到期 Unix 秒)。
 /// 剩余优先直接字段 usageTotalPackageCreditRemain / remain / remaining；
 /// 否则 total - used（钳 0）。end_date 取 body 顶层/data 层（宽容候选）。
-fn parse_stats(body: &Value) -> (Option<f64>, Option<f64>, Option<f64>, Option<i64>, String) {
+fn parse_stats(body: &Value) -> (ParsedStats, Option<i64>) {
     // metrics[] 宽容提取：裸数组 / data.metrics / metrics / list / data 为数组。
     // 同时展平 {key,value} 形态的 KV 指标项为宽字段，供 metric_of 统一取值。
     let root = fs_utils::dig(body, &["data"]).unwrap_or(body);
@@ -81,7 +99,8 @@ fn parse_stats(body: &Value) -> (Option<f64>, Option<f64>, Option<f64>, Option<i
     // 同时追加展平项兼容旧 {key:value} 形态。
     let mut metrics = raw_metrics.clone();
     metrics.extend(flatten_metric_entries(&raw_metrics));
-    let (total, used, remain, msg) = finish_parse(&metrics, &raw_metrics);
+    let (total, used, remain, basic_amount, basic_remain, bonus_amount, bonus_remain, expiring, msg) =
+        finish_parse(&metrics, &raw_metrics);
 
     // end_date：优先 body 顶层 / data 层，其次任一 metric 内
     let end_date = ["end_date", "endDate", "expireAt", "expire_at"]
@@ -99,7 +118,18 @@ fn parse_stats(body: &Value) -> (Option<f64>, Option<f64>, Option<f64>, Option<i
                     .find_map(|k| m.get(*k).and_then(parse_end_date))
             })
         });
-    (total, used, remain, end_date, msg)
+    let stats = ParsedStats {
+        total,
+        used,
+        remain,
+        basic_amount,
+        basic_remain,
+        bonus_amount,
+        bonus_remain,
+        expiring,
+        msg,
+    };
+    (stats, end_date)
 }
 
 /// {key:"usageTotalPackageCredit", value:500} → {usageTotalPackageCredit:500}：
@@ -123,7 +153,21 @@ fn flatten_metric_entries(arr: &[Value]) -> Vec<Value> {
     out
 }
 
-fn finish_parse(metrics: &[Value], raw_metrics: &[Value]) -> (Option<f64>, Option<f64>, Option<f64>, String) {
+#[allow(clippy::type_complexity)]
+fn finish_parse(
+    metrics: &[Value],
+    raw_metrics: &[Value],
+) -> (
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    String,
+) {
     // 真实响应形态（2026-11 实测）：metric 项形如
     // {"name":"usageTotalPackageCredit","value":67,"package_credit_amount":13600,
     //  "package_credit_used":9137.06,"package_credit_remain":4462.94}
@@ -138,17 +182,35 @@ fn finish_parse(metrics: &[Value], raw_metrics: &[Value]) -> (Option<f64>, Optio
     let pkg_amount = total_item.and_then(|m| num_of(m.get("package_credit_amount")));
     let pkg_used = total_item.and_then(|m| num_of(m.get("package_credit_used")));
     let pkg_remain = total_item.and_then(|m| num_of(m.get("package_credit_remain")));
+    // 即将到期额度（官方「xx 积分即将到期」口径，2026-11-18 抓包实测存在）
+    let expiring = total_item.and_then(|m| {
+        num_of(m.get("package_credit_expiring_amount"))
+            .or_else(|| num_of(m.get("package_credit_expiring")))
+    });
     let total = metric_of(
         metrics,
         &["usageTotalPackageCredit", "totalCredit", "total_credit", "total"],
     );
-    let basic = metric_of(metrics, &["usageBasicPackageCredit", "basicCredit", "basic_credit"]);
-    let bonus = metric_of(metrics, &["usageBonusPackageCredit", "bonusCredit", "bonus_credit"]);
+    let basic_item = named_item(&["usageBasicPackageCredit", "basicCredit", "basic_credit"]);
+    let bonus_item = named_item(&["usageBonusPackageCredit", "bonusCredit", "bonus_credit"]);
+    // 订购套餐 / 活动福利拆分（对齐官方「套餐与用量」页两项；原始项缺 package_credit_* 时回退 value）
+    // 注意：必须从原始项（含 name 字段）取，展平项的 value 是类型标记而非额度
+    let pkg_item = |item: Option<&Value>| -> (Option<f64>, Option<f64>) {
+        match item {
+            Some(m) => (
+                num_of(m.get("package_credit_amount")).or_else(|| num_of(m.get("value"))),
+                num_of(m.get("package_credit_remain")),
+            ),
+            None => (None, None),
+        }
+    };
+    let (basic_amount, basic_remain) = pkg_item(basic_item);
+    let (bonus_amount, bonus_remain) = pkg_item(bonus_item);
     // 总额：package_credit_amount 优先；否则旧的 value / basic+bonus 兜底
     let total_value = pkg_amount
         .or_else(|| total.as_ref().map(|(n, _)| *n))
         .or_else(|| {
-            match (basic.as_ref().map(|(n, _)| *n), bonus.as_ref().map(|(n, _)| *n)) {
+            match (basic_item.and_then(|m| num_of(m.get("value"))), bonus_item.and_then(|m| num_of(m.get("value")))) {
                 (Some(b), Some(o)) => Some(b + o),
                 (Some(b), None) | (None, Some(b)) => Some(b),
                 _ => None,
@@ -185,7 +247,7 @@ fn finish_parse(metrics: &[Value], raw_metrics: &[Value]) -> (Option<f64>, Optio
     } else {
         String::new()
     };
-    (total_value, used, remain, msg)
+    (total_value, used, remain, basic_amount, basic_remain, bonus_amount, bonus_remain, expiring, msg)
 }
 
 fn parse_end_date(v: &Value) -> Option<i64> {
@@ -222,7 +284,14 @@ fn fetch_account(
         "message": "",
     });
     if !creds.is_valid() {
-        row["message"] = json!("未配置有效的 AK/SK（请在账号管理中重新录入）");
+        // 文案按凭证来源区分：OAuth 账号没有 AK/SK 概念（此行消息通常被
+        // cred_err 覆盖，仅作无 cred_err 时兜底文案）
+        let src = s_of(acct.get("credential_source"));
+        row["message"] = json!(if src == "oauth" {
+            "华为云凭据缺失或已过期（请在账号管理中重新登录）"
+        } else {
+            "未配置有效的 AK/SK（请在账号管理中重新录入）"
+        });
         row["source"] = json!("none");
         return row;
     }
@@ -280,15 +349,21 @@ fn fetch_account(
         row["message"] = json!("积分统计响应非 JSON");
         return row;
     };
-    let (total, used, remain, end_date, parse_msg) = parse_stats(&b);
-    if total.is_none() && remain.is_none() {
-        row["message"] = json!(parse_msg);
+    let (stats, end_date) = parse_stats(&b);
+    if stats.total.is_none() && stats.remain.is_none() {
+        row["message"] = json!(stats.msg);
         return row;
     }
     row["ok"] = json!(true);
-    row["total"] = json!(remain.or(total));
-    row["total_credit"] = json!(total);
-    row["used"] = json!(used);
+    row["total"] = json!(stats.remain.or(stats.total));
+    row["total_credit"] = json!(stats.total);
+    row["used"] = json!(stats.used);
+    // 套餐拆分（对齐官方「套餐与用量」页：订购套餐 / 活动福利 / 即将到期）
+    row["basic_amount"] = json!(stats.basic_amount);
+    row["basic_remain"] = json!(stats.basic_remain);
+    row["bonus_amount"] = json!(stats.bonus_amount);
+    row["bonus_remain"] = json!(stats.bonus_remain);
+    row["expiring"] = json!(stats.expiring);
     row["earned"] = json!(num_of(b.get("earned")));
     row["consumed"] = json!(num_of(b.get("consumed")));
     row["credits_expire_at"] = json!(end_date);
@@ -391,9 +466,35 @@ pub fn fetch_credits(
         .iter()
         .map(|a| {
             let aid = a.get("id").and_then(Value::as_str).unwrap_or("");
-            let creds = codearts_common::ensure_fresh_creds(&state.data_dir, aid)
-                .unwrap_or_default();
-            fetch_account(&agent, a, &creds)
+            // 凭证读取失败不再吞成 default（避免 OAuth 账号误报「未配置 AK/SK」）：
+            // 真实原因透传到行 message；无凭据仍 fail-secure 不发请求。
+            let (creds, cred_err) = match codearts_common::ensure_fresh_creds(&state.data_dir, aid) {
+                Ok(c) => (c, String::new()),
+                Err(e) => (codearts_common::CodeartsCreds::default(), e),
+            };
+            let mut row = fetch_account(&agent, a, &creds);
+            if cred_err.is_empty() {
+                return row;
+            }
+            // 覆盖 fetch_account 对无效凭据的笼统文案，保留真实原因与分类标记
+            if !creds.is_valid() {
+                row["message"] = json!(cred_err);
+                row["source"] = json!(if codearts_common::is_needs_relogin_err(&cred_err) {
+                    "oauth"
+                } else {
+                    "none"
+                });
+                // 命中永久失效即时回写池徽标（此前只写 message，看板徽标
+                // 要等 6h 兜底刷新链路才落库）
+                if codearts_common::is_needs_relogin_err(&cred_err) {
+                    codearts_common::mark_needs_relogin(
+                        state,
+                        aid,
+                        cred_err.trim_start_matches(codearts_common::NEEDS_RELOGIN_TAG),
+                    );
+                }
+            }
+            row
         })
         .collect();
     let ok_count = rows.iter().filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true)).count();
@@ -425,24 +526,32 @@ pub fn fetch_credits(
     }
 
     // 回写账号池 credits_balance / credits_fetched_at / credits_expire_at
-    // 直操原始 JSON 保留未知字段（read→merge→save，单进程内本锁串行）
-    let mut pool = crate::store::docs::codearts_pool_load(&db);
-    let mut changed = false;
-    if let Some(list) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
-        for a in list.iter_mut() {
-            let Some(aid) = a.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
-            let Some(row) = rows.iter().find(|r| {
-                r.get("user_id").and_then(Value::as_str) == Some(aid.as_str())
-                    && r.get("ok").and_then(Value::as_bool) == Some(true)
-            }) else { continue };
-            a["credits_balance"] = row.get("total").cloned().unwrap_or(Value::Null);
-            a["credits_fetched_at"] = json!(fs_utils::now_iso());
-            a["credits_expire_at"] = row.get("credits_expire_at").cloned().unwrap_or(Value::Null);
-            changed = true;
+    // 直操原始 JSON 保留未知字段（read→merge→save）。必须持 codearts_pool_lock：
+    // 同文件 mark_needs_relogin 与 commands 层池读改写共用此锁，未持锁的并发
+    // 读改写会互相覆盖丢更新（GUI 手动拉积分 × 快照任务同刻即触发）
+    {
+        let _pool_guard = state
+            .codearts_pool_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut pool = crate::store::docs::codearts_pool_load(&db);
+        let mut changed = false;
+        if let Some(list) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
+            for a in list.iter_mut() {
+                let Some(aid) = a.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
+                let Some(row) = rows.iter().find(|r| {
+                    r.get("user_id").and_then(Value::as_str) == Some(aid.as_str())
+                        && r.get("ok").and_then(Value::as_bool) == Some(true)
+                }) else { continue };
+                a["credits_balance"] = row.get("total").cloned().unwrap_or(Value::Null);
+                a["credits_fetched_at"] = json!(fs_utils::now_iso());
+                a["credits_expire_at"] = row.get("credits_expire_at").cloned().unwrap_or(Value::Null);
+                changed = true;
+            }
         }
-    }
-    if changed {
-        let _ = crate::store::docs::codearts_pool_save(&db, &pool);
+        if changed {
+            let _ = crate::store::docs::codearts_pool_save(&db, &pool);
+        }
     }
 
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -458,6 +567,10 @@ pub fn fetch_credits(
             "accounts": rows.iter().map(|r| json!({
                 "user_id": r.get("user_id").cloned().unwrap_or_default(),
                 "total": r.get("total").cloned().unwrap_or(Value::Null),
+                // 套餐拆分入快照明细：看板按账号筛选推导时可拆「订购套餐/活动福利」
+                "basic_remain": r.get("basic_remain").cloned().unwrap_or(Value::Null),
+                "bonus_remain": r.get("bonus_remain").cloned().unwrap_or(Value::Null),
+                "expiring": r.get("expiring").cloned().unwrap_or(Value::Null),
             })).collect::<Vec<_>>(),
         });
         let _ = crate::store::docs::codearts_credits_history_upsert(&db, &[snap]);
@@ -495,12 +608,17 @@ pub fn run_snapshot_task(state: &AppState) -> Result<Value, String> {
     if failed.is_empty() && ok {
         return Ok(json!({ "ok": true, "accounts": n }));
     }
-    // 永久失败：无凭证（source=none）/ 4xx（鉴权失效）；429 为限流暂态
+    // 永久失败：无凭证（source=none）/ 4xx（鉴权失效）/ OAuth 永久失效（needs_relogin 行
+    // source="oauth" 且无 http_status，此前漏判被当暂态全天 Err 空转 + 误推每日首败通知）；
+    // 429 为限流暂态
     let is_permanent = |r: &Value| {
         r.get("source").and_then(Value::as_str) == Some("none")
             || r.get("http_status")
                 .and_then(Value::as_i64)
                 .is_some_and(|s| (400..500).contains(&s) && s != 429)
+            || r.get("message")
+                .and_then(Value::as_str)
+                .is_some_and(codearts_common::is_needs_relogin_err)
     };
     let permanent = failed.iter().filter(|r| is_permanent(r)).count();
     let transient = failed.len() - permanent;
@@ -531,10 +649,16 @@ mod tests {
                 {"name":"usageBonusPackageCredit","value":65,"package_credit_amount":13100.0,"package_credit_remain":4462.94}
             ]
         }"#).unwrap();
-        let (total, used, remain, _end, msg) = parse_stats(&raw);
-        assert!(msg.is_empty());
-        assert_eq!(total, Some(13600.0), "总额取 package_credit_amount 而非 value=67");
-        assert_eq!(used, Some(9137.06));
-        assert_eq!(remain, Some(4462.94), "余额取 package_credit_remain");
+        let (stats, _end) = parse_stats(&raw);
+        assert!(stats.msg.is_empty());
+        assert_eq!(stats.total, Some(13600.0), "总额取 package_credit_amount 而非 value=67");
+        assert_eq!(stats.used, Some(9137.06));
+        assert_eq!(stats.remain, Some(4462.94), "余额取 package_credit_remain");
+        // 套餐拆分（官方「套餐与用量」页口径）
+        assert_eq!(stats.basic_amount, Some(500.0), "订购套餐取 usageBasicPackageCredit");
+        assert_eq!(stats.basic_remain, Some(0.0));
+        assert_eq!(stats.bonus_amount, Some(13100.0), "活动福利取 usageBonusPackageCredit");
+        assert_eq!(stats.bonus_remain, Some(4462.94));
+        assert_eq!(stats.expiring, Some(100.0), "即将到期取 package_credit_expiring_amount");
     }
 }
