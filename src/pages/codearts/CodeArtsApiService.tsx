@@ -53,8 +53,8 @@ export default function CodeArtsApiService() {
   const [tagDefs, setTagDefs] = useState<TagView[]>([]);
   // CodeArts 池开关与专属调度参数（与 Trae/Buddy 互不共享）
   const [caEnabled, setCaEnabled] = useState(false);
-  const [caStickyEnabled, setCaStickyEnabled] = useState(false);
-  const [caConcurrency, setCaConcurrency] = useState(1);
+  const [caStickyEnabled, setCaStickyEnabled] = useState(true);
+  const [caConcurrency, setCaConcurrency] = useState(3);
   const [caPoolStickyTtl, setCaPoolStickyTtl] = useState(300);
   const [caStickyTtl, setCaStickyTtl] = useState(1800);
   const [caHedgeMs, setCaHedgeMs] = useState(8000);
@@ -237,8 +237,10 @@ export default function CodeArtsApiService() {
       setCaEnabled(pool.codearts_enabled ?? false);
       // per-pool 调度参数回显（缺省对齐后端 serde default：并发 1 / 池粘性 300s /
       // 会话粘性 1800s / 对冲 8s）
-      setCaStickyEnabled(pool.codearts_sticky_enabled ?? false);
-      setCaConcurrency(pool.codearts_account_concurrency_limit ?? 1);
+      // 回退值与后端 serde 默认一致：粘性默认开（保上游 prompt cache），
+      // 并发上限默认 3（= 码道每账号会话名额数）
+      setCaStickyEnabled(pool.codearts_sticky_enabled ?? true);
+      setCaConcurrency(pool.codearts_account_concurrency_limit ?? 3);
       setCaPoolStickyTtl(pool.codearts_pool_sticky_ttl_secs ?? 300);
       setCaStickyTtl(pool.codearts_sticky_ttl_secs ?? 1800);
       setCaHedgeMs(pool.codearts_hedge_threshold_ms ?? 8_000);
@@ -778,7 +780,7 @@ export default function CodeArtsApiService() {
                     <div className="flex items-center justify-between gap-3">
                       <span className="min-w-0">
                         <span className="block text-xs text-slate-700 dark:text-zinc-200">
-                          账号并发上限
+                          账号并发上限（码道每账号名额为 3）
                         </span>
                         <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
                           单账号在途请求数达到上限即让位其他账号（全部 busy 时取负载最小者）；
