@@ -1692,6 +1692,9 @@ pub async fn codearts_aggregate_chat(
             // 模型级冷却早退（同流式口径）：模型级现象换号无效，
             // 逐账号硬打整池只是徒付上游往返 + 会话名额
             if let Some(remain) = model_cooling_remaining_secs(&model) {
+                // 记账口径对齐流式早退分支：失败也落用量桶，否则看板该模型少计一次
+                state.record_usage_codearts(&model, "-", &key_id, false, stream,
+                    start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
                 return Err(format!(
                     "upstream 429 error: model {model} cooling down, retry after {remain}s（模型级繁忙/故障冷却中，换号无效）"
                 ));
