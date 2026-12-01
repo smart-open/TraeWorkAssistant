@@ -74,6 +74,9 @@ fn snapshot_stamp(path: &Path) -> Option<std::time::SystemTime> {
 // 后到者进锁时 mtime 已变 → 重开拿到对方键 → 再写自己的，互不吞键。
 // 锁名 `Global\AIWorkAssistant.vault.save.{data_dir哈希前16}`（新增保护，
 // 无历史命名兼容包袱；scope 单段点分——内核对象命名空间无目录层级）
+// 注意：struct 本体必须随平台门控（impl/Drop 已是 cfg(windows)）——否则 macOS
+// 侧 145 行同名定义 E0428 重复，Windows 编译排除 mac 块无法暴露
+#[cfg(windows)]
 struct VaultWriteGuard {
     #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
