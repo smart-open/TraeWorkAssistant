@@ -1,4 +1,6 @@
 import type {
+  CodeartsCreditsSnapshot,
+  CodeartsUsageDailyRow,
   CreditsDailySnapshot,
   QoderCheckinRecord,
   QoderCreditsSnapshot,
@@ -213,4 +215,71 @@ export function qoderEarnedByDateFiltered(
     if (reward > 0) m.set(r.date, (m.get(r.date) ?? 0) + reward);
   }
   return m;
+}
+
+/**
+ * CodeArts 本地快照差分（codearts_credits_history，日合计，365 天）。
+ * CodeArts 官方「套餐与用量」页仅含余额口径、无按日消耗明细 → 本地快照差分是
+ * 消耗侧唯一来源；快照无按模型粒度，models 恒为空（模型排行展示空态）。
+ * consumed=null（首日/账号数变动日）不进 points，对齐 Qoder「不可比日不计入」口径。
+ */
+export function codeartsSnapshotsToPoints(snaps: CodeartsCreditsSnapshot[]): BoardPoint[] {
+  return snaps
+    .filter((s) => s.consumed != null)
+    .map((s) => ({ date: s.date.slice(0, 10), credits: s.consumed ?? 0, models: {} }));
+}
+
+/**
+ * CodeArts 官网每日用量 → BoardPoint[]（官方源；天×账号×模型明细聚合为日×模型）。
+ * 数据链路：codearts_usage_daily_query 落库行（pt/ct/tokens/credits/model）→ 日粒度合并。
+ * 消耗积分与 Token 同源共用：credits=Σcredits、tokens=Σtokens、calls=Σ(pt>0|ct>0 行数近似)；
+ * 模型明细同时携带 credits/tokens（积分统计与 Token 统计各取所需）。
+ */
+export function codeartsUsageDailyToPoints(rows: CodeartsUsageDailyRow[] | null): BoardPoint[] {
+  if (!rows) return [];
+  const byDate = new Map<string, BoardPoint>();
+  for (const r of rows) {
+    const date = r.date.slice(0, 10);
+    let p = byDate.get(date);
+    if (!p) {
+      p = { date, models: {} };
+      byDate.set(date, p);
+    }
+    p.credits = (p.credits ?? 0) + (r.credits ?? 0);
+    p.tokens = (p.tokens ?? 0) + (r.tokens ?? 0);
+    if ((r.pt ?? 0) > 0 || (r.ct ?? 0) > 0) p.calls = (p.calls ?? 0) + 1;
+    const m = (p.models[r.model] ??= {});
+    m.credits = (m.credits ?? 0) + (r.credits ?? 0);
+    m.tokens = (m.tokens ?? 0) + (r.tokens ?? 0);
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
+ * CodeArts 区间「获得积分」：快照 earned 合计（当日签到奖励合计，无签到记录日为 0）。
+ * CodeArts 有每日签到（最高 1000 积分/日），earned 来自签到逐笔领取落库行按日合计；
+ * 快照缺 earned 字段的老行跳过。
+ */
+export function codeartsEarnedByDate(snaps: CodeartsCreditsSnapshot[]): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const s of snaps) {
+    if (s.earned != null && s.earned > 0) m.set(s.date, (m.get(s.date) ?? 0) + s.earned);
+  }
+  return m;
+}
+
+/**
+ * CodeArts 区间「获得积分」按账号筛选（issue #82 问题4-1 同款）：
+ * 快照 accounts 维度仅含 uid → 当前余额/套餐拆分（types.ts accounts 语义），
+ * 无「按账号当日获得」字段——筛选态无逐账号获得明细可落，如实返回空 Map
+ * （趋势图「获得」线留空），绝不回退用余额冒充获得量（否则曲线变成恒定
+ * 高位余额直线，数值虚高失真）。无筛选口径时由调用方改用签到流水求和。
+ */
+export function codeartsEarnedByDateFiltered(
+  snaps: CodeartsCreditsSnapshot[],
+  uids: Set<string>,
+): Map<string, number> {
+  void snaps;
+  void uids;
+  return new Map<string, number>();
 }

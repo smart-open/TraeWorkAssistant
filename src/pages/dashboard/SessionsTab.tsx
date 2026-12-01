@@ -4,7 +4,7 @@ import { Badge, EmptyState, Spinner } from '../../components/ui';
 import { api } from '../../lib/tauri';
 import { fmtCredits, fmtTokens } from '../../lib/format';
 import { useAppStore } from '../../store';
-import type { UsageSessionView, UsageSessionsResult } from '../../types';
+import type { CodeartsSessionsResult, CodeartsUsageStatus, UsageSessionView, UsageSessionsResult } from '../../types';
 import type { PlatformScope } from './KpiRow';
 
 /**
@@ -16,7 +16,9 @@ import type { PlatformScope } from './KpiRow';
  * Qoder 数据源为 API 网关请求级本地流水（issue #82 问题5：官网无会话明细接口，
  * 由 record_usage_qoder 转发时逐请求落库），无费用/缓存 token 字段 → 相应列隐藏。
  * Qoder 行支持展开看各轮请求级明细（键口径 session_id ∪ preview，纯本地零网络；
- * 已被定时合并的历史区间展开仅返回聚合行）。
+ * 已被定时合并的历史区间展开仅返回聚合行）；
+ * CodeArts 数据源为官网每日用量同步落库（SyncUserDailyIndicators 天×模型粒度，
+ * 上游无会话概念 → 按「天×账号×模型」聚合行模拟，列头相应调整）。
  */
 
 const PAGE_SIZE = 50;
@@ -50,7 +52,8 @@ export default function SessionsTab({
   const [model, setModel] = useState('');
   const [userId, setUserId] = useState('');
   const [page, setPage] = useState(1);
-  const [data, setData] = useState<UsageSessionsResult | null>(null);
+  // data 允许 CodeartsSessionsResult（含 has_data 同步状态标记；其余平台形态一致）
+  const [data, setData] = useState<UsageSessionsResult | CodeartsSessionsResult | null>(null);
   const [loading, setLoading] = useState(false);
   // 审查 No.11：查询失败持久错误态（toast 稍纵即逝；横幅保留至下次成功查询）
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +68,12 @@ export default function SessionsTab({
   const [detailError, setDetailError] = useState<string | null>(null);
   // 明细请求序号守卫：快速切换展开行时旧响应可能后到，仅最新一次请求可写明细态
   const detailSeqRef = useRef(0);
+  // CodeArts 专属：官方用量同步进行中标记 + 本地刷新键（同步完成后触发重查落库）
+  const [syncing, setSyncing] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
+  // CodeArts 专属：同步状态（上次同步点/最早数据日期；纯缓存零网络）——此前
+  // codearts_usage_status 命令无任何前端调用方（死接口），接线到筛选行展示
+  const [usageStatus, setUsageStatus] = useState<CodeartsUsageStatus | null>(null);
 
   const toggleDetail = (key: string, r: UsageSessionView) => {
     if (expandedKey === key) {
@@ -105,8 +114,25 @@ export default function SessionsTab({
   useEffect(() => {
     setModelsUnion([]);
     setModel('');
+    // 切平台彻底清态（审查修复）：账号 uid 命名空间跨平台不同，残留 userId 恒空结果；
+    // 旧 data 不清会在新查询返回前残留上一平台的行（串数据）；页码同理越界
+    setUserId('');
+    setPage(1);
+    setData(null);
+    setSyncing(false);
+    setUsageStatus(null);
     resetExpanded();
   }, [scope, resetExpanded]);
+
+  // CodeArts 同步状态：进入该平台 / 同步完成（refreshTick）/ 全局刷新（refreshKey）后重查；
+  // 失败静默（纯展示性信息，不打断主查询）
+  useEffect(() => {
+    if (scope !== 'codearts') return;
+    api.codearts
+      .usageStatus()
+      .then((s) => setUsageStatus(s))
+      .catch(() => setUsageStatus(null));
+  }, [scope, refreshTick, refreshKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -125,7 +151,11 @@ export default function SessionsTab({
         ? api.workbuddy.usageSessions
         : scope === 'qoder'
           ? api.qoder.usageSessions
-          : api.accounts.usageSessions;
+          : scope === 'codearts'
+            ? // CodeArts 官网数据由每日用量同步落库（SyncUserDailyIndicators 天×模型粒度，
+              // 无会话级明细）→ codearts_usage_sessions_query 按「天×账号×模型」聚合行模拟
+              api.codearts.usageSessions
+            : api.accounts.usageSessions;
     fetchFn({
       start,
       end,
@@ -158,7 +188,7 @@ export default function SessionsTab({
     return () => {
       cancelled = true;
     };
-  }, [scope, start, end, model, userId, page, refreshKey, pushToast]);
+  }, [scope, start, end, model, userId, page, refreshKey, refreshTick, pushToast]);
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
   // issue #82 问题2：Buddy 官网请求级行无 token、费用字段 → 隐藏这两列（恒显示 '—' 无信息量）。
@@ -233,6 +263,22 @@ export default function SessionsTab({
           ))}
         </select>
         {loading && <span className="text-xs text-slate-400">加载中…</span>}
+        {scope === 'codearts' && usageStatus && (
+          <span
+            className="text-xs text-slate-400"
+            title={
+              usageStatus.min_date
+                ? `最早数据日期 ${usageStatus.min_date}（增量同步自此持续推进）`
+                : '官网每日用量从未同步过'
+            }
+          >
+            {usageStatus.last_sync_end
+              ? `上次同步至 ${usageStatus.last_sync_end}`
+              : usageStatus.has_data
+                ? '已落库（上次同步点未知）'
+                : '从未同步'}
+          </span>
+        )}
       </div>
 
       {error && (
@@ -244,15 +290,49 @@ export default function SessionsTab({
 
       {data && data.total === 0 ? (
         // fetched_at > 0 表示已成功拉取过缓存：total===0 属筛选后无结果，不再引导刷新（审查 P4）
-        <EmptyState
-          icon={<MessagesSquare size={22} />}
-          title="暂无会话明细"
-          hint={
-            data.fetched_at > 0
-              ? '当前筛选条件下暂无会话记录，可调整时间范围、账号或模型后重试。'
-              : '点击右上角「刷新数据」拉取消耗明细后查看；仅展示已拉取缓存窗口内的会话。'
-          }
-        />
+        // CodeArts 专属：has_data=false 表示官网每日用量从未同步过 → 引导一键同步
+        (() => {
+          const noCodeartsData =
+            scope === 'codearts' && (data as CodeartsSessionsResult).has_data === false;
+          return (
+            <EmptyState
+              icon={<MessagesSquare size={22} />}
+              title="暂无会话明细"
+              hint={
+                noCodeartsData
+                  ? '尚未同步 CodeArts 官网每日用量数据，点击下方按钮同步后即可查看。'
+                  : data.fetched_at > 0
+                    ? '当前筛选条件下暂无会话记录，可调整时间范围、账号或模型后重试。'
+                    : '点击右上角「刷新数据」拉取消耗明细后查看；仅展示已拉取缓存窗口内的会话。'
+              }
+            >
+              {noCodeartsData && (
+                <button
+                  className="btn btn-primary !text-xs"
+                  disabled={syncing}
+                  onClick={() => {
+                    setSyncing(true);
+                    api.codearts
+                      .usageSync(undefined, true)
+                      .then((r) => {
+                        pushToast(
+                          r.ok_count > 0 ? 'success' : 'error',
+                          r.ok_count > 0
+                            ? `同步完成：${r.ok_count}/${r.accounts.length} 个账号成功`
+                            : `同步失败：${r.message || '所有账号均未成功，请检查账号凭据'}`,
+                        );
+                        setRefreshTick((t) => t + 1);
+                      })
+                      .catch((err) => pushToast('error', `同步失败：${String(err)}`))
+                      .finally(() => setSyncing(false));
+                  }}
+                >
+                  {syncing ? '同步中…' : '同步官方用量'}
+                </button>
+              )}
+            </EmptyState>
+          );
+        })()
       ) : (
         <div className="card overflow-hidden">
           <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3 dark:border-zinc-800">

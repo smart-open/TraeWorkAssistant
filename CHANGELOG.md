@@ -6,6 +6,49 @@
 
 ---
 
+## [1.7.0] · 2026-12-01 · 语义移植 main 937ab9b => 720cee3b（33 提交：CodeArts 第六资源池 + 3.9.6/3.9.7 批次）
+
+> 跳过桌面/OS 专属项：豆包全链路、桌面 schtasks 双轨定时任务与 startup_auto_checkin（docker 统一走应用内 scheduler，新增 CodeArts 五任务）、portable 打包修复（Windows CI）、Tauri 壳命令注册与自动开浏览器（CodeArts OAuth 改「打开授权页 URL + 手动粘贴授权码」两步流，CSRF/ticket 校验保留）。
+
+### 新功能
+- **CodeArts（华为云码道）第六资源池全链路**：AK/SK 手工录入或浏览器 OAuth（PKCE + DPoP，临时凭证到期前静默续期）入池；每日签到（HMAC 签名，最高 1000 积分/日）；积分快照、官方用量同步、模型目录拉取入统一目录；网关第六池（开关/并发上限/会话粘性/竞速对冲/用量分桶齐备）；前端账号/资源调度/概述/签到/看板五页接入（侧边栏 opt-in 默认隐藏）。
+- **伪流式持久化 + 首字降级（#213 P3）**：伪流式开关/重试预算/keep-alive 间隔改持久化保存（未运行也可改，启动即装载）；新增首字降级阈值（默认 10s，0=关）——首字真超时（窗口耗尽零字节）改投聚合内核合成 SSE 而非冷却换号，首行前 IO 错误保持换号语义。
+- **多账号池不再自我耗尽（#219）**：并发会话满改 3s 秒级让位并主动补回收名额；单账号限流只落软提示不冻结模型，全账号轮换失败才升级模型级冷却；耗尽错误附实际尝试账号清单。
+
+### 修复与加强
+- **Intl 真实模型直连透传（#233，上游 PR #234；docker 侧经 PR #232 审查合入）**：buddy-ai 国际档开启时 `gpt-*`/`gemini-*` 等目录内真实模型不再被内置系列通配改写；别名/自定义规则优先级保留。
+- **Trae UID 融合账号 OAuth 修复（#231）**：回调 userId 与新签 JWT 口径不一致时服务端权威校验，融合组放行；库内旧 uid 原位合并，不再重复建号。
+- **网关与调度**：reserve 失效修复 + 预估记账主动刷新 + 粘性到期让位；503 归因键候选对齐直连口径，上游风控禁用 503 显式携带 `upstream_restricted` 注记。
+- **WB 域审查修复**：流内 error 保留真实错误、刷新传输层瞬时错误放行换号、BadJwt 归永久类、growth 死号跳过、代理日志脱敏。
+- **CodeArts 并发加固**：签到跨进程互斥、vault 跨进程写锁、排队码不误熔断账号、断网不污染账号与模型池、上游限流归因分轨全冷回 429。
+- **Qoder 与网关接入**：CN 兜底模型表更新至 2026-11-27 实抓；pool_set 透传 CodeArts 十项调度参数、API Keys 绑定 CodeArts 池生效、cmd_bridge 白名单补 23 个 codearts 命令、`pseudo_ttft_fallback_get/set` 新命令。
+
+### 知悉项不修（上游同源）
+- 诊断落盘（codearts_identity_debug.json）默认关；OAuth 端口占用提示随回环服务器裁剪不适用（docker 无回环服务器）。
+
+### 提交前全面审查修复（5 子代理分模块）
+- **High**：`RT_EVENT_NAMES` 补 `codearts-checkin-progress` / `codearts-oauth-progress` / `codearts-oauth-done` 三事件名（WS/SSE 推送共用清单，缺名将致五页推送静默丢失）。
+- **High**：codearts 签到日历 `"index": i` 改 1 基（`i + 1`），对齐 qoder/wb/trae 契约——上游 store 消费端同按 1 基，属上游同源共病，需回提 main。
+- **Medium**：api_keys fail-closed 保护态整套移植（行表存储模型适配）：registry 任一行反序列化失败即拒保存、modify/flush 带保护态检查、persist 失败返 Err + 60s 日志节流；附回归测试。
+- **Medium**：`shared_groups.rs` 补 buddy_ai 账号分组列表覆盖 + Buddy 回落臂 + 分组 ID/codearts 分组清理段。
+- **Medium**：`run_cli_task`（tasks/mod.rs）补 7 个存量命令臂（trae-jwt-renew / models-sync / wb-catalog-sync / trae-checkin / wb-growth / wb-credits-snapshot / trae-credits-snapshot，复用 `scheduler::run_task`）。
+- **前端**：SchedulerTasksCard 补 codearts 五任务描述；CodeArtsSettings 经 overrides 将 usage-sync 卡内开关与记忆档位联动；Sidebar effect 补 `settings?.codearts_visible` 依赖（上游同源缺口，需回提 main）；CodeArtsCheckin 两处 find 补稀疏空洞防御；user-manual §8.1 补 Qoder 5 + Buddy 国际版 4 任务行。
+- 知悉不修：上游 4b49f685 MiniMax 改名等 dispatch 测试语义 docker 已有等价覆盖（t39/t40/t48 系列 + 耗尽归因 app_log 断言）；usage-sync 时刻二级回退双入口为 docker 既有架构分叉。
+
+### 提交前全面审查修复·第二轮（4 子代理分模块 + 修复）
+- **High**：`vault.rs open()` 恢复快照加载——1.7.0 移植时误删 `load_snapshot`（iota_stronghold 2.1.0 `load_client` 只读内存快照，`Stronghold::default()` 内存快照为空），存量部署/CLI 子进程/他进程重写后重开 vault 必失败并误报「密钥不匹配」，vault 全链路瘫痪；附决策注释与往返单测印证。
+- **High**：`tags.rs` 孤儿标签自愈 `known_uids` 补 `codearts_accounts` / `buddy_ai_accounts` 两账号源——缺任一都会在下次 `tags_list` 时把两池账号的标签绑定当孤儿整批误删；删标签的 api_pool 清理同步补 `buddy_ai_tag_ids` / `codearts_tag_ids`（防悬空筛选引用）。
+- **Medium**：`shared_groups.rs` 删除分组预检补 `buddy_ai_accounts` fail-closed 读（①g 回落臂为吞错版加载，异常路径会复活 group_id 悬空引用）。
+- **Medium**：定时任务卡固定周期任务渲染修正——后端 `every6h` 特判纳入 `codearts-refresh`；卡内时刻输入改 `HH:MM` 形态守卫，非每日档（hourly/every_hours/every_days）一律徽标展示（此前会把「每6小时」塞进 `<input type="time">` 且编辑值被后端忽略）；CodeArtsSettings 卡内 checkin/refresh 开关经 overrides 绑定 `auto_checkin` / `token_renew_enabled`（消除与左列设置的双源口径漂移）。
+- **Medium**：CodeArtsApiService 分组筛选预览改用 `api.groups.sharedList()`（含 ca- 成员）——原 `groups.list()` 只含 Trae 成员表，勾选分组后预览恒「筛选外」/空集误导告警（上游同源缺口，需回提 main）。
+- **Low**：scheduler `board_platform` 补 `codearts-credits-snapshot` 映射（积分快照落库后看板静默刷新，附回归断言，上游同源缺口需回提 main）；DPoP jti 熵池故障改 Err 上抛（网关热路径不再 panic）；codearts 两处落库裁剪基线统一 `business_today()`；OAuth 手动粘贴双 toast 收敛（事件侧让位提交侧）；types.ts `added_at`/`group_id` 类型对齐后端序列化；ApiKeysManager 移除重复池状态拉取；三处残留桌面文案改服务端口径。
+- 知悉不修：`MANUAL_SESSION` 全局单槽双管理员并发登录互相覆盖（可用性，CSRF 无漏洞；上游同源）；`soft_cooldown_stats` 不区分限流/Server 熔断类别（PoolCooling 文案口径，上游同源）；`codearts_accounts_export` 经 admin API 回显明文凭证（备份迁移设计内，前端强确认）；codearts 池未挂 `credit_refresh_hook`（对齐上游四池口径）。
+
+### 验证
+- `cargo test --workspace`（1125+13 通过 / 0 失败 / 15 忽略）/ `cargo check` 零警告 / `tsc --noEmit` 零错误 / `vitest` 92 用例全过。
+
+---
+
 ## [1.6.6] · 2026-11-21 · 语义移植 main b075a81 => 937ab9b（11 提交）
 
 > 跳过桌面/OS 专属项（workbuddy_atrest、device_proxy、doubao、TLS ring 收敛、前端 Tauri 接线等）。

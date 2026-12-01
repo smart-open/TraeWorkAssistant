@@ -206,6 +206,9 @@ pub struct AppState {
     pub jwt_refresh_lock: Arc<Mutex<()>>,
     /// Qoder 账号池整池读写锁：防并发整池覆盖丢写（直操原始 JSON 路径共用）
     pub qoder_pool_lock: Arc<Mutex<()>>,
+    /// CodeArts（华为云码道）账号池读-改-写互斥：AK/SK 入池/改名/移除/
+    /// 签到回写等路径并发时整池覆盖会丢更新，统一持锁执行
+    pub codearts_pool_lock: Arc<Mutex<()>>,
     /// WorkBuddy 账号池读-改-写互斥：全部「load_pool→内存改→save_pool」写点
     /// （命令线程/后台刷新线程/调度器三方并发）持锁执行，防旧副本整文档覆盖
     /// 丢账号（lost-update）；长窗口网络调用（回填/续期）在锁外完成后短临界区写回
@@ -268,6 +271,7 @@ impl AppState {
             data_dir,
             jwt_refresh_lock: Arc::new(Mutex::new(())),
             qoder_pool_lock: Arc::new(Mutex::new(())),
+            codearts_pool_lock: Arc::new(Mutex::new(())),
             wb_pool_lock: Arc::new(Mutex::new(())),
             buddy_ai_pool_lock: Arc::new(Mutex::new(())),
             group_defs_lock: Arc::new(Mutex::new(())),
@@ -282,6 +286,7 @@ impl AppState {
             data_dir,
             jwt_refresh_lock: Arc::new(Mutex::new(())),
             qoder_pool_lock: Arc::new(Mutex::new(())),
+            codearts_pool_lock: Arc::new(Mutex::new(())),
             wb_pool_lock: Arc::new(Mutex::new(())),
             buddy_ai_pool_lock: Arc::new(Mutex::new(())),
             group_defs_lock: Arc::new(Mutex::new(())),
@@ -343,6 +348,9 @@ impl AppState {
             || s.proxy_domains == crate::models::legacy_proxy_domains()
             || s.proxy_domains == crate::models::legacy_proxy_domains_with_doubao()
             || s.proxy_domains == crate::models::legacy_proxy_domains_narrow()
+            // CodeArts（华为云码道）：API 走 snap-access/sts *.cn-north-4.myhuaweicloud.com，
+            // OAuth 门户走 codearts.huaweicloud.com——未自定义过则从上一版默认迁移补上
+            || s.proxy_domains == crate::models::legacy_proxy_domains_without_codearts()
         {
             s.proxy_domains = crate::models::default_proxy_domains();
         }
@@ -416,10 +424,13 @@ impl AppState {
             s.hidden_apps.sort_unstable();
             s.hidden_apps.dedup();
         }
+        // codearts（华为云码道）：hidden_apps 不放行——其可见性走独立 opt-in 开关
+        // codearts_visible（与 buddy-ai 同构），不进隐藏列表
         // 自定义图标归一：丢弃非法 key 与空图标名（等于未配置）；非法图标名不在此校验，
         // 前端 resolveAppIcon 未命中即回退默认图标（候选表只有前端持有，避免后端重复维护）。
         // buddy-ai（BuddyAI 国际版）：图标自定义放行（应用显示面板行首入口），
-        // hidden_apps 不放行（可见性走独立 opt-in 开关）
+        // hidden_apps 不放行（可见性走独立 opt-in 开关）；
+        // codearts（华为云码道）：同 buddy-ai 口径，图标放行、可见性走 codearts_visible opt-in
         s.app_icons
             .retain(|k, v| crate::models::is_valid_app_key(k) && !v.trim().is_empty());
         // 应用显示顺序归一：仅保留合法 key + 保序去重（HashSet 全量去重——

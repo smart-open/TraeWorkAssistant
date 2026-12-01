@@ -30,6 +30,9 @@ pub const TRAE_NS: &str = "t:";
 /// Buddy 国际版（buddy-ai）线命名空间前缀（§4.2：与 q:/t:/无前缀四线隔离，
 /// Intl 池显式会话粘性）
 pub const BUDDY_AI_NS: &str = "g:";
+/// CodeArts 线命名空间前缀（阶段2：与 g:/q:/t:/无前缀多线隔离，sticky_bindings
+/// 表内按前缀隔离，CodeArts 账号 id（ca- 前缀）与其余池天然不冲突）
+pub const CODEARTS_NS: &str = "c:";
 /// 落盘节流间隔：距上次成功保存不足该时长则跳过本次写盘
 const SAVE_THROTTLE_MS: u64 = 1000;
 

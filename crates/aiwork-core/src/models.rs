@@ -254,6 +254,12 @@ pub struct Settings {
     /// buddy-ai 模型目录同步触发时刻 HH:MM（默认 05:55；资源调度页可改）
     #[serde(default = "default_buddy_ai_catalog_sync_hhmm")]
     pub buddy_ai_catalog_sync_hhmm: String,
+    /// CodeArts 模型目录每日同步开关（CodeArts 资源调度页，默认开；无账号时调度静默跳过）
+    #[serde(default = "default_true")]
+    pub codearts_catalog_sync_enabled: bool,
+    /// CodeArts 模型目录同步触发时刻 HH:MM（默认 05:58，错峰各池目录同步）
+    #[serde(default = "default_codearts_catalog_sync_hhmm")]
+    pub codearts_catalog_sync_hhmm: String,
     // ── 侧边栏应用显示（仅 UI 偏好：隐藏不停功能、不删数据、不影响计划任务） ──
     /// 固定应用：始终显示在侧边栏且不可隐藏（radio 单选，默认 trae）
     #[serde(default = "default_pinned_app")]
@@ -275,6 +281,12 @@ pub struct Settings {
     /// 系统设置-应用显示面板勾选后置 true（移植 main f5f2cd3..61cc245）
     #[serde(default)]
     pub buddy_ai_visible: bool,
+    /// CodeArts（华为云码道）应用 Tab 显示开关（默认 false = 不展示）：
+    /// 与 buddy-ai 同构的独立 opt-in 开关——存量用户 hidden_apps 已持久化为 []，
+    /// 借道隐藏列表无法区分「默认隐藏」与「用户显式取消隐藏」；
+    /// 系统设置-应用显示面板勾选后置 true
+    #[serde(default)]
+    pub codearts_visible: bool,
     /// 会话明细概述显示开关（issue #82 T6.1，默认开；关闭仅隐藏 UI 展示，不删存量缓存）
     #[serde(default = "default_true")]
     pub sessions_preview_enabled: bool,
@@ -285,7 +297,7 @@ pub struct Settings {
 /// 新增应用时仅需改此处与前端 APP_TABS。hidden_apps 读取侧有意不用本谓词：
 /// buddy-ai 可见性走独立 opt-in 开关 buddy_ai_visible，不进隐藏列表（见 state.rs）
 pub fn is_valid_app_key(k: &str) -> bool {
-    matches!(k, "trae" | "buddy" | "qoder" | "buddy-ai")
+    matches!(k, "trae" | "buddy" | "qoder" | "codearts" | "buddy-ai")
 }
 
 fn default_api_port() -> u16 {
@@ -350,6 +362,10 @@ fn default_retry() -> i32 {
 fn default_notify() -> String {
     "toast".into()
 }
+/// CodeArts 模型目录同步默认时刻（错峰 Trae 05:40 / Buddy 05:45 / Qoder 05:50 / buddy-ai 05:55）
+fn default_codearts_catalog_sync_hhmm() -> String {
+    "05:58".into()
+}
 fn default_retention() -> i32 {
     30
 }
@@ -357,6 +373,13 @@ fn default_retention() -> i32 {
 /// 其余透明直通）。完整覆盖字节系九组域；带证书锁定的客户端域（豆包 ttnet 原生栈）
 /// 由自适应降级兜底：连续 3 次握手被客户端中止自动转透明直通（重启代理复位）。
 pub fn default_proxy_domains() -> String {
+    "trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com,myhuaweicloud.com,codearts.huaweicloud.com,huaweicloud.com".into()
+}
+
+/// 上一版默认域名列表（未含 CodeArts 三域）：CodeArts（华为云码道）的 API 走
+/// snap-access / sts *.cn-north-4.myhuaweicloud.com，OAuth 门户走 codearts.huaweicloud.com——
+/// 已持久化该旧默认的存量用户升级后无缝补上（用户自定义过则不动）
+pub fn legacy_proxy_domains_without_codearts() -> String {
     "trae.cn,trae.com.cn,mchost.guru,zijieapi.com,bytedance.com,volcengine.com,volces.com,treecode.com,doubao.com".into()
 }
 
@@ -685,6 +708,13 @@ pub struct ApiPoolFile {
     /// buddy-ai 档换号重试预算（issue #213 阶段2 同构，独立配置）
     #[serde(default)]
     pub buddy_ai_retry_budget: u32,
+    /// 伪流式首字降级阈值秒（issue #213 P3-3）：流式路径首字等待超时（F-34，
+    /// 上游 10s 零字节）时——若本值 > 0 且伪流式开关关，该请求终止流式轮换
+    /// 改投聚合内核合成 SSE（客户端零流出，无拼接风险；慢首字 ≠ 账号故障，
+    /// 不冷却账号）；0 = 关闭降级（保持既有换号语义）。伪流式开关开时本值
+    /// 不参与判定（流式路径不会被走到）
+    #[serde(default = "default_pseudo_ttft_fallback_secs")]
+    pub pseudo_ttft_fallback_secs: u64,
     /// Qwen3.8-Flash 免费活动倍率覆盖（资源调度页模型目录开关，默认开）：
     /// 开启时该模型目录/兜底倍率按 0 处理——/v1/models 展示 0× + 取号豁免
     /// 零积分过滤（issue #111：上游免费活动期 billable=false 不扣分，但
@@ -703,6 +733,39 @@ pub struct ApiPoolFile {
     pub wb_tag_ids: Vec<String>,
     #[serde(default)]
     pub qoder_tag_ids: Vec<String>,
+    // ── CodeArts（华为云码道）独立池配置（阶段2）────────────────────────────
+    /// CodeArts 上游开关（默认关，资源调度页显式开启）
+    #[serde(default)]
+    pub codearts_enabled: bool,
+    /// CodeArts 池调度策略（空 = 跟随 Trae 池）
+    #[serde(default)]
+    pub codearts_strategy: String,
+    /// CodeArts 池入池白名单（ca- 前缀账号 id）；空 = 全部含凭证账号入池
+    #[serde(default)]
+    pub codearts_enabled_uids: Vec<String>,
+    /// CodeArts 池分组筛选（共享分组体系）；空 = 不限分组
+    #[serde(default)]
+    pub codearts_group_ids: Vec<String>,
+    /// CodeArts 池标签筛选；空 = 不限
+    #[serde(default)]
+    pub codearts_tag_ids: Vec<String>,
+    /// CodeArts 慢请求竞速对冲阈值毫秒（0 = 关闭；预留）
+    #[serde(default = "default_hedge_threshold_ms")]
+    pub codearts_hedge_threshold_ms: u64,
+    /// CodeArts 会话粘性开关（默认开）：同一对话绑定同一账号，保住上游
+    /// prompt cache。CodeArts 每轮都把完整历史重新 prefill（实测单账号约
+    /// 40 万 token/轮），多账号池下不粘性 = 每轮换号 = 缓存全 miss。
+    #[serde(default = "default_codearts_sticky_enabled")]
+    pub codearts_sticky_enabled: bool,
+    /// CodeArts 池账号并发上限（默认 3 = 上游每账号会话名额数；0 = 不限）
+    #[serde(default = "default_codearts_concurrency_limit")]
+    pub codearts_account_concurrency_limit: u32,
+    /// CodeArts 池粘性 TTL 秒（默认 300）
+    #[serde(default = "default_pool_sticky_ttl_secs")]
+    pub codearts_pool_sticky_ttl_secs: u64,
+    /// CodeArts 显式会话粘性 TTL 秒（默认 1800；预留）
+    #[serde(default = "default_sticky_ttl_secs")]
+    pub codearts_sticky_ttl_secs: u64,
 }
 
 fn default_hedge_threshold_ms() -> u64 {
@@ -713,6 +776,24 @@ fn default_hedge_threshold_ms() -> u64 {
 
 fn default_account_concurrency_limit() -> u32 {
     1
+}
+
+/// CodeArts 池账号并发上限默认值：**必须与上游会话名额一致（3）**。
+///
+/// 码道单账号硬性只给 3 个并发会话名额（见 `codearts_route` 的会话登记协议），
+/// 本地上限设得比它低是纯浪费（明明还有名额却不发请求），设得比它高则必然
+/// 换来 `TM.00001041`——而 1041 在成规模的池上会连带惩罚账号。故默认对齐 3。
+fn default_codearts_concurrency_limit() -> u32 {
+    3
+}
+
+/// CodeArts 会话粘性默认值：开。
+///
+/// 同一对话绑定同一账号才能吃到上游 prompt cache。CodeArts 每轮都把完整历史
+/// 重新 prefill（实测单账号约 40 万 token/轮），多账号池下不粘性 = 每轮换号
+/// = 缓存全 miss，既烧额度也把上游令牌桶推高。
+fn default_codearts_sticky_enabled() -> bool {
+    true
 }
 
 fn default_pool_sticky_ttl_secs() -> u64 {
@@ -732,6 +813,11 @@ fn default_sticky_ttl_secs() -> u64 {
 /// 伪流式等待期 keep-alive 间隔秒默认值（issue #213）：5s 防中间层空闲超时
 fn default_pseudo_keepalive_secs() -> u64 {
     5
+}
+
+/// 伪流式首字降级阈值秒默认值（issue #213 P3-3）：与 F-34 首字超时 10s 对齐
+fn default_pseudo_ttft_fallback_secs() -> u64 {
+    10
 }
 
 /// Trae 池参与调度开关默认值：主池历史行为恒可用
@@ -792,6 +878,17 @@ impl Default for ApiPoolFile {
             pseudo_keepalive_secs: default_pseudo_keepalive_secs(),
             wb_retry_budget: 0,
             buddy_ai_retry_budget: 0,
+            pseudo_ttft_fallback_secs: default_pseudo_ttft_fallback_secs(),
+            codearts_enabled: false,
+            codearts_strategy: String::new(),
+            codearts_enabled_uids: Vec::new(),
+            codearts_group_ids: Vec::new(),
+            codearts_tag_ids: Vec::new(),
+            codearts_hedge_threshold_ms: default_hedge_threshold_ms(),
+            codearts_sticky_enabled: default_codearts_sticky_enabled(),
+            codearts_account_concurrency_limit: default_codearts_concurrency_limit(),
+            codearts_pool_sticky_ttl_secs: default_pool_sticky_ttl_secs(),
+            codearts_sticky_ttl_secs: default_sticky_ttl_secs(),
         }
     }
 }

@@ -8,7 +8,7 @@ import { fmtCredits } from '../../lib/format';
  */
 
 /** 数据源平台维度（Tab 内部过滤用；页面级已固定为单平台，无「全部」混合口径） */
-export type PlatformScope = 'trae' | 'buddy' | 'qoder';
+export type PlatformScope = 'trae' | 'buddy' | 'qoder' | 'codearts';
 
 /** 单平台 KPI 口径（credits-dashboard-plan.md §2.1） */
 export interface PlatformKpi {
@@ -37,7 +37,7 @@ export default function KpiRow({
 }: {
   kpi: PlatformKpi;
   /** 页面所属平台（决定 hint 文案） */
-  platform: 'trae' | 'buddy' | 'qoder';
+  platform: 'trae' | 'buddy' | 'qoder' | 'codearts';
   /** 本地日期 YYYY-MM-DD（今日新增/消耗卡 hint） */
   today: string;
   /** 可用积分总数卡 hint（Buddy 缓存/stale 状态说明；无数据时缺省） */
@@ -49,7 +49,14 @@ export default function KpiRow({
   /** 今日消耗卡时效标注（Buddy stale 缓存/快照差分推导均非当日数据）；缺省显示今日日期 */
   consumedHint?: string;
 }) {
-  const label = platform === 'trae' ? 'Trae' : platform === 'buddy' ? 'Buddy' : 'Qoder';
+  const label =
+    platform === 'trae'
+      ? 'Trae'
+      : platform === 'buddy'
+        ? 'Buddy'
+        : platform === 'codearts'
+          ? 'CodeArts'
+          : 'Qoder';
   const avg = kpi.accounts > 0 ? kpi.totalCredits / kpi.accounts : 0;
   return (
     <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
@@ -74,7 +81,9 @@ export default function KpiRow({
             ? '积分包 + 会员包计数'
             : platform === 'qoder'
               ? '剩余积分包 + Plan 订阅重置 · 已用完不计（与到期日历一致）'
-              : '剩余积分包（已用完不计）'
+              : platform === 'codearts'
+                ? '订购套餐 + 活动福利 · 逐账号计数（剩余额度 > 0 才计）'
+                : '剩余积分包（已用完不计）'
         }
         tone="amber"
       />
@@ -97,7 +106,9 @@ export default function KpiRow({
         hint={
           platform === 'qoder'
             ? '积分包 + Plan 订阅重置额度 · 见到期日历'
-            : '按剩余积分额度合计 · 见到期日历'
+            : platform === 'codearts'
+              ? '官方「即将到期」口径 · 见到期日历'
+              : '按剩余积分额度合计 · 见到期日历'
         }
         tone={kpi.expiring7d > 0 ? 'red' : 'green'}
       />

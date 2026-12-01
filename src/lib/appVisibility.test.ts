@@ -10,7 +10,7 @@ const s = (app_order: unknown[]): Settings => ({ app_order }) as unknown as Sett
 describe('getOrderedApps', () => {
   it('null settings / 空 app_order 返回全默认顺序', () => {
     expect(getOrderedApps(null)).toEqual(ALL_APPS);
-    expect(getOrderedApps(s([]))).toEqual(['trae', 'buddy', 'qoder', 'buddy-ai']);
+    expect(getOrderedApps(s([]))).toEqual(['trae', 'buddy', 'qoder', 'codearts', 'buddy-ai']);
   });
 
   it('自定义顺序按 app_order 存储顺序输出，未提及项默认补尾', () => {
@@ -19,6 +19,7 @@ describe('getOrderedApps', () => {
       'trae',
       'buddy',
       'qoder',
+      'codearts',
     ]);
   });
 
@@ -27,6 +28,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'trae',
       'buddy',
+      'codearts',
       'buddy-ai',
     ]);
   });
@@ -36,11 +38,12 @@ describe('getOrderedApps', () => {
       'buddy',
       'trae',
       'qoder',
+      'codearts',
       'buddy-ai',
     ]);
   });
 
   it('老配置只含部分应用时按默认顺序补尾（新版本新增应用兼容）', () => {
-    expect(getOrderedApps(s(['qoder']))).toEqual(['qoder', 'trae', 'buddy', 'buddy-ai']);
+    expect(getOrderedApps(s(['qoder']))).toEqual(['qoder', 'trae', 'buddy', 'codearts', 'buddy-ai']);
   });
 });

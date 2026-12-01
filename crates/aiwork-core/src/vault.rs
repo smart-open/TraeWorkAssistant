@@ -40,10 +40,38 @@ pub struct SecretEntry {
 }
 
 /// vault 会话句柄：engine 句柄 + 快照路径 + 密钥提供者（快照落盘 commit 时需要）
+/// + 打开/最近一次本进程写盘时观察到的快照文件 mtime。
+/// 他进程重写过快照（mtime 变化）→ 下次访问丢弃缓存重开：缓存里的 client 是
+/// 陈旧状态，缺他进程新写的键（续期后的 refresh_token / 新账号凭据）——这是
+/// 「跨进程丢失更新」（快照整文件覆盖写）的读侧防线（上游 2026-11-24 实测事故：
+/// 旧 GUI 进程陈旧 client save() 抹掉 18:47 新录入的 CodeArts 凭据）
 struct VaultHandle {
     sh: Stronghold,
     snapshot: SnapshotPath,
     keyprovider: KeyProvider,
+    disk_stamp: Option<std::time::SystemTime>,
+}
+
+fn snapshot_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// vault 写路径跨进程互斥（语义移植上游 VaultWriteGuard）：mtime 重校验只解决
+/// 「陈旧缓存读/写」；两个进程**同时**走「重校验→改→commit」仍会互相覆盖（都基于
+/// 同一基线）。写序列全程持跨进程互斥体串行化：后到者进锁时 mtime 已变 → 重开
+/// 拿到对方键 → 再写自己的，互不吞键。复用 docker 既有 CrossProcLock（Windows
+/// 命名互斥体 / 非 Windows flock，docker 容器多进程部署同样需要），锁名
+/// `Global\AIWorkAssistant.vault.save.{data_dir哈希前16}`
+fn vault_write_lock(data_dir: &Path) -> Result<crate::tasks::qoder_common::CrossProcLock, String> {
+    let (guard, fail) =
+        crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(data_dir, "vault", "save", 10_000);
+    match guard {
+        Some(g) => Ok(g),
+        None => Err(format!(
+            "vault 写锁被其他进程长期持有（{}），本轮放弃写入",
+            fail.map(|f| f.describe()).unwrap_or_else(|| "未知原因".into())
+        )),
+    }
 }
 
 /// 全局 vault 句柄缓存：**按 conf_path 分桶**（懒加载）；持有锁期间完成读写 +
@@ -196,6 +224,22 @@ fn open(
     // 而不是让「vault 锁已被毒化」错误在所有后续调用上永久传播
     let mut guard = VAULTS.lock().unwrap_or_else(|e| e.into_inner());
     let path = state.conf_path("vault.stronghold");
+    // 快照存在性必须在加载前判定（加载可能立即创建空快照文件）；缓存句柄记录的
+    // disk_stamp 与当前 mtime 不一致 → 他进程重写过快照：缓存的是陈旧 client，
+    // 缺他进程新写的键（续期后的 refresh_token / 新账号凭据）。丢弃重开（读侧也
+    // 重载——陈旧读会让 ensure_fresh 拿到已消耗的 refresh_token，与写侧覆盖同等致命）
+    let cur_stamp = snapshot_stamp(&path);
+    let stale = guard
+        .iter()
+        .find(|(p, _)| p == &path)
+        .is_some_and(|(_, h)| h.disk_stamp != cur_stamp);
+    if stale {
+        log_once(
+            &state.data_dir,
+            "[vault] 快照已被其他进程更新，缓存已重载（检测到多进程并发访问 vault）",
+        );
+        guard.retain(|(p, _)| p != &path);
+    }
     if !guard.iter().any(|(p, _)| p == &path) {
         let password = vault_password(state)?;
         let snapshot = SnapshotPath::from_path(&path);
@@ -203,10 +247,12 @@ fn open(
         let keyprovider = KeyProvider::try_from(Zeroizing::new(password))
             .map_err(|e| format!("vault 密钥初始化失败: {e}"))?;
         let sh = Stronghold::default();
-        // 快照存在性必须在加载前判定（port main aa4ec5a issue #139：供 client
-        // 加载失败时的错配防护判定；首次启动无快照，直接新建 client）
-        let snapshot_exists = path.exists();
-        if snapshot_exists {
+        // 快照文件存在时必须先 load_snapshot 把磁盘快照读进内存（iota_stronghold 2.1.0
+        // 的 load_client 只读内存 self.snapshot，Stronghold::default() 内存快照为空，
+        // 跳过此步 load_client 必报 ClientDataNotPresent——重启/CLI 子进程/他进程重写
+        // 后重开都会误入下方「密钥不匹配」硬报错，vault 全链路瘫痪；1.7.0 移植时误删，
+        // 审查恢复。见单元测试 stronghold_快照往返）
+        if cur_stamp.is_some() {
             sh.load_snapshot(&keyprovider, &snapshot)
                 .map_err(|e| format!("打开 vault 快照失败: {e}"))?;
         }
@@ -216,7 +262,7 @@ fn open(
         // 失败，大概率是 vault_key.bin（或 AIWORK_VAULT_KEY）与快照不匹配（如迁移
         // 期间替换过密钥）——拒绝打开，禁止空 client 经 save() 覆盖原快照
         if sh.load_client(CLIENT_PATH.to_vec()).is_err() {
-            if snapshot_exists {
+            if cur_stamp.is_some() {
                 return Err(format!(
                     "vault 快照已存在但 client 加载失败（{}）：大概率 vault_key.bin 与快照不匹配（如迁移期间替换过密钥）。已拒绝打开，防止空 client 覆盖快照；请恢复匹配的密钥或快照备份",
                     path.display()
@@ -225,9 +271,49 @@ fn open(
             sh.create_client(CLIENT_PATH.to_vec())
                 .map_err(|e| format!("创建 vault client 失败: {e}"))?;
         }
-        guard.push((path, VaultHandle { sh, snapshot, keyprovider }));
+        guard.push((path, VaultHandle { sh, snapshot, keyprovider, disk_stamp: cur_stamp }));
     }
     Ok(guard)
+}
+
+/// 写路径统一入口：跨进程写互斥 + mtime 重校验 + 快照落盘串行化（锁序：
+/// vaultsave 跨进程锁 → VAULTS 进程内锁，无反向获取路径，不成环）。
+/// 所有会 commit 快照的调用（ns_set / ns_remove / 账号凭据写删）必须走此入口
+fn open_write(
+    state: &AppState,
+) -> Result<
+    (
+        crate::tasks::qoder_common::CrossProcLock,
+        std::sync::MutexGuard<'static, Vec<(std::path::PathBuf, VaultHandle)>>,
+    ),
+    String,
+> {
+    let lock = vault_write_lock(&state.data_dir)?;
+    let guard = open(state)?;
+    Ok((lock, guard))
+}
+
+/// 写路径收尾（语义移植上游 with_open(write=true) 收尾）：commit 成功记录新
+/// mtime（省掉下一次访问的必要重载——全程持写锁，stat 与 commit 之间不会有他
+/// 进程插入写盘）；失败即弃缓存：client 状态可能已被改了一半（insert 成功
+/// commit 失败），下次访问强制重开拿到权威磁盘状态
+fn write_finish(
+    guard: &mut std::sync::MutexGuard<'static, Vec<(std::path::PathBuf, VaultHandle)>>,
+    path: &Path,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    match result {
+        Ok(()) => {
+            if let Some((_, h)) = guard.iter_mut().find(|(p, _)| p == path) {
+                h.disk_stamp = snapshot_stamp(path);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            guard.retain(|(p, _)| p != path);
+            Err(e)
+        }
+    }
 }
 
 /// 从 open() 返回的 guard 中取指定 conf_path 的句柄（open 已确保桶存在；
@@ -343,50 +429,56 @@ fn wipe_placeholders(accounts: &mut AccountsFile) {
 
 /// 把非空凭据写入 vault：读旧值做字段级合并（防止空字段覆盖 vault 中的有效值），最后快照落盘
 fn write_vault_secrets(state: &AppState, accounts: &AccountsFile) -> Result<(), String> {
-    let mut guard = open(state)?;
-    let handle = locate(&mut guard, &state.conf_path("vault.stronghold"));
-    let client = handle
-        .sh
-        .get_client(CLIENT_PATH.to_vec())
-        .map_err(|e| format!("获取 vault client 失败: {e}"))?;
-    let mut count = 0usize;
-    for a in &accounts.accounts {
-        let Some(uid) = a.user_id.as_deref().filter(|u| !u.is_empty()) else {
-            continue;
-        };
-        let jwt_new = a.jwt.trim();
-        let rt_new = a.refresh_token.as_deref().unwrap_or("").trim();
-        if jwt_new.is_empty() && rt_new.is_empty() {
-            continue; // 占位账号无凭据可写
-        }
-        let entry = merge_entry(
+    let (write_lock, mut guard) = open_write(state)?;
+    let path = state.conf_path("vault.stronghold");
+    let result = (|| -> Result<(), String> {
+        let handle = locate(&mut guard, &path);
+        let client = handle
+            .sh
+            .get_client(CLIENT_PATH.to_vec())
+            .map_err(|e| format!("获取 vault client 失败: {e}"))?;
+        let mut count = 0usize;
+        for a in &accounts.accounts {
+            let Some(uid) = a.user_id.as_deref().filter(|u| !u.is_empty()) else {
+                continue;
+            };
+            let jwt_new = a.jwt.trim();
+            let rt_new = a.refresh_token.as_deref().unwrap_or("").trim();
+            if jwt_new.is_empty() && rt_new.is_empty() {
+                continue; // 占位账号无凭据可写
+            }
+            let entry = merge_entry(
+                client
+                    .store()
+                    .get(uid.as_bytes())
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_slice::<SecretEntry>(&v).ok()),
+                jwt_new,
+                rt_new,
+            );
+            let value = serde_json::to_vec(&entry).map_err(|e| format!("凭据序列化失败: {e}"))?;
             client
                 .store()
-                .get(uid.as_bytes())
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_slice::<SecretEntry>(&v).ok()),
-            jwt_new,
-            rt_new,
-        );
-        let value = serde_json::to_vec(&entry).map_err(|e| format!("凭据序列化失败: {e}"))?;
-        client
-            .store()
-            .insert(uid.as_bytes().to_vec(), value, None)
-            .map_err(|e| format!("vault 写入失败: {e}"))?;
-        count += 1;
-    }
-    handle
-        .sh
-        .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
-        .map_err(|e| format!("vault 快照落盘失败: {e}"))?;
-    if count > 0 {
-        fs_utils::app_log(
-            &state.data_dir,
-            &format!("vault: 已加密写入 {count} 个账号凭据"),
-        );
-    }
-    Ok(())
+                .insert(uid.as_bytes().to_vec(), value, None)
+                .map_err(|e| format!("vault 写入失败: {e}"))?;
+            count += 1;
+        }
+        handle
+            .sh
+            .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
+            .map_err(|e| format!("vault 快照落盘失败: {e}"))?;
+        if count > 0 {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("vault: 已加密写入 {count} 个账号凭据"),
+            );
+        }
+        Ok(())
+    })();
+    // 写锁持有至函数结束（RAII 释放）
+    let _ = write_lock;
+    write_finish(&mut guard, &path, result)
 }
 
 /// 字段级合并：新值非空才覆盖（纯函数，便于单测）
@@ -404,20 +496,25 @@ fn merge_entry(existing: Option<SecretEntry>, jwt_new: &str, rt_new: &str) -> Se
 /// 删除账号时同步清理 vault 记录（失败仅记录，不阻断账号删除）
 pub fn remove_secret(state: &AppState, uid: &str) {
     let result = (|| -> Result<(), String> {
-        let mut guard = open(state)?;
-        let handle = locate(&mut guard, &state.conf_path("vault.stronghold"));
-        let client = handle
-            .sh
-            .get_client(CLIENT_PATH.to_vec())
-            .map_err(|e| format!("获取 vault client 失败: {e}"))?;
-        client
-            .store()
-            .delete(uid.as_bytes())
-            .map_err(|e| format!("vault 删除失败: {e}"))?;
-        handle
-            .sh
-            .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
-            .map_err(|e| format!("vault 快照落盘失败: {e}"))
+        let (write_lock, mut guard) = open_write(state)?;
+        let path = state.conf_path("vault.stronghold");
+        let result = (|| -> Result<(), String> {
+            let handle = locate(&mut guard, &path);
+            let client = handle
+                .sh
+                .get_client(CLIENT_PATH.to_vec())
+                .map_err(|e| format!("获取 vault client 失败: {e}"))?;
+            client
+                .store()
+                .delete(uid.as_bytes())
+                .map_err(|e| format!("vault 删除失败: {e}"))?;
+            handle
+                .sh
+                .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
+                .map_err(|e| format!("vault 快照落盘失败: {e}"))
+        })();
+        let _ = write_lock;
+        write_finish(&mut guard, &path, result)
     })();
     match result {
         Ok(()) => fs_utils::app_log(&state.data_dir, &format!("vault: 已删除账号 {uid} 的凭据记录")),
@@ -505,21 +602,26 @@ pub fn ns_set(data_dir: &Path, ns: &str, key: &str, v: &serde_json::Value) -> Re
         return Err(format!("命名空间凭证非法: {reason}"));
     }
     let state = AppState::with_data_dir(data_dir.to_path_buf());
-    let mut guard = open(&state)?;
-    let handle = locate(&mut guard, &state.conf_path("vault.stronghold"));
-    let client = handle
-        .sh
-        .get_client(CLIENT_PATH.to_vec())
-        .map_err(|e| format!("获取 vault client 失败: {e}"))?;
-    let value = serde_json::to_vec(v).map_err(|e| format!("凭证序列化失败: {e}"))?;
-    client
-        .store()
-        .insert(ns_vault_key(ns, key), value, None)
-        .map_err(|e| format!("vault 写入失败: {e}"))?;
-    handle
-        .sh
-        .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
-        .map_err(|e| format!("vault 快照落盘失败: {e}"))
+    let (write_lock, mut guard) = open_write(&state)?;
+    let path = state.conf_path("vault.stronghold");
+    let result = (|| -> Result<(), String> {
+        let handle = locate(&mut guard, &path);
+        let client = handle
+            .sh
+            .get_client(CLIENT_PATH.to_vec())
+            .map_err(|e| format!("获取 vault client 失败: {e}"))?;
+        let value = serde_json::to_vec(v).map_err(|e| format!("凭证序列化失败: {e}"))?;
+        client
+            .store()
+            .insert(ns_vault_key(ns, key), value, None)
+            .map_err(|e| format!("vault 写入失败: {e}"))?;
+        handle
+            .sh
+            .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
+            .map_err(|e| format!("vault 快照落盘失败: {e}"))
+    })();
+    let _ = write_lock;
+    write_finish(&mut guard, &path, result)
 }
 
 /// 删除命名空间凭证（失败仅日志，不阻断上层删除流程——残留加密记录无碍安全）
@@ -530,20 +632,25 @@ pub fn ns_remove(data_dir: &Path, ns: &str, key: &str) {
     }
     let state = AppState::with_data_dir(data_dir.to_path_buf());
     let result = (|| -> Result<(), String> {
-        let mut guard = open(&state)?;
-        let handle = locate(&mut guard, &state.conf_path("vault.stronghold"));
-        let client = handle
-            .sh
-            .get_client(CLIENT_PATH.to_vec())
-            .map_err(|e| format!("获取 vault client 失败: {e}"))?;
-        client
-            .store()
-            .delete(&ns_vault_key(ns, key))
-            .map_err(|e| format!("vault 删除失败: {e}"))?;
-        handle
-            .sh
-            .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
-            .map_err(|e| format!("vault 快照落盘失败: {e}"))
+        let (write_lock, mut guard) = open_write(&state)?;
+        let path = state.conf_path("vault.stronghold");
+        let result = (|| -> Result<(), String> {
+            let handle = locate(&mut guard, &path);
+            let client = handle
+                .sh
+                .get_client(CLIENT_PATH.to_vec())
+                .map_err(|e| format!("获取 vault client 失败: {e}"))?;
+            client
+                .store()
+                .delete(&ns_vault_key(ns, key))
+                .map_err(|e| format!("vault 删除失败: {e}"))?;
+            handle
+                .sh
+                .commit_with_keyprovider(&handle.snapshot, &handle.keyprovider)
+                .map_err(|e| format!("vault 快照落盘失败: {e}"))
+        })();
+        let _ = write_lock;
+        write_finish(&mut guard, &path, result)
     })();
     if let Err(e) = result {
         fs_utils::app_log(
@@ -665,6 +772,13 @@ pub fn migrate_on_startup(state: &AppState) {
                 &format!("启动迁移: 已将 {migrated} 个 API Key 加密写入 vault（库中占位化）"),
             );
         }
+    }
+    // ②-b CodeArts token store（codearts_tokens 表；AK/SK 明文挪入 vault）
+    if let Err(e) = crate::tasks::codearts_common::migrate_token_store(&state.data_dir) {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("启动迁移: CodeArts 凭证入 vault 失败（数据库未改动，明文保留待重试）: {e}"),
+        );
     }
     let raw: AccountsFile = crate::store::docs::accounts_load(&crate::store::db(&state.data_dir));
     let plaintext = raw

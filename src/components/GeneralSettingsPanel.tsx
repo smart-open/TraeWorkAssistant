@@ -25,6 +25,15 @@ const NOTIFY_CHANNEL_LABELS: Record<string, string> = {
   pushplus: 'PushPlus',
 };
 
+/** 默认隐藏的 opt-in 应用（可见性走独立 settings 开关，不进 hidden_apps、不参与固定应用） */
+const OPT_IN_APPS: ReadonlySet<AppKey> = new Set(['buddy-ai', 'codearts']);
+
+/** opt-in 应用 key → 可见性开关字段名（勾选联动 settings 的对应布尔） */
+const OPT_IN_VISIBLE_KEY: Partial<Record<AppKey, 'buddy_ai_visible' | 'codearts_visible'>> = {
+  'buddy-ai': 'buddy_ai_visible',
+  codearts: 'codearts_visible',
+};
+
 /** 兼容旧主题值：light→graphite、dark→charcoal（挂载归一与保存比较共用同一映射） */
 function normalizeLegacyTheme(theme: SettingsType['theme']): SettingsType['theme'] {
   return theme === 'light' ? 'graphite' : theme === 'dark' ? 'charcoal' : theme;
@@ -379,8 +388,8 @@ export default function GeneralSettingsPanel() {
         <div className="grid gap-x-8 gap-y-2 sm:grid-cols-2">
           <div className="space-y-2">
             <label className="label">固定应用（始终显示）</label>
-            {/* buddy-ai（国际版）默认隐藏、不参与固定应用（Sidebar 同口径；后端 state.rs 脏值回落 trae） */}
-            {APP_TABS.filter((t) => t.key !== 'buddy-ai').map((tab) => (
+            {/* buddy-ai / codearts（opt-in 应用）默认隐藏、不参与固定应用（Sidebar 同口径；后端 state.rs 脏值回落 trae） */}
+            {APP_TABS.filter((t) => !OPT_IN_APPS.has(t.key)).map((tab) => (
               <label key={tab.key} className="flex items-center gap-2">
                 <input
                   type="radio"
@@ -398,10 +407,12 @@ export default function GeneralSettingsPanel() {
             {/* 行序即侧边栏应用 Tab 展示顺序：按住行首抓手上下拖动实时换位（getOrderedApps 渲染，未提及项默认顺序补尾） */}
             {getOrderedApps(form).map((appKey) => {
               const tab = APP_TABS.find((t) => t.key === appKey)!;
-              const isBuddyAi = tab.key === 'buddy-ai';
+              const optInKey = OPT_IN_VISIBLE_KEY[tab.key];
               const pinned = form.pinned_app === tab.key;
-              // buddy-ai 可见性走独立 opt-in 开关（默认 false = 不展示），不进 hidden_apps
-              const visible = isBuddyAi ? form.buddy_ai_visible === true : pinned || !form.hidden_apps.includes(tab.key);
+              // opt-in 应用（buddy-ai/codearts）可见性走独立开关（默认 false = 不展示），不进 hidden_apps
+              const visible = optInKey
+                ? form[optInKey] === true
+                : pinned || !form.hidden_apps.includes(tab.key);
               const customizedName = form.app_icons[tab.key];
               const Current = resolveAppIcon(customizedName) ?? tab.icon;
               const dragging = dragKey === tab.key;
@@ -453,12 +464,18 @@ export default function GeneralSettingsPanel() {
                       checked={visible}
                       disabled={pinned}
                       onChange={() =>
-                        isBuddyAi ? update('buddy_ai_visible', !(form.buddy_ai_visible === true)) : toggleAppVisible(tab.key)
+                        optInKey
+                          ? update(optInKey, !(form[optInKey] === true))
+                          : toggleAppVisible(tab.key)
                       }
                     />
                     {tab.label}
                     {pinned ? <span className="text-xs text-slate-400">（固定应用，不可隐藏）</span> : null}
-                    {isBuddyAi ? <span className="text-xs text-slate-400">（国际版，默认不展示）</span> : null}
+                    {tab.key === 'buddy-ai' ? (
+                      <span className="text-xs text-slate-400">（国际版，默认不展示）</span>
+                    ) : tab.key === 'codearts' ? (
+                      <span className="text-xs text-slate-400">（默认不展示）</span>
+                    ) : null}
                   </label>
                 </div>
               );

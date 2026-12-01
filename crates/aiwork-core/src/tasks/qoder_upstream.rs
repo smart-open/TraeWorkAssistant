@@ -161,6 +161,9 @@ fn vendor_of(id: &str) -> Option<&'static str> {
 /// 倍率取**正常价**：断网/未登录才用这张表，折扣由远程刷新如实带回。
 fn fallback(region: QoderRegion) -> Vec<Value> {
     let global: &[(&str, &str, bool, bool, &[&str], bool, bool, &str)] = &[
+        // ⚠️ Global 表快照基准 2026-10-01（与 CN 表不同步：CN 已对齐 2026-11-27
+        // 实抓换名/调价——Qwen4-Max/Kimi-K3.1-Pro/MiniMax-M3.1-Flash 等；Global
+        // 未重抓，同名 key 大概率同批漂移，重抓后须同样更新本表，见下方 CN 注释）
         ("Qwen3.8-Flash", "qfmodel", true, true, &["low", "medium", "xhigh"], true, true, "0.08"),
         ("Qwen3.8-Max", "qmodel_38max", true, true, &["low", "medium", "xhigh"], true, true, "0.5"),
         // 产品决策下线的模型（Auto/Ultimate/Performance/Efficient/Sonus/Cantus）
@@ -178,34 +181,49 @@ fn fallback(region: QoderRegion) -> Vec<Value> {
         // 名称漂移修正（2026-10-01 CN 实抓）：上游 mmodel 现为 MiniMax-M2.7
         ("MiniMax-M2.7", "mmodel", false, false, &[], true, false, "0.2"),
     ];
-    // CN 表对齐 2026-10-01 model/list 全量实抓（temp/qoder_model_list_full.json，
-    // 67856B 真签名直通）——倍率/名称/efforts/is_vl 全按上游实抓值：
-    // GLM-5.3 0.6→0.8、Kimi-K3 0.8→1.4、Kimi-K2.8 0.3→0.8、dmodel 0.8→0.5、
-    // qfmodel 0.1→0.0（2026-10 初活动免费）→0.08（2026-10-16 远程实抓，
-    // App 端同值）：免费判定 entry_is_free 读运行期目录自动跟随，兜底表
-    // 仅断网/未同步降级用；MiniMax-M3 实为
-    // MiniMax-M2.7；补 Qwen3.7-Flash(q37fmodel)/GLM-5.2(gm51model)。
-    // Auto(auto 1→0.5) 已按产品决策下线（见 REMOVED_MODEL_IDS）。
-    // thinking 档位白名单：Qwen3.8 [xhigh,low,medium]、GLM-5.3 系 [high,low,max]、
-    // DeepSeek 系 [high,max(,low)]、Kimi 系 [high,low,max]；Qwen3.7 系 tc 有但
-    // efforts 空 = 不支持档位；MiniMax-M2.7 无 thinking_config。
+    // CN 表对齐 2026-11-27 model/list 全量实抓（temp/qoder_model_list_full.json，
+    // 68052B 真签名直通）——倍率/名称/efforts/is_vl/is_reasoning 全按上游实抓值
+    // （issue #229 排查副产物：上游无 HungerG，真正变化是这批漂移）：
+    // 同 key 换新名：qmodel_latest Qwen3.7-Max→Qwen4-Max(0.5→0.4)、
+    // kmodel_latest Kimi-K3→Kimi-K3.1-Pro(1.4→1.0)、mmodel MiniMax-M2.7→
+    // MiniMax-M3.1-Flash(0.2→0.1)；倍率：qmodel_38max 0.5→0.2、qfmodel
+    // 0.08→0.04（持续降价）；补 gmodel_latest(GLM-5.4 0.8)；
+    // jmodel(Step-5-Preview 0.3) CN 表此前缺失。
+    // is_reasoning/is_vl：dfmodel/kmodel_latest 变 false；mmodel 变 true 且有
+    // thinking 档位；全表 is_vl=true。
+    // thinking 档位白名单（thinking_config.enabled.efforts 键名）：Qwen4-Max
+    // [xhigh,high,low]、Qwen3.8 系 [xhigh,low,medium]、GLM-5.3/5.4 系
+    // [high,low,max]、gfmodel [high,max]、DeepSeek-V4-Pro [high,max]、
+    // DeepSeek-Flash [high,max,low]、Kimi 系 [high,low,max]、jmodel
+    // [high,low,medium]、mmodel [xhigh,high,low,max,medium]；Qwen3.7 系
+    // tc 有但 efforts 空 = 不支持档位。
+    // 下线的 q37fmodel(qwen3.7-flash)/gm51model(GLM-5.2) 不在上游 2026-11-27
+    // 清单中，随实抓移除；Auto 已按产品决策下线（见 REMOVED_MODEL_IDS）。
+    // HungerG(hmodel)：issue #229。客户端 config/refreshModels（本地 modelConfigs
+    // 管线）assistant 场景目录有此模型（priceFactor=0/tags=["free"]/isDefault/
+    // isNew/1M ctx/thinking [low,high,max]），但推理网关 model/list 12 个场景
+    // 数组均不下发。2026-11-27 探针实抓证实 x-model-key=hmodel 直走
+    // agent_chat_generation 200+SSE 正常回包（usage.billable=false 免费确认，
+    // 内部 chunk model 报 "auto"——HungerG 是 Auto 的新免费包装档）。fallback()
+    // 是「行 -> entry(...)」的均匀表，单条 1M ctx 特例在循环后注入。
     let cn: &[(&str, &str, bool, bool, &[&str], bool, bool, &str)] = &[
-        ("Qwen3.8-Max", "qmodel_38max", true, true, &["xhigh", "low", "medium"], true, false, "0.5"),
-        ("Qwen3.8-Flash", "qfmodel", true, true, &["xhigh", "low", "medium"], true, false, "0.08"),
-        ("Qwen3.7-Max", "qmodel_latest", true, false, &[], true, false, "0.5"),
-        ("Qwen3.7-Plus", "qmodel", true, false, &[], true, false, "0.1"),
-        ("Qwen3.7-Flash", "q37fmodel", true, false, &[], true, false, "0.1"),
+        ("Qwen4-Max", "qmodel_latest", true, true, &["xhigh", "high", "low"], true, false, "0.4"),
+        ("Qwen3.8-Max", "qmodel_38max", true, true, &["xhigh", "low", "medium"], true, false, "0.2"),
+        ("Qwen3.8-Flash", "qfmodel", true, true, &["xhigh", "low", "medium"], true, false, "0.04"),
+        // qmodel(Qwen3.7-Plus)/q37fmodel/gm51model 均不在 2026-11-27 上游清单，随实抓移除
         ("DeepSeek-V4-Pro", "dmodel", true, true, &["high", "max"], true, false, "0.5"),
-        ("DeepSeek-Flash", "dfmodel", true, true, &["high", "max", "low"], true, false, "0.1"),
+        ("DeepSeek-Flash", "dfmodel", false, true, &["high", "max", "low"], true, false, "0.1"),
+        ("GLM-5.4", "gmodel_latest", true, true, &["high", "low", "max"], true, false, "0.8"),
         ("GLM-5.3", "gmodel", true, true, &["high", "low", "max"], true, false, "0.8"),
         ("GLM-5.3-Flash", "gfmodel", true, true, &["high", "max"], true, false, "0.1"),
-        ("GLM-5.2", "gm51model", true, true, &["high", "max"], true, false, "0.6"),
-        ("Kimi-K3", "kmodel_latest", true, true, &["high", "low", "max"], true, false, "1.4"),
+        ("Kimi-K3.1-Pro", "kmodel_latest", false, true, &["high", "low", "max"], true, false, "1.0"),
         ("Kimi-K2.8-Preview", "kmodel", true, true, &["high", "low", "max"], true, false, "0.8"),
-        ("MiniMax-M2.7", "mmodel", false, false, &[], false, false, "0.2"),
+        ("Step-5-Preview", "jmodel", true, true, &["high", "low", "medium"], true, false, "0.3"),
+        ("MiniMax-M3.1-Flash", "mmodel", true, true, &["xhigh", "high", "low", "max", "medium"], true, false, "0.1"),
     ];
     let rows = if region == QoderRegion::Cn { cn } else { global };
-    rows.iter()
+    let mut models: Vec<Value> = rows
+        .iter()
         .map(|(id, key, reasoning, supports_effort, efforts, vision, enabled, factor)| {
             entry(
                 id,
@@ -219,7 +237,52 @@ fn fallback(region: QoderRegion) -> Vec<Value> {
                 &credits_of_text(factor),
             )
         })
-        .collect()
+        .collect();
+    // HungerG（CN 特例）：上游 model/list 不下发（见 issue #229 注释），兜底表
+    // 显式补入——免费档（倍率 0，entry_is_free 判真）、1M 上下文、thinking
+    // [low,high,max]。远程目录采纳后注入逻辑见 `inject_persistent_models`。
+    if region == QoderRegion::Cn {
+        inject_persistent_models(region, &mut models);
+    }
+    models
+}
+
+/// 持久注入模型（issue #229）：上游 `model/list` 不下发、但实测可走
+/// `agent_chat_generation` 正常对话的模型。兜底表与远程刷新（`adopt_remote`）
+/// 两处都会调用——远程目录采纳后重新注入，避免每日目录同步冲掉兜底补入。
+///
+/// 现仅 HungerG(hmodel) 一条：客户端 config/refreshModels（本地 modelConfigs
+/// 管线）assistant 场景有此模型（免费/默认/1M ctx/thinking [low,high,max]），
+/// 2026-11-27 探针实抓证实网关接受该 key（usage.billable=false）。
+/// 若上游 model/list 后续开始下发同 key 条目，以远程为准（此处按归一 id 跳重）。
+fn inject_persistent_models(region: QoderRegion, models: &mut Vec<Value>) {
+    if region != QoderRegion::Cn {
+        return;
+    }
+    const PERSISTENT_CN: &[(&str, &str, bool, &[&str], i64, &str)] = &[
+        // (id, key, reasoning, efforts, context_window, credits)
+        ("HungerG", "hmodel", true, &["low", "high", "max"], 1_000_000, "0"),
+    ];
+    for (id, key, reasoning, efforts, context_window, factor) in PERSISTENT_CN {
+        let normalized = norm_model_id(id);
+        if models
+            .iter()
+            .any(|m| norm_model_id(&text_of(m, "id")) == normalized)
+        {
+            continue;
+        }
+        models.push(entry(
+            id,
+            key,
+            *reasoning,
+            efforts,
+            true,
+            true,
+            *context_window,
+            "system",
+            &credits_of_text(factor),
+        ));
+    }
 }
 
 /// 倍率数值 → `credits` 展示文本（`x{n} credits`）。
@@ -430,10 +493,15 @@ pub fn adopt_remote(region: QoderRegion, payload: &Value) -> Result<usize, Strin
     if let Some(message) = envelope_error(payload) {
         return Err(message);
     }
-    let models = parse_catalog(payload);
+    let mut models = parse_catalog(payload);
     if models.is_empty() {
         return Err("上游返回的模型目录为空".to_string());
     }
+    // 兜底表里「上游 model/list 不下发但实测可对话」的模型（HungerG，issue #229）
+    // 随远程刷新重新注入，避免每日目录同步把兜底补入冲掉
+    inject_persistent_models(region, &mut models);
+    // count 含持久注入条目（CN 区 = 远程条数 + 1）：前端 toast「已更新（N 个
+    // 模型）」与随后 unifiedModels 列表条数一致，语义自洽
     let count = models.len();
     // 读-改-写全程持写锁（P2 原子性）：原实现 read_state 克隆 → 修改 → write_state
     // 整体替换，双区并发采纳（Global/CN 同时刷新完成）会互相覆盖丢一区数据
@@ -2938,9 +3006,9 @@ mod tests {
     // ── 目录 ──
 
     /// p3-2d 真实样本回归（#[ignore]：依赖本地实抓文件）：
-    /// parse_catalog 吃 2026-10-01 model/list 全量实抓 JSON（真 COSY 签名直通
-    /// 探针落盘，67856B）→ 13 条目（实抓 14 条减去产品决策下线的 Auto）+
-    /// MiniMax-M2.7/GLM-5.3 倍率关键字段验证。
+    /// parse_catalog 吃 2026-11-27 model/list 全量实抓 JSON（真 COSY 签名直通
+    /// 探针落盘，68052B）→ 13 条目（实抓 14 条减去产品决策下线的 Auto）+
+    /// MiniMax-M3.1-Flash/GLM-5.4 倍率关键字段验证。
     /// 运行：cargo test parse_catalog_eats_real -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -2951,28 +3019,29 @@ mod tests {
             .expect("实抓文件缺失（temp/qoder_model_list_full.json）");
         let payload: Value = serde_json::from_str(&raw).expect("实抓 JSON 解析失败");
         let models = parse_catalog(&payload);
-        assert_eq!(models.len(), 13, "chat 数组 14 条减下线的 Auto 应解析出 13 个模型");
+        assert_eq!(models.len(), 12, "chat 数组 13 条减下线的 Auto 应解析出 12 个模型");
         assert!(
             models.iter().all(|m| text_of(m, "id").to_lowercase() != "auto"),
-            "下线模型 Auto 不得出现在解析结果" 
+            "下线模型 Auto 不得出现在解析结果"
         );
         let minimax = models
             .iter()
-            .find(|m| text_of(m, "id") == "MiniMax-M2.7")
-            .unwrap_or_else(|| panic!("缺 MiniMax-M2.7（上游已改名）"));
+            .find(|m| text_of(m, "id") == "MiniMax-M3.1-Flash")
+            .unwrap_or_else(|| panic!("缺 MiniMax-M3.1-Flash（上游已改名）"));
         assert_eq!(text_of(minimax, "upstreamKey"), "mmodel");
-        // GLM-5.3 倍率应如实抓 0.8（蓝本快照 0.6 已漂移，智能排序键消费此值）
-        let glm = models
+        // GLM-5.4 倍率应如实抓 0.8（gmodel_latest 为本次实抓新增 key）
+        let glm54 = models
             .iter()
-            .find(|m| text_of(m, "id") == "GLM-5.3")
-            .expect("缺 GLM-5.3");
-        assert_eq!(credits_rate_of(&text_of(glm, "credits")), Some(0.8));
-        // qfmodel 免费 0.0（price_factor=0 是合法值不可当缺失）
+            .find(|m| text_of(m, "id") == "GLM-5.4")
+            .expect("缺 GLM-5.4");
+        assert_eq!(text_of(glm54, "upstreamKey"), "gmodel_latest");
+        assert_eq!(credits_rate_of(&text_of(glm54, "credits")), Some(0.8));
+        // qfmodel 持续降价 0.08→0.04（price_factor 小数两位不可丢）
         let flash = models
             .iter()
             .find(|m| text_of(m, "id") == "Qwen3.8-Flash")
             .expect("缺 Qwen3.8-Flash");
-        assert_eq!(credits_rate_of(&text_of(flash, "credits")), Some(0.0));
+        assert_eq!(credits_rate_of(&text_of(flash, "credits")), Some(0.04));
     }
 
     #[test]
@@ -3014,17 +3083,92 @@ mod tests {
         assert!(!entry_is_free(&serde_json::json!({})));
     }
 
-    /// 兜底目录实测：CN 区 Qwen3.8-Flash 现价 0.08 非免费（2026-10-16 远程
-    /// 实抓对齐，10 初的活动免费 0.0 已结束）；其余模型非免费
+    /// 兜底目录实测：CN 区 Qwen3.8-Flash 现价 0.04 非免费（2026-11-27 实抓对齐，
+    /// 小数两位倍率不得丢档）；其余抽样模型非免费
     #[test]
     fn fallback_catalog_free_model_detection() {
         let flash = resolve("Qwen3.8-Flash", QoderRegion::Cn).expect("Qwen3.8-Flash 应在 CN 兜底表");
         assert!(
             !entry_is_free(&flash),
-            "Qwen3.8-Flash 活动免费已结束（0.08）不应判免费"
+            "Qwen3.8-Flash 倍率 0.04 不应判免费"
         );
         let max = resolve("Qwen3.8-Max", QoderRegion::Cn).expect("Qwen3.8-Max 应在 CN 兜底表");
-        assert!(!entry_is_free(&max), "Qwen3.8-Max 倍率 0.5 非免费");
+        assert!(!entry_is_free(&max), "Qwen3.8-Max 倍率 0.2 非免费");
+    }
+
+    /// HungerG（issue #229）：CN 兜底表含 hmodel 条目——免费档（x0 判真）、
+    /// 1M 上下文、thinking [low,high,max]、多模态；Global 表不下发（仅 CN 场景）；
+    /// resolve 双通道（id/名称）可命中
+    #[test]
+    fn hungerg_in_cn_fallback_catalog() {
+        // 持目录测试守卫（互斥 + drop 复位）；条目形状断言直读静态 fallback 表——
+        // resolve 走共享远程目录状态，持锁窗口内仍可能命中 adopt_remote 类测试
+        // 两次采纳之间的远程条目（合成 remote HungerG ctx=200000 ≠ 1M，曾致偶发失败）
+        let _catalog = catalog_test_guard();
+        let hg = fallback(QoderRegion::Cn)
+            .iter()
+            .find(|m| text_of(m, "id") == "HungerG")
+            .expect("HungerG 应在 CN 兜底表")
+            .clone();
+        assert_eq!(text_of(&hg, "upstreamKey"), "hmodel");
+        assert!(entry_is_free(&hg), "HungerG 免费档（x0）应判真");
+        assert_eq!(hg["maxInputTokens"], 1_000_000, "1M 上下文");
+        assert_eq!(hg["reasoning"], true, "thinking 模型");
+        let efforts = hg["efforts"].as_array().expect("efforts 数组");
+        assert_eq!(
+            efforts.iter().map(|e| e.as_str().unwrap_or("")).collect::<Vec<_>>(),
+            vec!["low", "high", "max"],
+            "thinking 档位按客户端 config/refreshModels 实抓"
+        );
+        // Global 兜底表本身不下发（客户端只在 app/assistant CN 场景提供）；
+        // 注意 resolve 会跨区兜底查找（[region, other]），此处直接断言 fallback 表
+        assert!(
+            fallback(QoderRegion::Global)
+                .iter()
+                .all(|m| text_of(m, "id") != "HungerG"),
+            "Global 兜底表不应有 HungerG"
+        );
+        // key 通道与名称漂移
+        assert_eq!(resolve("hmodel", QoderRegion::Cn).expect("key 应可命中")["id"], "HungerG");
+    }
+
+    /// 远程目录采纳（adopt_remote）不冲掉 HungerG：model/list 不下发该 key，
+    /// parse_catalog 产出 12 条后 inject_persistent_models 重新注入 → 13 条
+    #[test]
+    fn adopt_remote_keeps_hungerg() {
+        let _catalog = catalog_test_guard();
+        let payload = json!({
+            "statusCodeValue": 200,
+            "chat": [
+                { "key": "qfmodel", "display_name": "Qwen3.8-Flash", "enable": true,
+                  "is_vl": true, "is_reasoning": true, "price_factor": 0.04 },
+                { "key": "dmodel", "display_name": "DeepSeek-V4-Pro", "enable": true,
+                  "is_vl": true, "is_reasoning": true, "price_factor": 0.5 }
+            ]
+        });
+        let count = adopt_remote(QoderRegion::Cn, &payload).expect("采纳应成功");
+        assert_eq!(count, 3, "2 条远程 + HungerG 注入");
+        let models_now = list();
+        let hg = models_now
+            .iter()
+            .find(|m| text_of(m, "id") == "HungerG")
+            .expect("远程采纳后 HungerG 应仍在目录");
+        assert_eq!(text_of(&hg, "upstreamKey"), "hmodel");
+        assert!(entry_is_free(&hg));
+        // 远程已下发同 id 时以远程为准，不重复注入
+        let mut with_remote_hg = payload.clone();
+        with_remote_hg["chat"].as_array_mut().expect("chat 数组").push(json!({
+            "key": "hmodel", "display_name": "HungerG", "enable": true,
+            "is_vl": true, "is_reasoning": true, "price_factor": 0,
+            "max_input_tokens": 1000000
+        }));
+        let count2 = adopt_remote(QoderRegion::Cn, &with_remote_hg).expect("采纳应成功");
+        assert_eq!(count2, 3, "远程已含 HungerG：3 条远程不再注入");
+        let dup = list()
+            .iter()
+            .filter(|m| norm_model_id(&text_of(m, "id")) == norm_model_id("HungerG"))
+            .count();
+        assert_eq!(dup, 1, "HungerG 不应重复");
     }
 
     /// 免费活动覆盖（issue #111）：开关开启时 Qwen3.8-Flash 条目倍率改写 0
@@ -3134,7 +3278,8 @@ mod tests {
             ],
         });
         let n = adopt_remote(QoderRegion::Cn, &payload).expect("合法信封必须被采纳");
-        assert_eq!(n, 1);
+        // 远程 1 条 + HungerG 持久注入（inject_persistent_models，issue #229）
+        assert_eq!(n, 2);
         let hit = resolve("UTestModelA", QoderRegion::Cn).expect("去空白 id 应可命中");
         assert_eq!(hit["upstreamKey"], "utest_key_a");
         assert_eq!(hit["supportsImages"], true);

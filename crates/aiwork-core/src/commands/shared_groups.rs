@@ -75,11 +75,11 @@ pub fn shared_groups_list(state: &AppState) -> Result<Vec<GroupView>, String> {
     for (gid, uid) in rows {
         uids_by_gid.entry(gid).or_default().push(uid);
     }
-    // Buddy / Qoder：池账号 group_id 字段（行文档 data JSON），各一次全量。
+    // Qoder / CodeArts：池账号 group_id 字段（行文档 data JSON），各一次全量。
     // 同 Trae 臂：`rows_all` 失败不再 `unwrap_or_default` 当空表——与
     // delete_inner（leftover_count>0 整批 fail-closed）、move/assign
     // （计数不符整体回滚）保持同一 fail-closed 口径
-    for table in ["wb_accounts", "qoder_accounts"] {
+    for table in ["wb_accounts", "qoder_accounts", "codearts_accounts", "buddy_ai_accounts"] {
         let rows = store.rows_all(table).map_err(|e| {
             crate::fs_utils::app_log(
                 &state.data_dir,
@@ -193,6 +193,11 @@ pub(crate) fn delete_inner(state: &AppState, id: &str) -> Result<(), String> {
     // 回落，删定义后留下悬空 group_id 引用；此处零副作用，报错后可重试
     crate::store::docs::wb_pool_load_raw(&store)?;
     crate::store::docs::qoder_pool_load_raw(&store)?;
+    crate::store::docs::codearts_pool_load_checked(&store)?;
+    // ①g 臂的 buddy_ai_pool_load 是吞错版（页损坏/锁 Busy 按空池处理），预检必须
+    // 显式把关（1.7.0 审查修复：缺此行时 buddy_ai_accounts.group_id 悬空引用在异常
+    // 路径复活）——与 ①f/①c 的 checked/raw 口径对齐
+    store.rows_all("buddy_ai_accounts")?;
     // ①a Trae 成员回落：直接删 group_members 行（缺失 = 未分组，幂等）
     store.with_conn(|c| {
         c.execute("DELETE FROM group_members WHERE group_id = ?1", [id])?;
@@ -256,7 +261,43 @@ pub(crate) fn delete_inner(state: &AppState, id: &str) -> Result<(), String> {
             crate::store::docs::qoder_pool_save(&store, &pool)?;
         }
     }
-    // ③ 清引用：api_pool 三池分组筛选 + api_keys.allowed_groups
+    // ①f CodeArts 成员回落（持 codearts_pool_lock；group_id 为 String，"" 即未分组）：
+    // 与 ①b/①c 同理，防 codearts_accounts.group_id 悬空指向已删分组
+    {
+        let _guard = state.codearts_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = crate::store::docs::codearts_pool_load_checked(&store)?;
+        let mut changed = false;
+        if let Some(arr) = pool.get_mut("accounts").and_then(serde_json::Value::as_array_mut) {
+            for a in arr.iter_mut() {
+                if a.get("group_id").and_then(|v| v.as_str()) == Some(id) {
+                    a["group_id"] = serde_json::json!("");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            crate::store::docs::codearts_pool_save(&store, &pool)?;
+        }
+    }
+    // ①g Buddy 国际版成员回落（持 buddy_ai_pool_lock；锁序 wb→buddy 与迁移路径一致）：
+    // 原遗漏会让 buddy_ai_accounts.group_id 悬空指向已删分组（1.6.x 先存欠账，本批补齐）
+    {
+        let _guard = state.buddy_ai_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = crate::store::docs::buddy_ai_pool_load(&store);
+        let mut changed = false;
+        if let Some(arr) = pool.get_mut("accounts").and_then(serde_json::Value::as_array_mut) {
+            for a in arr.iter_mut() {
+                if a.get("group_id").and_then(|v| v.as_str()) == Some(id) {
+                    a["group_id"] = serde_json::json!("");
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            crate::store::docs::buddy_ai_pool_save(&store, &pool)?;
+        }
+    }
+    // ③ 清引用：api_pool 五池分组筛选 + api_keys.allowed_groups
     // 读改写基线统一走迁移入口（对齐上游 P1 审查修复）：直读 kv_get 会落 serde
     // default，整表写回把 Buddy 池旧共享迁移值静默覆盖丢失；runtime.rs::load_pool_file
     // 即为此统一入口（pool_set / 各池 groups 写回共用）。
@@ -270,6 +311,8 @@ pub(crate) fn delete_inner(state: &AppState, id: &str) -> Result<(), String> {
             &mut pool_file.group_ids,
             &mut pool_file.wb_group_ids,
             &mut pool_file.qoder_group_ids,
+            &mut pool_file.buddy_ai_group_ids,
+            &mut pool_file.codearts_group_ids,
         ] {
             if ids.iter().any(|g| g == id) {
                 ids.retain(|g| g != id);
@@ -291,6 +334,12 @@ pub(crate) fn delete_inner(state: &AppState, id: &str) -> Result<(), String> {
             }
         }
         changed
+    })
+    .unwrap_or_else(|e| {
+        // fail-closed 保护态（注册表不可解析）：跳过 Key 清理但不阻断分组删除——
+        // 悬空 allowed_groups 引用等注册表修复后由下一次保存/删除收敛
+        crate::fs_utils::app_log(&state.data_dir, &format!("分组 {id} 删除时 Key 清理被跳过: {e}"));
+        false
     });
     if keys_cleaned {
         crate::fs_utils::app_log(
@@ -323,6 +372,7 @@ mod tests {
             data_dir: d.clone(),
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),

@@ -336,15 +336,37 @@ pub fn take_read_error_slot(slot: &ReadErrSlot) -> Option<String> {
 /// 带 读错误槽 的首字超时行封装：与 `lines_with_first_byte_timeout` 等价，
 /// 额外把后续行的读错误写入共享槽（供被 Box 擦拭类型的行源跨层读取）。
 /// 首字窗口内的读错误仍返回 Err(())（与 from_reader 语义一致：故障转移）
+/// 首字失败分类（issue #213 P3-3 审查修复）：
+/// - `Timeout` = 首字窗口（FIRST_BYTE_TIMEOUT）耗尽、上游零字节——慢通道/慢请求
+///   形态，非账号侧故障（wb 流式 TTFT 降级只认此形态）；
+/// - `Dead` = 首行前 IO 错误 / EOF（连接即败）——账号侧故障信号，调用方应按
+///   Server 错误冷却。
+///
+/// 语义基线：改动前所有 Err(()) 形态一律被调用方按故障冷却；本分类只把
+/// 「真超时」从故障桶里拆出来供降级分流，Dead 形态保持原冷却行为不变。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstByteFail {
+    /// 首字窗口耗尽（上游零字节）：慢，但不是坏
+    Timeout,
+    /// 首行前 IO 错误 / EOF：连接即败，账号侧故障
+    Dead,
+}
+
+/// 带 读错误槽 的首字超时行封装：与 `lines_with_first_byte_timeout` 等价，
+/// 额外把后续行的读错误写入共享槽（供被 Box 擦拭类型的行源跨层读取）。
+/// 首字窗口内的读错误/EOF 返回 [`FirstByteFail::Dead`]，窗口耗尽返回
+/// [`FirstByteFail::Timeout`]（故障转移语义与 from_reader 一致）
 pub fn lines_with_first_byte_timeout_tracked<R: Read + Send + 'static>(
     reader: R,
     read_slot: ReadErrSlot,
-) -> Result<Box<dyn Iterator<Item = String> + Send>, ()> {
+) -> Result<Box<dyn Iterator<Item = String> + Send>, FirstByteFail> {
     let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
     relay_lines(reader, tx);
     match rx.recv_timeout(FIRST_BYTE_TIMEOUT) {
         Ok(Ok(first)) => Ok(chain_rest(first, rx, read_slot)),
-        _ => Err(()),
+        Ok(Err(_)) => Err(FirstByteFail::Dead),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FirstByteFail::Timeout),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(FirstByteFail::Dead),
     }
 }
 
@@ -455,7 +477,7 @@ pub fn lines_with_first_byte_hedged<T>(
     primary: Box<dyn Read + Send>,
     hedge_delay_ms: u64,
     mut spawn_backup: impl FnMut() -> Option<(Box<dyn Read + Send>, T)>,
-) -> Result<RaceOutcome<T>, ()> {
+) -> Result<RaceOutcome<T>, FirstByteFail> {
     use std::sync::mpsc::{Receiver, TryRecvError};
     use std::time::Instant;
 
@@ -469,6 +491,10 @@ pub fn lines_with_first_byte_hedged<T>(
     let slot1 = new_read_err_slot();
     let slot2 = new_read_err_slot();
 
+    // 主侧失败模式留痕（issue #213 P3-3 审查修复）：Err 分类按主侧失败形态——
+    // IO/EOF（连接即败）= Dead，首字窗口耗尽 = Timeout。对冲侧形态不参与分类
+    //（对冲败者已由 primary_failed/hedge_failed 标记，调用方 settlement 补记）
+    let mut primary_dead_by_io = false;
     // 阶段一：对冲窗口内主请求先出首字 → 未触发对冲，与原首字超时语义一致
     match rx1.recv_timeout(hedge_delay) {
         Ok(Ok(first)) => {
@@ -482,8 +508,10 @@ pub fn lines_with_first_byte_hedged<T>(
             })
         }
         // 主请求窗口内即失败（EOF/IO 错误）或窗口耗尽 → 进入对冲路径
-        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-        | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            primary_dead_by_io = true;
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
     }
 
     let Some((backup, hedge)) = spawn_backup() else {
@@ -499,7 +527,10 @@ pub fn lines_with_first_byte_hedged<T>(
                 hedge_failed: false,
                 read_slot: slot1,
             }),
-            _ => Err(()),
+            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(FirstByteFail::Dead)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FirstByteFail::Timeout),
         };
     };
     let (tx2, rx2) = std::sync::mpsc::channel::<std::io::Result<String>>();
@@ -532,7 +563,10 @@ pub fn lines_with_first_byte_hedged<T>(
                             read_slot: slot1,
                         })
                     }
-                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => primary_dead = true,
+                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                        primary_dead = true;
+                        primary_dead_by_io = true;
+                    }
                     Err(TryRecvError::Empty) => {}
                 }
             }
@@ -560,20 +594,33 @@ pub fn lines_with_first_byte_hedged<T>(
             }
         }
         if primary_dead && hedge_dead {
-            return Err(());
+            // 双败：Err 按主侧失败形态分类（IO/EOF=Dead，窗口耗尽=Timeout）
+            return Err(if primary_dead_by_io {
+                FirstByteFail::Dead
+            } else {
+                FirstByteFail::Timeout
+            });
         }
         // 仅剩一侧：退化为阻塞等待该侧剩余窗口
         if primary_dead {
-            return wait_single(rx2, hedge_deadline, slot2.clone()).map(|lines| RaceOutcome {
-                lines,
-                takeover: true,
-                hedge: Some(hedge),
-                primary_failed: true,
-                hedge_failed: false,
-                read_slot: slot2,
-            });
+            return wait_single(rx2, hedge_deadline, slot2.clone())
+                .map(|lines| RaceOutcome {
+                    lines,
+                    takeover: true,
+                    hedge: Some(hedge),
+                    primary_failed: true,
+                    hedge_failed: false,
+                    read_slot: slot2,
+                })
+                // 主侧已死、对冲侧等待也败：Err 分类仍按主侧形态（调用方对主侧记账）
+                .map_err(|_| if primary_dead_by_io {
+                    FirstByteFail::Dead
+                } else {
+                    FirstByteFail::Timeout
+                });
         }
         if hedge_dead {
+            // 仅剩主请求：成败形态由 wait_single 分类（IO/EOF=Dead、超窗=Timeout）
             return wait_single(rx1, primary_deadline, slot1.clone()).map(|lines| RaceOutcome {
                 lines,
                 takeover: false,
@@ -590,10 +637,12 @@ pub fn lines_with_first_byte_hedged<T>(
         rx: Receiver<std::io::Result<String>>,
         deadline: Instant,
         read_slot: ReadErrSlot,
-    ) -> Result<Box<dyn Iterator<Item = String> + Send>, ()> {
+    ) -> Result<Box<dyn Iterator<Item = String> + Send>, FirstByteFail> {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(first)) => Ok(chain_rest(first, rx, read_slot)),
-            _ => Err(()),
+            Ok(Err(_)) => Err(FirstByteFail::Dead),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FirstByteFail::Timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(FirstByteFail::Dead),
         }
     }
 }
@@ -708,18 +757,16 @@ pub fn refresh_access_token(
             .map(|d| dig_str(d, &["refreshToken"]))
             .unwrap_or(None)
     });
-    // 0/负值/异常大值过滤（对齐 buddy_ai 续期/oauth filter 口径）：非法值丢弃保持
-    // None 盲区语义，防落过去时刻的 expires_at_ms 导致每轮强制刷新
+    // 审查修复（第五/六轮收敛）：expires_in_secs 过滤 0/负值/数字串漂移——
+    // 负值算出过去时刻 exp_ms 覆盖旧有效值，网关过期判定恒过期每轮必刷
     let expires_in = body
         .pointer("/expiresIn")
         .or_else(|| body.pointer("/data/expiresIn"))
-        .and_then(|v| v.as_i64())
-        .filter(|&s| s > 0 && s < 10 * 365 * 24 * 3600);
+        .and_then(crate::tasks::wb_common::expires_in_secs);
     let refresh_expires_in = body
         .pointer("/refreshExpiresIn")
         .or_else(|| body.pointer("/data/refreshExpiresIn"))
-        .and_then(|v| v.as_i64())
-        .filter(|&s| s > 0 && s < 10 * 365 * 24 * 3600);
+        .and_then(crate::tasks::wb_common::expires_in_secs);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -891,17 +938,15 @@ fn refresh_access_token_intl(
     let new_refresh = dig_str(&body, &["refreshToken"]).or_else(|| {
         body.get("data").and_then(|d| dig_str(d, &["refreshToken"]))
     });
-    // 0/负值/异常大值过滤（对齐 CN 侧/buddy_ai 续期口径）：非法值丢弃保持 None 盲区
+    // 审查修复（第五/六轮收敛）：expires_in_secs 过滤 0/负值/数字串漂移（口径同 CN 版）
     let expires_in = body
         .pointer("/expiresIn")
         .or_else(|| body.pointer("/data/expiresIn"))
-        .and_then(|v| v.as_i64())
-        .filter(|&s| s > 0 && s < 10 * 365 * 24 * 3600);
+        .and_then(crate::tasks::wb_common::expires_in_secs);
     let refresh_expires_in = body
         .pointer("/refreshExpiresIn")
         .or_else(|| body.pointer("/data/refreshExpiresIn"))
-        .and_then(|v| v.as_i64())
-        .filter(|&s| s > 0 && s < 10 * 365 * 24 * 3600);
+        .and_then(crate::tasks::wb_common::expires_in_secs);
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -1368,13 +1413,29 @@ mod tests {
 
     #[test]
     fn hedge_err_when_both_eof() {
-        // 主/对冲均立即 EOF → 双败 Err（泛型版语义回归）
-        let out: Result<RaceOutcome<&str>, ()> = lines_with_first_byte_hedged(
+        // 主/对冲均立即 EOF → 双败 Err（泛型版语义回归）。EOF = 连接即败，
+        // 分类为 Dead（非 Timeout）——issue #213 P3-3 审查修复
+        let out: Result<RaceOutcome<&str>, FirstByteFail> = lines_with_first_byte_hedged(
             Box::new(std::io::empty()),
             500,
             || Some((Box::new(std::io::empty()), "hedge-uid")),
         );
-        assert!(out.is_err());
+        assert!(matches!(out, Err(FirstByteFail::Dead)));
+    }
+
+    #[test]
+    fn tracked_first_line_io_error_classifies_dead() {
+        // 首行前 IO 错误（连接即败）→ Dead 分类，非 Timeout——wb 流式 TTFT
+        // 降级只认 Timeout，Dead 保持账号冷却语义（issue #213 P3-3 审查修复）
+        struct ErrRead;
+        impl std::io::Read for ErrRead {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(std::io::ErrorKind::Other, "boom"))
+            }
+        }
+        let slot = new_read_err_slot();
+        let out = lines_with_first_byte_timeout_tracked(Box::new(ErrRead), slot);
+        assert!(matches!(out, Err(FirstByteFail::Dead)));
     }
 
     #[test]
@@ -1382,12 +1443,12 @@ mod tests {
         // P0 泄漏修复契约：双败路径对冲上下文必须在函数内 Drop（计数释放恰好一次）
         let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let d2 = drops.clone();
-        let out: Result<RaceOutcome<DropProbe>, ()> = lines_with_first_byte_hedged(
+        let out: Result<RaceOutcome<DropProbe>, FirstByteFail> = lines_with_first_byte_hedged(
             Box::new(std::io::empty()),
             500,
             move || Some((Box::new(std::io::empty()), DropProbe(d2.clone()))),
         );
-        assert!(out.is_err());
+        assert!(matches!(out, Err(FirstByteFail::Dead)));
         assert_eq!(
             drops.load(std::sync::atomic::Ordering::Relaxed),
             1,

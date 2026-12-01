@@ -981,6 +981,7 @@ use crate::models::{
 use crate::api_server::api_keys::ApiKeysFile;
 use crate::api_server::custom_models::CustomModelsFile;
 use crate::api_server::usage::{DayStats, UsageBucket, UsageFile};
+use crate::fs_utils::now_iso;
 
 // ── Trae 账号（checkin_accounts.json → accounts 表，seq 保序）────────────────
 
@@ -1769,6 +1770,7 @@ fn bucket_name(b: UsageBucket) -> &'static str {
         UsageBucket::Custom => "custom",
         UsageBucket::Qoder => "qoder",
         UsageBucket::BuddyAi => "buddy-ai",
+        UsageBucket::CodeArts => "codearts",
     }
 }
 
@@ -1779,6 +1781,7 @@ fn bucket_of(name: &str) -> Option<UsageBucket> {
         "custom" => Some(UsageBucket::Custom),
         "qoder" => Some(UsageBucket::Qoder),
         "buddy-ai" => Some(UsageBucket::BuddyAi),
+        "codearts" => Some(UsageBucket::CodeArts),
         _ => None,
     }
 }
@@ -1790,6 +1793,7 @@ fn bucket_map_mut<'a>(f: &'a mut UsageFile, b: UsageBucket) -> &'a mut std::coll
         UsageBucket::Custom => &mut f.custom_days,
         UsageBucket::Qoder => &mut f.qoder_days,
         UsageBucket::BuddyAi => &mut f.buddy_ai_days,
+        UsageBucket::CodeArts => &mut f.codearts_days,
     }
 }
 
@@ -1825,6 +1829,7 @@ pub fn api_usage_save(s: &Store, f: &UsageFile) -> Result<(), String> {
         (UsageBucket::Custom, &f.custom_days),
         (UsageBucket::Qoder, &f.qoder_days),
         (UsageBucket::BuddyAi, &f.buddy_ai_days),
+        (UsageBucket::CodeArts, &f.codearts_days),
     ]
     .into_iter()
     .flat_map(|(b, map)| {
@@ -1979,6 +1984,197 @@ pub fn custom_session_insert(
         )?;
         Ok(())
     })
+}
+
+/// 阶段2：CodeArts 网关单请求会话行插入（request_id 内部生成 uuid，纯 INSERT）。
+/// 记账热路径直写，失败由调用方静默（与 custom_session_insert 同策略）
+#[allow(clippy::too_many_arguments)]
+pub fn codearts_session_insert(
+    s: &Store,
+    request_id: &str,
+    session_id: &str,
+    uid: &str,
+    date: &str,
+    ts: i64,
+    model: &str,
+    pt: i64,
+    ct: i64,
+    duration_ms: i64,
+    stream: bool,
+    ok: bool,
+    preview: &str,
+) -> Result<(), String> {
+    s.with_conn(|c| {
+        c.execute(
+            "INSERT INTO codearts_sessions
+             (request_id, session_id, uid, date, ts, model, pt, ct, duration_ms, stream, ok, preview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                request_id, session_id, uid, date, ts, model, pt, ct, duration_ms,
+                stream as i64, ok as i64, preview
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// codearts_sessions 保留期裁剪（与 api_usage 同口径 90 天；低频附带执行）
+pub fn codearts_sessions_prune(s: &Store, keep_days: i64) -> Result<usize, String> {
+    let cutoff = (crate::fs_utils::business_today() - chrono::Duration::days(keep_days))
+        .format("%Y-%m-%d")
+        .to_string();
+    s.with_conn(|c| Ok(c.execute("DELETE FROM codearts_sessions WHERE date < ?1", [cutoff.as_str()])?))
+}
+
+/// 宽容数值解析：官方字段为数值，但若以字符串数字形态返回（"123"），此前
+/// as_i64().unwrap_or(0) 会静默落 0 使看板合计虚低且无告警——字符串可 parse 则接受
+fn usage_num_i64(v: Option<&Value>) -> i64 {
+    v.and_then(|x| {
+        x.as_i64()
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()))
+    })
+    .unwrap_or(0)
+}
+
+fn usage_num_f64(v: Option<&Value>) -> f64 {
+    v.and_then(|x| {
+        x.as_f64()
+            .or_else(|| x.as_str().and_then(|s| s.trim().parse().ok()))
+    })
+    .unwrap_or(0.0)
+}
+
+/// codearts_usage_daily 保留期裁剪（天×账号×模型粒度行只增不减；随 upsert 低频附带执行，
+/// 对齐 credits 快照 365 天口径）
+pub fn codearts_usage_daily_prune(s: &Store, keep_days: i64) -> Result<usize, String> {
+    let cutoff = (crate::fs_utils::business_today() - chrono::Duration::days(keep_days))
+        .format("%Y-%m-%d")
+        .to_string();
+    s.with_conn(|c| Ok(c.execute("DELETE FROM codearts_usage_daily WHERE dt < ?1", [cutoff.as_str()])?))
+}
+
+/// CodeArts 官网每日用量批量落库（SyncUserDailyIndicators 增量同步；pk_id 主键幂等）。
+pub fn codearts_usage_daily_upsert(s: &Store, rows: &[Value]) -> Result<usize, String> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let synced_at = now_iso();
+    let mut n = 0usize;
+    s.with_conn(|c| {
+        for r in rows {
+            let pk = r.get("pk_id").and_then(Value::as_str).unwrap_or("");
+            let dt = r.get("dt").and_then(Value::as_str).unwrap_or("");
+            let uid = r.get("user_id").and_then(Value::as_str).unwrap_or("");
+            if pk.is_empty() || dt.is_empty() || uid.is_empty() {
+                continue;
+            }
+            c.execute(
+                "INSERT INTO codearts_usage_daily
+                 (pk_id, dt, user_id, user_name, model_id, model_name, service_function,
+                  input_tokens, output_tokens, total_tokens, credits, agent_duration, synced_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+                 ON CONFLICT(pk_id) DO UPDATE SET
+                   user_name=excluded.user_name, model_name=excluded.model_name,
+                   input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                   total_tokens=excluded.total_tokens, credits=excluded.credits,
+                   agent_duration=excluded.agent_duration, synced_at=excluded.synced_at",
+                rusqlite::params![
+                    pk,
+                    dt,
+                    uid,
+                    r.get("user_name").and_then(Value::as_str).unwrap_or(""),
+                    r.get("model_id").and_then(Value::as_str).unwrap_or(""),
+                    r.get("model_name").and_then(Value::as_str).unwrap_or(""),
+                    r.get("service_function").and_then(Value::as_str).unwrap_or(""),
+                    usage_num_i64(r.get("input_token_cnt")),
+                    usage_num_i64(r.get("output_token_cnt")),
+                    usage_num_i64(r.get("total_token_cnt")),
+                    usage_num_f64(r.get("total_credit_cnt")),
+                    usage_num_i64(r.get("agent_duration")),
+                    synced_at,
+                ],
+            )?;
+            n += 1;
+        }
+        Ok(())
+    })?;
+    // 低频附带保留期裁剪（失败不阻断落库）——docker 适配：Store::with_conn 为
+    // Mutex<Connection> 非重入，上游原样在持锁闭包内再调 with_conn 会自锁死锁，
+    // 移出到闭包外执行
+    let _ = codearts_usage_daily_prune(s, 365);
+    Ok(n)
+}
+
+/// CodeArts 官网每日用量区间查询（天粒度行；看板官方源读取）。
+pub fn codearts_usage_daily_query(
+    s: &Store,
+    start: &str,
+    end: &str,
+    user_id: Option<&str>,
+    model: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    let mut sql = String::from(
+        "SELECT pk_id, dt, user_id, user_name, model_id, model_name, service_function,
+                input_tokens, output_tokens, total_tokens, credits, agent_duration
+         FROM codearts_usage_daily WHERE dt >= ?1 AND dt <= ?2",
+    );
+    if user_id.is_some() {
+        sql.push_str(" AND user_id = ?3");
+    }
+    if model.is_some() {
+        sql.push_str(if user_id.is_some() { " AND model_name = ?4" } else { " AND model_name = ?3" });
+    }
+    sql.push_str(" ORDER BY dt DESC, user_id, model_name");
+    s.with_conn(|c| {
+        let mut stmt = c.prepare(&sql)?;
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> =
+            vec![Box::new(start.to_string()), Box::new(end.to_string())];
+        if let Some(u) = user_id {
+            params.push(Box::new(u.to_string()));
+        }
+        if let Some(m) = model {
+            params.push(Box::new(m.to_string()));
+        }
+        let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| {
+                Ok(json!({
+                    "pk_id": r.get::<_, String>(0)?,
+                    "date": r.get::<_, String>(1)?,
+                    "user_id": r.get::<_, String>(2)?,
+                    "user_name": r.get::<_, String>(3)?,
+                    "model_id": r.get::<_, String>(4)?,
+                    "model": r.get::<_, String>(5)?,
+                    "service_function": r.get::<_, String>(6)?,
+                    "pt": r.get::<_, i64>(7)?,
+                    "ct": r.get::<_, i64>(8)?,
+                    "tokens": r.get::<_, i64>(9)?,
+                    "credits": r.get::<_, f64>(10)?,
+                    "agent_duration": r.get::<_, i64>(11)?,
+                }))
+            })?;
+        // 本函数是看板官方源唯一数据源：行级/DB 级错误必须显式上抛——此前
+        // filter_map(Result::ok) + unwrap_or_default 双层吞错，表损坏/锁 Busy 时
+        // 看板静默显示空数据，与「从未同步」无法区分且合计虚低
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })
+}
+
+/// CodeArts 官网每日用量：最早落库日期（无数据返回 None；前端引导口径用）。
+pub fn codearts_usage_daily_min_date(s: &Store) -> Option<String> {
+    s.with_conn(|c| {
+        let v: Option<String> = c
+            .query_row("SELECT MIN(dt) FROM codearts_usage_daily", [], |r| r.get(0))
+            .ok()
+            .flatten();
+        Ok(v)
+    })
+    .ok()
+    .flatten()
 }
 
 /// custom_sessions 保留期裁剪（与 qoder_sessions 同口径 90 天；低频附带执行）
@@ -2467,4 +2663,148 @@ pub fn doubao_health_save(s: &Store, events: &[Value]) -> Result<(), String> {
         let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
         Err(e)
     })
+}
+
+// ── CodeArts（华为云码道，国内站）────────────────────────────────────────────
+// 与 Qoder 同构的四张行文档表：账号池 / token store / 签到结果（90 天）/ 积分快照（365 天）。
+
+/// 读整池（结构 {accounts: [...]}；账号对象原样保真）
+pub fn codearts_pool_load(s: &Store) -> Value {
+    let accounts: Vec<Value> = s
+        .rows_all("codearts_accounts")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect();
+    json!({ "accounts": accounts })
+}
+
+/// 可失败口径读整池（写路径把关，防损坏行被整池覆盖）
+pub fn codearts_pool_load_checked(s: &Store) -> Result<Value, String> {
+    let accounts: Vec<Value> = s
+        .rows_all("codearts_accounts")?
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect();
+    Ok(json!({ "accounts": accounts }))
+}
+
+/// 写整池（pk = 账号 id）
+pub fn codearts_pool_save(s: &Store, pool: &Value) -> Result<(), String> {
+    let empty = Vec::new();
+    let arr = pool.get("accounts").and_then(Value::as_array).unwrap_or(&empty);
+    let rows: Vec<(String, Value)> = arr
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let id = a.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+            (id.map(String::from).unwrap_or_else(|| format!("__idx{i}")), a.clone())
+        })
+        .collect();
+    s.rows_replace("codearts_accounts", &rows)
+}
+
+/// 读 token store（结构 {version, tokens: {id: rec}}；AK/SK 明文由 tasks 层从 vault 回填）
+pub fn codearts_token_store_load(s: &Store) -> Value {
+    let tokens: serde_json::Map<String, Value> = s
+        .rows_all("codearts_tokens")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, v)| v.is_object())
+        .collect();
+    let version = s.kv_get_raw("codearts_tokens_meta").and_then(|v| v.parse::<i64>().ok());
+    let mut root = serde_json::Map::new();
+    root.insert("tokens".into(), Value::Object(tokens));
+    if let Some(v) = version {
+        root.insert("version".into(), json!(v));
+    }
+    Value::Object(root)
+}
+
+/// 写 token store（整表替换 + version）
+pub fn codearts_token_store_save(s: &Store, store_val: &Value) -> Result<(), String> {
+    let empty = serde_json::Map::new();
+    let tokens = store_val.get("tokens").and_then(Value::as_object).unwrap_or(&empty);
+    let rows: Vec<(String, Value)> = tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    s.rows_replace("codearts_tokens", &rows)?;
+    if let Some(v) = store_val.get("version").and_then(Value::as_i64) {
+        s.kv_set_raw("codearts_tokens_meta", &v.to_string())?;
+    }
+    Ok(())
+}
+
+/// 读签到结果（{results: [...]}，按 rowid 追加序）
+pub fn codearts_checkin_results_load(s: &Store) -> Vec<Value> {
+    s.rows_all("codearts_checkin_results")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect()
+}
+
+/// 批量签到结果 UPSERT + 90 天裁剪。pk = date|uid|time_ms（毫秒防并发碰撞）。
+pub fn codearts_checkin_results_upsert(s: &Store, recs: &[Value]) -> Result<(), String> {
+    for rec in recs {
+        let date = rec.get("date").and_then(Value::as_str).unwrap_or("").to_string();
+        let uid = rec.get("user_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let tail = match rec.get("time_ms").and_then(Value::as_i64) {
+            Some(ms) => ms.to_string(),
+            None => rec.get("time").and_then(Value::as_str).unwrap_or("").to_string(),
+        };
+        if date.is_empty() || uid.is_empty() || tail.is_empty() {
+            return Err("签到结果缺少 date/user_id/time_ms(time)".into());
+        }
+        s.row_upsert("codearts_checkin_results", &format!("{date}|{uid}|{tail}"), rec)?;
+    }
+    // 裁剪基线统一 business_today（对齐同文件 codearts_sessions/usage_daily 裁剪口径，
+    // 防零点附近与业务日边界漂移；审查 Low 项）
+    let cutoff = (crate::fs_utils::business_today() - chrono::Duration::days(90))
+        .format("%Y-%m-%d")
+        .to_string();
+    let stale: Vec<String> = s
+        .rows_all("codearts_checkin_results")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pk, _)| pk)
+        .filter(|pk| pk.as_str() < cutoff.as_str())
+        .collect();
+    for pk in stale {
+        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]));
+    }
+    Ok(())
+}
+
+/// 读积分快照（按 pk = date 升序）
+pub fn codearts_credits_history_load(s: &Store) -> Vec<Value> {
+    s.rows_all("codearts_credits_history")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, data)| data)
+        .collect()
+}
+
+/// 批量积分快照 UPSERT（pk = date 同日覆盖）+ 365 天裁剪
+pub fn codearts_credits_history_upsert(s: &Store, snaps: &[Value]) -> Result<(), String> {
+    for snap in snaps {
+        let date = snap.get("date").and_then(Value::as_str).unwrap_or("").to_string();
+        if date.is_empty() {
+            return Err("快照缺少 date 字段".into());
+        }
+        s.row_upsert("codearts_credits_history", &date, snap)?;
+    }
+    // 裁剪基线统一 business_today（对齐同文件 codearts_sessions/usage_daily 裁剪口径）
+    let cutoff = (crate::fs_utils::business_today() - chrono::Duration::days(365))
+        .format("%Y-%m-%d")
+        .to_string();
+    let stale: Vec<String> = s
+        .rows_all("codearts_credits_history")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(pk, _)| pk)
+        .filter(|pk| pk.as_str() < cutoff.as_str())
+        .collect();
+    for pk in stale {
+        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]));
+    }
+    Ok(())
 }

@@ -17,7 +17,9 @@ import ModelTrendChart from '../../components/charts/ModelTrendChart';
 import { Badge, EmptyState, StatCard } from '../../components/ui';
 import { useDateRange } from '../../hooks/useDateRange';
 import { useIsDark } from '../../lib/useIsDark';
-import type { UsageDayView, UsageHistoryResult, WbTokenStats } from '../../types';
+import { useAppStore } from '../../store';
+import { api } from '../../lib/tauri';
+import type { CodeartsUsageDailyRow, UsageDayView, UsageHistoryResult, WbTokenStats } from '../../types';
 import type { PlatformScope } from './KpiRow';
 import { buildModelTrend } from './modelTrend';
 
@@ -30,7 +32,9 @@ import { buildModelTrend } from './modelTrend';
  * 三源（口径不同，独立展示不合并）：
  * 本地 = workbuddy_token_stats（365 天，WB/CodeBuddy 客户端会话）；
  * API 网关 = api_usage_stats / api_wb_usage_stats（90 天，代理转发口径；custom 池仅 API 服务页展示）；
- * 官网 = Trae usage_history token 字段（365 天）；Buddy 官网无按日 token 明细（§8.2 诚实空态）。
+ * 官网 = Trae usage_history token 字段（365 天）；CodeArts = 官网每日用量落库行
+ *        （SyncUserDailyIndicators 天×账号×模型，input/output 拆分同供应商语义）；
+ *        Buddy 官网无按日 token 明细（§8.2 诚实空态）。
  * 统一口径：总 Token = input + output + cache_write（官网/网关 cache_write 恒 0，即 input + output）；
  * 官网 input 按供应商语义假设已含缓存读取（与本地源一致），新增输入 = max(0, input − 缓存读取)。
  * issue #169：Trae 上游 2026-10-28 起 token_usage 事件显式下发 cached_tokens=0（账单侧
@@ -82,6 +86,8 @@ export default function TokensTab({
   usage,
   tokenStats,
   gateway,
+  codeartsUsageRows,
+  onCodeartsUsageRefresh,
 }: {
   scope: PlatformScope;
   /** 激活数据源（源切换控件在页面第二层分类，Dashboard 承载；默认源按平台选择） */
@@ -92,21 +98,29 @@ export default function TokensTab({
   tokenStats: WbTokenStats | null;
   /** API 网关 Trae/Buddy/Qoder 池用量（90 天） */
   gateway: GatewayDays | null;
+  /** CodeArts 官网每日用量明细行（官方源；天×账号×模型落库聚合，纯缓存零网络） */
+  codeartsUsageRows: CodeartsUsageDailyRow[] | null;
+  /** CodeArts 用量落库行定向重查（空态同步成功后回调，Dashboard 提供） */
+  onCodeartsUsageRefresh?: () => void | Promise<void>;
 }) {
   const isDark = useIsDark();
+  const pushToast = useAppStore((s) => s.pushToast);
   const { range, setRange, startStr, todayStr, dateList } = useDateRange('7d');
   const [modelFilter, setModelFilter] = useState('');
+  // CodeArts 官方源空数据同步引导（与 SessionsTab 同款：一键同步官网每日用量）
+  const [syncing, setSyncing] = useState(false);
   // 切源时清空模型筛选：旧源的模型在新源列表中不存在，残留会让趋势静默归零（审查修复）
   useEffect(() => setModelFilter(''), [source]);
 
-  // 精确等值（三平台扩展）：二元取反会让 qoder 页同时命中 trae/buddy 分支
+  // 精确等值（四平台扩展）：二元取反会让 qoder/codearts 页同时命中 trae/buddy 分支
   const traeActive = scope === 'trae';
   const buddyActive = scope === 'buddy';
+  const codeartsActive = scope === 'codearts';
   const inRange = (date: string) => date >= startStr && date <= todayStr;
 
   // ---- 源可用性（§8 诚实空态兜底；源禁用说明在页面第二层分类的切换控件上）----
   const localUnavailable = source === 'local' && !buddyActive;
-  const officialUnavailable = source === 'official' && !traeActive;
+  const officialUnavailable = source === 'official' && !traeActive && !codeartsActive;
 
   // ---- 范围 × 模型 × 平台 聚合 ----
   const agg = useMemo(() => {
@@ -198,6 +212,24 @@ export default function TokensTab({
         }
       }
     }
+    // CodeArts 官方源：官网每日用量落库行（天×账号×模型；pt/ct 为服务端拆分的输入/输出
+    // token 计数，input 按供应商语义含缓存读取 → 与 Trae 官网源同口径拆缓存读取+新增输入）
+    if (source === 'official' && codeartsActive && codeartsUsageRows) {
+      for (const r of codeartsUsageRows) {
+        if (!inRange(r.date.slice(0, 10))) continue;
+        addModelDay(r.date.slice(0, 10), r.model, (r.pt ?? 0) + (r.ct ?? 0));
+        if (modelFilter && r.model !== modelFilter) continue;
+        addDay(r.date.slice(0, 10), {
+          input: r.pt ?? 0,
+          output: r.ct ?? 0,
+          cache_read: 0,
+          cache_write: 0,
+          // 与 CreditsTab 官方源同口径：仅统计有 token 产出的行（pt=ct=0 的行
+          // 多为官方归因残行，计成调用会虚高且两 Tab 计数不一致）
+          calls: (r.pt ?? 0) > 0 || (r.ct ?? 0) > 0 ? 1 : 0,
+        });
+      }
+    }
     let input = 0, output = 0, cache_read = 0, cache_write = 0, calls = 0;
     for (const v of byDate.values()) {
       input += v.input;
@@ -207,14 +239,18 @@ export default function TokensTab({
       calls += v.calls;
     }
     return { byDate, modelByDate, input, output, cache_read, cache_write, calls, billingCacheRead };
-  }, [source, buddyActive, traeActive, tokenStats, gateway, scope, usage, modelFilter, startStr, todayStr]);
+  }, [source, buddyActive, traeActive, codeartsActive, tokenStats, gateway, scope, usage, codeartsUsageRows, modelFilter, startStr, todayStr]);
 
   // ---- 口径派生：总 Token / 缓存命中率 / 堆叠段 ----
   // 统一口径：总 Token = input + output + cache_write（官网/网关 cache_write 恒 0）；
   // 官网 input 假设已含缓存读取（与本地源供应商语义一致），不重复计。
   const totalTokens = agg.input + agg.output + agg.cache_write;
+  // CodeArts 官方源上游无缓存拆分（cache_read 恒 0，非真实命中率）：置 null 展示 '—'，
+  // 避免虚构 0.0% 让用户误判缓存功能异常
   const hitRate =
-    source !== 'gateway' && agg.input > 0 ? agg.cache_read / agg.input : null;
+    source !== 'gateway' && !codeartsActive && agg.input > 0
+      ? agg.cache_read / agg.input
+      : null;
   // Trae 网关源账单口径缓存命中率（issue #169 对账）：官方账单 cache_read / 官网 input
   // （官网 input 按供应商语义已含缓存读取，与官网源 hitRate 同分母口径）。转发口径恒 0
   // 时用户在此直接看到真实命中率
@@ -259,15 +295,16 @@ export default function TokensTab({
   const showDots = range === 'today' || range === '7d';
 
   // ---- 各模型消耗趋势（issue #160：日 × 模型折线，Top8 + 其他聚合）----
-  // local = 按模型 token（总 Token 口径：input + output + cache_write）；gateway = 请求数（无按模型 token 明细，
-  // 诚实声明）；official 无按模型明细 → 诚实空态。恒为全模型，不随模型筛选联动。
-  const hasModelDaily = source === 'local' || source === 'gateway';
+  // local / CodeArts 官网每日用量 = 按模型 token（总 Token 口径：input + output + cache_write）；
+  // gateway = 请求数（无按模型 token 明细，诚实声明）；Trae official 无按模型明细 → 诚实空态。
+  // 恒为全模型，不随模型筛选联动。
+  const hasModelDaily = source === 'local' || source === 'gateway' || (source === 'official' && codeartsActive);
   const modelTrend = useMemo(
     () => buildModelTrend(agg.modelByDate, dateList, range),
     [agg.modelByDate, dateList, range],
   );
-  const modelFmt = source === 'local' ? fmtTokens : (n: number) => n.toLocaleString('zh-CN');
-  const modelUnitLabel = source === 'local' ? 'tokens' : '请求数';
+  const modelFmt = source === 'gateway' ? (n: number) => n.toLocaleString('zh-CN') : fmtTokens;
+  const modelUnitLabel = source === 'gateway' ? '请求数' : 'tokens';
 
   // ---- 会话总数（§3.3：local=summary.calls；gateway=范围内请求合计；official=范围内 sessions）----
   const sessions = useMemo(() => {
@@ -298,9 +335,14 @@ export default function TokensTab({
           m.set(d.date, (m.get(d.date) ?? 0) + d.input_tokens + d.output_tokens);
         }
       }
+    } else if (source === 'official' && codeartsActive && codeartsUsageRows) {
+      for (const r of codeartsUsageRows) {
+        const date = r.date.slice(0, 10);
+        m.set(date, (m.get(date) ?? 0) + (r.pt ?? 0) + (r.ct ?? 0));
+      }
     }
     return m;
-  }, [source, buddyActive, traeActive, tokenStats, gateway, scope, usage, modelFilter]);
+  }, [source, buddyActive, traeActive, codeartsActive, tokenStats, gateway, scope, usage, codeartsUsageRows, modelFilter]);
 
   // ---- 覆盖窗口标注（§8.1；Qoder 仅网关源有数据，本地/官网空态不显示窗口文案）----
   const coverage =
@@ -310,7 +352,9 @@ export default function TokensTab({
         ? `本地 ${tokenStats?.window_days ?? 365} 天（~/.workbuddy + ~/.codebuddy 会话）`
         : source === 'gateway'
           ? '网关 90 天'
-          : 'Trae 365 天 · Buddy 无接口';
+          : codeartsActive
+            ? `CodeArts 官网用量 ${codeartsUsageRows?.length ?? 0} 行`
+            : 'Trae 365 天 · Buddy 无接口';
 
   const tooltipStyle = {
     fontSize: 12,
@@ -368,7 +412,9 @@ export default function TokensTab({
             ? (tokenStats?.models ?? []).map((m) => m.key ?? '').filter(Boolean)
             : source === 'gateway'
               ? [...new Set(gwPoolsFor(gateway, scope).flatMap((d) => d.models.map((m) => m.name)))].sort()
-              : []
+              : codeartsActive
+                ? [...new Set((codeartsUsageRows ?? []).map((r) => r.model).filter(Boolean))].sort()
+                : []
         }
         modelFilter={modelFilter}
         onModelFilter={setModelFilter}
@@ -447,9 +493,38 @@ export default function TokensTab({
                     ? '本地会话产生用量后这里会展示逐日 Token 构成与调用次数。'
                     : source === 'gateway'
                       ? '网关代理转发产生用量后展示（保留 90 天）；可在 API 服务页查看实时用量。'
-                      : '点击右上角「刷新数据」增量拉取 Trae 官网 token 明细。'
+                      : codeartsActive
+                        ? '尚未同步 CodeArts 官网每日用量数据，点击下方按钮同步后即可查看。'
+                        : '点击右上角「刷新数据」增量拉取 Trae 官网 token 明细。'
                 }
-              />
+              >
+                {source === 'official' && codeartsActive && chartEmpty && (
+                  <button
+                    className="btn btn-primary !text-xs"
+                    disabled={syncing}
+                    onClick={() => {
+                      setSyncing(true);
+                      api.codearts
+                        .usageSync(undefined, true)
+                        .then((r) => {
+                          pushToast(
+                            r.ok_count > 0 ? 'success' : 'error',
+                            r.ok_count > 0
+                              ? `同步完成：${r.ok_count}/${r.accounts.length} 个账号成功`
+                              : `同步失败：${r.message || '所有账号均未成功，请检查账号凭据'}`,
+                          );
+                          // 手动同步不触发 board-data-synced 事件（仅调度任务发射），
+                          // 成功后立即重查落库缓存刷新趋势（对齐 SessionsTab 同款按钮）
+                          if (r.ok_count > 0) void onCodeartsUsageRefresh?.();
+                        })
+                        .catch((err) => pushToast('error', `同步失败：${String(err)}`))
+                        .finally(() => setSyncing(false));
+                    }}
+                  >
+                    {syncing ? '同步中…' : '同步官方用量'}
+                  </button>
+                )}
+              </EmptyState>
             ) : (
               <div className="h-64">
                 <ResponsiveContainer>
@@ -503,7 +578,13 @@ export default function TokensTab({
               <EmptyState
                 icon={<Activity size={22} />}
                 title="暂无模型趋势数据"
-                hint={source === 'gateway' ? '该区间暂无网关请求记录。' : '该范围内暂无本地 Token 记录。'}
+                hint={
+                  source === 'gateway'
+                    ? '该区间暂无网关请求记录。'
+                    : source === 'official' && codeartsActive
+                      ? '该范围内暂无官网用量记录（含模型维度）。'
+                      : '该范围内暂无本地 Token 记录。'
+                }
               />
             ) : (
               <ModelTrendChart rows={modelTrend.rows} series={modelTrend.series} showDots={showDots} fmtValue={modelFmt} />
@@ -524,7 +605,9 @@ export default function TokensTab({
                   ? '最近一年暂无本地会话用量。'
                   : source === 'gateway'
                     ? '网关用量仅保留 90 天，热力图仅覆盖该窗口。'
-                    : '暂无 Trae 官网 token 记录：点击「刷新数据」拉取后展示。'
+                    : codeartsActive
+                      ? '暂无 CodeArts 官网用量记录：先在「会话明细」Tab 或趋势空态处同步官方用量。'
+                      : '暂无 Trae 官网 token 记录：点击「刷新数据」拉取后展示。'
               }
             />
           </div>

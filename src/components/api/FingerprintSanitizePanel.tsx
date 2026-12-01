@@ -301,6 +301,7 @@ export default function FingerprintSanitizePanel() {
             （逐字匹配，无正则），按列表顺序应用。
           </p>
           <p className="mt-1 opacity-80">
+            CodeArts 池转发管线暂未接入清洗改写，原名透传。
             规则表为增量覆盖：内置默认表始终生效，此处可覆盖、追加或停用（停用 =
             从生效表移除该规则，原句不再改写）。保存即对下一条请求生效，无需重启网关；
             {builtin ? '当前生效内置默认规则，保存后成为自定义覆盖副本。' : '当前为自定义覆盖副本（默认表仍在其下生效）。'}
@@ -363,7 +364,7 @@ export default function FingerprintSanitizePanel() {
             <span className="min-w-0">
               <span className="block text-xs text-slate-700 dark:text-zinc-200">Qoder 池</span>
               <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                独立开关（qoder_sanitize，issue #158）：空完成影子风控治理管线总闸，与上方开关互不影响
+                独立开关（qoder_sanitize）：空完成影子风控治理管线总闸，与上方开关互不影响
               </span>
             </span>
           </label>

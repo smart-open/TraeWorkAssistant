@@ -152,10 +152,13 @@ export function EmptyState({
   icon,
   title,
   hint,
+  children,
 }: {
   icon?: ReactNode;
   title: string;
   hint?: string;
+  /** 可选行动区（如引导按钮），渲染在提示文案下方 */
+  children?: ReactNode;
 }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 py-12 text-center dark:border-zinc-700">
@@ -166,6 +169,7 @@ export function EmptyState({
       )}
       <p className="text-sm font-medium text-slate-600 dark:text-zinc-300">{title}</p>
       {hint && <p className="mt-1 max-w-sm text-xs text-slate-400">{hint}</p>}
+      {children && <div className="mt-4">{children}</div>}
     </div>
   );
 }

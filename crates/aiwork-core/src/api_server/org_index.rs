@@ -5,8 +5,9 @@
 //! 经 config_cache 缓存（TTL 5s 兜底 + 写路径显式失效），避免每请求查库。
 //!
 //! uid 命名空间不冲突是共享前提：Trae = 数字 user_id，Buddy = `wb-` 前缀，
-//! Qoder = `qd-` 前缀。展开结果统一补池前缀（`trae:`/`buddy:`/`qoder:`）参与
-//! `split_pool_tagged` 作用域判定，天然实现「一个 key 绑定跨三池的分组」。
+//! Qoder = `qd-` 前缀，CodeArts = `ca-` 前缀。展开结果统一补池前缀
+//! （`trae:`/`buddy:`/`qoder:`/`codearts:`）参与
+//! `split_pool_tagged` 作用域判定，天然实现「一个 key 绑定跨池的分组」。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct OrgIndex {
-    /// 共享分组 id → 三池成员 uid 并集（原始 uid，不带池前缀）
+    /// 共享分组 id → 各池成员 uid 并集（原始 uid，不带池前缀）
     pub group_members: HashMap<String, Vec<String>>,
     /// 跨池账号 uid → 绑定的 tag id 列表
     pub account_tags: HashMap<String, Vec<String>>,
@@ -47,8 +48,11 @@ fn load_index(data_dir: &Path) -> Result<OrgIndex, String> {
             let members = read_pairs("SELECT uid, group_id FROM group_members")?;
             let wb = read_pairs("SELECT pk, data FROM wb_accounts")?;
             let qoder = read_pairs("SELECT pk, data FROM qoder_accounts")?;
+            // CodeArts 池成员并入（组/标签维度绑定此前只覆盖 wb/qoder 两池，
+            // CodeArts 账号的 group_id 不会进入索引 → 组维度展开恒不含该池）
+            let codearts = read_pairs("SELECT pk, data FROM codearts_accounts")?;
             let tags = read_pairs("SELECT pk, data FROM account_tags")?;
-            Ok((members, [wb, qoder].concat(), tags))
+            Ok((members, [wb, qoder, codearts].concat(), tags))
         })?;
     let mut idx = OrgIndex::default();
     // Trae 成员：group_members 表
@@ -101,12 +105,18 @@ pub fn invalidate(data_dir: &Path) {
     super::config_cache::invalidate(data_dir, "org_index");
 }
 
-/// 池前缀归一：wb- → buddy:，qd- → qoder:，其余（数字 user_id）→ trae:
+/// 池前缀归一：wb- → buddy:，qd- → qoder:，ca-（含 ca-o-*）→ codearts:，
+/// 其余（数字 user_id）→ trae:。此前 ca-* 落入 trae: 兜底——组/标签维度绑定
+/// 展开后 `split_pool_tagged` 把 CodeArts 账号误判进 Trae 作用域，Key 绑定
+/// 分组/标签对 CodeArts 池断链（精确账号白名单 `codearts:ca-*` 不经此函数、
+/// 不受影响）。buddy-ai 与 buddy 共享 wb- 命名空间无法按前缀区分，维持现状。
 pub fn prefixed_uid(uid: &str) -> String {
     if uid.starts_with("wb-") {
         format!("buddy:{uid}")
     } else if uid.starts_with("qd-") {
         format!("qoder:{uid}")
+    } else if uid.starts_with("ca-") {
+        format!("codearts:{uid}")
     } else {
         format!("trae:{uid}")
     }
@@ -207,6 +217,9 @@ mod tests {
         assert_eq!(prefixed_uid("12345"), "trae:12345");
         assert_eq!(prefixed_uid("wb-abc"), "buddy:wb-abc");
         assert_eq!(prefixed_uid("qd-xyz"), "qoder:qd-xyz");
+        // CodeArts：AK/SK 账号（ca-）与 OAuth 账号（ca-o-）都归 codearts 作用域
+        assert_eq!(prefixed_uid("ca-abcdef123456"), "codearts:ca-abcdef123456");
+        assert_eq!(prefixed_uid("ca-o-123456789abc"), "codearts:ca-o-123456789abc");
     }
 
     #[test]

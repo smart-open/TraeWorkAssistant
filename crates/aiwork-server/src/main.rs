@@ -1,6 +1,6 @@
 //! aiwork-server：Web 版单进程入口（T4 骨架 + T5/T6/T7/T8 接线）
 //! 启动序：数据目录（AIWORK_DATA_DIR）→ SQLite 迁移 → vault 启动序 → WB 国际账号迁移
-//! → 网关共享状态装配 → 管理面（/api/login + /api/cmd 桥 + SSE）→ 调度线程（19 任务）
+//! → 网关共享状态装配 → 管理面（/api/login + /api/cmd 桥 + SSE）→ 调度线程（24 任务）
 //! → 单端口 axum（/v1/* 网关 + /api/* 管理面 + /health + 静态托管）→ SIGTERM 优雅退出
 //!
 //! 环境变量：
@@ -8,7 +8,7 @@
 //! - AIWORK_LISTEN_ADDR  监听地址（默认 127.0.0.1:{网关设置端口}；容器部署设 0.0.0.0:<port>）
 //! - AIWORK_WEB_DIST     前端构建产物目录（默认 dist/）
 //! - AIWORK_ADMIN_TOKEN  管理面 token（未设置时首启生成 conf/admin_token）
-//! - --task-run <name>   CLI 任务兜底（checkin / wb-checkin / wb-renew / refresh-credits，跑完即退）
+//! - --task-run <name>   CLI 任务兜底（checkin / wb-checkin / wb-renew / refresh-credits / codearts-checkin 等，跑完即退；任务名清单见 scheduler::TASKS）
 
 // issue #138 P0：Linux gnu 目标换用 jemalloc 全局分配器——glibc 默认多 arena
 // （默认 8×CPU 核数）+ 每请求 tokio 线程翻新，短生命周期大分配（请求 body/DOM
@@ -98,7 +98,7 @@ async fn main() {
     // 常驻任务：WB 健康探针 + 持久化 flusher（2s 周期）
     spawn_shared_tasks(shared.clone());
 
-    // 调度线程（T8）：19 任务集（Trae 5 + WB 5 + Qoder 5 + Buddy 国际版 4，内置时刻
+    // 调度线程（T8）：24 任务集（Trae 5 + WB 5 + Qoder 5 + Buddy 国际版 4 + CodeArts 5，内置时刻
     // 见 scheduler::TASKS；HH:MM 任务可经 task_times 覆盖），启动 90s 后首跑
     aiwork_core::scheduler::start(state.clone());
 

@@ -232,7 +232,8 @@ impl DayStats {
 /// 用量分桶（资源池维度分账）：Trae = Trae 模型请求；Wb = WB 上游请求；
 /// Custom = 自定义模型（custom_models.json 命中直达）请求；
 /// Qoder = Qoder 上游请求（p3-3 移植，独立 qoder_days 桶）；
-/// BuddyAi = Buddy 国际版（buddy-ai 独立池）请求（移植 main f5f2cd3..61cc245，§3.1 记账分区，与国内混计禁止）
+/// BuddyAi = Buddy 国际版（buddy-ai 独立池）请求（移植 main f5f2cd3..61cc245，§3.1 记账分区，与国内混计禁止）；
+/// CodeArts = CodeArts（华为云码道）上游请求（codearts 独立池分账）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UsageBucket {
     Trae,
@@ -240,6 +241,7 @@ pub enum UsageBucket {
     Custom,
     Qoder,
     BuddyAi,
+    CodeArts,
 }
 
 /// 用量数据根结构：日期 → 单日统计。
@@ -258,6 +260,9 @@ pub struct UsageFile {
     pub qoder_days: HashMap<String, DayStats>,
     #[serde(default)]
     pub buddy_ai_days: HashMap<String, DayStats>,
+    /// CodeArts 上游请求（codearts 独立池分账）
+    #[serde(default)]
+    pub codearts_days: HashMap<String, DayStats>,
 }
 
 impl UsageFile {
@@ -268,6 +273,7 @@ impl UsageFile {
             UsageBucket::Custom => &mut self.custom_days,
             UsageBucket::Qoder => &mut self.qoder_days,
             UsageBucket::BuddyAi => &mut self.buddy_ai_days,
+            UsageBucket::CodeArts => &mut self.codearts_days,
         }
     }
 
@@ -279,6 +285,7 @@ impl UsageFile {
             UsageBucket::Custom => &self.custom_days,
             UsageBucket::Qoder => &self.qoder_days,
             UsageBucket::BuddyAi => &self.buddy_ai_days,
+            UsageBucket::CodeArts => &self.codearts_days,
         };
         b.get(day)
     }
@@ -422,6 +429,7 @@ impl UsageFile {
             &mut self.custom_days,
             &mut self.qoder_days,
             &mut self.buddy_ai_days,
+            &mut self.codearts_days,
         ] {
             bucket.retain(|d, _| d.as_str() >= cutoff_str.as_str());
         }
@@ -438,6 +446,7 @@ impl UsageFile {
             UsageBucket::Custom => &self.custom_days,
             UsageBucket::Qoder => &self.qoder_days,
             UsageBucket::BuddyAi => &self.buddy_ai_days,
+            UsageBucket::CodeArts => &self.codearts_days,
         };
         // 窗口含今日：days=7 → 今日与此前 6 个日历天（字符串比较口径对齐 trim）
         let cutoff = (chrono::Local::now().date_naive()
@@ -470,6 +479,15 @@ pub struct QoderSessionCtx {
     /// 轮键（信封 chat_record_id；同一段消息+模型+输出上限派生同值，
     /// 「展开会话看各轮明细」分组用；失败占位恒空）
     pub record_id: String,
+    pub ts: i64,
+    pub preview: String,
+}
+
+/// CodeArts 请求级会话上下文（codearts_sessions 流水行）。
+/// request_id 为幂等键（uuid 占位）；ts = Unix 秒；preview = 末条 user 消息截断。
+pub struct CodeartsSessionCtx {
+    pub request_id: String,
+    pub session_id: String,
     pub ts: i64,
     pub preview: String,
 }
@@ -511,6 +529,8 @@ pub fn load(data_dir: &Path) -> UsageFile {
     let _ = crate::store::docs::qoder_sessions_prune(&crate::store::db(data_dir), RETENTION_DAYS);
     // issue #149 P2：Custom 会话流水同口径保留期裁剪（启动一次）
     let _ = crate::store::docs::custom_sessions_prune(&crate::store::db(data_dir), RETENTION_DAYS);
+    // 阶段2：CodeArts 会话流水同口径保留期裁剪（启动一次）
+    let _ = crate::store::docs::codearts_sessions_prune(&crate::store::db(data_dir), RETENTION_DAYS);
     f
 }
 
@@ -528,6 +548,7 @@ pub fn save_day(data_dir: &Path, bucket: UsageBucket, day: &str, stats: &DayStat
         UsageBucket::Custom => "custom",
         UsageBucket::Qoder => "qoder",
         UsageBucket::BuddyAi => "buddy-ai",
+        UsageBucket::CodeArts => "codearts",
     };
     crate::store::docs::api_usage_upsert_day(&crate::store::db(data_dir), b, day, &text).is_ok()
 }

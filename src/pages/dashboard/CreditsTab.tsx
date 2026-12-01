@@ -9,6 +9,9 @@ import { useDateRange } from '../../hooks/useDateRange';
 import { useIsDark } from '../../lib/useIsDark';
 import { fmtCredits } from '../../lib/format';
 import type {
+  CodeartsCheckinRecord,
+  CodeartsCreditsSnapshot,
+  CodeartsUsageDailyRow,
   CreditsDailySnapshot,
   QoderCheckinRecord,
   QoderCreditsSnapshot,
@@ -21,6 +24,10 @@ import type {
 import type { PlatformScope } from './KpiRow';
 import type { GatewayDays } from './TokensTab';
 import {
+  codeartsEarnedByDate,
+  codeartsEarnedByDateFiltered,
+  codeartsSnapshotsToPoints,
+  codeartsUsageDailyToPoints,
   mergeEarned,
   qoderEarnedByDate,
   qoderEarnedByDateFiltered,
@@ -67,6 +74,9 @@ export default function CreditsTab({
   wbCheckin,
   qoderSnapshots,
   qoderCheckin,
+  codeartsSnapshots,
+  codeartsCheckin,
+  codeartsUsageRows,
   gateway,
   uidSet,
 }: {
@@ -89,6 +99,12 @@ export default function CreditsTab({
   qoderSnapshots: QoderCreditsSnapshot[];
   /** Qoder 签到日志（账号筛选时 earned 按 uid 过滤 reward；与全局快照 earned 同源） */
   qoderCheckin: QoderCheckinRecord[];
+  /** CodeArts 积分快照时序（本地源消耗差分；官方每日用量已落库，官方源为消耗首选） */
+  codeartsSnapshots: CodeartsCreditsSnapshot[];
+  /** CodeArts 签到日志（90 天，逐笔领取落库行 = 官方「获取明细」逐积分包获取时间同源；获得积分按此计，与 KPI 今日新增同口径） */
+  codeartsCheckin: CodeartsCheckinRecord[];
+  /** CodeArts 官网每日用量明细行（官方源；天×账号×模型落库聚合，纯缓存零网络） */
+  codeartsUsageRows: CodeartsUsageDailyRow[] | null;
   /** API 网关 Trae/Buddy 池用量（90 天；网关源数据源） */
   gateway: GatewayDays | null;
   /** 分组∩账号筛选生效 uid 集（null = 不限；issue #82 问题4-1：获得积分 KPI 跟随筛选） */
@@ -103,6 +119,7 @@ export default function CreditsTab({
   const traeActive = scope === 'trae';
   const buddyActive = scope === 'buddy';
   const qoderActive = scope === 'qoder';
+  const codeartsActive = scope === 'codearts';
   // 本地自然日 ISO 字符串可直接比较；作为 memo 依赖以 startStr/todayStr 表达
   const inRange = (date: string) => date >= startStr && date <= todayStr;
   const isGateway = source === 'gateway';
@@ -121,6 +138,16 @@ export default function CreditsTab({
     () => (qoderActive && source === 'local' ? qoderSnapshotsToPoints(qoderSnapshots) : []),
     [qoderActive, source, qoderSnapshots],
   );
+  // CodeArts 本地快照差分（官方源缺数据时的回退口径；快照无模型粒度）
+  const codeartsPoints = useMemo(
+    () => (codeartsActive && source === 'local' ? codeartsSnapshotsToPoints(codeartsSnapshots) : []),
+    [codeartsActive, source, codeartsSnapshots],
+  );
+  // CodeArts 官方源：官网每日用量落库行（天×账号×模型）→ 日粒度 points（credits/tokens/模型明细齐备）
+  const codeartsOfficialPoints = useMemo(
+    () => (codeartsActive && source === 'official' ? codeartsUsageDailyToPoints(codeartsUsageRows) : []),
+    [codeartsActive, source, codeartsUsageRows],
+  );
 
   // ---- 模型清单（官网源 Trae 粒度 / 网关源模型计数；按累计降序）----
   const allModels = useMemo(() => {
@@ -133,13 +160,23 @@ export default function CreditsTab({
       }
       return [...totals.entries()].sort((x, y) => y[1] - x[1]).map(([m]) => m);
     }
+    // CodeArts 官方源模型清单（官网每日用量含 model 字段，按累计积分降序）
+    if (source === 'official' && codeartsActive) {
+      const totals = new Map<string, number>();
+      for (const p of codeartsOfficialPoints) {
+        for (const [model, m] of Object.entries(p.models)) {
+          totals.set(model, (totals.get(model) ?? 0) + (m.credits ?? 0));
+        }
+      }
+      return [...totals.entries()].sort((x, y) => y[1] - x[1]).map(([m]) => m);
+    }
     if (source === 'gateway') {
       const pools = scope === 'trae' ? (gateway?.trae ?? []) : scope === 'buddy' ? (gateway?.buddy ?? []) : (gateway?.qoder ?? []);
       // Qoder 网关积分口径：按测量积分排序模型清单；其余池按请求数
       return [...new Set(pools.flatMap((d) => (isGatewayCredits ? d.models.filter((m) => m.credits > 0) : d.models).map((m) => m.name)))].sort();
     }
     return [];
-  }, [source, traeActive, traePoints, gateway, scope, isGatewayCredits]);
+  }, [source, traeActive, traePoints, codeartsActive, codeartsOfficialPoints, gateway, scope, isGatewayCredits]);
 
   // ---- 范围 × 模型 × 平台 聚合 ----
   const agg = useMemo(() => {
@@ -253,6 +290,55 @@ export default function CreditsTab({
           if (inRange(d)) consumeEarned(d, v);
         }
       }
+      // CodeArts 消耗：本地快照差分日合计（官方源缺数据时的回退口径；模型筛选时不计入，保持口径诚实）
+      if (codeartsActive && source === 'local' && !modelFilter) {
+        for (const p of codeartsPoints) {
+          if (!inRange(p.date)) continue;
+          addConsume(p.date, p.credits ?? 0);
+        }
+      }
+      // CodeArts 官方消耗：官网每日用量（天×模型，模型筛选仅作用于消耗合计线；sessions 计调用行数）
+      if (codeartsActive && source === 'official') {
+        for (const p of codeartsOfficialPoints) {
+          if (!inRange(p.date)) continue;
+          sessions += p.calls ?? 0;
+          addConsume(p.date, modelFilter ? (p.models[modelFilter]?.credits ?? 0) : (p.credits ?? 0));
+          // 各模型消耗趋势（恒为全模型，不随模型筛选联动）
+          for (const [model, m] of Object.entries(p.models)) {
+            addModelDay(p.date, model, m.credits ?? 0);
+          }
+        }
+      }
+      // CodeArts 获得：签到逐笔领取落库行（date × reward 合计，与 Dashboard KPI
+      // 今日新增同源口径）。修复前按快照 earned 恒 0（「无签到体系」是错误前提，
+      // CodeArts 有每日签到最高 1000 积分）→ 趋势图「获得」曲线恒空；uidSet 过滤
+      // 对齐 Qoder D3 口径（按 user_id 过滤 reward）。当日无签到记录时回退快照
+      // earned（恒 0 如实展示，不做合成）。按 reward 求和、不过滤 status：
+      // fail 行可能携带部分已到账 reward（单账号多活动部分领取成功），过滤会少计
+      // 且与 Dashboard KPI 口径不一致。
+      if (codeartsActive) {
+        const checkinEarned = new Map<string, number>();
+        for (const r of codeartsCheckin) {
+          if (uidSet && !uidSet.has(r.user_id)) continue;
+          checkinEarned.set(r.date, (checkinEarned.get(r.date) ?? 0) + (r.reward ?? 0));
+        }
+        // 回退判定按「筛选区间内是否命中」而非全窗口 90 天去重结果——此前签到记录
+        // 全部落在区间外时 checkinEarned.size > 0 仍为真，区间内 earned 恒空且不回退
+        // 快照 earned，与「当日无签到记录时回退快照」注释意图不符
+        const rangeEarned = [...checkinEarned.entries()].filter(([d]) => inRange(d));
+        if (rangeEarned.length > 0) {
+          for (const [d, v] of rangeEarned) {
+            consumeEarned(d, v);
+          }
+        } else {
+          const earned = uidSet
+            ? codeartsEarnedByDateFiltered(codeartsSnapshots, uidSet)
+            : codeartsEarnedByDate(codeartsSnapshots);
+          for (const [d, v] of earned) {
+            if (inRange(d)) consumeEarned(d, v);
+          }
+        }
+      }
     }
     let consumed = 0;
     for (const v of consumeByDate.values()) consumed += v;
@@ -265,8 +351,8 @@ export default function CreditsTab({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    isGateway, isGatewayCredits, scope, gateway, traeActive, buddyActive, qoderActive, source, traePoints, buddyPoints, qoderPoints,
-    modelFilter, creditsDaily, wbCheckin, wbSnapshots, wbOfficial, qoderSnapshots, qoderCheckin, uidSet, startStr, todayStr,
+    isGateway, isGatewayCredits, scope, gateway, traeActive, buddyActive, qoderActive, codeartsActive, source, traePoints, buddyPoints, qoderPoints, codeartsPoints, codeartsOfficialPoints,
+    modelFilter, creditsDaily, wbCheckin, wbSnapshots, wbOfficial, qoderSnapshots, qoderCheckin, codeartsSnapshots, codeartsCheckin, uidSet, startStr, todayStr,
   ]);
 
   // ---- 趋势数据（消耗柱 + 获得线；网关源为请求数柱）----
@@ -287,9 +373,9 @@ export default function CreditsTab({
   const consumeLabel = isGateway ? (isGatewayCredits ? '消耗积分（测量）' : '请求数') : '消耗积分';
 
   // ---- 各模型消耗趋势（issue #160：日 × 模型折线，Top8 + 其他聚合）----
-  // 仅日×模型粒度可用的源渲染：官网源 Trae / 网关源；Buddy 官网（仅 31 天全窗口汇总）与
+  // 仅日×模型粒度可用的源渲染：官网源 Trae/CodeArts / 网关源；Buddy 官网（仅 31 天全窗口汇总）与
   // 本地源（快照差分无模型明细）走诚实空态。恒为全模型，不随模型筛选联动。
-  const hasModelDaily = isGateway || (traeActive && source === 'official');
+  const hasModelDaily = isGateway || (traeActive && source === 'official') || (codeartsActive && source === 'official');
   const modelTrend = useMemo(
     () => buildModelTrend(agg.modelByDate, dateList, range),
     [agg.modelByDate, dateList, range],
@@ -310,10 +396,12 @@ export default function CreditsTab({
       ...(traeActive && source === 'official' ? traePoints : []),
       ...(buddyActive ? buddyPoints : []),
       ...(qoderActive && source === 'local' ? qoderPoints : []),
+      ...(codeartsActive && source === 'local' ? codeartsPoints : []),
+      ...(codeartsActive && source === 'official' ? codeartsOfficialPoints : []),
     ];
     for (const p of pts) m.set(p.date, (m.get(p.date) ?? 0) + (p.credits ?? 0));
     return m;
-  }, [isGateway, isGatewayCredits, scope, gateway, traeActive, buddyActive, qoderActive, source, traePoints, buddyPoints, qoderPoints]);
+  }, [isGateway, isGatewayCredits, scope, gateway, traeActive, buddyActive, qoderActive, codeartsActive, source, traePoints, buddyPoints, qoderPoints, codeartsPoints, codeartsOfficialPoints]);
 
   // ---- 覆盖窗口标注（§8.1）----
   const coverage = useMemo(() => {
@@ -326,12 +414,19 @@ export default function CreditsTab({
         parts.push(source === 'official' ? 'Buddy 31 天' : `Buddy 快照 ${wbFallback?.snapshot_days ?? '—'} 天`);
       }
       if (qoderActive) parts.push(`Qoder 快照 ${qoderSnapshots.length} 天`);
+      if (codeartsActive) {
+        parts.push(
+          source === 'official'
+            ? `CodeArts 官网用量 ${codeartsOfficialPoints.length} 天`
+            : `CodeArts 快照 ${codeartsSnapshots.length} 天`,
+        );
+      }
     }
     return parts.length > 0 ? `覆盖窗口：${parts.join(' · ')}` : '';
-  }, [isGateway, scope, traeActive, buddyActive, qoderActive, source, wbFallback, qoderSnapshots]);
+  }, [isGateway, scope, traeActive, buddyActive, qoderActive, codeartsActive, source, wbFallback, qoderSnapshots, codeartsSnapshots, codeartsOfficialPoints]);
 
   // 源可用性（§8 诚实空态兜底；源禁用说明在页面第二层分类的切换控件上）
-  const localUnavailable = source === 'local' && !buddyActive && !qoderActive;
+  const localUnavailable = source === 'local' && !buddyActive && !qoderActive && !codeartsActive;
 
   const axisProps = {
     tick: { fontSize: 11, fill: isDark ? '#a1a1aa' : '#94a3b8' },
@@ -376,9 +471,25 @@ export default function CreditsTab({
                 消耗为快照差分推导
               </Badge>
             )}
+            {source === 'local' && codeartsActive && (
+              <Badge
+                tone="slate"
+                title="消耗为本地快照差分推导（官方每日用量缺数据时的回退口径）；首日与账号数变动日无差分，不计入。"
+              >
+                消耗为快照差分推导
+              </Badge>
+            )}
+            {source === 'official' && codeartsActive && (
+              <Badge
+                tone="slate"
+                title="数据来自官网「同步官方用量」（天×账号×模型粒度落库）；未同步或官方无记录的日期不计入，可在「会话明细」Tab 补同步。"
+              >
+                口径 = 官网每日用量
+              </Badge>
+            )}
           </>
         }
-        sessions={isGateway || (source === 'official' && traeActive) ? agg.sessions : null}
+        sessions={isGateway || (source === 'official' && (traeActive || codeartsActive)) ? agg.sessions : null}
         models={allModels}
         modelFilter={modelFilter}
         onModelFilter={setModelFilter}
@@ -399,8 +510,8 @@ export default function CreditsTab({
       {localUnavailable ? (
         <EmptyState
           icon={<Coins size={22} />}
-          title="本地源无 Trae 数据"
-          hint="本地源 = WorkBuddy 客户端会话快照差分；Trae 无本地源，切「官网」查看 Trae 消耗明细。"
+          title="本地源无数据"
+          hint="本地源 = WorkBuddy / Qoder / CodeArts 客户端会话快照差分；Trae 无本地源，切「官网」查看 Trae 消耗明细。"
         />
       ) : (
         <>
@@ -445,6 +556,7 @@ export default function CreditsTab({
                     traeActive && source === 'official' ? 'Trae 积分包归日' : null,
                     buddyActive ? 'Buddy 快照 earned（缺失日回退签到口径）' : null,
                     qoderActive ? 'Qoder 快照 earned（签到合计）' : null,
+                    codeartsActive ? 'CodeArts 签到逐笔领取落库 · 缺失日回退快照 earned' : null,
                     // issue #82 问题4-1：分组/账号筛选生效时按账号维度取值并标注口径
                     uidSet
                       ? `已按 ${uidSet.size} 个账号筛选` +
@@ -502,7 +614,11 @@ export default function CreditsTab({
                       ? '网关从上游 usage 提取到积分测量值后展示（上游未下发 usage 的请求不计入）。'
                       : qoderActive
                         ? '本地快照出现消耗差分后展示；Qoder 官网无按日明细接口。'
-                        : '点击右上角「刷新数据」拉取消耗明细；Buddy 官网源仅覆盖近 31 天。'
+                        : codeartsActive
+                          ? source === 'official'
+                            ? '尚未同步官网每日用量：在会话明细 Tab 点「同步官方用量」落库后展示（官方「套餐与用量」每日口径）。'
+                            : '本地快照出现消耗差分后展示；首日与账号数变动日无差分属正常空态，也可切「官网源」并在会话明细 Tab 补同步。'
+                          : '点击右上角「刷新数据」拉取消耗明细；Buddy 官网源仅覆盖近 31 天。'
                 }
               />
             ) : (
@@ -563,7 +679,9 @@ export default function CreditsTab({
                     ? 'Buddy 官网仅提供 31 天全窗口模型汇总（无按日明细），无法绘制各模型消耗趋势。'
                     : qoderActive
                       ? 'Qoder 快照仅有日合计，无模型明细；官网也未提供消耗明细接口。'
-                      : '本地源仅有日合计（快照差分），无模型明细；Buddy 官网也无按日模型数据。'
+                      : codeartsActive
+                        ? 'CodeArts 快照仅有日合计，无模型明细；官方也无按日消耗明细接口。'
+                        : '本地源仅有日合计（快照差分），无模型明细；Buddy 官网也无按日模型数据。'
                 }
               />
             ) : modelTrend.series.length === 0 ? (

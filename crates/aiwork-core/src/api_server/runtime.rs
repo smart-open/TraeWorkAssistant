@@ -209,12 +209,14 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     let wb_pool = ApiPool::new();
     let qoder_pool = ApiPool::new();
     let buddy_ai_pool = ApiPool::new();
-    // 冷却/禁用标记落 app.log（F-80）：四池注入 (data_dir, 池标签)，
+    let codearts_pool = ApiPool::new();
+    // 冷却/禁用标记落 app.log（F-80）：池注入 (data_dir, 池标签)，
     // note_error 打冷却/禁用时同步写 `account cooldown: pool=…` 便于排查跨池回退链路
     pool.set_log_ctx(&state.data_dir, "trae");
     wb_pool.set_log_ctx(&state.data_dir, "buddy");
     qoder_pool.set_log_ctx(&state.data_dir, "qoder");
     buddy_ai_pool.set_log_ctx(&state.data_dir, "buddy-ai");
+    codearts_pool.set_log_ctx(&state.data_dir, "codearts");
     // 账号保留剩余积分（issue #91）：调度策略统一配置，启动时四池应用
     //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置。
     // M3 审查修复：buddy-ai 池补齐——原先冷启动漏设，调度策略保存前启动的服务
@@ -224,8 +226,9 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     wb_pool.set_reserve_credits(reserve_credits);
     qoder_pool.set_reserve_credits(reserve_credits);
     buddy_ai_pool.set_reserve_credits(reserve_credits);
-    let (pool_count, wb_uids_len, wb_accounts_total, buddy_ai_count) =
-        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool);
+    codearts_pool.set_reserve_credits(reserve_credits);
+    let (pool_count, wb_uids_len, wb_accounts_total, buddy_ai_count, codearts_count) =
+        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool);
 
     let healthy_count = pool.diagnose().iter().filter(|d| d.reason.starts_with("healthy")).count();
     fs_utils::app_log(
@@ -284,6 +287,26 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
             pool_file.buddy_ai_enabled,
             buddy_ai_count,
             buddy_ai_strategy.as_str(),
+        ),
+    );
+
+    // CodeArts 池启动概况（阶段2）：开关默认 false，未启用时不产生告警噪音；
+    // codearts_strategy 空 = 跟随 Trae 池
+    let codearts_strategy = PoolStrategy::resolve_codearts(
+        &pool_file.strategy,
+        &pool_file.codearts_strategy,
+    );
+    codearts_pool.set_strategy(codearts_strategy);
+    // 目录同步：注册 data_dir（供 resolve/list 读取），并注入进程级目录缓存。
+    // 同步任务由调度器/命令触发，此处仅注册路径，零网络 IO
+    crate::tasks::codearts_catalog::set_data_dir(&state.data_dir);
+    fs_utils::app_log(
+        &state.data_dir,
+        &format!(
+            "API服务启动-CodeArts上游池: enabled={} accounts={} strategy={}",
+            pool_file.codearts_enabled,
+            codearts_count,
+            codearts_strategy.as_str(),
         ),
     );
 
@@ -368,6 +391,44 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
         // 审查 #2：Qoder 线绑定带 "q:" 命名空间，与 WB 线共用 sticky_bindings 表互不串载
         qoder_sticky: StickyStore::load_ns(&state.data_dir, super::wb_sticky::QODER_NS),
         qoder_sanitize: std::sync::atomic::AtomicBool::new(true),
+        // CodeArts 上游（阶段2）：专用池 + identity 回调（AppState 克隆进闭包，
+        // 走 vault 解密 AK/SK，内存签名零明文日志）；开关默认关
+        codearts_pool,
+        codearts_enabled: std::sync::atomic::AtomicBool::new(pool_file.codearts_enabled),
+        codearts_identity: {
+            let st = state.clone();
+            Some(std::sync::Arc::new(move |acct_id: &str| {
+                match crate::tasks::codearts_common::ensure_fresh_creds(&st.data_dir, acct_id) {
+                    Ok(c) => Ok(c),
+                    Err(e) => {
+                        // 网关侧凭证永久失效回写池徽标：此前仅网关内部记 SessionDead，
+                        // 看板 needs_relogin 徽标与调度跳过要等 6h 兜底刷新链路才落库
+                        //（调度/CLI 双链路语义不一致）
+                        if crate::tasks::codearts_common::is_needs_relogin_err(&e) {
+                            crate::tasks::codearts_common::mark_needs_relogin(
+                                &st,
+                                acct_id,
+                                e.trim_start_matches(crate::tasks::codearts_common::NEEDS_RELOGIN_TAG),
+                            );
+                        }
+                        Err(e)
+                    }
+                }
+            })
+                as std::sync::Arc<dyn Fn(&str) -> Result<crate::tasks::codearts_common::CodeartsCreds, String> + Send + Sync>)
+        },
+        codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(
+            pool_file.codearts_hedge_threshold_ms,
+        ),
+        codearts_sticky_enabled: std::sync::atomic::AtomicBool::new(
+            pool_file.codearts_sticky_enabled,
+        ),
+        // CodeArts 线绑定带 "c:" 命名空间，与 WB/Qoder 线共用 sticky_bindings 表互不串载
+        codearts_sticky: StickyStore::load_ns(&state.data_dir, super::wb_sticky::CODEARTS_NS),
+        codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(
+            pool_file.codearts_pool_sticky_ttl_secs,
+        ),
+        codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
         wb_enabled: std::sync::atomic::AtomicBool::new(pool_file.wb_enabled),
         wb_sanitize: std::sync::atomic::AtomicBool::new(true),
         // T5.3/T5.5/T5.6③ 开关（api_pool.json，serde default 兼容旧文件）
@@ -429,6 +490,9 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
         wb_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.wb_retry_budget),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.buddy_ai_retry_budget),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(pool_file.pseudo_keepalive_secs),
+        pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(
+            pool_file.pseudo_ttft_fallback_secs,
+        ),
         default_model,
         data_dir: state.data_dir.clone(),
         total_requests: std::sync::atomic::AtomicU64::new(0),
@@ -483,6 +547,85 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     shared
         .qoder_sticky
         .set_explicit_ttl(pool_file.qoder_sticky_ttl_secs as i64);
+    shared
+        .codearts_pool
+        .set_concurrency_limit(pool_file.codearts_account_concurrency_limit);
+    shared
+        .codearts_sticky
+        .set_explicit_ttl(pool_file.codearts_sticky_ttl_secs as i64);
+
+    // 预估逼近保留阈值 → 主动余额刷新钩子（2026-11-22 快照盲窗修复）：
+    // 取号路径 select 逼近 reserve 时节流（120s 池级）触发，钩子线程异步调
+    // 各池刷新 impl，真实余额回填后预估自动校准。docker 适配——无 runtime 句柄，
+    // 各 impl 内部经 gateway_shared() 判定完成运行池拨新（对齐启动保鲜块口径）；
+    // 线程化对齐 trae_jwt_refresh 回调惯例——钩子在取号路径同步调用，
+    // 不得阻塞请求
+    {
+        let st = state.clone();
+        shared.pool.set_credit_refresh_hook(std::sync::Arc::new(move || {
+            let st = st.clone();
+            std::thread::spawn(move || {
+                if let Err(e) =
+                    crate::commands::accounts::refresh_remaining_credits_impl(&st)
+                {
+                    fs_utils::app_log(
+                        &st.data_dir,
+                        &format!("积分预估-主动刷新: Trae池失败(不影响使用) {e}"),
+                    );
+                }
+            });
+        }));
+    }
+    {
+        let st = state.clone();
+        shared.wb_pool.set_credit_refresh_hook(std::sync::Arc::new(move || {
+            let st = st.clone();
+            std::thread::spawn(move || {
+                if let Err(e) =
+                    crate::commands::workbuddy::wb_credits_snapshot_task(&st, None)
+                {
+                    fs_utils::app_log(
+                        &st.data_dir,
+                        &format!("积分预估-主动刷新: WB池失败(不影响使用) {e}"),
+                    );
+                }
+            });
+        }));
+    }
+    {
+        let st = state.clone();
+        shared
+            .qoder_pool
+            .set_credit_refresh_hook(std::sync::Arc::new(move || {
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::tasks::qoder_credits::run_snapshot_task(&st) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: Qoder池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            }));
+    }
+    {
+        let st = state.clone();
+        shared
+            .buddy_ai_pool
+            .set_credit_refresh_hook(std::sync::Arc::new(move || {
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) =
+                        crate::commands::workbuddy::buddy_ai_credits_sync_impl(&st)
+                    {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: buddy-ai池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            }));
+    }
 
     // 启动积分保鲜（issue #91 缓存问题；审查 C3）：池内存在陈旧/缺时间戳的
     // 积分快照时后台刷新一次——reserve 过滤对陈旧快照 fail-open，刷新拨新后
@@ -629,16 +772,17 @@ pub(crate) fn merge_pool_expire_times(rc: &crate::models::RemainingCreditsFile) 
 }
 
 /// 池装配公共逻辑（build_shared 构建 / 凭据变更热重载共用）：
-/// 读取 vault 账号 + 池配置 + 分组 + 冷却 + 积分 + 设备映射，全量重建四池内条目
-///（Trae/WB/Qoder/BuddyAI）。返回 (trae 池条目数, wb 白名单长度, wb 账号总数,
-/// buddy-ai 池条目数) 供调用方记日志。
+/// 读取 vault 账号 + 池配置 + 分组 + 冷却 + 积分 + 设备映射，全量重建五池内条目
+///（Trae/WB/Qoder/BuddyAI/CodeArts）。返回 (trae 池条目数, wb 白名单长度,
+/// wb 账号总数, buddy-ai 池条目数, codearts 池条目数) 供调用方记日志。
 pub fn apply_pool_snapshot(
     state: &AppState,
     pool: &ApiPool,
     wb_pool: &ApiPool,
     qoder_pool: &ApiPool,
     buddy_ai_pool: &ApiPool,
-) -> (usize, usize, usize, usize) {
+    codearts_pool: &ApiPool,
+) -> (usize, usize, usize, usize, usize) {
     let accounts = crate::vault::load_accounts(state);
     // 走迁移入口（防止直读落 serde default 后整表写回静默覆盖迁移值）
     let pool_file: ApiPoolFile = load_pool_file(&state.data_dir);
@@ -780,11 +924,70 @@ pub fn apply_pool_snapshot(
     };
     let buddy_ai_uids: Vec<String> = buddy_ai_accounts.iter().map(|a| a.uid.clone()).collect();
     buddy_ai_pool.sync_from_wb(&buddy_ai_accounts, &buddy_ai_uids);
+    // CodeArts 池装配（阶段2）：账号池行 + token store（凭证存在徽标）→
+    // CodeartsSyncAccount。AK/SK 明文不入池，池内 jwt 槽位恒空；真凭证由
+    // codearts_identity 回调按次从 vault 解析。分组/标签筛选与其余池同构。
+    let codearts_accounts_raw =
+        store::docs::codearts_pool_load(&store::db(&state.data_dir));
+    let codearts_tokens =
+        store::docs::codearts_token_store_load(&store::db(&state.data_dir));
+    let codearts_group_filter: Option<std::collections::HashSet<&str>> =
+        if pool_file.codearts_group_ids.is_empty() {
+            None
+        } else {
+            Some(pool_file.codearts_group_ids.iter().map(|s| s.as_str()).collect())
+        };
+    let codearts_tag_filter =
+        crate::api_server::org_index::tag_uid_set(&pool_file.codearts_tag_ids, &tag_map);
+    let empty_vec: Vec<serde_json::Value> = Vec::new();
+    let codearts_sync: Vec<crate::api_server::pool::CodeartsSyncAccount> = codearts_accounts_raw
+        .get("accounts")
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or(&empty_vec)
+        .iter()
+        .filter_map(|a| {
+            let id = a.get("id").and_then(serde_json::Value::as_str)?.to_string();
+            let group_ok = codearts_group_filter
+                .as_ref()
+                .map_or(true, |f| f.contains(a.get("group_id").and_then(serde_json::Value::as_str).unwrap_or("")));
+            let tag_ok = codearts_tag_filter.as_ref().map_or(true, |t| t.contains(&id));
+            if !group_ok || !tag_ok {
+                return None;
+            }
+            // 凭证存在 = token store 中有该账号占位行（credential_source=vault）
+            let has_cred = codearts_tokens
+                .get("tokens")
+                .and_then(|t| t.get(&id))
+                .and_then(|r| r.get("credential_source"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let credits_fetched_at = a
+                .get("credits_fetched_at")
+                .and_then(serde_json::Value::as_str)
+                .and_then(fs_utils::parse_ts_loose);
+            Some(crate::api_server::pool::CodeartsSyncAccount {
+                uid: id,
+                name: a.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_string(),
+                enabled: has_cred,
+                credits: a.get("credits_balance").and_then(serde_json::Value::as_f64),
+                credits_expire_at: a.get("credits_expire_at").and_then(serde_json::Value::as_i64),
+                credits_fetched_at,
+            })
+        })
+        .collect();
+    let codearts_ids: Vec<String> = codearts_sync.iter().map(|a| a.uid.clone()).collect();
+    let codearts_uids = if pool_file.codearts_enabled_uids.is_empty() {
+        codearts_ids
+    } else {
+        pool_file.codearts_enabled_uids.clone()
+    };
+    codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
     (
         pool.count(),
         wb_uids.len(),
         wb_accounts.len(),
         buddy_ai_pool.count(),
+        codearts_pool.count(),
     )
 }
 
@@ -976,20 +1179,21 @@ pub fn gateway_shared() -> Option<Arc<ApiSharedState>> {
 }
 
 /// 凭据/池配置变更后热重载（原 commands/api_server.rs `reload_pools_if_running` 语义）：
-/// 网关在运行时全量重建四池条目（Trae/WB/Qoder/BuddyAI）；未注册（CLI 模式）时静默跳过。
+/// 网关在运行时全量重建五池条目（Trae/WB/Qoder/BuddyAI/CodeArts）；未注册（CLI 模式）时静默跳过。
 pub fn reload_pools_after_change(state: &AppState) {
     let Some(shared) = gateway_shared() else { return };
-    let (n, wb_uids, wb_total, buddy_ai) = apply_pool_snapshot(
+    let (n, wb_uids, wb_total, buddy_ai, codearts) = apply_pool_snapshot(
         state,
         &shared.pool,
         &shared.wb_pool,
         &shared.qoder_pool,
         &shared.buddy_ai_pool,
+        &shared.codearts_pool,
     );
     fs_utils::app_log(
         &state.data_dir,
         &format!(
-            "凭据变更热重载: trae_pool={n} wb_uids={wb_uids} wb_accounts={wb_total} buddy_ai_pool={buddy_ai}"
+            "凭据变更热重载: trae_pool={n} wb_uids={wb_uids} wb_accounts={wb_total} buddy_ai_pool={buddy_ai} codearts_pool={codearts}"
         ),
     );
 }

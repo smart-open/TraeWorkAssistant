@@ -1,6 +1,6 @@
 [package]
 name = "aiwork-core"
-version = "1.6.6"
+version = "1.7.0"
 description = "AI Work 助手业务核心（Web 化改造抽取，零 tauri/桌面依赖）"
 edition = "2021"
 rust-version = "1.89"
@@ -17,6 +17,8 @@ tokio = { version = "1", features = ["sync", "io-util", "net", "rt", "rt-multi-t
 tokio-stream = "0.1"
 bytes = "1"
 sha2 = "0.10"
+# CodeArts 上游 SDK-HMAC-SHA256 请求签名（AK/SK 凭据；ecs 签名算法：HMAC-SHA256）
+hmac = "0.12"
 # p3-3：Qoder 网关 COSY 签名（MD5 签名摘要 + RSA PKCS#1 v1.5 模幂，签名层见 tasks/qoder_sign.rs）
 md-5 = "0.10"
 num-bigint = "0.4"

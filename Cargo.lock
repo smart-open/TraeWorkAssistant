@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "aiwork-core"
-version = "1.6.6"
+version = "1.7.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -84,6 +84,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
+ "hmac",
  "iota_stronghold",
  "md-5",
  "num-bigint",
@@ -107,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "aiwork-server"
-version = "1.6.6"
+version = "1.7.0"
 dependencies = [
  "aiwork-core",
  "axum",

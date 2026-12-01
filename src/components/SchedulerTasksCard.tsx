@@ -29,6 +29,11 @@ const TASK_DESC: Record<string, string> = {
   'qoder-credits-snapshot': '积分余额每日快照，补齐积分看板消耗趋势',
   'qoder-catalog-sync': '同步 Qoder 上游模型目录（不消耗积分），供网关模型映射使用',
   'qoder-sessions-compact': '每 6 小时合并历史会话流水为聚合行（固定周期，保留近 3 天请求级明细）',
+  'codearts-checkin': '全账号每日自动签到领取积分（最高 1000 积分/日），已领账号自动跳过',
+  'codearts-refresh': '每 6 小时为 OAuth 临时凭据静默续期（固定周期，不受时刻配置影响）',
+  'codearts-credits-snapshot': 'CodeArts 积分余额每日快照，补齐积分看板消耗趋势',
+  'codearts-usage-sync': '官方用量明细同步落库，补齐积分看板官方源数据（模式随环境配置页「官方数据同步」联动）',
+  'codearts-catalog-sync': '签名拉取 CodeArts 上游模型目录（不消耗积分），供网关模型映射使用',
 };
 
 /** 可配置「每小时/每N小时」模式的任务（看板数据同步类，与服务端 HOURLY_CAPABLE 对齐） */
@@ -307,9 +312,15 @@ export default function SchedulerTasksCard({
                       <Badge tone="violet" title="固定周期任务：每 6 小时自动执行一次，触发时刻不可配置">
                         {t.time}
                       </Badge>
+                    ) : t && !/^\d{2}:\d{2}$/.test(t.time) ? (
+                      // 非 HH:MM 形态 = 非每日档（hourly/every_hours/every_days/已关闭）：
+                      // 时刻不可编辑，徽标展示（1.7.0 审查修复：此前 hourly/every_hours
+                      // 档会把「每小时/每N小时」塞进 time 输入框，编辑值被后端忽略）
+                      <Badge tone="slate" title="非每日模式：按周期自动执行，触发时刻不可配置">
+                        {t.time}
+                      </Badge>
                     ) : (
-                      t &&
-                      !(HOURLY_TASKS.includes(key) && modes[key] !== 'daily') && (
+                      t && (
                         <input
                           type="time"
                           value={t.time}

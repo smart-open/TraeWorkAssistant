@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use aiwork_core::commands::{
-    accounts, api_server as api_server_cmd, checkin as checkin_cmd, misc, oauth, qoder,
+    accounts, api_server as api_server_cmd, checkin as checkin_cmd, codearts, misc, oauth, qoder,
     shared_groups, tags, usage_history, wb_config, workbuddy,
 };
 use aiwork_core::state::AppState;
@@ -334,6 +334,18 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let trae_tag_ids = opt_arg(&args, "trae_tag_ids")?;
             let wb_tag_ids = opt_arg(&args, "wb_tag_ids")?;
             let qoder_tag_ids = opt_arg(&args, "qoder_tag_ids")?;
+            let codearts_enabled = opt_arg(&args, "codearts_enabled")?;
+            let codearts_strategy = opt_arg(&args, "codearts_strategy")?;
+            let codearts_uids = opt_arg(&args, "codearts_uids")?;
+            let codearts_group_ids = opt_arg(&args, "codearts_group_ids")?;
+            let codearts_tag_ids = opt_arg(&args, "codearts_tag_ids")?;
+            let codearts_account_concurrency_limit =
+                opt_arg(&args, "codearts_account_concurrency_limit")?;
+            let codearts_pool_sticky_ttl_secs =
+                opt_arg(&args, "codearts_pool_sticky_ttl_secs")?;
+            let codearts_sticky_ttl_secs = opt_arg(&args, "codearts_sticky_ttl_secs")?;
+            let codearts_hedge_threshold_ms = opt_arg(&args, "codearts_hedge_threshold_ms")?;
+            let codearts_sticky_enabled = opt_arg(&args, "codearts_sticky_enabled")?;
             api_server_cmd::pool_set(
                 state,
                 uids,
@@ -378,6 +390,16 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
                 trae_tag_ids,
                 wb_tag_ids,
                 qoder_tag_ids,
+                codearts_enabled,
+                codearts_strategy,
+                codearts_uids,
+                codearts_group_ids,
+                codearts_tag_ids,
+                codearts_account_concurrency_limit,
+                codearts_pool_sticky_ttl_secs,
+                codearts_sticky_ttl_secs,
+                codearts_hedge_threshold_ms,
+                codearts_sticky_enabled,
             )
             .and_then(to_json)
         }
@@ -385,6 +407,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         "wb_pool_status" => to_json(api_server_cmd::wb_pool_status()),
         "qoder_pool_status" => to_json(api_server_cmd::qoder_pool_status()),
         "buddy_ai_pool_status" => to_json(api_server_cmd::buddy_ai_pool_status()),
+        "codearts_pool_status" => to_json(api_server_cmd::codearts_pool_status()),
+        // CodeArts 模型目录同步（阶段2；同步调用，返回入目录模型数）
+        "codearts_catalog_sync" => {
+            api_server_cmd::codearts_catalog_sync(state).and_then(to_json)
+        }
         // 池级指纹清洗开关（issue #158 P1-4，移植 main@be198af）
         "sanitize_switches_get" => api_server_cmd::sanitize_switches_get().and_then(to_json),
         "sanitize_switch_set" => {
@@ -392,25 +419,34 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let enabled = arg(&args, "enabled")?;
             api_server_cmd::sanitize_switch_set(&pool, enabled).and_then(to_json)
         }
-        // 伪流式开关 / 换号重试预算 / keep-alive 间隔（issue #213 S7，移植 main 6f8a8cb）
+        // 伪流式开关 / 换号重试预算 / keep-alive 间隔（issue #213 S7，移植 main 6f8a8cb）；
+        // docker 适配：网关可能未运行，带 state 以便未运行时走 load_pool_file 回读/仅持久化
         "pseudo_stream_switches_get" => {
-            api_server_cmd::pseudo_stream_switches_get().and_then(to_json)
+            api_server_cmd::pseudo_stream_switches_get(state).and_then(to_json)
         }
         "pseudo_stream_switch_set" => {
             let pool = arg::<String>(&args, "pool")?;
             let enabled = arg(&args, "enabled")?;
-            api_server_cmd::pseudo_stream_switch_set(&pool, enabled).and_then(to_json)
+            api_server_cmd::pseudo_stream_switch_set(state, &pool, enabled).and_then(to_json)
         }
-        "retry_budgets_get" => api_server_cmd::retry_budgets_get().and_then(to_json),
+        "retry_budgets_get" => api_server_cmd::retry_budgets_get(state).and_then(to_json),
         "retry_budget_set" => {
             let pool = arg::<String>(&args, "pool")?;
             let value = arg::<u32>(&args, "value")?;
-            api_server_cmd::retry_budget_set(&pool, value).and_then(to_json)
+            api_server_cmd::retry_budget_set(state, &pool, value).and_then(to_json)
         }
-        "pseudo_keepalive_get" => api_server_cmd::pseudo_keepalive_get().and_then(to_json),
+        "pseudo_keepalive_get" => api_server_cmd::pseudo_keepalive_get(state).and_then(to_json),
         "pseudo_keepalive_set" => {
             let secs = arg::<u64>(&args, "secs")?;
-            api_server_cmd::pseudo_keepalive_set(secs).and_then(to_json)
+            api_server_cmd::pseudo_keepalive_set(state, secs).and_then(to_json)
+        }
+        // 伪流式 TTFT 兜底秒数（移植 main：运行中改内存+持久化、未运行仅持久化/回读）
+        "pseudo_ttft_fallback_get" => {
+            api_server_cmd::pseudo_ttft_fallback_get(state).and_then(to_json)
+        }
+        "pseudo_ttft_fallback_set" => {
+            let secs = arg::<u64>(&args, "secs")?;
+            api_server_cmd::pseudo_ttft_fallback_set(state, secs).and_then(to_json)
         }
         "api_logs_list" => to_json(api_server_cmd::api_logs_list(state)),
         "api_logs_detail" => {
@@ -454,6 +490,10 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         "api_qoder_usage_stats" => {
             let days = opt_arg(&args, "days")?;
             to_json(api_server_cmd::api_qoder_usage_stats(state, days))
+        }
+        "api_codearts_usage_stats" => {
+            let days = opt_arg(&args, "days")?;
+            to_json(api_server_cmd::api_codearts_usage_stats(state, days))
         }
         "api_buddy_ai_usage_stats" => {
             let days = opt_arg(&args, "days")?;
@@ -949,6 +989,102 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             .and_then(to_json)
         }
 
+        // ==================== codearts（华为云码道，国内站） ====================
+        "codearts_settings_get" => to_json(codearts::codearts_settings_get(state)),
+        "codearts_settings_set" => {
+            // CodeartsSettings：body.patch 存在时取 patch，否则整个 body 即设置（与 qoder 同款）
+            let patch = args
+                .get("patch")
+                .cloned()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| args.clone());
+            let settings: codearts::CodeartsSettings =
+                serde_json::from_value(patch).map_err(|e| format!("参数错误: {e}"))?;
+            codearts::codearts_settings_set(state, settings).and_then(to_json)
+        }
+        "codearts_accounts_list" => to_json(codearts::codearts_accounts_list(state)),
+        "codearts_account_import_ak_sk" => {
+            let name_ = opt_arg(&args, "name")?;
+            let ak = arg(&args, "ak")?;
+            let sk = arg(&args, "sk")?;
+            let group_id = opt_arg(&args, "group_id")?;
+            codearts::codearts_account_import_ak_sk(state, name_, ak, sk, group_id)
+                .and_then(to_json)
+        }
+        "codearts_account_save" => {
+            let id = arg(&args, "id")?;
+            let name_ = opt_arg(&args, "name")?;
+            let note = opt_arg(&args, "note")?;
+            let group_id = opt_arg(&args, "group_id")?;
+            codearts::codearts_account_save(state, id, name_, note, group_id).and_then(to_json)
+        }
+        "codearts_account_remove" => {
+            let id = arg(&args, "id")?;
+            codearts::codearts_account_remove(state, id).and_then(to_json)
+        }
+        "codearts_accounts_export" => codearts::codearts_accounts_export(state).and_then(to_json),
+        "codearts_accounts_import_preview" => {
+            let content = arg(&args, "content")?;
+            codearts::codearts_accounts_import_preview(state, content).and_then(to_json)
+        }
+        "codearts_accounts_import" => {
+            let content = arg(&args, "content")?;
+            let only = opt_arg(&args, "only")?;
+            codearts::codearts_accounts_import(state, content, only).and_then(to_json)
+        }
+        "codearts_checkin_start" => {
+            // 真实签名 (state, opts)：命名线程后台执行，进度经 "codearts-checkin-progress"
+            // 广播（state.emit_event → admin.events → WS/SSE），立即返回
+            let user_ids = opt_arg(&args, "user_ids")?;
+            let skip_checked_in = opt_arg(&args, "skip_checked_in")?;
+            codearts::codearts_checkin_start(state, user_ids, skip_checked_in).and_then(to_json)
+        }
+        "codearts_checkin_results" => {
+            let days = opt_arg(&args, "days")?;
+            to_json(codearts::codearts_checkin_results(state, days))
+        }
+        "codearts_credits_fetch" => {
+            let user_id = opt_arg(&args, "user_id")?;
+            let fresh = opt_arg(&args, "fresh")?;
+            codearts::codearts_credits_fetch(state, user_id, fresh).and_then(to_json)
+        }
+        "codearts_credits_history_list" => {
+            codearts::codearts_credits_history_list(state).and_then(to_json)
+        }
+        "codearts_oauth_login" => {
+            // docker 无回环回调服务器：同步返回授权页 URL，前端 window.open 打开；
+            // 用户粘贴回调授权码后走 codearts_oauth_submit_code 完成换取
+            codearts::codearts_oauth_login(state).and_then(to_json)
+        }
+        "codearts_oauth_cancel" => codearts::codearts_oauth_cancel().and_then(to_json),
+        "codearts_oauth_submit_code" => {
+            let code = arg(&args, "code")?;
+            codearts::codearts_oauth_submit_code(state, code).and_then(to_json)
+        }
+        "codearts_usage_sync" => {
+            let user_id = opt_arg(&args, "user_id")?;
+            let fresh = opt_arg(&args, "fresh")?;
+            codearts::codearts_usage_sync(state, user_id, fresh).and_then(to_json)
+        }
+        "codearts_usage_daily_query" => {
+            let start = arg(&args, "start")?;
+            let end = arg(&args, "end")?;
+            let user_id = opt_arg(&args, "user_id")?;
+            let model = opt_arg(&args, "model")?;
+            codearts::codearts_usage_daily_query(state, start, end, user_id, model).and_then(to_json)
+        }
+        "codearts_usage_status" => to_json(codearts::codearts_usage_status(state)),
+        "codearts_usage_sessions_query" => {
+            let start = arg(&args, "start")?;
+            let end = arg(&args, "end")?;
+            let user_id = opt_arg(&args, "user_id")?;
+            let model = opt_arg(&args, "model")?;
+            let page = opt_arg(&args, "page")?;
+            let page_size = opt_arg(&args, "page_size")?;
+            codearts::codearts_usage_sessions_query(state, start, end, user_id, model, page, page_size)
+                .and_then(to_json)
+        }
+
         // ==================== scheduler（调度器） ====================
         "scheduler_status" => Ok(aiwork_core::scheduler::scheduler_status(state)),
         "scheduler_config_get" => Ok(aiwork_core::scheduler::scheduler_config_get(state)),
@@ -1004,6 +1140,7 @@ mod tests {
             data_dir: dir,
             jwt_refresh_lock: Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: Arc::new(std::sync::Mutex::new(())),
             group_defs_lock: Arc::new(std::sync::Mutex::new(())),

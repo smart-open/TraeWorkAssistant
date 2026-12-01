@@ -1595,6 +1595,8 @@ pub fn cooldown_clear_all(state: &AppState) -> Result<usize, String> {
             n += shared.wb_pool.clear_cooldowns();
             n += shared.buddy_ai_pool.clear_cooldowns();
             n += shared.qoder_pool.clear_cooldowns();
+            // CodeArts 池内存冷却同口径清理（CodeArts 资源调度页「清除冷却」覆盖六池）
+            n += shared.codearts_pool.clear_cooldowns();
             // 模型级冷却两表（F-34，CN/Intl 独立实例）。
             // 第五轮审查修复：计数只算冷却中的条目（对齐账号级 clear_cooldowns
             // 只计 until>now 的口径），已过期条目不再虚报清除数
@@ -2493,6 +2495,7 @@ mod tests {
             data_dir: dir,
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),

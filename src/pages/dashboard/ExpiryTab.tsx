@@ -6,15 +6,15 @@ import { PoolStatusBadge } from '../accounts/PoolStatusBadge';
 import { usePoolStatus } from '../../hooks/usePoolStatus';
 import { fmtCredits, dateStrToEndTs } from '../../lib/format';
 import { api } from '../../lib/tauri';
-import type { AccountView, CreditPackDetail, QoderCreditsResult, TraeExpiredEntsResult, WbCreditsResult } from '../../types';
+import type { AccountView, CodeartsCreditsResult, CreditPackDetail, QoderCreditsResult, TraeExpiredEntsResult, WbCreditsResult } from '../../types';
 import type { PlatformScope } from './KpiRow';
 
 /**
  * 积分到期 Tab（credits-dashboard-plan.md §6）：
- * ① 账号积分明细：Trae（store.accounts）+ Buddy（workbuddy_credits_fetch.accounts[]）+ Qoder（qoder_credits_fetch.accounts[]）合并表；
+ * ① 账号积分明细：Trae（store.accounts）+ Buddy（workbuddy_credits_fetch.accounts[]）+ Qoder（qoder_credits_fetch.accounts[]）+ CodeArts（codearts_credits_fetch.accounts[]）合并表；
  * ② 积分到期日历：Trae 按积分包明细逐包展示（creditDetail 实时拉取，对齐 Buddy/Qoder 包级口径；
  *    issue #82 T5.1 并入 expired_ents 实时逐包条目补齐已过期包）
- *    + Buddy packages[] + Qoder 积分包/Plan 订阅重置，按平台维度联动过滤。
+ *    + Buddy packages[] + Qoder 积分包/Plan 订阅重置 + CodeArts 订购套餐/活动福利，按平台维度联动过滤。
  *    Trae 包明细拉取失败时回退账号级汇总展示（对齐上游「老缓存回退」语义）。
  */
 
@@ -26,7 +26,7 @@ type TraePacks = Map<string, CreditPackDetail[] | 'failed'>;
 
 interface AccountRow {
   key: string;
-  platform: 'Trae' | 'Buddy' | 'Qoder';
+  platform: 'Trae' | 'Buddy' | 'Qoder' | 'CodeArts';
   name: string;
   balance: number | null;
   packages: number;
@@ -45,6 +45,7 @@ export default function ExpiryTab({
   wbCredits,
   qoderCredits,
   expiredEnts,
+  codeartsCredits,
 }: {
   scope: PlatformScope;
   /** Trae 账号列表（store） */
@@ -55,6 +56,8 @@ export default function ExpiryTab({
   qoderCredits: QoderCreditsResult | null;
   /** Trae 逐包到期实时查询（issue #82 T5.1：expired_ents，含已过期包；credit_packs 只含未过期可用包） */
   expiredEnts: TraeExpiredEntsResult | null;
+  /** CodeArts 积分查询结果（套餐拆分：订购套餐/活动福利 + 账号到期时间） */
+  codeartsCredits: CodeartsCreditsResult | null;
 }) {
   // Trae 积分包明细：creditDetail 为实时上游请求（对齐账号页 CreditCell 悬停口径），
   // Tab 挂载时按账号列表并发拉取一次；失败回退账号级汇总。依赖用 user_id 串
@@ -95,10 +98,11 @@ export default function ExpiryTab({
     };
   }, [scope, traeUserIds]);
 
-  // 运行期限流/冷却徽标（issue #178）：三池内存池状态，3s 轮询联表注入
+  // 运行期限流/冷却徽标（issue #178）：四池内存池状态，3s 轮询联表注入
   const traePool = usePoolStatus('trae');
   const buddyPool = usePoolStatus('wb');
   const qoderPool = usePoolStatus('qoder');
+  const codeartsPool = usePoolStatus('codearts');
 
   const rows = useMemo<AccountRow[]>(() => {
     const nowSec = Date.now() / 1000;
@@ -204,8 +208,34 @@ export default function ExpiryTab({
         });
       }
     }
+    if (scope === 'codearts') {
+      for (const a of codeartsCredits?.accounts ?? []) {
+        // 包计数与 KPI 口径对齐：订购套餐/活动福利逐项，剩余 > 0 计（缺剩余时以总额 > 0 计）
+        const activePkgs: { name: string; amount: number; expireSec: number | null }[] = [];
+        if ((a.basic_remain ?? a.basic_amount ?? 0) > 0) {
+          activePkgs.push({ name: '订购套餐', amount: a.basic_remain ?? a.basic_amount ?? 0, expireSec: null });
+        }
+        if ((a.bonus_remain ?? a.bonus_amount ?? 0) > 0) {
+          activePkgs.push({ name: '活动福利', amount: a.bonus_remain ?? a.bonus_amount ?? 0, expireSec: null });
+        }
+        // 账号级到期时间（credits_expire_at = 积分统计 end_date）；上游无逐包到期时间，
+        // 包级 expireSec=null → 最近到期回退账号级
+        const acctExpire = a.credits_expire_at != null && a.credits_expire_at > 0 ? a.credits_expire_at : null;
+        out.push({
+          key: `codearts-${a.user_id}`,
+          platform: 'CodeArts',
+          uid: a.user_id,
+          name: a.name ?? a.user_id,
+          balance: a.total ?? null,
+          packages: activePkgs.length,
+          nearestExpire: acctExpire ?? null,
+          ok: a.ok,
+          status: a.ok ? '正常' : a.message || '查询失败',
+        });
+      }
+    }
     return out.sort((x, y) => (y.balance ?? -1) - (x.balance ?? -1));
-  }, [scope, accounts, wbCredits, qoderCredits, traePacks]);
+  }, [scope, accounts, wbCredits, qoderCredits, traePacks, codeartsCredits]);
 
   // 到期日历 items（§6.2）：Trae 积分包明细逐包（对齐 Buddy/Qoder 包级口径）+ 会员；
   // Buddy remaining > 0 的积分包；Qoder 积分包 + Plan 订阅重置
@@ -324,8 +354,42 @@ export default function ExpiryTab({
         }
       }
     }
+    if (scope === 'codearts') {
+      for (const acc of codeartsCredits?.accounts ?? []) {
+        // 套餐拆分条目（对齐官方「套餐与用量」页两项口径）：上游无逐包到期时间（end_date
+        // 为账号级），包级条目 expire_ts 缺省 → 日历以「长期有效」段位展示，账号级到期
+        // 时间兜底一条汇总条目
+        if ((acc.basic_remain ?? acc.basic_amount ?? 0) > 0) {
+          items.push({
+            key: `codearts-${acc.user_id}-basic`,
+            label: `CodeArts · ${acc.name ?? acc.user_id} · 订购套餐`,
+            kind: '积分包',
+            expire_ts: null,
+            note: `剩余 ${fmtCredits(acc.basic_remain ?? acc.basic_amount ?? 0)} / 总 ${fmtCredits(acc.basic_amount ?? 0)}`,
+          });
+        }
+        if ((acc.bonus_remain ?? acc.bonus_amount ?? 0) > 0) {
+          items.push({
+            key: `codearts-${acc.user_id}-bonus`,
+            label: `CodeArts · ${acc.name ?? acc.user_id} · 活动福利`,
+            kind: '积分包',
+            expire_ts: null,
+            note: `剩余 ${fmtCredits(acc.bonus_remain ?? acc.bonus_amount ?? 0)} / 总 ${fmtCredits(acc.bonus_amount ?? 0)}`,
+          });
+        }
+        if (acc.credits_expire_at != null && acc.credits_expire_at > 0) {
+          items.push({
+            key: `codearts-${acc.user_id}-expire`,
+            label: `CodeArts · ${acc.name ?? acc.user_id}`,
+            kind: '积分包',
+            expire_ts: acc.credits_expire_at,
+            note: `剩余 ${fmtCredits(acc.total ?? 0)}（官方 end_date）`,
+          });
+        }
+      }
+    }
     return items;
-  }, [scope, accounts, wbCredits, qoderCredits, traePacks, expiredEnts]);
+  }, [scope, accounts, wbCredits, qoderCredits, traePacks, codeartsCredits, expiredEnts]);
 
   // 到期明细查询失败/跳过的账号（issue #82 T5.1：单账号失败与无 JWT 跳过原先完全静默，
   // 审查 P5——在日历上方集中提示，不影响账号表状态列语义）
@@ -349,7 +413,7 @@ export default function ExpiryTab({
         <EmptyState
           icon={<Coins size={22} />}
           title="暂无积分数据"
-          hint="请先在「账号管理」导入账号（Trae 需 JWT / Buddy、Qoder 需已录入凭证）；查询失败时请检查登录态。"
+          hint="请先在「账号管理」导入账号（Trae 需 JWT / Buddy、Qoder 需已录入凭证 / CodeArts 需已录入 AK/SK）；查询失败时请检查登录态。"
         />
       ) : (
         <div className="card overflow-hidden">
@@ -363,7 +427,7 @@ export default function ExpiryTab({
                 <th className="px-4 py-2 text-left">平台</th>
                 <th className="px-4 py-2 text-left">账号</th>
                 <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-right" title="Trae = 积分包 + 会员包计数；Buddy/Qoder = 剩余 > 0 的包数（与 KPI 口径一致）">
+                <th className="px-4 py-2 text-right" title="Trae = 积分包 + 会员包计数；Buddy/Qoder = 剩余 > 0 的包数；CodeArts = 订购套餐 + 活动福利（剩余 > 0，与 KPI 口径一致）">
                   积分包
                 </th>
                 <th className="px-4 py-2 text-right">最近到期</th>
@@ -374,7 +438,19 @@ export default function ExpiryTab({
               {rows.map((r) => (
                 <tr key={r.key} className="row-hover border-t border-slate-200 dark:border-zinc-800">
                   <td className="px-4 py-2">
-                    <Badge tone={r.platform === 'Trae' ? 'blue' : r.platform === 'Buddy' ? 'violet' : 'amber'}>{r.platform}</Badge>
+                    <Badge
+                      tone={
+                        r.platform === 'Trae'
+                          ? 'blue'
+                          : r.platform === 'Buddy'
+                            ? 'violet'
+                            : r.platform === 'CodeArts'
+                              ? 'red'
+                              : 'amber'
+                      }
+                    >
+                      {r.platform}
+                    </Badge>
                   </td>
                   <td className="px-4 py-2">
                     <div className="flex items-center gap-1.5">
@@ -417,6 +493,7 @@ export default function ExpiryTab({
                       {r.platform === 'Trae' && <PoolStatusBadge status={traePool.get(r.uid ?? '')} />}
                       {r.platform === 'Buddy' && <PoolStatusBadge status={buddyPool.get(r.uid ?? '')} />}
                       {r.platform === 'Qoder' && <PoolStatusBadge status={qoderPool.get(r.uid ?? '')} />}
+                      {r.platform === 'CodeArts' && <PoolStatusBadge status={codeartsPool.get(r.uid ?? '')} />}
                     </div>
                   </td>
                 </tr>

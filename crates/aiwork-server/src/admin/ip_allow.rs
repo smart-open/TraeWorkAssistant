@@ -383,6 +383,7 @@ mod tests {
             data_dir: dir,
             jwt_refresh_lock: Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: Arc::new(std::sync::Mutex::new(())),
             group_defs_lock: Arc::new(std::sync::Mutex::new(())),

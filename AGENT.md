@@ -1,11 +1,11 @@
-# AGENT.md — AI Work 助手 (ai-work-assistant) v1.6.6
+# AGENT.md — AI Work 助手 (ai-work-assistant) v1.7.0
 
 > 项目级别速查手册。给后续会话（人或 AI）秒接上下文用。任何会改契约的提交请同步更新本文档。
 > **产品形态（2026-09 Web 化转型已落地）**：Web-only 单体——`crates/aiwork-core`（业务核心，零桌面依赖）+ `crates/aiwork-server`（axum：管理面 `/api/*` + 网关 `/v1/*` + 静态托管 + 调度器），浏览器直访，Docker 部署。桌面壳（Tauri/托盘/代理/切换器/豆包/CC Switch/更新器）已整体退役并删除 `src-tauri/`（git 历史归档）。转型决策与裁剪清单见 `docs/tmp/docker-headless-server-plan.md`（ADR-1~4）。
 
 ## 1. 一句话
 
-浏览器直访的多账号签到 + 积分查看 + 资源调度 + OpenAI/Anthropic/Codex 兼容 API 网关一站式工作台（React 18 前端 + Rust axum 单体），支持 Trae 与 WorkBuddy 双账号体系，Docker 一键部署。**所有数据仅存服务端 `AIWORK_DATA_DIR`（Docker 内 `/app/data`），出网仅 Trae/腾讯上游（ureq 直连，不读系统代理）。**
+浏览器直访的多账号签到 + 积分查看 + 资源调度 + OpenAI/Anthropic/Codex 兼容 API 网关一站式工作台（React 18 前端 + Rust axum 单体），支持 Trae / WorkBuddy / Qoder / CodeArts（华为云码道）多账号体系，Docker 一键部署。**所有数据仅存服务端 `AIWORK_DATA_DIR`（Docker 内 `/app/data`），出网仅 Trae/腾讯/华为云上游（ureq 直连，不读系统代理）。**
 
 ## 2. Quick Start
 
@@ -136,8 +136,8 @@ $AIWORK_DATA_DIR（Docker: /app/data）
 
 ## 8. API 网关契约（Web 版完整保留）
 
-- **五池**：`trae`（SOLO `llm_utils_chat`，通用积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai，按账号 domain 判定）/ `qoder`（gateway.qoder.com.cn 推理网关）/ `buddy-ai`（Buddy 国际档，默认不启用）/ `custom`（自定义 OpenAI 兼容上游组 `custom_models.json`，同名多条 = 上游组；v3 起为第五资源池参与统一调度，**默认候选序尾部兜底**，纯 custom 模型唯一源直达）。
-- **池间策略**（`dispatch.rs`）：`smart` 默认（到期优先→倍率→健康积分和；custom 取组内最小倍率、积分项后置）；`priority` 严格按序；`per_model` 显式覆盖不做智能重排（值可写 `"custom"` 任意位置）；`fallback` 跨池回退开关。默认候选序 = `[buddy, buddy-ai, trae, qoder, custom]`（priority 缺省不含 custom，尾部补全循环追加）。
+- **六池**：`trae`（SOLO `llm_utils_chat`，通用积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai，按账号 domain 判定）/ `qoder`（gateway.qoder.com.cn 推理网关）/ `codearts`（华为云码道国内站 snap 引擎，AK/SK 或 OAuth 临时凭据入池，华为云 APIG `SDK-HMAC-SHA256` 签名，见 `tasks/codearts_*.rs` / `commands/codearts/` / `api_server/codearts_route.rs`；默认不启用）/ `buddy-ai`（Buddy 国际档，默认不启用）/ `custom`（自定义 OpenAI 兼容上游组 `custom_models.json`，同名多条 = 上游组；v3 起为第五资源池参与统一调度，**默认候选序尾部兜底**，纯 custom 模型唯一源直达）。
+- **池间策略**（`dispatch.rs`）：`smart` 默认（到期优先→倍率→健康积分和；custom 取组内最小倍率、积分项后置）；`priority` 严格按序；`per_model` 显式覆盖不做智能重排（值可写 `"custom"` 任意位置）；`fallback` 跨池回退开关。默认 priority = `[buddy, trae, qoder, codearts]`（priority 缺省不含 custom/buddy-ai，按 `POOL_FIXED_ORDER` 尾部补全循环追加）。
 - **custom 上游组**（`custom_route.rs` / `custom_models.rs` / `custom_lb.rs`）：模型名 canonical（trim+lowercase）命中上游组（全部 enabled 条目），组内加权轮询选路（粘性 TTL 60s；standby 备胎仅在活跃条目全失败/全熔断时启用）；所选上游失败且未向客户端产出字节（`!sent_any`）时换组内下一上游重试（≤ min(N,3) 轮），`sent_any` 后就地收尾（SSE 铁律）。实例级熔断（custom_lb）键 = cm.id：Server 类渐进冷却 30s×2ⁿ 封顶 480s，401/403/402 直接 600s 长窗；成功即清、重启清零；custom 全熔断 → `NoHealthy(Custom)` → 现有 fallback 按序回退下一池。
 - **WB headers 三铁律（红线）**：① Origin/Referer 按区域必带；② 缺省字段显式 `X-No-User-Id` 等占位；③ **chat 请求绝不携带 `X-Refresh-Token`**（仅 refresh 端点）。
 - **会话头三件套（dsh-xdpool#58，红线）**：chat 请求必带 `X-Conversation-ID`（与注入请求体的会话 id 同一份，同会话稳定）/ `X-Conversation-Request-ID` / `X-Conversation-Message-ID`（后两者每请求随机），由 `make_wb_request` 统一附带——国际版网关硬校验，缺任一即 400 11128；仅 chat 路径附带。

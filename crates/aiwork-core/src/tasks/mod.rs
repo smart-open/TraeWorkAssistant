@@ -3,6 +3,15 @@
 //! 豆包任务（doubao_*）与 UI 点击兜底（ui_click）随桌面壳退役，不平移。
 
 pub mod buddy_ai_checkin;
+pub mod codearts_catalog;
+pub mod codearts_checkin;
+pub mod codearts_common;
+pub mod codearts_credits;
+pub mod codearts_diag;
+pub mod codearts_oauth;
+pub mod codearts_refresh;
+pub mod codearts_sign;
+pub mod codearts_usage;
 pub mod qoder_catalog;
 pub mod qoder_checkin;
 pub mod qoder_common;
@@ -217,6 +226,33 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         "qoder-refresh" => qoder_refresh::run_task(state),
         // Qoder 模型目录每日同步（调度器/CLI 共用；空池/无凭证空转，p3-3 收尾）
         "qoder-catalog-sync" => qoder_catalog::run_task(state),
+        // CodeArts 每日签到（schtasks 直调 + 应用内调度器共用）
+        "codearts-checkin" => {
+            let opts = codearts_checkin::CodeartsCheckinOpts::daily();
+            let done = codearts_checkin::run_checkin_round(state, &opts, &mut |ev| {
+                if ev.get("type").and_then(serde_json::Value::as_str) != Some("done") {
+                    println!("{}", serde_json::to_string(ev).unwrap_or_default());
+                }
+            });
+            let fail = done.get("failed").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let fail_perm = done.get("failed_permanent").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let fail_empty = done.get("failed_empty_campaigns").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            if fail - fail_perm - fail_empty > 0 {
+                Err(format!("CodeArts 签到：{fail} 个账号失败"))
+            } else {
+                Ok(done)
+            }
+        }
+        // CodeArts 积分快照（调度器/CLI 共用）
+        "codearts-credits-snapshot" => codearts_credits::run_snapshot_task(state),
+        // CodeArts 官方用量数据同步（调度器/CLI 共用；空池空转，全失败返 Err）
+        "codearts-usage-sync" => codearts_usage::run_usage_sync_task(state),
+        // CodeArts 诊断：抓真实端点原始响应到 data/codearts_diag.json（仅排查用）
+        "codearts-diag" => Ok(serde_json::json!({ "exit": codearts_diag::run(state) })),
+        // CodeArts 模型目录每日同步（调度器/CLI 共用；空池/无凭证空转）
+        "codearts-catalog-sync" => codearts_catalog::run_task(state),
+        // CodeArts OAuth 凭证 6h 兜底刷新（调度器/CLI 共用；跨进程锁防 refresh_token 争抢）
+        "codearts-refresh" => codearts_refresh::run_task(state),
         // Qoder 会话流水定时合并（移植 main；保留窗 3 天，幂等可重入）
         "qoder-sessions-compact" => crate::store::docs::qoder_sessions_compact(
             &crate::store::db(&state.data_dir),
@@ -286,6 +322,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     .map(|r| serde_json::json!({ "ok": true, "accounts": r.accounts.len() }))
             }
         }
+        // 调度器 TASKS 键的 CLI 对位臂（审查 M：此前 7 键落入「未知任务」，与
+        // user-manual §8.1「--task-run 可手动兜底单任务」承诺不符）。语义直接复用
+        // scheduler::run_task 同名分支（空池豁免/轮次锁/永久失败剔除与调度一致；
+        // 进度静默 + 结果汇总落日志，mark_run 仍由调度 tick 负责，CLI 不受影响）
+        "trae-jwt-renew" | "models-sync" | "wb-catalog-sync" | "trae-checkin" | "wb-growth"
+        | "wb-credits-snapshot" | "trae-credits-snapshot" => crate::scheduler::run_task(name, state),
         other => Err(format!("未知任务: {other}")),
     };
     match result {

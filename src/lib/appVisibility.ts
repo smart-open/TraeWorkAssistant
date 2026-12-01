@@ -1,32 +1,37 @@
 import type { AppKey, Settings } from '../types';
 
 /** 全部合法应用 key（docker 分支无 doubao） */
-export const ALL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai'];
+export const ALL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'buddy-ai'];
 
 /** 参与资源池调度的应用（custom 池恒可见不在此列） */
-export const POOL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai'];
+export const POOL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'];
 
 /** 资源池 key → 所属应用（custom 恒可见不在映射内；未知池视为可见） */
 const POOL_TO_APP: Partial<Record<string, AppKey>> = {
   trae: 'trae',
   buddy: 'buddy',
   qoder: 'qoder',
+  codearts: 'codearts',
   'buddy-ai': 'buddy-ai',
 };
 
-/** 固定应用归一：非法值/缺失回退 trae，buddy-ai 不参与固定 */
+/** 固定应用归一：非法值/缺失回退 trae，buddy-ai/codearts（opt-in 应用）不参与固定 */
 export function getPinnedApp(settings: Settings | null): AppKey {
   const pinned = settings?.pinned_app;
-  return ALL_APPS.includes(pinned as AppKey) && pinned !== 'buddy-ai' ? (pinned as AppKey) : 'trae';
+  return ALL_APPS.includes(pinned as AppKey) && pinned !== 'buddy-ai' && pinned !== 'codearts'
+    ? (pinned as AppKey)
+    : 'trae';
 }
 
 /**
  * 应用是否可见（系统设置「应用显示」三字段口径，与 Sidebar 一致）。
- * settings 为 null 时按默认值判定：固定 trae、buddy-ai 不显示、无隐藏列表。
+ * settings 为 null 时按默认值判定：固定 trae、buddy-ai/codearts opt-in 不显示、无隐藏列表。
  */
 export function isAppVisible(settings: Settings | null, app: AppKey): boolean {
   if (app === getPinnedApp(settings)) return true;
+  // buddy-ai / codearts 走独立 opt-in 开关（默认隐藏），不进 hidden_apps
   if (app === 'buddy-ai') return settings?.buddy_ai_visible === true;
+  if (app === 'codearts') return settings?.codearts_visible === true;
   return !(settings?.hidden_apps ?? []).includes(app);
 }
 
@@ -59,7 +64,7 @@ export function getOrderedApps(settings: Settings | null): AppKey[] {
   return [...saved, ...ALL_APPS.filter((a) => !seen.has(a))];
 }
 
-/** 可见资源池列表（trae/buddy/qoder/buddy-ai 的可见子集） */
+/** 可见资源池列表（trae/buddy/qoder/buddy-ai/codearts 的可见子集） */
 export function getVisiblePools(settings: Settings | null): string[] {
   return POOL_APPS.filter((p) => isPoolVisible(settings, p));
 }
@@ -69,6 +74,7 @@ const POOL_TEXT: Record<string, string> = {
   trae: 'Trae',
   buddy: 'Buddy',
   qoder: 'Qoder',
+  codearts: 'CodeArts',
   'buddy-ai': 'BuddyAI 国际',
 };
 

@@ -14,6 +14,7 @@ import {
   Bot,
   Boxes,
   Globe,
+  Code2,
 } from 'lucide-react';
 import { useAppStore } from '../store';
 import { cn } from '../lib/cn';
@@ -55,6 +56,16 @@ const QODER_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'qoder-settings', label: '环境配置', icon: Settings },
 ];
 
+/** CodeArts 应用菜单（华为云码道，国内站：AK/SK 入池 + 签到 + 积分 + 网关资源调度） */
+const CODEARTS_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
+  { key: 'codearts-overview', label: '概述', icon: LayoutDashboard },
+  { key: 'codearts-accounts', label: '账号管理', icon: Users },
+  { key: 'codearts-checkin', label: '每日签到', icon: PlayCircle },
+  { key: 'codearts-credits', label: '积分看板', icon: Coins },
+  { key: 'codearts-api-service', label: '资源调度', icon: Server },
+  { key: 'codearts-settings', label: '环境配置', icon: Settings },
+];
+
 /** BuddyAI 应用菜单（buddy-ai 国际版独立池；六页子导航对齐国内 Buddy 产品形态） */
 const BUDDYAI_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'buddyai-overview', label: '概述', icon: LayoutDashboard },
@@ -71,6 +82,7 @@ export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disable
   { key: 'trae', label: 'Trae', icon: Sparkles },
   { key: 'buddy', label: 'Buddy', icon: Bot, title: 'WorkBuddy / CodeBuddy' },
   { key: 'qoder', label: 'Qoder', icon: Boxes, title: 'Qoder CN' },
+  { key: 'codearts', label: 'CodeArts', icon: Code2, title: '华为云码道（国内站）' },
   { key: 'buddy-ai', label: 'BuddyAI', icon: Globe, title: 'Buddy 国际版（buddy-ai 独立池）' },
 ];
 
@@ -114,9 +126,10 @@ export default function Sidebar({
       setActiveApp(pinnedApp);
     }
     // 审查修复：补 buddy_ai_visible 依赖——停留在 BuddyAI 应用时关闭其可见性，
-    // 回落固定应用须即时触发（否则停留在无 Tab 的应用）
+    // 回落固定应用须即时触发（否则停留在无 Tab 的应用）；codearts_visible 同款
+    //（1.7.0 审查补充，上游同源缺口需回提 main）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeApp, pinnedApp, settings?.hidden_apps, settings?.buddy_ai_visible]);
+  }, [activeApp, pinnedApp, settings?.hidden_apps, settings?.buddy_ai_visible, settings?.codearts_visible]);
 
   // 按当前应用切换菜单：Trae → 6 页；Buddy → 6 页；Qoder → 6 页（F-80）；BuddyAI → 6 页（国际版对齐 Buddy 产品形态）
   const nav =
@@ -124,6 +137,8 @@ export default function Sidebar({
       ? BUDDY_NAV
       : activeApp === 'qoder'
       ? QODER_NAV
+      : activeApp === 'codearts'
+      ? CODEARTS_NAV
       : activeApp === 'buddy-ai'
       ? BUDDYAI_NAV
       : NAV;

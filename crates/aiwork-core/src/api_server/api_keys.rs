@@ -216,14 +216,17 @@ impl ResolvedKey {
     }
 }
 
-/// 解析 bind_pool 字段为静态池标识（空/非法→None）；custom（v3 决策 C：
-/// 绑定 custom = custom 优先 + 不可用按序回退）
+/// 解析 bind_pool 字段为静态池标识（空/非法→None）；buddy-ai（国际版独立池）
+/// 随阶段 2 放行；custom（v3 决策 C：绑定 custom = custom 优先 + 不可用按序回退）；
+/// codearts（CodeArts 池绑定：前端候选已放行，后端此前缺分支导致归一化为 None
+/// 静默退回全局策略——绑定闭环补齐）
 pub fn parse_bind_pool(s: &str) -> Option<&'static str> {
     match s.trim().to_lowercase().as_str() {
         "trae" => Some("trae"),
         "buddy" => Some("buddy"),
         "buddy-ai" => Some("buddy-ai"),
         "qoder" => Some("qoder"),
+        "codearts" => Some("codearts"),
         "custom" => Some("custom"),
         _ => None,
     }
@@ -448,10 +451,56 @@ pub fn key_snapshot_for(data_dir: &Path, key_id: &str) -> Option<(String, Resolv
 static KEYS_STATE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, KeysEntry>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// 单个 data_dir 的缓存条目：内存权威副本 + 待落盘脏标记
+/// 单个 data_dir 的缓存条目：内存权威副本 + 待落盘脏标记 + fail-closed 保护态
 struct KeysEntry {
     file: ApiKeysFile,
     dirty: bool,
+    /// 注册表读侧不可信（行读取失败或任一行反序列化失败）时的保护态：空/缺行表
+    /// 不是权威副本，任何整表写回都可能销毁原始记录——写路径一律拒绝（移植
+    /// 4b49f685，按 docker 行表存储模型适配；上游为单 JSON 注册表同语义）
+    fail_closed: bool,
+}
+
+/// fail-closed 告警日志节流（60s）：flusher 2s 一轮，防刷屏（对齐上游 THROTTLE_SECS）
+const FAIL_CLOSED_LOG_THROTTLE: std::time::Duration = std::time::Duration::from_secs(60);
+static FAIL_CLOSED_LAST_LOG: std::sync::LazyLock<std::sync::Mutex<std::time::Instant>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(3600)));
+
+fn log_fail_closed_throttled(data_dir: &Path) {
+    let mut last = FAIL_CLOSED_LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if last.elapsed() >= FAIL_CLOSED_LOG_THROTTLE {
+        *last = std::time::Instant::now();
+        eprintln!(
+            "[api_keys] 注册表不可解析处于 fail-closed 保护态，写路径已拒绝（请人工修复数据目录后重启）: {}",
+            data_dir.display()
+        );
+    }
+}
+
+/// 注册表读侧：返回 (文件, fail_closed)。rows_all 失败或任一行反序列化失败即置
+/// 保护态——损坏行原始数据保留在库中不参与写回（写路径拒绝），等人工修复后重启。
+/// key 明文回填照旧（vault 异常条目保持空，verify 恒 Invalid，fail-closed 语义不变）。
+fn registry_load(data_dir: &Path) -> (ApiKeysFile, bool) {
+    let s = crate::store::db(data_dir);
+    let rows = match s.rows_all("api_keys") {
+        Ok(rows) => rows,
+        Err(_) => {
+            return (ApiKeysFile::default(), true);
+        }
+    };
+    let mut keys = Vec::new();
+    let mut failed = false;
+    for (_, data) in rows {
+        match serde_json::from_value(data) {
+            Ok(k) => keys.push(k),
+            Err(_) => failed = true,
+        }
+    }
+    let auth_disabled = s
+        .kv_get_raw("api_keys_auth_disabled")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    (ApiKeysFile { keys, auth_disabled }, failed)
 }
 
 /// 锁内取条目：缓存未命中时从 SQLite 加载并插入（首读即缓存）
@@ -460,7 +509,7 @@ fn entry_or_load<'a>(
     data_dir: &'a Path,
 ) -> &'a mut KeysEntry {
     reg.entry(data_dir.to_path_buf()).or_insert_with(|| {
-        let mut file = crate::store::docs::api_keys_load(&crate::store::db(data_dir));
+        let (mut file, fail_closed) = registry_load(data_dir);
         // vault 回填（vault 化读侧，对齐上游 9ba5fd0）：库中占位 key 从 vault 恢复
         // 明文——内存权威副本恒持明文，verify/展示无感；vault 异常时该条 key 保持
         // 空（verify 恒 Invalid 拒绝，与 wb 凭证 vault 不可用语义一致）
@@ -473,7 +522,7 @@ fn entry_or_load<'a>(
                 }
             }
         }
-        KeysEntry { file, dirty: false }
+        KeysEntry { file, dirty: false, fail_closed }
     })
 }
 
@@ -507,12 +556,22 @@ pub fn load(data_dir: &Path) -> ApiKeysFile {
 /// 持久化并同步刷新内存权威副本（UI 编辑路径：改动即时生效）。
 /// 计数字段（used_today/used_date/daily_stats）以内存权威副本为准合并——前端快照
 /// 常携带打开设置页时的旧计数，直接覆盖会系统性回退当日记账（R2；同时消除
-/// save 与 flusher 锁外写库交错的窄竞态）。合并后标脏，flusher 兜底再落一次盘
-/// 收敛交错窗口；落盘失败保留脏标记由 flusher 重试（不静默丢编辑）。
-pub fn save(data_dir: &Path, f: &ApiKeysFile) {
+/// save 与 flusher 锁外写库交错的窄竞态）。合并后标脏并立即落盘一次，失败保留
+/// 脏标记由 flusher 重试（内存已生效，返回 Err 告知调用方落盘尚未收敛）。
+/// fail-closed：注册表不可解析时拒绝保存（内存也不更新，避免「看似保存成功、
+/// 重启后全丢」；上游同语义——此前仅 eprintln 静默吞掉，调用方收到「保存成功」假象）
+pub fn save(data_dir: &Path, f: &ApiKeysFile) -> Result<(), String> {
     let merged = {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entry_or_load(&mut reg, data_dir);
+        if entry.fail_closed {
+            log_fail_closed_throttled(data_dir);
+            return Err(
+                "API Key 注册表处于保护状态（记录不可解析），本次保存未生效；\
+                 请人工修复数据目录后重启服务再试"
+                    .to_string(),
+            );
+        }
         let mut nf = f.clone();
         for k in &mut nf.keys {
             if let Some(cur) = entry.file.keys.iter().find(|c| c.id == k.id) {
@@ -527,18 +586,29 @@ pub fn save(data_dir: &Path, f: &ApiKeysFile) {
     };
     if !persist(data_dir, &merged) {
         eprintln!("[api_keys] save 落盘失败（内存已生效，flusher 将重试）: {}", data_dir.display());
+        return Err("API Key 落盘失败（内存已生效，后台将自动重试；请检查存储卷状态）".to_string());
     }
+    Ok(())
 }
 
 /// 锁内原子修改（shared_groups/tags 删除清理约束字段用）：闭包返回 true 表示有变更
 /// （标脏 + 立即落盘，改动即时生效）；false = 无变更不落盘。禁止调用方绕开
 /// KEYS_STATE 直接 load+save 整表覆盖（与并发 UI 保存互覆约束字段）。
-pub fn modify<F: FnOnce(&mut ApiKeysFile) -> bool>(data_dir: &Path, f: F) -> bool {
+/// fail-closed：注册表不可解析时拒绝修改（保护态语义同 save）
+pub fn modify<F: FnOnce(&mut ApiKeysFile) -> bool>(data_dir: &Path, f: F) -> Result<bool, String> {
     let snapshot = {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entry_or_load(&mut reg, data_dir);
+        if entry.fail_closed {
+            log_fail_closed_throttled(data_dir);
+            return Err(
+                "API Key 注册表处于保护状态（记录不可解析），本次修改未生效；\
+                 请人工修复数据目录后重启服务再试"
+                    .to_string(),
+            );
+        }
         if !f(&mut entry.file) {
-            return false;
+            return Ok(false);
         }
         entry.dirty = true;
         entry.file.clone()
@@ -546,7 +616,7 @@ pub fn modify<F: FnOnce(&mut ApiKeysFile) -> bool>(data_dir: &Path, f: F) -> boo
     if !persist(data_dir, &snapshot) {
         eprintln!("[api_keys] modify 落盘失败（内存已生效，flusher 将重试）: {}", data_dir.display());
     }
-    true
+    Ok(true)
 }
 
 /// 鉴权记账原子操作：锁内 verify_and_consume（内存副本），命中即标脏；
@@ -588,6 +658,11 @@ pub fn flush_dirty(data_dir: &Path) -> bool {
     let snapshot = {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         match reg.get_mut(&data_dir.to_path_buf()) {
+            Some(e) if e.dirty && e.fail_closed => {
+                // fail-closed：保留脏标记不落盘（防整表覆盖销毁原始记录）
+                log_fail_closed_throttled(data_dir);
+                None
+            }
             Some(e) if e.dirty => {
                 e.dirty = false;
                 Some(e.file.clone())
@@ -791,7 +866,7 @@ mod tests {
         let mut e = entry("k1", "ck-x", true, 0);
         e.bind_pool = "trae".into();
         f.keys.push(e);
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         let loaded = load(&dir);
         assert_eq!(loaded.keys[0].bind_pool, "trae");
         let _ = std::fs::remove_dir_all(&dir);
@@ -850,7 +925,7 @@ mod tests {
         e.schedule_mode = MODE_DEDICATED.into();
         e.dedicated_account = "wb-9".into();
         f.keys.push(e);
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         let loaded = load(&dir);
         // 非空文件原样读盘
         assert_eq!(loaded.keys.len(), 1);
@@ -870,7 +945,7 @@ mod tests {
             keys: vec![entry("k1", "ck-a", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         // R2：save 合并后标脏，由 flusher 兜底收敛一次
         assert!(flush_dirty(&dir), "save 标脏由 flusher 收敛");
         assert!(!flush_dirty(&dir), "收敛后无脏标记不应落盘");
@@ -905,12 +980,12 @@ mod tests {
             keys: vec![entry("k1", "ck-a", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         assert_eq!(load(&dir).keys.len(), 1);
         // R2 计数合并：save 携带旧快照（used_today=0）不得回退内存已记账的计数
         let _ = verify_and_consume_locked(&dir, "ck-a", "d1");
         f.keys[0].name = "renamed".into();
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         let loaded = load(&dir);
         assert_eq!(loaded.keys[0].name, "renamed", "编辑字段生效");
         assert_eq!(loaded.keys[0].used_today, 1, "旧快照不得回退内存计数");
@@ -933,7 +1008,7 @@ mod tests {
             keys: vec![entry("ke1", "", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         assert!(matches!(
             verify_and_consume_locked(&dir, "", "d1"),
             KeyCheck::Invalid
@@ -957,7 +1032,7 @@ mod tests {
             keys: vec![entry("kv1", "ck-secret", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f);
+        save(&dir, &f).expect("save 应成功");
         assert!(flush_dirty(&dir), "save 标脏由 flusher 收敛");
         let stored = crate::store::docs::api_keys_load(&crate::store::db(&dir));
         assert_eq!(stored.keys.len(), 1);
@@ -970,7 +1045,7 @@ mod tests {
             keys: vec![entry("kv2", "ck-second", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f2);
+        save(&dir, &f2).expect("save 应成功");
         assert!(matches!(
             verify_and_consume_locked(&dir, "ck-second", "d1"),
             KeyCheck::Ok(_)
@@ -1177,5 +1252,48 @@ mod tests {
         assert_eq!(ct.dedicated.as_deref(), Some("t9"));
         let cb = rk.pool_constraints("buddy").expect("非归属池应返回空集排除");
         assert!(cb.allowed.is_some_and(|a| a.is_empty()), "专一锁池：勾选集 b1 也不得放行");
+    }
+
+    #[test]
+    fn fail_closed_registry_refuses_save_and_preserves_rows() {
+        // fail-closed 贯通（移植 4b49f685，行表存储适配）：注册表存在不可解析行时
+        // 置保护态——save 拒绝并返回 Err（不再「保存成功」假象）、flush 保留脏标记
+        // 不落盘、损坏行原始数据保留不参与写回；修复后重启方可恢复写入
+        let dir = std::env::temp_dir().join(format!("twa_keys_failclosed_{}", std::process::id()));
+        let s = crate::store::db(&dir);
+        let f = ApiKeysFile {
+            keys: vec![entry("k1", "ck-a", true, 0)],
+            auth_disabled: false,
+        };
+        crate::store::docs::api_keys_save(&s, &f).expect("预置合法行");
+        // 手工插入一行非法记录（非对象形态必反序列化失败）模拟损坏行
+        s.row_upsert("api_keys", "broken", &serde_json::json!(123)).expect("预置损坏行");
+
+        // save 被拒绝：返回 Err 且不产生任何新写入
+        let bad = ApiKeysFile {
+            keys: vec![entry("k2", "ck-b", true, 0)],
+            auth_disabled: false,
+        };
+        let err = save(&dir, &bad).expect_err("fail-closed 下 save 必须返回 Err");
+        assert!(err.contains("保护状态"), "错误文案应指向保护态: {err}");
+        let rows = s.rows_all("api_keys").expect("读回");
+        assert_eq!(rows.len(), 2, "损坏行保留（不被空/新表覆盖）");
+        assert!(rows.iter().any(|(pk, _)| pk == "broken"), "损坏行原样保留");
+        assert!(rows.iter().all(|(pk, _)| pk != "k2"), "拒绝期间未写入新 Key");
+
+        // flush_dirty 在保护态恒 false（脏标记保留，不销毁原始记录）
+        assert!(!flush_dirty(&dir), "fail-closed 下 flush 不落盘");
+
+        // 修复损坏行后 + 重建进程缓存（新 data_dir 键模拟重启）：写入恢复
+        s.row_delete("api_keys", "broken").expect("移除损坏行");
+        let dir2 = std::env::temp_dir().join(format!("twa_keys_failclosed2_{}", std::process::id()));
+        let s2 = crate::store::db(&dir2);
+        s2.row_upsert("api_keys", "k1", &serde_json::to_value(&f.keys[0]).unwrap()).expect("预置");
+        let ok = save(&dir2, &bad).expect("注册表干净后 save 应恢复");
+        let _ = ok;
+        let rows2 = s2.rows_all("api_keys").expect("读回");
+        assert!(rows2.iter().any(|(pk, _)| pk == "k2"), "修复后写入生效");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

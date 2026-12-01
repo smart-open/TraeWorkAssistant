@@ -1,6 +1,7 @@
 pub mod api_keys;
 pub mod api_logger;
 pub mod auth;
+pub mod codearts_route;
 pub mod config_cache;
 pub mod context_window;
 pub mod custom_lb;
@@ -104,6 +105,9 @@ pub struct ApiSharedState {
     /// 伪流式等待期 keep-alive 间隔秒（issue #213，0 = 关闭）：聚合期间周期性
     /// 向客户端下发 SSE 注释帧防中间层空闲超时断连
     pub pseudo_keepalive_secs: std::sync::atomic::AtomicU64,
+    /// 伪流式首字降级阈值秒（issue #213 P3-3，默认 10 对齐 F-34，0 = 关闭）：
+    /// 流式路径首字等待超时时改投聚合内核（慢首字 ≠ 账号故障，不冷却）
+    pub pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64,
     /// 免费活动模型倍率覆盖（issue #111/#156，默认开）：开启时 Qwen3.8-Flash /
     /// DeepSeek-Flash 目录倍率按 0 处理——展示 0× + 取号豁免零积分过滤；上游
     /// 活动结束后关闭恢复官方同步倍率（api_pool.json.qoder_flash_free_rate 持久化）
@@ -138,6 +142,25 @@ pub struct ApiSharedState {
     /// 工具别名正向改写、响应侧逆映射回改；与 Trae 池 wb_sanitize 独立（池级
     /// 风控画像不同，分开治理），UI「指纹清洗」tab 池级开关热切换
     pub qoder_sanitize: std::sync::atomic::AtomicBool,
+    // ── CodeArts 上游（华为云码道，snap-access 推理网关；AK/SK 签名）─────────
+    /// CodeArts 上游账号池：独立池实例与 SOLO/WB/Qoder 并列；池内仅存账号快照
+    /// （jwt 槽位留空），AK/SK 真凭证由 codearts_identity 回调按需解析
+    pub codearts_pool: ApiPool,
+    /// CodeArts 上游开关（api_pool.json.codearts_enabled；默认关，资源调度页显式开启）
+    pub codearts_enabled: std::sync::atomic::AtomicBool,
+    /// CodeArts 凭证解析回调：入参账号 id，返回 AK/SK（vault 解密，内存签名，零明文日志）
+    pub codearts_identity:
+        Option<std::sync::Arc<dyn Fn(&str) -> Result<crate::tasks::codearts_common::CodeartsCreds, String> + Send + Sync>>,
+    /// CodeArts 慢请求竞速对冲阈值毫秒（0 = 关闭；预留，精简版未接线对冲）
+    pub codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64,
+    /// CodeArts 会话粘性开关（默认关；预留，精简版未接线显式粘性）
+    pub codearts_sticky_enabled: std::sync::atomic::AtomicBool,
+    /// CodeArts 会话粘性存储（"c:" 命名空间，与 wb/qoder 互不串绑）
+    pub codearts_sticky: wb_sticky::StickyStore,
+    /// CodeArts 池粘性 TTL 秒（默认 300，per-pool）
+    pub codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64,
+    /// CodeArts 指纹清洗开关（预留，精简版不消费）
+    pub codearts_sanitize: std::sync::atomic::AtomicBool,
     // ── Buddy 国际版（buddy-ai）独立池（§3.4 隔离清单）─────────────────────
     /// buddy-ai 上游账号池：与 wb 池并列的独立池实例（§3.1 硬约束 1：禁止混居）
     pub buddy_ai_pool: ApiPool,
@@ -237,6 +260,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+        pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
         qoder_flash_free_rate: std::sync::atomic::AtomicBool::new(true),
         trae_enabled: std::sync::atomic::AtomicBool::new(true),
         qoder_pool: ApiPool::new(),
@@ -246,6 +270,14 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         qoder_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
         qoder_sticky: wb_sticky::StickyStore::default(),
         qoder_sanitize: std::sync::atomic::AtomicBool::new(true),
+        codearts_pool: ApiPool::new(),
+        codearts_enabled: std::sync::atomic::AtomicBool::new(false),
+        codearts_identity: None,
+        codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),
+        codearts_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
+        codearts_sticky: wb_sticky::StickyStore::default(),
+        codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
+        codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
         buddy_ai_pool: ApiPool::new(),
         buddy_ai_enabled: std::sync::atomic::AtomicBool::new(false),
         trae_sticky: wb_sticky::StickyStore::default(),
@@ -294,6 +326,12 @@ impl ApiSharedState {
     pub fn retry_budget(&self, buddy_ai: bool) -> u32 {
         let v = if buddy_ai { &self.buddy_ai_retry_budget } else { &self.wb_retry_budget };
         v.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 伪流式首字降级阈值秒（issue #213 P3-3）：0 = 关闭降级
+    pub fn ttft_fallback_secs(&self) -> u64 {
+        self.pseudo_ttft_fallback_secs
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 记录一次请求用量并原子落盘；写盘失败静默忽略，不影响主流程。
@@ -539,6 +577,52 @@ impl ApiSharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((usage::UsageBucket::Qoder, day));
+    }
+
+    /// 记录一次 CodeArts 上游请求用量（独立 codearts_days 桶，与 Trae/WB/Qoder
+    /// 侧分账）；uid 为 CodeArts 账号 id，落盘策略与 record_usage 相同。
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_usage_codearts(
+        &self,
+        model: &str,
+        uid: &str,
+        key_id: &str,
+        ok: bool,
+        is_stream: bool,
+        duration_ms: u64,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        ttfb_ms: Option<u64>,
+        session: &usage::CodeartsSessionCtx,
+    ) {
+        let day = usage::today_key();
+        let mut guard = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_in_ttfb_on(
+            usage::UsageBucket::CodeArts,
+            &day, model, uid, key_id, ok, is_stream, duration_ms,
+            prompt_tokens, completion_tokens, ttfb_ms,
+        );
+        drop(guard);
+        // 请求级流水：同步直写（幂等 UPSERT；写失败静默，不影响记账主路径）
+        let _ = crate::store::docs::codearts_session_insert(
+            &crate::store::db(&self.data_dir),
+            &session.request_id,
+            &session.session_id,
+            uid,
+            &day,
+            session.ts,
+            model,
+            prompt_tokens as i64,
+            completion_tokens as i64,
+            duration_ms as i64,
+            is_stream,
+            ok,
+            &session.preview,
+        );
+        self.usage_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((usage::UsageBucket::CodeArts, day));
     }
 
     /// 排空用量脏队列并落盘（flusher 线程 2s 一次 + stop 时调用）。
@@ -940,6 +1024,47 @@ pub fn is_transport_cut(code: i64, msg: &str) -> bool {
     code == TRANSPORT_CUT_CODE || msg.starts_with(TRANSPORT_CUT_MSG_PREFIX)
 }
 
+/// 传输掐断分类（issue #213 P3-2）：按哨兵 msg 派生 cut_kind，日志侧分类计数用。
+/// tls_decrypt = rustls 解密失败（收到用当前密钥解不开的 TLS record——中间盒
+/// 注入明文/record 截断拼接嫌疑，纯 TCP RST 报 ConnectionReset 不会进此桶）；
+/// decode = hyper 分块解码失败（流体截断族）；other = 其余传输层形态
+pub fn transport_cut_kind(msg: &str) -> &'static str {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("decrypt") {
+        "tls_decrypt"
+    } else if m.contains("decoding chunks") {
+        "decode"
+    } else {
+        "other"
+    }
+}
+
+/// cut 日志 note 装饰（issue #213 P3-2）：原 msg 后附 `[cut_kind=…]` 后缀，
+/// 日志按分类 grep 计数（api_*.log 的 error= 行）。流式路径请用
+/// [`transport_cut_note_sent`] 附 sent 标记区分首字前/中途被掐
+pub fn transport_cut_note(msg: &str) -> String {
+    format!("{msg} [cut_kind={}]", transport_cut_kind(msg))
+}
+
+/// cut 日志 note 装饰（流式路径版）：附 `[cut_kind=… sent=…]`——sent=true 即
+/// 中途被掐（用户可见卡死），false 即首字前被掐（换号重试层无感吞掉）
+pub fn transport_cut_note_sent(msg: &str, sent_any: bool) -> String {
+    format!(
+        "{msg} [cut_kind={} sent={sent_any}]",
+        transport_cut_kind(msg)
+    )
+}
+
+/// 从 wb_upstream 读错误共享槽构建传输掐断哨兵（issue #158 P2-2）：
+/// 竞速桥接/tracked 行源路径的读错误被 Box 擦拭类型后，wb_sse 层只见桥
+/// EOF，路由层在 EOF 兜底处经此取出上抛。槽空返回 None（正常完成）
+pub fn transport_cut_from_slot(
+    slot: &crate::api_server::wb_upstream::ReadErrSlot,
+) -> Option<(i64, String)> {
+    crate::api_server::wb_upstream::take_read_error_slot(slot)
+        .map(|e| (TRANSPORT_CUT_CODE, format!("{TRANSPORT_CUT_MSG_PREFIX} {e}")))
+}
+
 /// 传输层读错误（非掐断特征）哨兵码（M3 审查收口）：读错误若不命中掐断
 /// 特征（如读超时 "timed out reading response"），不得按「账号无关掐断」
 /// 免冷却处置——否则持续慢上游每轮都换号且永不冷却，绕过账号质量熔断。
@@ -1118,6 +1243,14 @@ mod inflight_tests {
             qoder_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
             qoder_sticky: wb_sticky::StickyStore::with_ns(wb_sticky::QODER_NS),
             qoder_sanitize: std::sync::atomic::AtomicBool::new(true),
+            codearts_pool: pool::ApiPool::new(),
+            codearts_enabled: std::sync::atomic::AtomicBool::new(false),
+            codearts_identity: None,
+            codearts_hedge_threshold_ms: AtomicU64::new(0),
+            codearts_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
+            codearts_sticky: wb_sticky::StickyStore::default(),
+            codearts_pool_sticky_ttl_secs: AtomicU64::new(300),
+            codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
             buddy_ai_pool: pool::ApiPool::new(),
             buddy_ai_enabled: std::sync::atomic::AtomicBool::new(false),
             buddy_ai_sticky: wb_sticky::StickyStore::with_ns(wb_sticky::BUDDY_AI_NS),
@@ -1152,6 +1285,7 @@ mod inflight_tests {
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
             default_model: String::new(),
             data_dir: dir.clone(),
             total_requests: AtomicU64::new(0),
@@ -1261,5 +1395,60 @@ mod classify_tests {
         );
         assert_eq!(ErrKind::PaidRestricted.as_str(), "PaidRestricted");
         assert!(!ErrKind::PaidRestricted.unbinds_sticky());
+    }
+}
+
+#[cfg(test)]
+mod transport_cut_kind_tests {
+    use super::*;
+
+    /// issue #213 P3-2：cut 分类——rustls 解密失败 / hyper 解码失败 / 其余形态
+    #[test]
+    fn t01_cut_kind_classification() {
+        assert_eq!(
+            transport_cut_kind(
+                "transport cut: cannot decrypt peer's message: invalid AEAD tag",
+            ),
+            "tls_decrypt"
+        );
+        assert_eq!(
+            transport_cut_kind("transport cut: Error while decoding chunks"),
+            "decode"
+        );
+        // 大小写混合形态（is_transport_cut_text 已 lowercase，此处防御直调）
+        assert_eq!(
+            transport_cut_kind("transport cut: CANNOT DECRYPT PEER'S MESSAGE"),
+            "tls_decrypt"
+        );
+        // 既有 h2/RST 形态归 other（此前一直存在，非 #213 新形态）
+        assert_eq!(
+            transport_cut_kind("transport cut: http2 stream error RST_STREAM"),
+            "other"
+        );
+    }
+
+    /// issue #213 P3-2：note 装饰——后缀含分类与 sent 标记，原文保留可 grep
+    #[test]
+    fn t02_cut_note_decorated() {
+        let msg = "transport cut: cannot decrypt peer's message";
+        let note = transport_cut_note(msg);
+        assert!(note.starts_with(msg));
+        assert!(note.contains("[cut_kind=tls_decrypt]"));
+        let note_sent = transport_cut_note_sent(msg, true);
+        assert!(note_sent.contains("[cut_kind=tls_decrypt sent=true]"));
+        let note_pre = transport_cut_note_sent(msg, false);
+        assert!(note_pre.contains("[cut_kind=tls_decrypt sent=false]"));
+    }
+
+    /// issue #213 P3-3：首字降级阈值默认 10（0 = 关闭），热切换访问器直读
+    #[test]
+    fn t03_ttft_fallback_default_10() {
+        let dir = std::env::temp_dir().join(format!("twa_ttft_{}", std::process::id()));
+        let state = test_shared_state(dir);
+        assert_eq!(state.ttft_fallback_secs(), 10);
+        state
+            .pseudo_ttft_fallback_secs
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(state.ttft_fallback_secs(), 0);
     }
 }

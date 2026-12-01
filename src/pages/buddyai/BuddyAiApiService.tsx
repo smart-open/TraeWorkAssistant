@@ -72,19 +72,22 @@ export default function BuddyAiApiService() {
   // 调度参数最近一次落库值（审查修复 P3 同源：onBlur 未改动不重复保存——原实现每次
   // 失焦都触发 poolSet + 「已保存」toast，用户仅点击路过输入框也会弹保存噪音）
   const savedParamsRef = useRef<Record<string, number>>({});
-  // 伪流式灰度（issue #213）：仅内存热切换、重启复位默认关；
-  // null = 服务未运行/读取失败（开关置灰、输入禁用），与指纹清洗开关同口径
+  // 伪流式（issue #213）：状态持久化保存（api_pool），重启保留；
+  // null = 读取失败（开关置灰按默认关展示），点「刷新」可恢复
   const [pseudoEnabled, setPseudoEnabled] = useState<boolean | null>(null);
   // 池级换号重试预算（0 = 旧行为：重试机会 = 池内账号数）
   const [pseudoBudget, setPseudoBudget] = useState<number | null>(null);
   // 伪流式等待期 keep-alive 间隔秒数（全局配置，两档共用；0 = 关闭，0–60）
   const [pseudoKeepalive, setPseudoKeepalive] = useState<number | null>(null);
+  // 伪流式首字降级阈值秒（issue #213 P3-3，全局配置两档共用；0 = 关闭降级，0–60）
+  const [pseudoTtft, setPseudoTtft] = useState<number | null>(null);
   // 伪流式数值参数最近落库值（审查修复：onBlur 与「最近落库值」比较而非 state——
   // 清空输入（Number("")=0）或改后回退原值时 state 已等于 clamped，按 state 判断会
   // 漏保存导致前后端分叉；保存成功才记入 ref，与 savedParamsRef 同范式）
-  const savedPseudoRef = useRef<{ budget: number | null; keepalive: number | null }>({
+  const savedPseudoRef = useRef<{ budget: number | null; keepalive: number | null; ttft: number | null }>({
     budget: null,
     keepalive: null,
+    ttft: null,
   });
   // 保存请求序号守卫（审查 #6，与 ResourceSummary F2 同类竞态）：连续保存时旧请求
   // 慢败返回，陈旧快照回滚会覆盖其后已成功保存的字段并可能经下次 onBlur 写回后端
@@ -104,32 +107,35 @@ export default function BuddyAiApiService() {
     setVendorMap(new Map(unified.filter((m) => m.vendor).map((m) => [m.id, m.vendor])));
   }, []);
 
-  // 伪流式三值局部重拉（2026-11-21 审查修复）：挂载/refresh 与 savePseudoParam
+  // 伪流式四值局部重拉（2026-11-21 审查修复）：挂载/refresh 与 savePseudoParam
   // 失败回调共用——失败回调不得走全量 refresh()（会 setPendingEnabled({}) 清空
-  // 账号池未保存的启停编辑），只重拉伪流式三值；自带专用序号守卫，并发/乱序
-  // 响应丢弃（对齐 refreshSeqRef 范式）
+  // 账号池未保存的启停编辑），只重拉伪流式四值（开关/预算/keep-alive/首字降级）；
+  // 自带专用序号守卫，并发/乱序响应丢弃（对齐 refreshSeqRef 范式）
   const pseudoSeqRef = useRef(0);
   const loadPseudoLocal = useCallback(async () => {
     const seq = ++pseudoSeqRef.current;
     try {
-      const [sw, budgets, ka] = await Promise.all([
+      const [sw, budgets, ka, ttft] = await Promise.all([
         api.apiServer.pseudoStreamSwitchesGet(),
         api.apiServer.retryBudgetsGet(),
         api.apiServer.pseudoKeepaliveGet(),
+        api.apiServer.pseudoTtftFallbackGet(),
       ]);
       // 过期响应丢弃：新请求已发出，旧快照不得覆盖新回显
       if (seq !== pseudoSeqRef.current) return;
       setPseudoEnabled(sw.buddy_ai);
       setPseudoBudget(budgets.buddy_ai);
       setPseudoKeepalive(ka);
-      savedPseudoRef.current = { budget: budgets.buddy_ai, keepalive: ka };
+      setPseudoTtft(ttft);
+      savedPseudoRef.current = { budget: budgets.buddy_ai, keepalive: ka, ttft };
     } catch {
       // 失败路径同口径：过期请求的失败不得清空新快照的伪流式回显
       if (seq !== pseudoSeqRef.current) return;
       setPseudoEnabled(null);
       setPseudoBudget(null);
       setPseudoKeepalive(null);
-      savedPseudoRef.current = { budget: null, keepalive: null };
+      setPseudoTtft(null);
+      savedPseudoRef.current = { budget: null, keepalive: null, ttft: null };
     }
   }, []);
 
@@ -269,8 +275,8 @@ export default function BuddyAiApiService() {
     }
   };
 
-  /** 伪流式开关热切换（issue #213）：乐观更新 + 条件回滚（快速连点+失败时陈旧 prev
-   * 不覆盖新状态），即时生效无保存按钮 */
+  /** 伪流式开关切换（issue #213）：乐观更新 + 条件回滚（快速连点+失败时陈旧 prev
+   * 不覆盖新状态），即时生效且持久化（重启保留） */
   const togglePseudo = async (enabled: boolean) => {
     const prev = pseudoEnabled;
     setPseudoEnabled(enabled);
@@ -278,7 +284,7 @@ export default function BuddyAiApiService() {
       await api.apiServer.pseudoStreamSwitchSet('buddy_ai', enabled);
       pushToast(
         'success',
-        `已${enabled ? '开启' : '关闭'}BuddyAI 池伪流式，下一条请求即生效`,
+        `已${enabled ? '开启' : '关闭'}BuddyAI 池伪流式（即时生效，重启保留）`,
       );
     } catch (err) {
       setPseudoEnabled((cur) => (cur === enabled ? prev : cur));
@@ -286,21 +292,25 @@ export default function BuddyAiApiService() {
     }
   };
 
-  /** 伪流式数值参数（重试预算 / keep-alive 秒）保存：后端 clamp 归一，以热切换即生效 */
-  const savePseudoParam = async (kind: 'budget' | 'keepalive', value: number) => {
+  /** 伪流式数值参数（重试预算 / keep-alive 秒 / 首字降级秒）保存：后端 clamp 归一，即时生效且持久化 */
+  const savePseudoParam = async (kind: 'budget' | 'keepalive' | 'ttft', value: number) => {
     try {
       if (kind === 'budget') {
         await api.apiServer.retryBudgetSet('buddy_ai', value);
         savedPseudoRef.current.budget = value;
-        pushToast('success', `已保存 BuddyAI 池重试预算（${value}，下一条请求即生效）`);
-      } else {
+        pushToast('success', `已保存 BuddyAI 池重试预算（${value}，即时生效，重启保留）`);
+      } else if (kind === 'keepalive') {
         await api.apiServer.pseudoKeepaliveSet(value);
         savedPseudoRef.current.keepalive = value;
-        pushToast('success', `已保存伪流式 keep-alive 间隔（${value} 秒，下一条请求即生效）`);
+        pushToast('success', `已保存伪流式 keep-alive 间隔（${value} 秒，即时生效，重启保留）`);
+      } else {
+        await api.apiServer.pseudoTtftFallbackSet(value);
+        savedPseudoRef.current.ttft = value;
+        pushToast('success', `已保存伪流式首字降级阈值（${value} 秒，即时生效，重启保留）`);
       }
     } catch (err) {
       pushToast('error', `保存失败：${String(err)}`);
-      // 只重拉伪流式三值（局部函数）：全量 refresh() 会 setPendingEnabled({})，
+      // 只重拉伪流式四值（局部函数）：全量 refresh() 会 setPendingEnabled({})，
       // 连带清空账号池未保存的启停编辑
       void loadPseudoLocal();
     }
@@ -688,9 +698,9 @@ export default function BuddyAiApiService() {
             <div className="mt-4">
               <div className="mb-2 flex items-center gap-2">
                 <ToggleLeft size={16} className="text-brand-500" />
-                <span className="text-sm font-medium">伪流式灰度（issue #213）</span>
+                <span className="text-sm font-medium">伪流式（断流自愈）</span>
                 <span className="text-xs text-slate-400">
-                  仅内存热切换 · 重启网关复位为关闭
+                  状态已持久化 · 重启保留 · 即时生效
                 </span>
                 <button
                   onClick={() => void loadPseudoLocal()}
@@ -701,7 +711,7 @@ export default function BuddyAiApiService() {
               </div>
               {pseudoEnabled === null && (
                 <p className="mb-1 text-[11px] leading-4 text-amber-600 dark:text-amber-400">
-                  网关未运行或配置读取失败：已按默认（关闭）展示并置灰，启动 API 服务后点「刷新」即可操作
+                  配置读取失败：已按默认（关闭）展示并置灰，点「刷新」重试即可操作
                 </p>
               )}
               <label
@@ -719,7 +729,7 @@ export default function BuddyAiApiService() {
                     启用伪流式（BuddyAI 池）
                   </span>
                   <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                    开启后客户端流式请求内部走聚合管线，成功后合成 SSE 下发；上游断流可无损换号重试（issue #213）
+                    开启后客户端流式请求内部走聚合管线，成功后合成 SSE 下发；上游断流可无损换号重试
                   </span>
                 </span>
               </label>
@@ -750,7 +760,7 @@ export default function BuddyAiApiService() {
                     </div>
                   </div>
                   <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                    单请求换号重试次数上限；0 = 旧行为（重试机会 = 池内账号数）；失焦保存，下一条请求即生效
+                    单请求换号重试次数上限；0 = 旧行为（重试机会 = 池内账号数）；失焦保存并持久化，即时生效
                   </p>
                 </div>
                 <div className="rounded-md px-1.5 py-1">
@@ -779,7 +789,36 @@ export default function BuddyAiApiService() {
                     </div>
                   </div>
                   <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                    伪流式聚合等待期向客户端发 SSE 注释帧的间隔（两档共用）；0 = 关闭；失焦保存，下一条请求即生效
+                    伪流式聚合等待期向客户端发 SSE 注释帧的间隔（两档共用）；0 = 关闭；失焦保存并持久化，即时生效
+                  </p>
+                </div>
+                <div className="rounded-md px-1.5 py-1">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-slate-700 dark:text-zinc-200">首字降级阈值</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        className="w-24 rounded-md border border-slate-200 bg-transparent px-2 py-1 text-right text-xs tabular-nums focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                        min={0}
+                        max={60}
+                        step={1}
+                        value={pseudoTtft ?? 0}
+                        disabled={pseudoTtft === null}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (Number.isFinite(v)) setPseudoTtft(Math.min(60, Math.max(0, v)));
+                        }}
+                        onBlur={() => {
+                          const clamped = Math.min(Math.max(Math.round(pseudoTtft ?? 0), 0), 60);
+                          setPseudoTtft(clamped);
+                          if (clamped !== savedPseudoRef.current.ttft) void savePseudoParam('ttft', clamped);
+                        }}
+                      />
+                      <span className="w-8 shrink-0 text-[11px] text-slate-400">秒</span>
+                    </div>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                    流式请求首字等待超过该秒数时改投聚合内核（短答仍真流式，慢请求获得断流保护）；0 = 关闭；失焦保存并持久化，即时生效
                   </p>
                 </div>
               </div>

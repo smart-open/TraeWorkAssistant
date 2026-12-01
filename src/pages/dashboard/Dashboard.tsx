@@ -14,6 +14,10 @@ import SessionsTab from './SessionsTab';
 import { qoderEarnedByDateFiltered, traeEarnedByDateFiltered, wbEarnedByDateFiltered } from './adapters';
 import type {
   AccountView,
+  CodeartsCheckinRecord,
+  CodeartsCreditsResult,
+  CodeartsCreditsSnapshot,
+  CodeartsUsageDailyRow,
   GroupView,
   QoderCheckinRecord,
   QoderCreditsResult,
@@ -131,9 +135,10 @@ function MultiSelectDropdown({
 
 /**
  * 积分看板（credits-dashboard-plan.md；平台拆分调整）：
- * 同一套看板组件按 platform 参数分别渲染 Trae / Buddy / Qoder 三个独立页面——
+ * 同一套看板组件按 platform 参数分别渲染 Trae / Buddy / Qoder / CodeArts 四个独立页面——
  * Trae 页挂在 `credits` 视图，Buddy 页挂在 `buddy-credits` 视图，
- * Qoder 页挂在 `qoder-credits` 视图，互不混装。
+ * Qoder 页挂在 `qoder-credits` 视图，
+ * CodeArts 页挂在 `codearts-credits` 视图，互不混装。
  * 布局：PageHeader（标题+概述）→ KPI 7 卡 → Tab 工具行（Tab 切换 + 刷新）→ Tab 内容。
  */
 
@@ -146,18 +151,22 @@ const TABS: { key: BoardTab; label: string }[] = [
   { key: 'sessions', label: '会话明细' },
 ];
 
-/** 页面标题/概述（三页同一结构：积分余额 · 积分明细 · Token 统计 · 到期日历 · 会话明细） */
-const PAGE_META: Record<'trae' | 'buddy' | 'qoder', { title: string; desc: string }> = {
+/** 页面标题/概述（四页同一结构：积分余额 · 积分明细 · Token 统计 · 到期日历 · 会话明细） */
+const PAGE_META: Record<Platform, { title: string; desc: string }> = {
   trae: { title: 'Trae · 积分看板', desc: '积分余额 · 积分明细 · Token 统计 · 到期日历 · 会话明细' },
   buddy: { title: 'Buddy · 积分看板', desc: '积分余额 · 积分明细 · Token 统计 · 到期日历 · 会话明细' },
   qoder: { title: 'Qoder · 积分看板', desc: '积分余额 · 积分明细 · Token 统计 · 到期日历 · 会话明细' },
+  codearts: { title: 'CodeArts · 积分看板', desc: '套餐与用量 · 积分余额 · 积分明细 · 到期日历 · 会话明细' },
 };
 
 function localDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-export default function CreditsDashboard({ platform }: { platform: 'trae' | 'buddy' | 'qoder' }) {
+/** 看板平台联合类型（四页共用；PlatformScope 同型） */
+export type Platform = 'trae' | 'buddy' | 'qoder' | 'codearts';
+
+export default function CreditsDashboard({ platform }: { platform: Platform }) {
   const pushToast = useAppStore((s) => s.pushToast);
   const accounts = useAppStore((s) => s.accounts);
   const creditsDaily = useAppStore((s) => s.creditsDaily);
@@ -168,6 +177,7 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
 
   const isTrae = platform === 'trae';
   const isQoder = platform === 'qoder';
+  const isCodearts = platform === 'codearts';
 
   const [tab, setTab] = useState<BoardTab>('credits');
   const [loading, setLoading] = useState(false);
@@ -188,11 +198,21 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
   const [qoderCredits, setQoderCredits] = useState<QoderCreditsResult | null>(null);
   const [qoderSnapshots, setQoderSnapshots] = useState<QoderCreditsSnapshot[]>([]);
   const [qoderCheckin, setQoderCheckin] = useState<QoderCheckinRecord[]>([]);
+  // CodeArts 侧数据（积分统计查询 + 本地快照时序；官方每日用量落库行 → 官方源消耗/Token）
+  const [codeartsCredits, setCodeartsCredits] = useState<CodeartsCreditsResult | null>(null);
+  const [codeartsSnapshots, setCodeartsSnapshots] = useState<CodeartsCreditsSnapshot[]>([]);
+  // CodeArts 签到日志（官网「获取明细」逐积分包获取时间同源：每笔领取按日落库含 reward，
+  // → KPI 今日获得官方口径；90 天窗口对齐 Buddy/Qoder 签到日志）
+  const [codeartsCheckin, setCodeartsCheckin] = useState<CodeartsCheckinRecord[]>([]);
+  // CodeArts 官网每日用量明细（天×账号×模型落库行；官方源积分/Token/会话统计共用，纯缓存零网络）
+  const [codeartsUsageRows, setCodeartsUsageRows] = useState<CodeartsUsageDailyRow[] | null>(null);
   // 各统计 Tab 独立数据源状态（§3.4）；默认源按平台选择
   // （Trae/Buddy 官网优先；Qoder 官网无消耗明细 → 本地快照），积分统计两平台均默认官网源
   const [creditsSource, setCreditsSource] = useState<BoardSource>(platform === 'qoder' ? 'local' : 'official');
-  // Web 版无本地 token 源：Trae 官网优先，Buddy/Qoder 默认网关（main 侧 Buddy 默认 local 为桌面专属）
-  const [tokensSource, setTokensSource] = useState<BoardSource>(platform === 'trae' ? 'official' : 'gateway');
+  // Web 版无本地 token 源：Trae/CodeArts 官网优先，Buddy/Qoder 默认网关（main 侧 Buddy 默认 local 为桌面专属）
+  const [tokensSource, setTokensSource] = useState<BoardSource>(
+    platform === 'trae' || platform === 'codearts' ? 'official' : 'gateway',
+  );
   // 会话明细 Tab 联动刷新键（refresh 完成后 +1 触发重查缓存，issue #82）
   const [sessionsRefreshKey, setSessionsRefreshKey] = useState(0);
 
@@ -203,13 +223,16 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
   const [groupFilter, setGroupFilter] = useState<string[]>([]);
   const [accountFilter, setAccountFilter] = useState<string[]>([]);
   // 分组成员可能在他处（账号页/其他池）变更，下拉打开时重拉（失败保留旧值）
+  // CodeArts 池分组共享于 shared_groups（sharedList 聚合返回本池 + 跨池标签组，账号页同款）
   const reloadPoolGroups = useCallback(() => {
     const loader =
       platform === 'trae'
         ? api.groups.list()
         : platform === 'buddy'
           ? api.workbuddy.groups.list()
-          : api.qoder.groups.list();
+          : platform === 'codearts'
+            ? api.groups.sharedList()
+            : api.qoder.groups.list();
     loader.then(setPoolGroups).catch(() => {});
   }, [platform]);
   useEffect(() => {
@@ -248,11 +271,23 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
     () => (qoderCredits ? { ...qoderCredits, accounts: filterByUid(qoderCredits.accounts) } : qoderCredits),
     [qoderCredits, filterByUid],
   );
+  const visibleCodeartsCredits = useMemo<CodeartsCreditsResult | null>(
+    () =>
+      codeartsCredits
+        ? { ...codeartsCredits, accounts: filterByUid(codeartsCredits.accounts) }
+        : codeartsCredits,
+    [codeartsCredits, filterByUid],
+  );
   // 消耗明细/Token 明细的账号级过滤（按明细携带的 user_id 过滤；无 uid 维度的
   // 数据源不静默截断，工具行显示「不支持账号级筛选」徽标）
   const visibleUsage = useMemo<UsageHistoryResult | null>(
     () => (usage ? { ...usage, accounts: filterByUid(usage.accounts) } : usage),
     [usage, filterByUid],
+  );
+  // CodeArts 官方源明细行账号过滤（行携带 user_id，随顶部筛选联动；含分组合并 uid）
+  const visibleCodeartsUsageRows = useMemo<CodeartsUsageDailyRow[] | null>(
+    () => (codeartsUsageRows ? filterByUid(codeartsUsageRows) : codeartsUsageRows),
+    [codeartsUsageRows, filterByUid],
   );
   // 分组筛选生效 uid 集（仅分组，不含账号筛选；issue #82 问题4-2）
   const groupUids = useMemo<Set<string> | null>(() => {
@@ -272,9 +307,11 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
         ? accounts.map((a) => ({ id: a.user_id, name: a.name }))
         : platform === 'buddy'
           ? (wbCredits?.accounts ?? []).map((a) => ({ id: a.user_id, name: a.name }))
-          : (qoderCredits?.accounts ?? []).map((a) => ({ id: a.user_id, name: a.name }));
+          : platform === 'codearts'
+            ? (codeartsCredits?.accounts ?? []).map((a) => ({ id: a.user_id, name: a.name ?? a.user_id }))
+            : (qoderCredits?.accounts ?? []).map((a) => ({ id: a.user_id, name: a.name }));
     return base.filter((a) => a.id && (!groupUids || groupUids.has(a.id)));
-  }, [platform, accounts, wbCredits, qoderCredits, groupUids]);
+  }, [platform, accounts, wbCredits, qoderCredits, codeartsCredits, groupUids]);
   // 会话明细账号下拉按平台切换（Trae=vault 账号；Buddy/Qoder=积分接口账号清单；
   // Qoder 数据源=网关请求级本地流水，issue #82 问题5）。
   // 跟随顶部分组/账号筛选（shared-groups-tags 合并集成：平台视图内全局生效契约）。
@@ -284,8 +321,13 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
         ? filterByUid(wbCredits?.accounts ?? []).map((a) => ({ user_id: a.user_id, name: a.name }))
         : platform === 'qoder'
           ? filterByUid(qoderCredits?.accounts ?? []).map((a) => ({ user_id: a.user_id, name: a.name }))
-          : filterByUid(accounts).map((a) => ({ user_id: a.user_id, name: a.name })),
-    [platform, wbCredits, qoderCredits, accounts, filterByUid],
+          : platform === 'codearts'
+            ? filterByUid(codeartsCredits?.accounts ?? []).map((a) => ({
+                user_id: a.user_id,
+                name: a.name ?? a.user_id,
+              }))
+            : filterByUid(accounts).map((a) => ({ user_id: a.user_id, name: a.name })),
+    [platform, wbCredits, qoderCredits, codeartsCredits, accounts, filterByUid],
   );
   const filtersActive = groupFilter.length > 0 || accountFilter.length > 0;
 
@@ -325,15 +367,21 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
     }
   }, [pushToast]);
 
+  // 请求序号守卫（对齐 loadCodearts）：手动 refresh 与 board-data-synced 静默
+  // 刷新并发时，慢的旧请求后完成会把新请求写入的最新态覆盖回旧数据
+  //（creditsFetch fresh 走网络可达数秒），序号递增只放行最新一次装载的回写。
+  const buddyLoadSeqRef = useRef(0);
   const loadBuddy = useCallback(
     // 返回 credits 主链路是否真实成功（辅助源 allSettled 优雅回退不计失败），
     // 供 refresh 决定是否弹「看板数据已刷新」，避免失败提示与成功提示并存
     async (fresh: boolean): Promise<boolean> => {
+      const seq = ++buddyLoadSeqRef.current;
       let ok = true;
       await Promise.allSettled([
         api.workbuddy
           .creditsFetch(undefined, fresh)
           .then((r) => {
+            if (seq !== buddyLoadSeqRef.current) return;
             setWbCredits(r);
             if (fresh && r.stale) {
               ok = false;
@@ -341,29 +389,54 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
             }
           })
           .catch((err) => {
+            if (seq !== buddyLoadSeqRef.current) return;
             ok = false;
             pushToast('error', `Buddy 积分查询失败：${String(err)}`);
           }),
         // 今日新增（§2.2 方案 A）+ 积分统计「区间总获得」：签到日志 reward 聚合（90 天）
         api.workbuddy
           .checkinResults(90)
-          .then(setWbCheckin)
-          .catch(() => setWbCheckin([])),
+          .then((r) => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbCheckin(r);
+          })
+          .catch(() => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbCheckin([]);
+          }),
         // 官网用量聚合（31 天零填充；今日消耗 + 积分统计官网源）
         api.workbuddy
           .usageOfficialAll()
-          .then(setWbOfficial)
-          .catch(() => setWbOfficial(null)),
+          .then((r) => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbOfficial(r);
+          })
+          .catch(() => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbOfficial(null);
+          }),
         // 快照差分回退（365 天；本地源 + 官网失败回退）
         api.workbuddy
           .usageFallback()
-          .then(setWbFallback)
-          .catch(() => setWbFallback(null)),
+          .then((r) => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbFallback(r);
+          })
+          .catch(() => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbFallback(null);
+          }),
         // 快照时序（方案 B：Buddy 获得积分优先口径；失败回退签到聚合）
         api.workbuddy
           .creditsHistoryList()
-          .then((r) => setWbSnapshots(r.snapshots ?? []))
-          .catch(() => setWbSnapshots([])),
+          .then((r) => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbSnapshots(r.snapshots ?? []);
+          })
+          .catch(() => {
+            if (seq !== buddyLoadSeqRef.current) return;
+            setWbSnapshots([]);
+          }),
       ]);
       return ok;
     },
@@ -374,13 +447,16 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
   // 先查积分（后端全量查询且全部成功时落当日快照，同日覆盖），完成后再读快照时序，
   // 保证「今日快照」在首次装载即可见；签到日志取 90 天窗口（与 Buddy 侧同口径）：
   // KPI 今日新增回退 + 积分统计 Tab「区间总获得」共用，避免短窗口少计
+  const qoderLoadSeqRef = useRef(0);
   const loadQoder = useCallback(
     // 返回 credits 主链路是否真实成功（辅助源 allSettled 优雅回退不计失败），同 loadBuddy
     async (fresh: boolean): Promise<boolean> => {
+      const seq = ++qoderLoadSeqRef.current;
       let ok = true;
       await api.qoder
         .creditsFetch(undefined, fresh)
         .then((r) => {
+          if (seq !== qoderLoadSeqRef.current) return;
           setQoderCredits(r);
           if (fresh && r.stale) {
             ok = false;
@@ -388,22 +464,107 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
           }
         })
         .catch((err) => {
+          if (seq !== qoderLoadSeqRef.current) return;
           ok = false;
           pushToast('error', `Qoder 积分查询失败：${String(err)}`);
         });
       await Promise.allSettled([
         api.qoder
           .creditsHistoryList()
-          .then((r) => setQoderSnapshots(r.snapshots ?? []))
-          .catch(() => setQoderSnapshots([])),
+          .then((r) => {
+            if (seq !== qoderLoadSeqRef.current) return;
+            setQoderSnapshots(r.snapshots ?? []);
+          })
+          .catch(() => {
+            if (seq !== qoderLoadSeqRef.current) return;
+            setQoderSnapshots([]);
+          }),
         api.qoder
           .checkinResults(90)
-          .then(setQoderCheckin)
-          .catch(() => setQoderCheckin([])),
+          .then((r) => {
+            if (seq !== qoderLoadSeqRef.current) return;
+            setQoderCheckin(r);
+          })
+          .catch(() => {
+            if (seq !== qoderLoadSeqRef.current) return;
+            setQoderCheckin([]);
+          }),
       ]);
       return ok;
     },
     [pushToast],
+  );
+
+  // ---- CodeArts 页数据装载 ----
+  // 积分统计（后端 TTL 缓存 + 全量成功落当日快照），完成后再读快照时序（同 loadQoder 顺序保证）。
+  // CodeArts 获得侧按签到落库行计（与 KPI 今日新增同口径），消耗侧官网每日用量落库行优先
+  // （官方口径），快照差分回退。
+  // 请求序号守卫（对齐页面既有乱序防护思路）：手动刷新与 board-data-synced 静默刷新
+  // 并发时，慢的旧请求后完成会把新请求已写入的最新态覆盖回旧数据（creditsFetch
+  // fresh 走网络可达数秒），序号递增只放行最新一次装载的回写。
+  const codeartsLoadSeqRef = useRef(0);
+  // 用量落库行单独装载（供 TokensTab 空态「立即同步」成功后定向重查：
+  // usageDailyQuery 为纯缓存零网络，无需走整页 loadCodearts 重拉积分/签到）
+  const loadCodeartsUsageRows = useCallback(async (): Promise<void> => {
+    const seq = ++codeartsLoadSeqRef.current;
+    await api.codearts
+      .usageDailyQuery({ start: '2000-01-01', end: '2999-12-31' })
+      .then((r) => {
+        if (seq !== codeartsLoadSeqRef.current) return;
+        setCodeartsUsageRows(r);
+      })
+      .catch(() => {
+        if (seq !== codeartsLoadSeqRef.current) return;
+        setCodeartsUsageRows([]);
+      });
+  }, []);
+  const loadCodearts = useCallback(
+    async (fresh: boolean): Promise<boolean> => {
+      const seq = ++codeartsLoadSeqRef.current;
+      let ok = true;
+      await api.codearts
+        .creditsFetch(undefined, fresh)
+        .then((r) => {
+          if (seq !== codeartsLoadSeqRef.current) return;
+          setCodeartsCredits(r);
+          if (fresh && r.stale) {
+            ok = false;
+            pushToast('warn', 'CodeArts 积分刷新失败，已回退展示历史缓存数据');
+          }
+        })
+        .catch((err) => {
+          if (seq !== codeartsLoadSeqRef.current) return;
+          ok = false;
+          pushToast('error', `CodeArts 积分查询失败：${String(err)}`);
+        });
+      await api.codearts
+        .creditsHistoryList()
+        .then((r) => {
+          if (seq !== codeartsLoadSeqRef.current) return;
+          setCodeartsSnapshots(r.snapshots ?? []);
+        })
+        .catch(() => {
+          if (seq !== codeartsLoadSeqRef.current) return;
+          setCodeartsSnapshots([]);
+        });
+      // 签到日志（逐笔领取落库行 = 官网「获取明细」逐积分包获取时间同源）：
+      // KPI 今日获得与趋势「获得」曲线官方口径；纯缓存零网络，失败留空由快照口径兜底
+      await api.codearts
+        .checkinResults(90)
+        .then((r) => {
+          if (seq !== codeartsLoadSeqRef.current) return;
+          setCodeartsCheckin(r);
+        })
+        .catch(() => {
+          if (seq !== codeartsLoadSeqRef.current) return;
+          setCodeartsCheckin([]);
+        });
+      // 官网每日用量落库明细（天×账号×模型；官方源积分/Token 统计共用，纯缓存零网络；
+      // 365 天窗口对齐 Trae 官网源。空表返回 []，无数据时由 Tab 内同步引导兜底）
+      await loadCodeartsUsageRows();
+      return ok;
+    },
+    [pushToast, loadCodeartsUsageRows],
   );
 
   // ---- Token 统计 Tab 数据源（Web 版仅网关源；本地 token 扫描为桌面版专属）----
@@ -468,10 +629,11 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
           // 逐包到期实时查询（issue #82 T5.1）：仅「刷新数据」联动重拉；
           // 进入页面由独立 effect 拉取、调度器静默同步不触发（避免后台静默网络请求）
           isTrae && fresh ? loadExpiredEnts().then((v) => void (ok = ok && v)) : Promise.resolve(),
-          isTrae || isQoder
+          isTrae || isQoder || isCodearts
             ? Promise.resolve()
             : loadBuddy(fresh).then((v) => void (ok = ok && v)),
           isQoder ? loadQoder(fresh).then((v) => void (ok = ok && v)) : Promise.resolve(),
+          isCodearts ? loadCodearts(fresh).then((v) => void (ok = ok && v)) : Promise.resolve(),
           // Qoder 网关就绪探测（issue #82 T3.1）：统一目录含 enabled 的 qoder 源 → 点亮网关数据源
           isQoder
             ? api.apiServer
@@ -499,7 +661,7 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
         if (!silent) setLoading(false);
       }
     },
-    [isTrae, isQoder, refreshRemainingCredits, refreshCreditsDaily, loadUsage, loadExpiredEnts, loadBuddy, loadQoder, loadGateway, pushToast],
+    [isTrae, isQoder, isCodearts, refreshRemainingCredits, refreshCreditsDaily, loadUsage, loadExpiredEnts, loadBuddy, loadQoder, loadCodearts, loadGateway, pushToast],
   );
 
   // refresh 引用最新闭包（依赖链深，listen effect 只随 platform 注册一次，
@@ -706,10 +868,73 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
     };
   }, [visibleQoderCredits, visibleUids, qoderSnapshots, qoderCheckin, today]);
 
-  const kpi = isTrae ? traeKpi : isQoder ? qoderKpi : buddyKpi;
+  // CodeArts 今日消耗取数来源（KPI 与时效徽标共用）：官网每日用量落库行为官方「套餐与用量」
+  // 口径且行携带账号 → 当日有落数时优先（可随顶部筛选联动）；当日未落数（未同步/未到同步
+  // 时点）回退当日快照差分，null = 差分不可比（首日/账号数变动日）→ 卡片显示「—」
+  const codeartsConsumed = useMemo<{ value: number | null; official: boolean }>(() => {
+    const todayRows = (visibleCodeartsUsageRows ?? []).filter((r) => r.date.slice(0, 10) === today);
+    if (todayRows.length > 0) {
+      return { value: todayRows.reduce((s, r) => s + (r.credits ?? 0), 0), official: true };
+    }
+    return { value: codeartsSnapshots.find((s) => s.date === today)?.consumed ?? null, official: false };
+  }, [visibleCodeartsUsageRows, codeartsSnapshots, today]);
 
-  // 可用积分总数卡 hint：Buddy/Qoder 缓存/stale 状态说明；无数据时不给失真提示
-  const creditsResult = platform === 'trae' ? null : platform === 'buddy' ? wbCredits : qoderCredits;
+  // ---- CodeArts KPI（积分统计查询 + 官方每日用量/快照差分回退；对齐官方「套餐与用量」口径）----
+  // totalCredits = 全账号剩余合计；packages = 订购套餐(有额度) + 活动福利(有额度) 逐账号计数；
+  // expiring = 7 天内到期额度：上游 package_credit_expiring_amount（官方「即将到期」口径）
+  // + 账号 credits_expire_at 落在窗口内的兜底（不重复累加 expiring 字段）
+  const codeartsKpi = useMemo<PlatformKpi>(() => {
+    const nowSec = Date.now() / 1000;
+    const horizon = nowSec + 7 * 86400;
+    const accs = visibleCodeartsCredits?.accounts ?? [];
+    let totalCredits = 0;
+    let packages = 0;
+    let expiring = 0;
+    for (const a of accs) {
+      totalCredits += a.total ?? 0;
+      // 套餐计数（与到期日历口径一致：剩余 > 0 才计；缺剩余字段时以总额 > 0 计）
+      if ((a.basic_remain ?? a.basic_amount ?? 0) > 0) packages += 1;
+      if ((a.bonus_remain ?? a.bonus_amount ?? 0) > 0) packages += 1;
+      // 7 天内到期：上游显式 expiring 字段优先（官方口径，已含各包窗口内到期合计）；
+      // 无该字段时回退账号到期时间落在窗口内 → 剩余全额计入
+      if (a.expiring != null) {
+        expiring += a.expiring;
+      } else if (a.credits_expire_at != null && a.credits_expire_at > nowSec && a.credits_expire_at <= horizon) {
+        expiring += a.total ?? 0;
+      }
+    }
+    // 今日新增（官方「获取明细」口径）：签到逐笔领取落库行（每笔含获取时间与 reward）
+    // 按日合计；筛选态按账号过滤（对齐 Qoder D3 口径）。当日无签到记录（未签到/未跑
+    // 签到引擎）回退快照 earned（恒 0 如实展示，不做合成）；筛选态下快照 earned 为
+    // 全池合计、无账号维度，不可用作回退——如实归零（对齐 Trae/Qoder 筛选口径）
+    const todayEarned =
+      visibleUids && codeartsCheckin.length > 0
+        ? codeartsCheckin
+            .filter((r) => r.date === today && visibleUids.has(r.user_id))
+            .reduce((s, r) => s + (r.reward ?? 0), 0)
+        : visibleUids
+          ? 0
+          : codeartsCheckin.some((r) => r.date === today)
+            ? codeartsCheckin
+                .filter((r) => r.date === today)
+                .reduce((s, r) => s + (r.reward ?? 0), 0)
+            : (codeartsSnapshots.find((s) => s.date === today)?.earned ?? 0);
+    // 今日消耗：官方每日用量落库行优先（官方「套餐与用量」口径），当日未落数回退快照差分
+    return {
+      accounts: accs.length,
+      totalCredits,
+      packages,
+      todayEarned: Math.max(0, todayEarned),
+      todayConsumed: codeartsConsumed.value,
+      expiring7d: expiring,
+    };
+  }, [visibleCodeartsCredits, codeartsSnapshots, codeartsCheckin, codeartsConsumed, visibleUids, today]);
+
+  const kpi = isTrae ? traeKpi : isQoder ? qoderKpi : platform === 'codearts' ? codeartsKpi : buddyKpi;
+
+  // 可用积分总数卡 hint：Buddy/Qoder/CodeArts 缓存/stale 状态说明；无数据时不给失真提示
+  const creditsResult =
+    platform === 'trae' ? null : platform === 'buddy' ? wbCredits : platform === 'codearts' ? codeartsCredits : qoderCredits;
   const creditsHint = !creditsResult
     ? undefined
     : creditsResult.stale
@@ -721,39 +946,57 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
   const todaySnapEarned = wbSnapshots.find((s) => s.date === today)?.earned;
   const qoderTodaySnap = qoderSnapshots.find((s) => s.date === today);
   const qoderLastSnapDate = qoderSnapshots.reduce<string | null>((acc, s) => (!acc || s.date > acc ? s.date : acc), null);
+  const codeartsLastSnapDate = codeartsSnapshots.reduce<string | null>(
+    (acc, s) => (!acc || s.date > acc ? s.date : acc),
+    null,
+  );
   const earnedHint = isTrae
     ? filtersActive && traeFilteredEarned && traeFilteredEarned.skippedDates > 0
       ? '筛选口径 · 部分老快照日缺账号明细未计入推导'
       : undefined
-    : isQoder
-      ? qoderTodaySnap?.earned != null
-        ? '口径：当日签到奖励合计'
-        : qoderCheckin.length > 0
-          ? '仅含签到新增'
-          : undefined
-      : todaySnapEarned != null
-        ? '口径：余额差分+签到归并'
-        : wbCheckin.length > 0
-          ? '仅含签到新增'
-          : undefined;
+    : isCodearts
+      ? codeartsCheckin.some((r) => r.date === today)
+        ? filtersActive
+          ? '口径：签到领取明细 · 已按账号筛选'
+          : '口径：签到领取明细（官网「获取明细」同源）'
+        : undefined // 当日无签到记录回退快照 earned，无需口径标注
+      : isQoder
+        ? qoderTodaySnap?.earned != null
+          ? '口径：当日签到奖励合计'
+          : qoderCheckin.length > 0
+            ? '仅含签到新增'
+            : undefined
+        : todaySnapEarned != null
+          ? '口径：余额差分+签到归并'
+          : wbCheckin.length > 0
+            ? '仅含签到新增'
+            : undefined;
   // 今日消耗时效标注（对齐 CreditsTab stale Badge）：stale 缓存/快照差分推导均非当日数据，避免缓存值误读为今日
   const consumedHint = isTrae
     ? undefined
-    : isQoder
-      ? qoderTodaySnap?.consumed != null
-        ? undefined
-        : qoderTodaySnap
-          ? '账号数变动 · 当日差分不可比'
-          : qoderLastSnapDate
-            ? `快照差分推导（截至 ${qoderLastSnapDate}）`
+    : isCodearts
+      ? codeartsConsumed.official
+        ? '口径：官网每日用量 · 同步时点数据'
+        : codeartsConsumed.value != null
+          ? undefined
+          : codeartsLastSnapDate
+            ? `快照差分推导（截至 ${codeartsLastSnapDate}）`
             : '暂无快照 · 待首次积分查询落库'
-      : wbOfficial
-        ? wbOfficial.stale
-          ? '缓存回退 · 非当日数据'
-          : undefined
-        : wbFallback
-          ? '快照差分推导（截至最后快照日）'
-          : undefined;
+      : isQoder
+        ? qoderTodaySnap?.consumed != null
+          ? undefined
+          : qoderTodaySnap
+            ? '账号数变动 · 当日差分不可比'
+            : qoderLastSnapDate
+              ? `快照差分推导（截至 ${qoderLastSnapDate}）`
+              : '暂无快照 · 待首次积分查询落库'
+        : wbOfficial
+          ? wbOfficial.stale
+            ? '缓存回退 · 非当日数据'
+            : undefined
+          : wbFallback
+            ? '快照差分推导（截至最后快照日）'
+            : undefined;
   // 审查修复：有筛选时 KPI hint 追加口径标注（今日新增已按筛选取数；今日消耗为
   // 聚合口径无账号维度，不做静默截断，与工具行徽标语义一致）
   const earnedHintShown =
@@ -762,8 +1005,11 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
         ? `${earnedHint} · 已按账号筛选`
         : '已按账号筛选'
       : earnedHint;
+  // D3：consumed 为聚合口径（官方 summary / 快照差分）无法按账号拆分——有筛选时
+  // 诚实标注，避免与已按筛选取数的 earned 数值口径混淆（数值-徽标一致性）。
+  // 例外：CodeArts 官方用量为行级明细（行携带账号），数值已按筛选取数，无需该标注。
   const consumedHintShown =
-    !isTrae && filtersActive
+    !isTrae && filtersActive && !(isCodearts && codeartsConsumed.official)
       ? consumedHint
         ? `${consumedHint} · 聚合口径，未按账号筛选`
         : '聚合口径，未按账号筛选'
@@ -778,7 +1024,14 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
   // 数据源禁用原因；本地源按平台可用性渲染（Qoder 本地快照为积分统计唯一消耗来源）
   const sourceDisabled: Partial<Record<BoardSource, string>> =
     tab === 'tokens'
-      ? isQoder
+      ? isCodearts
+        ? {
+            // CodeArts 官方源 = 官网每日用量落库行（SyncUserDailyIndicators 天×账号×模型）；
+            // 本地无会话日志、网关未接 CodeArts 池仍禁
+            local: 'CodeArts 无本地会话日志（Token 统计仅覆盖 WorkBuddy/CodeBuddy 本地会话）',
+            gateway: '本地网关未接入 CodeArts 池（网关仅覆盖 Trae/Buddy/Qoder）',
+          }
+        : isQoder
         ? {
             local: 'Qoder 本地日志 token 字段恒为 0（官方模型计费在服务端，实测无可用值）',
             official: 'Qoder 官网未提供 token 用量接口',
@@ -789,16 +1042,22 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
         : platform === 'trae'
           ? { local: '本地 Token 统计 = WB/CodeBuddy 客户端会话，Trae 无本地源' }
           : { official: 'Buddy 官网未提供按日 token 明细接口' }
-      : isQoder
+      : isCodearts
         ? {
-            official: 'Qoder 官网未提供按日消耗明细接口',
-            ...(qoderGatewayReady
-              ? {}
-              : { gateway: 'Qoder 网关未启用（在 API 服务页启用 Qoder 池并将客户端指向本地网关后点亮）' }),
+            // CodeArts 官方源已接官网每日用量（积分消耗可查）；本地快照差分与网关源仍禁
+            local: '快照差分为官方源缺数据时的回退口径（官方每日用量已落库，建议用官方源）',
+            gateway: '本地网关未接入 CodeArts 池（网关仅覆盖 Trae/Buddy/Qoder）',
           }
-        : platform === 'trae'
-          ? { local: '本地源 = WB 客户端会话快照差分，Trae 无本地源' }
-          : {};
+        : isQoder
+          ? {
+              official: 'Qoder 官网未提供按日消耗明细接口',
+              ...(qoderGatewayReady
+                ? {}
+                : { gateway: 'Qoder 网关未启用（在 API 服务页启用 Qoder 池并将客户端指向本地网关后点亮）' }),
+            }
+          : platform === 'trae'
+            ? { local: '本地源 = WB 客户端会话快照差分，Trae 无本地源' }
+            : {};
   const handleSourceChange = (s: BoardSource) => {
     if (tab === 'credits') setCreditsSource(s);
     else setTokensSource(s);
@@ -916,7 +1175,7 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
       )}
 
       {tab === 'expiry' ? (
-        <ExpiryTab scope={scope} accounts={visibleAccounts} wbCredits={visibleWbCredits} qoderCredits={visibleQoderCredits} expiredEnts={expiredEnts} />
+        <ExpiryTab scope={scope} accounts={visibleAccounts} wbCredits={visibleWbCredits} qoderCredits={visibleQoderCredits} codeartsCredits={visibleCodeartsCredits} expiredEnts={expiredEnts} />
       ) : tab === 'sessions' ? (
         <SessionsTab scope={scope} accountOptions={sessionAccountOptions} refreshKey={sessionsRefreshKey} />
       ) : tab === 'credits' ? (
@@ -931,6 +1190,9 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
           wbCheckin={wbCheckin}
           qoderSnapshots={qoderSnapshots}
           qoderCheckin={qoderCheckin}
+          codeartsSnapshots={codeartsSnapshots}
+          codeartsCheckin={codeartsCheckin}
+          codeartsUsageRows={visibleCodeartsUsageRows}
           gateway={gateway}
           uidSet={visibleUids}
         />
@@ -941,6 +1203,10 @@ export default function CreditsDashboard({ platform }: { platform: 'trae' | 'bud
           usage={visibleUsage}
           tokenStats={tokenStats}
           gateway={gateway}
+          codeartsUsageRows={visibleCodeartsUsageRows}
+          // 空态「立即同步」成功后的重查回调：usageDailyQuery 为落库缓存零网络，
+          // 直接刷新用量行，无需整页 loadCodearts
+          onCodeartsUsageRefresh={loadCodeartsUsageRows}
         />
       )}
     </div>

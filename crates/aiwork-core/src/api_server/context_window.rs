@@ -336,8 +336,10 @@ mod tests {
         assert_eq!(qoder_target(&dir, "glm-5.3"), None, "Trae 开关不外溢到 Qoder");
         assert!(qoder_list(&dir).is_empty());
 
-        qoder_set(&dir, "glm-5.2", Some(1_000_000)).unwrap();
-        assert!(!trae_wants_max(&dir, "glm-5.2"), "Qoder 数值不外溢到 Trae");
+        // glm-5.3-flash：仍在 Qoder 目录的模型（GLM-5.2 已随上游 2026-11-27 清单下线，
+        // 目录校验会拒绝表外模型）；与上方 trae 开关的 glm-5.3 不同 id，隔离语义更强
+        qoder_set(&dir, "glm-5.3-flash", Some(1_000_000)).unwrap();
+        assert!(!trae_wants_max(&dir, "glm-5.3-flash"), "Qoder 数值不外溢到 Trae");
         assert_eq!(trae_list(&dir), BTreeSet::from(["glm-5.3".to_string()]));
 
         // 清除一侧不动另一侧
