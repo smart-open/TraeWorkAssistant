@@ -36,7 +36,7 @@ pub fn default_priority() -> Vec<String> {
 /// 池固定序（A2 共享常量）：候选序尾部补全与统一目录显示层兜底回退共用同一
 /// 顺序，杜绝两处字面量漂移（unified_catalog 曾按 sources 插入序回退，buddy-ai
 /// 被插在 trae 之前与默认候选序不一致）。默认 priority 下尾部补全结果
-/// [buddy, trae, qoder, buddy-ai, custom] 与既有行为零差异；custom 保持尾部兜底位。
+/// [buddy, trae, qoder, buddy-ai, codearts, custom]；custom 保持尾部兜底位。
 pub const POOL_FIXED_ORDER: [TargetPool; 6] = [
     TargetPool::Buddy,
     TargetPool::Trae,
@@ -897,7 +897,7 @@ pub fn resolve_target(
     };
     // per_model / 绑定序可能只写了部分池：其余可用源按 POOL_FIXED_ORDER 追加尾部，
     // 保证多源回退有序（issue #90 修复③a：前缀锁定 = 单池候选，不追加。
-    // v3：custom 尾部兜底位——默认候选序 = [buddy, trae, qoder, buddy-ai, custom]，
+    // v3：custom 尾部兜底位——默认候选序 = [buddy, trae, qoder, buddy-ai, codearts, custom]，
     // 与 unified_catalog 显示层兜底回退同源 A2）
     if forced_pool.is_none() {
         for p in POOL_FIXED_ORDER {

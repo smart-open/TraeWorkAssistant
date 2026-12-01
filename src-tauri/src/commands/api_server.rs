@@ -545,7 +545,8 @@ pub async fn do_start(
     // 预估逼近保留阈值 → 主动余额刷新钩子（2026-11-22 快照盲窗修复）：
     // 取号路径 select 逼近 reserve 时节流（120s 池级）触发，钩子线程异步调
     // 各池刷新 impl（持 runtime 拨新运行池），真实余额回填后预估自动校准。
-    // 四池模板同启动保鲜块（各 impl 内部处理 disabled/空 token）；
+    // 五池模板同启动保鲜块（各 impl 内部处理 disabled/空 token；codearts
+    // 快照任务不持 runtime，签名仅 &AppState）；
     // 线程化对齐 trae_jwt_refresh 回调惯例——钩子在取号路径同步调用，
     // 不得阻塞请求
     {
@@ -632,6 +633,29 @@ pub async fn do_start(
                 });
             }));
     }
+    {
+        // CodeArts 预估逼近保留线 → 主动积分快照（此前缺挂，只能等 6h 兜底续期）；
+        // run_snapshot_task 签名仅 &AppState（内部自读池与凭据），无需 runtime
+        let app_h = app.clone();
+        shared
+            .codearts_pool
+            .set_credit_refresh_hook(std::sync::Arc::new(move || {
+                let app = app_h.clone();
+                std::thread::spawn(move || {
+                    let st = app.state::<AppState>();
+                    let rt = app.state::<Mutex<Option<ApiServerRuntime>>>();
+                    if let Err(e) = crate::tasks::codearts_credits::run_snapshot_task(
+                        &st,
+                        Some(rt.inner()),
+                    ) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: codearts池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            }));
+    }
 
     // 审查修复（L10）：启动闸门内二次检查——首次检查（函数开头）后即释放锁，
     // 至此处的池装配/配置装载均为耗时操作，期间并发 do_start（页面命令/托盘菜单/
@@ -690,6 +714,9 @@ pub async fn do_start(
     //     快照陈旧/缺余额时 reserve fail-open 直至 23:45 定时同步（mode=off 则
     //     永不）——buddy_ai_credits_sync_impl 持 runtime 句柄时经
     //     update_credits_snapshot 三键拨新，与调度器 credits 类任务同款调用
+    //   CodeArts 池（运行期保鲜补全）：此前遗漏（仅四池检查），快照陈旧时
+    //     reserve fail-open——run_snapshot_task 持 runtime 句柄时按 ok 行经
+    //     update_credits_snapshot 三键拨新（与 Qoder 池口径一致）
     // 静默失败不影响启动流程
     {
         let app2 = app.clone();
@@ -703,7 +730,8 @@ pub async fn do_start(
             let wb_stale = shared.wb_pool.has_stale_credits();
             let qoder_stale = shared.qoder_pool.has_zero_or_expired_credits();
             let buddy_stale = shared.buddy_ai_pool.has_stale_credits();
-            if !trae_stale && !wb_stale && !qoder_stale && !buddy_stale {
+            let codearts_stale = shared.codearts_pool.has_stale_credits();
+            if !trae_stale && !wb_stale && !qoder_stale && !buddy_stale && !codearts_stale {
                 return;
             }
             fs_utils::app_log(&st2.data_dir, "API服务启动-积分保鲜: 检测到陈旧积分快照, 后台刷新中");
@@ -791,6 +819,27 @@ pub async fn do_start(
                     Err(e) => fs_utils::app_log(
                         &st2.data_dir,
                         &format!("API服务启动-积分保鲜: buddy-ai池刷新失败(不影响使用) {}", e),
+                    ),
+                }
+            }
+            if codearts_stale {
+                // 拨新在 run_snapshot_task 内部经 runtime 完成（ok 行三键拨新）；
+                // 永久失效账号（needs_relogin）其内部已落日志，这里只汇总
+                match crate::tasks::codearts_credits::run_snapshot_task(
+                    &st2,
+                    Some(rt_state.inner()),
+                ) {
+                    Ok(v) => {
+                        let n = v.get("accounts").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                        let ok = v.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                        fs_utils::app_log(
+                            &st2.data_dir,
+                            &format!("API服务启动-积分保鲜: CodeArts池拨新完成 ok={ok} accounts={n}"),
+                        );
+                    }
+                    Err(e) => fs_utils::app_log(
+                        &st2.data_dir,
+                        &format!("API服务启动-积分保鲜: CodeArts池刷新失败(不影响使用) {}", e),
                     ),
                 }
             }

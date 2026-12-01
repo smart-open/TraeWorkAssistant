@@ -28,19 +28,35 @@ pub fn codearts_checkin_start(
         user_ids,
         skip_checked: skip_checked_in.unwrap_or(true),
     };
-    tauri::async_runtime::spawn(async move {
-        let app2 = app.clone();
-        let dd = data_dir.clone();
-        let mut sink = move |ev: &serde_json::Value| emit_event(&app2, &dd, ev);
-        let done = codearts_checkin::run_checkin_round(&st, &opts, &mut sink);
-        // exit 终态（前端据此收尾）
-        let ok = done.get("ok").and_then(serde_json::Value::as_i64).unwrap_or(0);
-        emit_event(
-            &app,
-            &data_dir,
-            &json!({"type":"exit","ok":ok,"done":done}),
-        );
-    });
+    // 对齐 Qoder P3 修复：轮次阻塞跑在命名线程（不占 tokio worker，便于诊断）+
+    // catch_unwind。此前跑在 tauri async worker 且无 panic 捕获——panic 时 exit
+    // 终态永不发出，前端运行态永久悬挂
+    let spawned = std::thread::Builder::new()
+        .name("codearts-checkin".into())
+        .spawn(move || {
+            let app2 = app.clone();
+            let dd = data_dir.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut sink = move |ev: &serde_json::Value| emit_event(&app2, &dd, ev);
+                codearts_checkin::run_checkin_round(&st, &opts, &mut sink)
+            }));
+            // panic 轮次不外泄：exit 终态照常下发（ok=0），否则前端运行态永挂
+            let done = match result {
+                Ok(done) => done,
+                Err(_) => {
+                    crate::fs_utils::app_log(
+                        &data_dir,
+                        "CodeArts 签到轮次线程 panic（已捕获，exit 终态 ok=0 下发）",
+                    );
+                    // failed=1（而非 0）：前端 done 语气按 realFailed>0 判 warn——
+                    // 全 0 会以 success 语气播报「成功 0，已签 0」，掩盖轮次异常
+                    json!({ "type": "done", "ok": 0, "already": 0, "failed": 1 })
+                }
+            };
+            let ok = done.get("ok").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            emit_event(&app, &data_dir, &json!({"type":"exit","ok":ok,"done":done}));
+        });
+    spawned.map_err(|e| format!("签到后台线程启动失败: {e}"))?;
     Ok(())
 }
 

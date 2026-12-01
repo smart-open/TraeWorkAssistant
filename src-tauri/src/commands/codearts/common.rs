@@ -185,6 +185,22 @@ pub fn codearts_settings_get(state: State<AppState>) -> CodeartsSettings {
 
 #[tauri::command]
 pub fn codearts_settings_set(state: State<AppState>, patch: CodeartsSettings) -> Result<(), String> {
+    // 入口校验（与前端 CodeArtsSettings.tsx 同口径，L3）：此前 patch 直接落库，
+    // 畸形时刻/模式会让调度器对应分支静默空转
+    crate::commands::misc::validate_hhmm(&patch.checkin_hhmm)?;
+    if !matches!(
+        patch.usage_sync_mode.as_str(),
+        "off" | "hourly" | "every_hours" | "daily"
+    ) {
+        return Err(format!(
+            "usage_sync_mode 仅支持 off/hourly/every_hours/daily，收到 {:?}",
+            patch.usage_sync_mode
+        ));
+    }
+    // hhmm 仅 daily 必填：hourly/every_hours 不消费该字段，off 无同步
+    if patch.usage_sync_mode == "daily" {
+        crate::commands::misc::validate_hhmm(&patch.usage_sync_hhmm)?;
+    }
     crate::store::db(&state.data_dir).kv_set("codearts_settings", &patch)
 }
 

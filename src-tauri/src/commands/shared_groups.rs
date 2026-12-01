@@ -354,6 +354,7 @@ pub(crate) fn delete_inner(
             &mut pool_file.wb_group_ids,
             &mut pool_file.qoder_group_ids,
             &mut pool_file.buddy_ai_group_ids,
+            &mut pool_file.codearts_group_ids,
         ] {
             if ids.iter().any(|g| g == id) {
                 ids.retain(|g| g != id);

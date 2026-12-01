@@ -292,6 +292,9 @@ fn board_platform(key: &str) -> Option<&'static str> {
         "buddy-ai-credits-sync" => Some("buddy-ai"),
         // CodeArts 官方用量同步落库后积分看板（官方源 tab）静默重读
         "codearts-usage-sync" => Some("codearts"),
+        // CodeArts 积分快照同款联动：每日 23:40 快照落库后常开的 CodeArts 积分
+        // 看板静默重读（此前缺映射，看板滞后到手动刷新——与 usage-sync 同属遗漏）
+        "codearts-credits-snapshot" => Some("codearts"),
         _ => None,
     }
 }
@@ -914,8 +917,9 @@ fn run_task(
             }
             Ok(done)
         }
-        // CodeArts 积分快照（与 CLI 同款；空池空转）
-        "codearts-credits-snapshot" => super::codearts_credits::run_snapshot_task(st),
+        // CodeArts 积分快照（与 CLI 同款；空池空转）；runtime 传入网关运行态，
+        // 成功行快照三键拨新进 codearts_pool（运行期保鲜，对齐 qoder issue #102）
+        "codearts-credits-snapshot" => super::codearts_credits::run_snapshot_task(st, runtime),
         // CodeArts 官方用量数据同步（每日拉官网用量明细落库，积分看板官方源数据源；
         // 空池空转，全失败返 Err 冷却重试）
         "codearts-usage-sync" => super::codearts_usage::run_usage_sync_task(st),
@@ -1278,13 +1282,13 @@ fn write_entry(st: &AppState, key: &str, entry: Value) {
 }
 
 /// 定时任务完成推送（issue #222）白名单：仅奖励型任务（漏跑=丢收益的签到/成长）。
-/// Daily 语义 mark_run 关闭当日重复触发，保证每任务至多推送 1 次/日（全开 ≤6 条）；
+/// Daily 语义 mark_run 关闭当日重复触发，保证每任务至多推送 1 次/日（全开 ≤7 条）；
 /// 恒开的快照/续期/同步类任务频率高（credits 类默认每 2h、续期每 6h）且无用户
 /// 可操作收益，成功推送纯噪声且挤占渠道免费额度（Server酱 每日 5 条），不推。
 fn success_pushable(task_key: &str) -> bool {
     matches!(
         task_key,
-        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "wb-growth"
+        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "codearts-checkin" | "wb-growth"
     )
 }
 
@@ -1643,8 +1647,9 @@ mod tests {
         assert!(matches!(sched_plan(&st, trae_models()), SchedPlan::Skip));
     }
 
-    /// 看板联动平台映射（issue #61 + 审查修复）：四个看板数据任务分别 emit
-    /// buddy/trae/qoder/buddy-ai；凭证刷新与签到类任务不属于看板数据同步，不得误 emit
+    /// 看板联动平台映射（issue #61 + 审查修复）：各看板数据任务分别 emit
+    /// buddy/trae/qoder/buddy-ai/codearts；凭证刷新与签到类任务不属于看板数据
+    /// 同步，不得误 emit
     #[test]
     fn board_platform_maps_board_tasks_only() {
         assert_eq!(board_platform("wb-credits-snapshot"), Some("buddy"));
@@ -1652,10 +1657,14 @@ mod tests {
         assert_eq!(board_platform("trae-usage-sync"), Some("trae"));
         assert_eq!(board_platform("qoder-credits-snapshot"), Some("qoder"));
         assert_eq!(board_platform("buddy-ai-credits-sync"), Some("buddy-ai"));
+        assert_eq!(board_platform("codearts-credits-snapshot"), Some("codearts"));
+        assert_eq!(board_platform("codearts-usage-sync"), Some("codearts"));
         assert_eq!(board_platform("qoder-refresh"), None);
         assert_eq!(board_platform("qoder-checkin"), None);
         assert_eq!(board_platform("buddy-ai-checkin"), None);
         assert_eq!(board_platform("buddy-ai-renew"), None);
+        assert_eq!(board_platform("codearts-refresh"), None);
+        assert_eq!(board_platform("codearts-checkin"), None);
     }
 
     /// 失败退避（issue #66 健壮性④）：无记录/首败 30 分钟起步，连续失败 ×2

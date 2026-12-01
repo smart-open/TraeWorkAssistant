@@ -522,7 +522,9 @@ pub fn run_checkin_round(
             }
         }
         let progress = json!({
-            "index": i,
+            // 1 基（前端 store.ts 进度行按 ev.index>0 过滤 + lines[index-1] 槽位赋值，
+            // 与 qoder/wb/trae 三池签到契约一致；0 基会丢首账号行且落库展示错位）
+            "index": i + 1,
             "user_id": uid,
             "name": name,
             "status": st,

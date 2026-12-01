@@ -955,6 +955,21 @@ impl ApiPool {
             let mut inflight = safe_lock(&self.inflight);
             inflight.retain(|uid, _| entries.contains_key(uid));
         }
+        // 公平轮转差分基线 rebase（2026-12-01 审查修复）：全量重建把 entries.credits
+        // 回填为账号库快照值，last_balance 若仍持重建前基线，下一次 observe_balance
+        // 会把「重建回填差」误记消耗（score 虚增）。重建后把基线拨到回填值，差分
+        // 从回填点起算。锁序 entries → fair：先收基线数据再放 entries 锁
+        let baselines: Vec<(String, f64)> = entries
+            .values()
+            .filter_map(|e| e.credits.map(|c| (e.uid.clone(), c)))
+            .collect();
+        drop(entries);
+        {
+            let mut fair = safe_lock(&self.fair);
+            for (uid, c) in baselines {
+                fair.last_balance.insert(uid, c);
+            }
+        }
     }
 
     /// 指定 uid 取号（T2.4 会话粘性）：账号 healthy 时返回其凭证，否则 None。
@@ -1320,13 +1335,15 @@ impl ApiPool {
         // 粘住账号自身到期（None/0 = 无到期时间 → 排在一切有到期账号之后，
         // 不构成让位基准——与 ExpireFirst 排序「有到期优先于无到期」同口径）
         let sticky_exp = entries.get(sticky_uid).and_then(|e| e.credits_expire_at).filter(|t| *t > 0);
-        // 空闲候选中找「比粘住账号早到期 ≥12h」者（ExpireFirst 最优者）
+        // 空闲候选中找「比粘住账号早到期 ≥12h」者（ExpireFirst 最优者）。
+        // limit=0（未启用并发上限）时无 busy 概念，不过滤在途数——`x < 0` 恒假
+        // 曾把到期让位通道整体堵死（审查修复）
         let tried = HashSet::new();
         let target = entries
             .values()
             .filter(|e| e.uid != sticky_uid && selectable(e, &tried, now, reserve, skip_credit_filters))
             .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
-            .filter(|e| inflight_of(e, &inflight) < limit)
+            .filter(|e| limit == 0 || inflight_of(e, &inflight) < limit)
             .filter(|e| {
                 e.credits_expire_at
                     .map_or(false, |t| {
@@ -1405,6 +1422,16 @@ impl ApiPool {
         self.note_error_until(uid, kind, None);
     }
 
+    /// 短让位冷却通道（2026-12-01 审查修复）：绕过 [`clamp_unfreeze`] 的 60s 下限。
+    /// 并发名额满（码道 TM.00001041）等**容量信号**的可恢复尺度是秒级——会话一
+    /// 结束名额立刻回吐；60s 下限会把调用方的 3s 让位意图静默钳成 60s，多账号池
+    /// 十几秒内被同一条 1041 逐个打冷、换号路失效（老事故复发）。上限仍钳 7d
+    /// 防调用侧异常把账号钉死过久。
+    pub fn note_error_short(&self, uid: &str, kind: ErrKind, secs: i64) {
+        let now = now_ts();
+        self.note_error_until_inner(uid, kind, Some(now + secs.clamp(1, 7 * 24 * 3600)), false);
+    }
+
     /// 记录上游 429/SoftRate 限流（issue #178）：上游下发 Retry-After（秒）时以
     /// now+Retry-After 为解冻时刻（走 [`Self::note_error_until`] 统一钳制
     /// [now+60s, now+7d]，下限兜底防短退避解冻后立刻重试）；未下发时维持
@@ -1429,11 +1456,18 @@ impl ApiPool {
     /// - PlanLimit/SoftRate/NotFound → until = unfreeze（缺省回退固定时长）；
     /// - SessionDead/Forbidden（禁用）与 Server/Client/None（熔断/计数）忽略该值，
     ///   维持既有行为。
-    /// unfreeze 有效性钳制（防调用侧解析异常）：[now+60s, now+7d]。
+    /// unfreeze 有效性钳制（防调用侧解析异常）：[now+60s, now+7d]；
+    /// 秒级短让位走 [`Self::note_error_short`]（绕过 60s 下限）。
     /// 冷却/禁用标记发生时同步落一条 app.log（F-80 可观测）：
     /// `account cooldown: pool=<池> acct=<名称> uid=<uid> kind=<错误分类> action=<处置>`，
     /// 排查「账号何时、为何被打冷却→选池 no_healthy_account→跨池回退」链路时可直接定位
     pub fn note_error_until(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>) {
+        self.note_error_until_inner(uid, kind, unfreeze, true);
+    }
+
+    /// [`Self::note_error_until`] 内核：`clamp=false` 时 unfreeze 原样生效
+    /// （秒级短让位通道，见 [`Self::note_error_short`]）
+    fn note_error_until_inner(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>, clamp: bool) {
         let now = now_ts();
         let mut entries = safe_lock(&self.entries);
         let mut cooldown_ev: Option<(String, String)> = None;
@@ -1480,7 +1514,13 @@ impl ApiPool {
                 }
                 ErrKind::PlanLimit | ErrKind::SoftRate | ErrKind::NotFound => {
                     let until = match unfreeze {
-                        Some(u) => clamp_unfreeze(u, now),
+                        Some(u) => {
+                            if clamp {
+                                clamp_unfreeze(u, now)
+                            } else {
+                                u
+                            }
+                        }
                         None => now + kind.cooldown_duration().as_secs() as i64,
                     };
                     e.until = until;
@@ -1730,13 +1770,22 @@ impl ApiPool {
     /// 用途：池内账号全部处于软冷却时，`has_selectable_in` 为 false，
     /// 调度会判「无健康账号」并回 503——但真实根因是「上游限流中，稍后
     /// 重试」，应回 429 + 退避秒数，否则客户端把瞬时限流当网关故障。
+    ///
+    /// 排除连续错误熔断（`reason == "consecutive_errors"`，Server/Client 类
+    /// 连续 5xx/4xx 触发）：熔断与限流共用 `until` 字段，但语义不同——
+    /// 全池因上游故障熔断时按限流回 429「rate-limited」会误导客户端退避
+    /// 策略（应回 503 无健康账号，附逐账号诊断）。
     pub fn soft_cooldown_stats(&self) -> (usize, Option<i64>) {
         let entries = safe_lock(&self.entries);
         let now = now_ts();
         let mut count = 0usize;
         let mut earliest: Option<i64> = None;
         for e in entries.values() {
-            if e.until > now && !e.disabled && e.hard_until <= now {
+            if e.until > now
+                && !e.disabled
+                && e.hard_until <= now
+                && e.reason != "consecutive_errors"
+            {
                 count += 1;
                 earliest = Some(match earliest {
                     Some(t) => t.min(e.until),
@@ -2287,6 +2336,37 @@ mod tests {
         }
         let (n4, _) = pool.soft_cooldown_stats();
         assert_eq!(n4, 1, "禁用账号不计入软冷却统计");
+
+        // 连续错误熔断（Server 类 ×3 触发熔断器，reason=consecutive_errors）不计入：
+        // 上游故障熔断按限流回 429 会误导客户端退避策略
+        pool.note_error("ca-a", ErrKind::Server);
+        pool.note_error("ca-a", ErrKind::Server);
+        pool.note_error("ca-a", ErrKind::Server);
+        let (n5, _) = pool.soft_cooldown_stats();
+        assert_eq!(n5, 0, "熔断条目（consecutive_errors）不计入软冷却统计");
+    }
+
+    /// 短让位通道（2026-12-01 审查修复）：秒级容量信号（码道并发满 3s 让位）
+    /// 不得被 note_error_until 的 clamp_unfreeze 60s 下限静默钳掉——60s 曾让
+    /// 多账号池十几秒内被同一条 1041 逐个打冷、换号路失效
+    #[test]
+    fn note_error_short_bypasses_sixty_second_floor() {
+        let pool = build_pool(&[("ca-a", 50.0, 0)]);
+        pool.note_error_short("ca-a", ErrKind::SoftRate, 3);
+        let until = {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("ca-a").unwrap();
+            assert_eq!(e.reason, ErrKind::SoftRate.as_str());
+            e.until
+        };
+        assert!(
+            until > now_ts() && until <= now_ts() + 3,
+            "3s 让位应原样生效（不得被钳到 60s）：until={until}"
+        );
+        // 常规通道 60s 下限契约不变（issue #159：防上游异常文案让冷却形同虚设）
+        pool.note_error_until("ca-a", ErrKind::SoftRate, Some(now_ts() + 3));
+        let until2 = safe_lock(&pool.entries).get("ca-a").unwrap().until;
+        assert!(until2 >= now_ts() + 60, "常规通道仍应钳 60s 下限：until={until2}");
     }
 
     // ==================== F-80：冷却/禁用标记落 app.log ====================
@@ -3813,6 +3893,21 @@ mod tests {
         let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
         assert_eq!(p.uid, "uid_sticky", "无更早到期候选时保持粘性");
         assert!(ev.is_none());
+    }
+
+    #[test]
+    fn sticky_expire_yield_works_without_concurrency_limit() {
+        // limit=0（未启用并发上限）：`inflight < 0` 恒假曾把到期让位通道
+        // 整体堵死（审查修复）——改选候选时 limit=0 不过滤在途数
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        pool.set_concurrency_limit(0);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_urgent", "limit=0 时到期让位仍应生效");
+        assert!(ev.is_some_and(|e| e.starts_with("sticky_expire_yield")), "应产生到期让位事件");
     }
 
     #[test]

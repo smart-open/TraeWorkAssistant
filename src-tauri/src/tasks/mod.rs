@@ -325,8 +325,9 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 Ok(done)
             }
         }
-        // CodeArts 积分快照（调度器/CLI 共用）
-        "codearts-credits-snapshot" => codearts_credits::run_snapshot_task(state),
+        // CodeArts 积分快照（调度器/CLI 共用）。runtime=None：CLI 独立进程无
+        // 网关运行态，仅落 doc 快照不做内存池拨新（对齐 qoder-credits-snapshot）
+        "codearts-credits-snapshot" => codearts_credits::run_snapshot_task(state, None),
         // CodeArts 官方用量数据同步（调度器/CLI 共用；空池空转，全失败返 Err）
         "codearts-usage-sync" => codearts_usage::run_usage_sync_task(state),
         // CodeArts 诊断：抓真实端点原始响应到 data/codearts_diag.json（仅排查用）
@@ -380,8 +381,10 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         // Trae JWT 定时续期（issue #27；调度器/CLI 共用批量惰性刷新）
         "trae-renew" => crate::commands::accounts::renew_due_accounts_impl(state),
         // Trae 每日签到：vault 解密全量账号跑单轮
-        //（修复 python 直读 checkin_accounts.json 占位文件导致全部「未配置 jwt」的隐性失效）
-        "checkin" => {
+        //（修复 python 直读 checkin_accounts.json 占位文件导致全部「未配置 jwt」的隐性失效）。
+        // "trae-checkin" 为调度器任务键别名（此前仅旧名 "checkin" 可达，--task-run trae-checkin
+        // 落入未知任务报错退出，与调度器键名不一致）
+        "checkin" | "trae-checkin" => {
             let accounts = crate::vault::load_accounts(state);
             let retry = state.settings().retry.max(0) as u32;
             Ok(trae_checkin::run_round(state, &accounts.accounts, retry, &mut print_progress))
@@ -422,6 +425,58 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
             crate::commands::accounts::refresh_remaining_credits_impl(state, None)
                 .map(|n| serde_json::json!({ "refreshed": n, "snapshot": "credits_daily.json" }))
         }
+        // WorkBuddy 积分与 Token 数据同步（调度器 wb-credits-snapshot 同款；runtime=None：
+        // CLI 独立进程无网关运行态，仅落库不做运行池三键拨新）。此前缺臂，--task-run
+        // 落入未知任务报错退出（调度器键名均有 CLI 触达口径的既有先例）
+        "wb-credits-snapshot" => {
+            crate::commands::workbuddy::wb_credits_snapshot_task(state, None).and_then(|parsed| {
+                // token 统计沿用结果级缓存（fresh=false，对齐调度器同名分支口径）
+                let token_files =
+                    crate::commands::workbuddy_stats::workbuddy_token_stats_impl(state, false)
+                        .get("files_scanned")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                let usage =
+                    match crate::commands::workbuddy::workbuddy_usage_official_all_impl(state, true) {
+                        Ok(_) => "已刷新",
+                        Err(_) => "跳过（无可用凭证或拉取失败）",
+                    };
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "accounts": parsed.get("accounts").and_then(serde_json::Value::as_array).map(|a| a.len()).unwrap_or(0),
+                    "token_files": token_files,
+                    "usage": usage,
+                }))
+            })
+        }
+        // Trae 积分数据同步：与 `--task-run refresh-credits` 同款（runtime=None）；
+        // 调度器键名 trae-credits-snapshot 此前无 CLI 臂
+        "trae-credits-snapshot" => {
+            crate::commands::accounts::refresh_remaining_credits_impl(state, None)
+                .map(|n| serde_json::json!({ "ok": true, "refreshed": n }))
+        }
+        // Trae 模型列表同步：官网配置接口（batch_get_detail_param，不消耗积分）；
+        // 无账号时静默跳过不计失败（对齐调度器同名分支）
+        "trae-models-sync" => {
+            let accounts = crate::vault::load_accounts(state);
+            if accounts.accounts.is_empty() {
+                Ok(serde_json::json!({ "ok": true, "skipped": "无 Trae 账号" }))
+            } else {
+                crate::api_server::models_sync::fetch_official(&state.data_dir, accounts)
+                    .map(|list| serde_json::json!({ "ok": true, "models": list.len() }))
+            }
+        }
+        // WorkBuddy 上游模型目录同步：wb_upstream_accounts 取一次共用（判空跳过 +
+        // impl 首账号）；无凭证账号静默跳过不计失败（对齐调度器同名分支）
+        "wb-catalog-sync" => {
+            let accounts = crate::commands::workbuddy::wb_upstream_accounts(state);
+            if accounts.is_empty() {
+                Ok(serde_json::json!({ "ok": true, "skipped": "无可用 WB 账号凭证" }))
+            } else {
+                crate::commands::api_server::wb_catalog_sync_impl(&state.data_dir, &accounts)
+                    .map(|n| serde_json::json!({ "ok": true, "models": n }))
+            }
+        }
         // Trae 消耗明细同步（issue #61；调度器/CLI 共用；无账号跳过，全部账号拉取失败返 Err）
         "trae-usage-sync" => {
             let accounts = crate::vault::load_accounts(state);
@@ -451,6 +506,11 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
     match result {
         Ok(v) => {
             println!("{}", serde_json::to_string(&v).unwrap_or_default());
+            // codearts-diag 的退出码经 {"exit": n} 透传（L5：统一收尾此前恒返 0，
+            // schtasks/脚本层把诊断失败当成功）；其余任务无该键不受影响
+            if let Some(code) = v.get("exit").and_then(serde_json::Value::as_i64) {
+                return code.clamp(0, 255) as i32;
+            }
             0
         }
         Err(e) => {

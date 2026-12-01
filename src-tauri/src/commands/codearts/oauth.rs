@@ -4,9 +4,10 @@
 //! 非应用内 WebView、不 set_focus）；本模块不创建/聚焦任何 Tauri 窗口。
 //! 全程进度经 `codearts-oauth-progress`、终态经 `codearts-oauth-done` 推给前端。
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use serde_json::Value;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::state::AppState;
 use crate::tasks::codearts_common::{self, CodeartsCreds};
@@ -21,18 +22,19 @@ const IDLE_TIMEOUT_SECS: u64 = 300;
 const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 /// 当前进行中的登录会话（全局单例，重入先取消旧的）。
 static FLOW: OnceLock<Mutex<Option<FlowHandle>>> = OnceLock::new();
-/// 手动粘贴兜底会话：回环端口绑定失败时保存 PKCE/DPoP 材料，
+/// 手动粘贴兜底会话（ticket_id → PKCE/DPoP 材料）：回环端口绑定失败时保存，
 /// 用户在浏览器完成授权后把回调 URL（或 code）粘贴回来换取凭据。
-/// 成功消费或重新发起登录时清除。
-static MANUAL_SESSION: OnceLock<Mutex<Option<ManualSession>>> = OnceLock::new();
+/// 按 ticket_id 多槽并存——后发起的登录不再整槽覆盖前一会话的材料（端口被占
+/// 兜底下可能同时存在多个待粘贴会话，各自回调可独立换取）；ticket_id 为
+/// 授权 URL 的 state 同源值，也是手动粘贴回调的 CSRF 校验键。成功消费或
+/// 回环绑定成功/取消登录时清除。
+static MANUAL_SESSION: OnceLock<Mutex<HashMap<String, ManualSession>>> = OnceLock::new();
 
+#[derive(Clone)]
 struct ManualSession {
     verifier: String,
     dpop_key_pem: String,
     redirect_uri: String,
-    /// 本次登录的 ticket_id（授权 URL 的 state 同源值）：手动粘贴回调 URL 时
-    /// 比对，防本机其他进程/页面注入伪造 code（登录 CSRF）
-    ticket_id: String,
 }
 
 struct FlowHandle {
@@ -402,9 +404,13 @@ fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token:
 
     // STS 响应脱敏：递归抹掉敏感值（ak/sk/token/secret 等），保留键集与短值
     fn scrub(v: &Value, depth: usize) -> Value {
-        const SENSITIVE: [&str; 8] = [
+        // 敏感键表（14 键）：ak/sk/secret_key/client_secret/code_verifier/dpop_key_pem
+        // 为 M3 补录——键名在响应里可能以缩写或别名出现，漏一个就明文落盘；
+        // 比对统一小写化（大小写不敏感，覆盖 camelCase/Snake 形态漂移）
+        const SENSITIVE: [&str; 14] = [
             "access_key_id", "secret_access_key", "security_token", "refresh_token",
             "access_token", "id_token", "secret", "password",
+            "ak", "sk", "secret_key", "client_secret", "code_verifier", "dpop_key_pem",
         ];
         if depth > 5 {
             return Value::Null;
@@ -412,9 +418,15 @@ fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token:
         if let Some(o) = v.as_object() {
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                if SENSITIVE.contains(&k.as_str()) {
+                let kl = k.to_lowercase();
+                if SENSITIVE.contains(&kl.as_str()) {
                     let len = val.as_str().map(|s| s.len()).unwrap_or(0);
                     m.insert(k.clone(), json!(if len > 0 { format!("<{len} chars>") } else { "<empty>".to_string() }));
+                } else if val.as_str().is_some_and(|s| s.len() > 64) {
+                    // 未知键的超长字符串值（token 类载荷典型长度）统一打长度戳：
+                    // 键名保留（诊断价值在字段名），值不落盘防未知敏感字段泄漏
+                    let len = val.as_str().map(|s| s.len()).unwrap_or(0);
+                    m.insert(k.clone(), json!(format!("<{len} chars>")));
                 } else {
                     m.insert(k.clone(), scrub(val, depth + 1));
                 }
@@ -480,7 +492,10 @@ fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token:
         "member_roles": probe(&format!("{base}/snap-manager/v1/member/roles")),
         "sts_caller_identity_status": sts_status,
     });
-    let path = data_dir.join("codearts_identity_debug.json");
+    // 落 data/ 子目录（对齐 codearts_diag 的 codearts_diag.json）：此前写到
+    // data_dir 根，与错误文案和 doc 注释宣称的 data\codearts_identity_debug.json
+    // 不符，用户按文案找文件会扑空
+    let path = data_dir.join("data").join("codearts_identity_debug.json");
     if let Ok(s) = serde_json::to_string_pretty(&out) {
         let _ = std::fs::write(&path, s);
     }
@@ -553,7 +568,6 @@ pub async fn codearts_oauth_login(
     use axum::response::IntoResponse;
     use axum::routing::get;
     use axum::Router;
-    use std::collections::HashMap;
 
     let verifier_cb = verifier.clone();
     let dpop_cb = dpop_key.clone();
@@ -608,6 +622,7 @@ pub async fn codearts_oauth_login(
             let ok = code.is_some();
             if let Some(code) = code {
                 let data_dir_for_log = st.data_dir.clone();
+                let st_reload = st.clone();
                 let (v, d, r) = (verifier.clone(), dpop.clone(), redirect.clone());
                 let result = tokio::task::spawn_blocking(move || {
                     exchange_and_store(&st, &code, &v, &d, &r)
@@ -615,6 +630,10 @@ pub async fn codearts_oauth_login(
                 .await;
                 match result {
                     Ok(Ok((id, name))) => {
+                        // 入池成功即热重载网关池（对齐手工 AK/SK 链路 accounts.rs 同款）：
+                        // 此前 OAuth 链路漏了 reload，新账号对网关不可见直至重启
+                        let rt = app.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
+                        crate::commands::api_server::reload_pools_if_running(&st_reload, rt.inner());
                         progress(&app, "done", "授权完成，凭据已入池", None);
                         emit_done(true, &id, &name, "CodeArts 登录成功");
                     }
@@ -652,15 +671,18 @@ pub async fn codearts_oauth_login(
             // 此前仅报错终止且注释声称"前端提示手动粘贴"但无任何兜底 UI（空头支票）。
             {
                 let mut slot = MANUAL_SESSION
-                    .get_or_init(|| Mutex::new(None))
+                    .get_or_init(|| Mutex::new(HashMap::new()))
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                *slot = Some(ManualSession {
-                    verifier: verifier.clone(),
-                    dpop_key_pem: dpop_key.clone(),
-                    redirect_uri: redirect_uri.clone(),
-                    ticket_id: ticket_id.clone(),
-                });
+                // 按 ticket_id 入槽（不覆盖既有会话：多会话并存，各回调用各自材料）
+                slot.insert(
+                    ticket_id.clone(),
+                    ManualSession {
+                        verifier: verifier.clone(),
+                        dpop_key_pem: dpop_key.clone(),
+                        redirect_uri: redirect_uri.clone(),
+                    },
+                );
             }
             let auth_url = oauth::build_authorize_url(CALLBACK_PORT, &ticket_id, &challenge);
             let url = auth_url.clone();
@@ -672,8 +694,8 @@ pub async fn codearts_oauth_login(
         }
     };
     // 回环绑定成功：清除残留的手动兜底会话（新流程无需粘贴）
-    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(None)).lock() {
-        *slot = None;
+    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        slot.clear();
     }
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let router = Router::new().route(oauth::REDIRECT_PATH, get(callback));
@@ -740,11 +762,40 @@ pub async fn codearts_oauth_login(
 
     let auth_url = oauth::build_authorize_url(CALLBACK_PORT, &ticket_id, &challenge);
     progress(&app, "browser", "正在打开华为云授权页…", Some(&auth_url));
-    // 系统默认浏览器打开（无 owner 窗口，不抢占应用）——阻塞 IO 放 spawn_blocking
+    // 系统默认浏览器打开（无 owner 窗口，不抢占应用）——阻塞 IO 放 spawn_blocking。
+    // 打开失败不再直接报错终止（M2）：武装手动粘贴兜底会话（对齐端口占用分支），
+    // 用户可手动访问授权页 URL，完成后把回调链接粘贴回应用完成登录
     let url = auth_url.clone();
-    tokio::task::spawn_blocking(move || open_in_browser(&url))
+    let open_result = tokio::task::spawn_blocking(move || open_in_browser(&url))
         .await
-        .map_err(|e| format!("浏览器打开任务失败：{e}"))??;
+        .map_err(|e| format!("浏览器打开任务失败：{e}"))
+        .and_then(|r| r);
+    if let Err(e) = open_result {
+        {
+            let mut slot = MANUAL_SESSION
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.insert(
+                ticket_id.clone(),
+                ManualSession {
+                    verifier: verifier.clone(),
+                    dpop_key_pem: dpop_key.clone(),
+                    redirect_uri: redirect_uri.clone(),
+                },
+            );
+        }
+        crate::fs_utils::app_log(
+            &st.data_dir,
+            &format!("CodeArts OAuth 浏览器打开失败，已武装手动粘贴兜底: {e}"),
+        );
+        progress(
+            &app,
+            "manual",
+            "系统浏览器打开失败：请手动复制下方授权页链接到浏览器打开；完成授权后把回调链接粘贴回应用即可完成登录",
+            Some(&auth_url),
+        );
+    }
     Ok(auth_url)
 }
 
@@ -755,8 +806,8 @@ pub fn codearts_oauth_cancel() -> Result<(), String> {
     // 取消同时清掉手动粘贴兜底会话：残留的 PKCE 材料 + ticket_id 会让下一次
     // 登录用新 ticket 校验失败（CSRF 防线虽兜住注入，但用户粘贴合法回调也
     // 换不到凭据，还提示「state 不匹配」莫名其妙）
-    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(None)).lock() {
-        *slot = None;
+    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        slot.clear();
     }
     Ok(())
 }
@@ -787,21 +838,25 @@ pub async fn codearts_oauth_submit_code(
     if extracted.len() < 8 {
         return Err("授权码过短，请确认粘贴的是完整回调链接或授权码".into());
     }
-    // state/ticket_id 校验（与自动回调同口径）：URL 带 state 时必须与本次登录
-    // 发起时的 ticket_id 一致，防本机其他进程/页面注入伪造 code。URL 不带
-    // state（用户只粘裸 code 或上游省略）时放行——材料本就一次性、consumed 后失效。
+    // state/ticket_id 校验（与自动回调同口径）：URL 带 state 时按 ticket 精确
+    // 取对应会话的槽（多会话并存），防本机其他进程/页面注入伪造 code。URL 不带
+    // state（用户只粘裸 code 或上游省略）时仅剩一个待粘贴会话则按它消费，多个
+    // 并存无法归属则拒绝——材料本就一次性、consumed 后失效。
     // 先在校验中 peek 材料，校验通过后才 take 消费：粘错链接（state 不匹配）时
     // 保留 PKCE 材料，用户可直接重粘正确链接而不必重新走完整登录流程。
     // MutexGuard 非 Send：校验/取出全部在 await 之前的独立作用域内完成，
     // session 材料按值移出，后续 spawn_blocking 不再触碰锁。
     let session = {
         let mut slot = MANUAL_SESSION
-            .get_or_init(|| Mutex::new(None))
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let session = slot.as_ref().ok_or_else(|| {
-            "当前没有待粘贴的登录会话（端口未被占用时无需手动粘贴，直接等待自动回调即可）".to_string()
-        })?;
+        if slot.is_empty() {
+            return Err(
+                "当前没有待粘贴的登录会话（端口未被占用时无需手动粘贴，直接等待自动回调即可）"
+                    .to_string(),
+            );
+        }
         let marker = raw
             .split(['?', '&'])
             .find_map(|seg| {
@@ -809,12 +864,25 @@ pub async fn codearts_oauth_submit_code(
                     .or_else(|| seg.strip_prefix("ticket_id="))
             })
             .filter(|s| !s.is_empty());
-        if let Some(st) = marker {
-            if st != session.ticket_id {
-                return Err("回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接".into());
+        let session = match marker {
+            Some(st) => slot.remove(st).ok_or_else(|| {
+                "回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接"
+                    .to_string()
+            })?,
+            None => {
+                if slot.len() > 1 {
+                    return Err(format!(
+                        "存在 {} 个待粘贴登录会话且链接不带 state，无法归属——请粘贴完整回调链接（含 state 参数）",
+                        slot.len()
+                    ));
+                }
+                slot.values().next().expect("len==1 已检查").clone()
             }
+        };
+        if marker.is_none() {
+            slot.clear(); // 唯一会话已按裸 code 消费
         }
-        slot.take().expect("session 刚刚校验过存在")
+        session
     };
     let st = state.inner().clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -824,6 +892,9 @@ pub async fn codearts_oauth_submit_code(
     .map_err(|e| format!("入池任务失败：{e}"))?;
     match result {
         Ok((id, name)) => {
+            // 入池成功即热重载网关池（对齐手工 AK/SK 链路 accounts.rs 同款）
+            let rt = app.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
+            crate::commands::api_server::reload_pools_if_running(&state, rt.inner());
             progress(&app, "done", "手动粘贴授权完成，凭据已入池", None);
             done(&app, true, &id, &name, "CodeArts 登录成功");
             Ok(())

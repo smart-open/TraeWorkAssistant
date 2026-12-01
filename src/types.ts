@@ -969,7 +969,7 @@ export interface ApiPoolFile {
   codearts_enabled?: boolean;
   /** CodeArts 竞速对冲阈值毫秒；0 = 关闭 */
   codearts_hedge_threshold_ms?: number;
-  /** CodeArts 会话粘性开关（默认关） */
+  /** CodeArts 会话粘性开关（默认开，serde default=true；保上游 prompt cache） */
   codearts_sticky_enabled?: boolean;
   /** CodeArts 池账号并发上限（默认 1；0 = 不限） */
   codearts_account_concurrency_limit?: number;

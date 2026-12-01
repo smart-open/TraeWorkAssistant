@@ -138,10 +138,10 @@ export default function Sidebar({
     if (!visibleTabs.some((t) => t.key === activeApp)) {
       setActiveApp(pinnedApp);
     }
-    // 审查修复：补 buddy_ai_visible 依赖——停留在 BuddyAI 应用时关闭其可见性，
-    // 回落固定应用须即时触发（否则停留在无 Tab 的应用）
+    // 审查修复：补 buddy_ai_visible / codearts_visible 依赖——停留在对应应用时
+    // 关闭其可见性（opt-in 开关），回落固定应用须即时触发（否则停留在无 Tab 的应用）
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeApp, pinnedApp, settings?.hidden_apps, settings?.buddy_ai_visible]);
+  }, [activeApp, pinnedApp, settings?.hidden_apps, settings?.buddy_ai_visible, settings?.codearts_visible]);
 
   // 按当前应用切换菜单：Trae → 现有 6 页；豆包 → 3 页；Buddy → 6 页；Qoder → 6 页（F-80）；BuddyAI → 6 页（国际版对齐 Buddy 产品形态）
   const nav =

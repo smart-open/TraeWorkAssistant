@@ -83,7 +83,9 @@ export default function CodeArtsSettings() {
       pushToast('error', `签到时刻格式无效：${codeartsSettings.checkin_hhmm}（应为 HH:MM）`);
       return;
     }
-    if (codeartsSettings.usage_sync_mode !== 'off' && !isValidHHMM(codeartsSettings.usage_sync_hhmm ?? '')) {
+    // hhmm 校验仅对 daily 生效：hourly/every_hours 不消费该时刻字段，
+    // off 无同步——此前对非 off 全部校验，选 hourly 时被无关的 hhmm 挡住保存
+    if (codeartsSettings.usage_sync_mode === 'daily' && !isValidHHMM(codeartsSettings.usage_sync_hhmm ?? '')) {
       pushToast('error', `同步时刻格式无效：${codeartsSettings.usage_sync_hhmm}（应为 HH:MM）`);
       return;
     }
@@ -116,7 +118,9 @@ export default function CodeArtsSettings() {
       // trim() 后传空会给 schtasks 注册非法时刻——空值回退默认 10:15
       const hhmm = (codeartsSettings.checkin_hhmm ?? '').trim() || '10:15';
       await api.codearts.checkinTaskRegister([hhmm]);
-      setTaskTimes(await api.codearts.checkinTaskStatus());
+      // 注册成功后状态刷新独立 catch（L6）：刷新失败不再误报「注册失败」
+      //——注册本身已成功，任务列表旧值仅展示滞后
+      await api.codearts.checkinTaskStatus().then(setTaskTimes).catch(() => {});
       // dirty 时注册的是编辑值而非已保存值：应用内调度器仍按已保存配置跑，
       // 两边时刻可能不同——明示差异避免「注册了 10:30 为什么 10:15 还在跑」困惑
       pushToast(
@@ -137,7 +141,8 @@ export default function CodeArtsSettings() {
     setTaskBusy(true);
     try {
       await api.codearts.checkinTaskUnregister();
-      setTaskTimes(await api.codearts.checkinTaskStatus());
+      // 卸载成功后状态刷新独立 catch（L6）：刷新失败不再误报「卸载失败」
+      await api.codearts.checkinTaskStatus().then(setTaskTimes).catch(() => {});
       pushToast('success', 'Windows 计划任务已卸载');
     } catch (err) {
       pushToast('error', `卸载失败：${String(err)}`);

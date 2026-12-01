@@ -252,10 +252,13 @@ export default function CodeArtsApiService() {
     }
   };
 
-  // 分组列表（供账号池分组筛选使用）+ 共享标签定义（标签筛选 chips）
+  // 分组列表（供账号池分组筛选使用）+ 共享标签定义（标签筛选 chips）。
+  // 必须用 sharedList（共享分组全池并集）：本池 groups_list 只读 Trae
+  // group_members 表，ca- 账号（group_id 并入 codearts_accounts 行）恒不在列，
+  // 分组筛选预览会把全部 CodeArts 账号误判「筛选外」（勾选分组后预览恒空集）
   const loadGroups = async () => {
     try {
-      setGroups(await api.groups.list());
+      setGroups(await api.groups.sharedList());
     } catch {
       /* 保留空列表 */
     }
@@ -753,7 +756,7 @@ export default function CodeArtsApiService() {
                       </span>
                     </span>
                   </label>
-                  {/* 会话粘性开关（CodeArts 池显式独立开关，默认关） */}
+                  {/* 会话粘性开关（CodeArts 池显式独立开关，默认开） */}
                   <label className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 transition hover:bg-slate-50 dark:hover:bg-zinc-800/50">
                     <input
                       type="checkbox"
@@ -764,7 +767,7 @@ export default function CodeArtsApiService() {
                     <span className="min-w-0">
                       <span className="block text-xs text-slate-700 dark:text-zinc-200">启用会话粘性</span>
                       <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                        显式 conversationId / 消息指纹在粘性 TTL 内绑定同一账号（默认关）
+                        显式 conversationId / 消息指纹在粘性 TTL 内绑定同一账号（默认开，保上游 prompt cache）
                       </span>
                     </span>
                   </label>

@@ -684,13 +684,18 @@ fn is_local_network_fault(text: &str) -> bool {
         // ureq 传输层超时（非上游业务码）：建连/读写超时
         || m.contains("network error")
         || m.contains("timed out")
-        // TLS/传输层
+        // TLS/传输层。http2 收窄为具体 h2 故障形态（L1 修复）：裸 "http2" 会把
+        // 上游错误回显里带协议名的业务错误（如 "http2 gateway 5xx"）误归本机
+        // 网络故障——该分类不冷却账号且直接 503 终局，等于逃逸熔断与换号
         || m.contains("tls error")
         || m.contains("unexpected eof")
         || m.contains("rst_stream")
         || m.contains("rst stream")
         || m.contains("goaway")
-        || m.contains("http2")
+        || m.contains("http2 error")
+        || m.contains("http2 connection")
+        || m.contains("http2 stream")
+        || m.contains("http2 protocol")
         || m.contains("h2 error")
 }
 
@@ -875,11 +880,13 @@ fn note_failure(
     // 1041 逐个打冷。
     let concurrency_full = upstream_text.is_some_and(is_concurrency_full);
     if concurrency_full {
-        state.codearts_pool.note_error_until(
-            uid,
-            ErrKind::SoftRate,
-            Some(now_ts() + CONCURRENCY_FULL_COOLDOWN_SECS),
-        );
+        // note_error_short（2026-12-01 审查修复）：3s 让位此前经 note_error_until
+        // 被 clamp_unfreeze 的 60s 下限静默钳成 60s——秒级容量信号被当分钟级
+        // 限流处置，多账号池十几秒内被同一条 1041 逐个打冷、换号路失效（老
+        // 事故复发；既有回归只锁了常量，没锁生效时长）
+        state
+            .codearts_pool
+            .note_error_short(uid, ErrKind::SoftRate, CONCURRENCY_FULL_COOLDOWN_SECS);
         return;
     }
     // 模型繁忙（排队/限流族）：无论账号侧怎么处置，都要记一笔模型冷却——
@@ -1522,9 +1529,36 @@ pub(crate) fn run_codearts_stream(
                                 start_ts.elapsed().as_millis() as u64, 0, 0, None, &session_ctx);
                             return;
                         }
-                        // 重新登记名额后原样重发（同账号、同请求体、同亲和头）
-                        slot = SessionSlot::acquire(&identity, &state.data_dir);
-                        match send_signed_request(&codearts_agent(), &identity, &prepared,
+                        // 重新登记名额后原样重发（同请求体、同亲和头）。身份必须
+                        // 跟随生效账号：首字对冲接管后 win_uid ≠ picked.uid，修复
+                        // 前仍用主账号 identity 签名重发——签名账号与流量记账账号
+                        // （win_uid）错位，重发请求实际打在主账号上却记到对冲账号。
+                        let resend_identity = if win_uid == picked.uid {
+                            identity.clone()
+                        } else {
+                            match identity_of(state, &win_uid) {
+                                Ok(id) => id,
+                                Err(e) => {
+                                    // 与主路径 identity 解析失败同处置：永久失效
+                                    // 记 SessionDead 并解绑粘性；本轮落回外层换号
+                                    if e.permanent {
+                                        state.codearts_pool
+                                            .note_error(&win_uid, ErrKind::SessionDead);
+                                        if state.codearts_sticky_enabled
+                                            .load(std::sync::atomic::Ordering::Relaxed)
+                                        {
+                                            state.codearts_sticky.unbind_uid(&win_uid);
+                                            state.codearts_sticky.save(&state.data_dir);
+                                        }
+                                    }
+                                    last_err = e.msg;
+                                    attempted.push(state.codearts_pool.name_of(&win_uid));
+                                    break;
+                                }
+                            }
+                        };
+                        slot = SessionSlot::acquire(&resend_identity, &state.data_dir);
+                        match send_signed_request(&codearts_agent(), &resend_identity, &prepared,
                             slot.as_ref().map(|s| s.id()), Some(&affinity)) {
                             Ok(r) => { cur = r; continue; }
                             Err((st, body)) => {
@@ -1898,6 +1932,10 @@ pub async fn codearts_aggregate_chat(
                         }
                         (None, None) => {
                             note_failure(&state, &model, &picked.uid, ErrKind::Server, None);
+                            // 空响应轮次补记账（L2，对齐上方错误分支口径）：此前漏记，
+                            // 该账号该轮上游尝试不进用量统计
+                            state.record_usage_codearts(&model, &picked.uid, &key_id, false, stream,
+                                duration_ms, 0, 0, None, &session_ctx);
                             last_err = "CodeArts 上游返回空响应".into();
                         }
                     }
