@@ -435,7 +435,7 @@ fn tick(st: &AppState) {
                     // 后台版推送（审查修复 #1）：四渠道 HTTP 最坏 ~40s 不阻塞调度 tick
                     // 循环（docker 适配 notify::send_bg 后台线程版），渠道失败静默
                     // 审查修复（major）：成功推送仅限奖励型任务（success_pushable 白名单，
-                    // Daily 语义 mark_run 保证每任务至多 1 次/日，全开 ≤5 条/日）——
+                    // Daily 语义 mark_run 保证每任务至多 1 次/日，全开 ≤6 条/日）——
                     // 快照/续期/目录同步类恒开任务最高每 2h 一轮，全量推送每日可达
                     // 90+ 条，会在故障发生前耗尽 Server酱免费档每日 5 条额度，
                     // 失败告警反被成功侧挤占发不出去
@@ -1264,7 +1264,9 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
             }
             Ok(done)
         }
-        // CodeArts 积分快照（与 CLI 同款；空池空转）
+        // CodeArts 积分快照（与 CLI 同款；空池空转）；运行池三键拨新在
+        // run_snapshot_task 内部经 gateway_shared() 完成（运行期保鲜，2026-12-01
+        // 移植 main 98d6c44f，对齐 Qoder issue #102 口径）
         "codearts-credits-snapshot" => crate::tasks::codearts_credits::run_snapshot_task(st),
         // CodeArts 官方用量数据同步（每日拉官网用量明细落库，积分看板官方源数据源；
         // 空池空转，全失败返 Err 冷却重试）
@@ -1486,14 +1488,15 @@ fn mark_skip_note(st: &AppState, key: &str, summary: &str) {
 }
 
 /// 定时任务完成推送（issue #222 移植）白名单：仅奖励型任务（漏跑=丢收益的签到/成长）。
-/// Daily 语义 mark_run 关闭当日重复触发，保证每任务至多推送 1 次/日（全开 ≤5 条）；
+/// Daily 语义 mark_run 关闭当日重复触发，保证每任务至多推送 1 次/日（全开 ≤6 条）；
 /// 恒开的快照/续期/同步类任务频率高（credits 类默认每 2h、续期每 6h）且无用户
 /// 可操作收益，成功推送纯噪声且挤占渠道免费额度（Server酱 每日 5 条），不推。
-/// 注：docker 无 doubao-checkin 任务，白名单较 main 少一项
+/// 注：docker 无 doubao-checkin 任务，白名单较 main 少一项；
+/// codearts-checkin 已并入（2026-12-01 移植 main 98d6c44f）
 fn success_pushable(task_key: &str) -> bool {
     matches!(
         task_key,
-        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "wb-growth"
+        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "codearts-checkin" | "wb-growth"
     )
 }
 
@@ -2032,6 +2035,8 @@ mod sched_plan_tests {
         assert_eq!(board_platform("buddy-ai-catalog-sync"), None);
         assert_eq!(board_platform("qoder-refresh"), None);
         assert_eq!(board_platform("qoder-checkin"), None);
+        assert_eq!(board_platform("codearts-refresh"), None);
+        assert_eq!(board_platform("codearts-checkin"), None);
         assert_eq!(board_platform("trae-checkin"), None);
     }
 }

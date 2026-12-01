@@ -1667,6 +1667,101 @@ fn tail6(s: &str) -> String {
     s.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
+/// UID 融合改名后的标签/分组绑定同步迁移（issue #231 后续审查 M7，2026-12-01
+/// 移植 main 98d6c44f）：账号原位改名（旧 uid → 新 uid）后，account_tags /
+/// group_members 仍挂旧 uid——成为孤儿绑定，会被 tags 孤儿自愈当「指向已删除
+/// 账号」静默清理（用户标签/分组配置丢失）。此处持 group_defs_lock 同步迁移：
+/// 标签并集去重（新 uid 已有绑定时也不丢任一侧）；分组同组幂等跳过。失败降级
+/// 落日志不阻断登录（孤儿自愈仍会兜底清理，最坏丢绑定不影响登录态）。
+fn rekey_uid_bindings(state: &AppState, old_uid: &str, new_uid: &str) {
+    let store = crate::store::db(&state.data_dir);
+    let result = (|| -> Result<(), String> {
+        // 全程持 group_defs_lock（与 tags/groups/account_tags 写入口互斥防丢改）。
+        // 内部走原始 SQL：不得调用 commands 层 account_tags_set_inner 等持
+        // group_defs_lock 的入口（std Mutex 不可重入，会自死锁）；store 层
+        // account_tags_* helpers 取的是独立叶子锁 ACCOUNT_TAGS_LOCK，持本锁调用
+        // 它们合法但不必要——统一原始 SQL 与上游保持同构
+        let _defs_guard = state
+            .group_defs_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store.with_conn(|c| {
+            // ── 标签绑定：account_tags 行文档表（pk=uid, data=tag_ids JSON 数组）──
+            let old_tags: Option<String> = c
+                .query_row(
+                    "SELECT data FROM account_tags WHERE pk = ?1",
+                    [old_uid],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(data) = old_tags {
+                let ids: Vec<String> = serde_json::from_str(&data).unwrap_or_default();
+                if !ids.is_empty() {
+                    let new_tags: Vec<String> = c
+                        .query_row(
+                            "SELECT data FROM account_tags WHERE pk = ?1",
+                            [new_uid],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                        .and_then(|d| serde_json::from_str(&d).ok())
+                        .unwrap_or_default();
+                    let mut merged = new_tags;
+                    for id in ids {
+                        if !merged.contains(&id) {
+                            merged.push(id);
+                        }
+                    }
+                    let data2 = serde_json::to_string(&merged).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(e.into())
+                    })?;
+                    c.execute(
+                        "INSERT INTO account_tags(pk, data, updated_at) VALUES(?1, ?2, datetime('now','localtime'))
+                         ON CONFLICT(pk) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                        rusqlite::params![new_uid, data2],
+                    )?;
+                }
+                c.execute("DELETE FROM account_tags WHERE pk = ?1", [old_uid])?;
+            }
+            // ── 分组成员：group_members 表（uid 主键，单账号至多一行）。新 uid
+            // 已有任何分组归属时保留新绑定并删旧行；仅查同组冲突不够——新 uid
+            // 在别的分组时 UPDATE 会违反主键使迁移失败，且 with_conn 无事务包裹，
+            // 前面已提交的标签迁移成为部分应用。冲突时以新登录态为准（用户
+            // 主动发起的登录所代表的账号归属优先于历史旧行）。
+            let groups: Vec<String> = {
+                let mut stmt = c.prepare("SELECT group_id FROM group_members WHERE uid = ?1")?;
+                let rows = stmt.query_map([old_uid], |r| r.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            if !groups.is_empty() {
+                let new_bound: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM group_members WHERE uid = ?1",
+                    [new_uid],
+                    |r| r.get(0),
+                )?;
+                if new_bound > 0 {
+                    c.execute("DELETE FROM group_members WHERE uid = ?1", [old_uid])?;
+                } else {
+                    c.execute(
+                        "UPDATE group_members SET uid = ?1, updated_at = datetime('now','localtime') WHERE uid = ?2",
+                        rusqlite::params![new_uid, old_uid],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    })();
+    if let Err(e) = result {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!(
+                "OAuth 登录：UID 融合改名后标签/分组绑定迁移失败（旧 uid 尾号 {}，孤儿自愈兜底，不影响登录）: {e}",
+                tail6(old_uid),
+            ),
+        );
+    }
+}
+
 /// OAuth 登录闭环：解析回调 → 换取 accessToken → 获取用户信息 → 保存账号
 // async：内含最多两次 120s 超时的串行网络请求（exchange_token/get_user_info），同步命令会冻结 UI（审查修复）
 // Web 化（ADR-3）：runtime 参数已删除，池热重载改走 crate::api_server::runtime::reload_pools_after_change
@@ -1863,6 +1958,10 @@ pub fn oauth_login(
                             }
                             if let Some(old) = renamed {
                                 crate::vault::save_accounts(state, &mut accounts)?;
+                                // M7（2026-12-01 移植 main 98d6c44f）：同步迁移旧 uid 的
+                                // 标签/分组绑定——孤儿自愈会把未迁移的旧绑定当「指向
+                                // 已删除账号」清理掉
+                                rekey_uid_bindings(state, &old, &jwt_uid);
                                 fs_utils::app_log(
                                     &state.data_dir,
                                     &format!(
@@ -2255,5 +2354,78 @@ mod oauth_tests {
         let f = UidFusionInfo::default();
         assert!(!uid_fusion_group_confirms(&f, "new", Some("old"), None));
         assert!(!uid_fusion_group_confirms(&f, "new", None, Some("old")));
+    }
+
+    fn tmp_state(tag: &str) -> (std::path::PathBuf, AppState) {
+        let d = std::env::temp_dir().join(format!("twa_oauth_rekey_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let state = AppState {
+            data_dir: d.clone(),
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            events: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        };
+        (d, state)
+    }
+
+    /// M7 绑定迁移回归（2026-12-01 移植 main 98d6c44f）：标签并集迁移 + 分组原位改 uid
+    #[test]
+    fn rekey_migrates_tags_and_group_membership() {
+        let (dir, state) = tmp_state("rekey");
+        let store = crate::store::db(&state.data_dir);
+        crate::store::docs::account_tags_set(&store, "old", &["t1".into(), "t2".into()]).unwrap();
+        crate::store::docs::account_tags_set(&store, "new", &["t2".into(), "t3".into()]).unwrap();
+        store
+            .with_conn(|c| c.execute("INSERT INTO group_members(uid, group_id) VALUES('old','g1')", []))
+            .unwrap();
+        rekey_uid_bindings(&state, "old", "new");
+        let map = crate::store::docs::account_tags_map(&store);
+        // 标签并集去重（旧 t1/t2 + 新 t2/t3 → t1/t2/t3），旧行删除
+        assert_eq!(map.get("new"), Some(&vec!["t2".into(), "t3".into(), "t1".into()]));
+        assert!(map.get("old").map(|v| v.is_empty()).unwrap_or(true), "旧 uid 标签行应删除");
+        let gid: String = store
+            .with_conn(|c| {
+                c.query_row("SELECT group_id FROM group_members WHERE uid = 'new'", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(gid, "g1", "分组归属应原位迁到新 uid");
+        let n: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM group_members WHERE uid = 'old'", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 0, "旧 uid 分组行应删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 冲突回归（审查修复）：新 uid 已在**别的**分组时不得 UPDATE 违反主键——
+    /// 保留新绑定删旧行（此前仅查同组冲突，跨组冲突使迁移报错且标签迁移部分应用）
+    #[test]
+    fn rekey_group_conflict_cross_group_keeps_new_binding() {
+        let (dir, state) = tmp_state("rekey_conflict");
+        let store = crate::store::db(&state.data_dir);
+        crate::store::docs::account_tags_set(&store, "old", &["t1".into()]).unwrap();
+        store
+            .with_conn(|c| {
+                c.execute("INSERT INTO group_members(uid, group_id) VALUES('old','g1'),('new','g2')", [])
+            })
+            .unwrap();
+        rekey_uid_bindings(&state, "old", "new");
+        // 不报错（失败会落 app_log 但测试断言终态）：新 uid 保留 g2，旧 uid 行删除
+        let (old_n, new_gid): (i64, String) = store
+            .with_conn(|c| {
+                let o = c.query_row("SELECT COUNT(*) FROM group_members WHERE uid = 'old'", [], |r| r.get(0))?;
+                let g = c.query_row("SELECT group_id FROM group_members WHERE uid = 'new'", [], |r| r.get(0))?;
+                Ok((o, g))
+            })
+            .unwrap();
+        assert_eq!(old_n, 0, "旧 uid 分组行应删除（不得残留孤儿行）");
+        assert_eq!(new_gid, "g2", "新 uid 既有分组归属保留");
+        let map = crate::store::docs::account_tags_map(&store);
+        assert_eq!(map.get("new"), Some(&vec!["t1".into()]), "标签迁移不受分组冲突影响");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

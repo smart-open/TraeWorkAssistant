@@ -19,18 +19,20 @@ use crate::tasks::codearts_oauth as oauth;
 /// docker 无回环服务器，仅用于授权 URL/redirect_uri 构造（与桌面版一致，
 /// 保证华为云 portal 侧的回调地址校验通过）。
 const CALLBACK_PORT: u16 = 17389;
-/// 手动粘贴兜底会话：保存 PKCE/DPoP 材料，用户在浏览器完成授权后把回调
-/// URL（或 code）粘贴回来换取凭据。成功消费或重新发起登录时清除。
+/// 手动粘贴兜底会话（ticket_id → PKCE/DPoP 材料）：用户在浏览器完成授权后把
+/// 回调 URL（或 code）粘贴回来换取凭据。按 ticket_id 多槽并存（2026-12-01
+/// 审查修复，移植 main 98d6c44f）——后发起的登录不再整槽覆盖前一会话的材料，
+/// 各回调可独立换取；ticket_id 为授权 URL 的 state 同源值，也是手动粘贴回调的
+/// CSRF 校验键。成功消费或取消登录时清除。
 /// docker 版这是唯一完成通道（Web 化后无本地回环回调）。
-static MANUAL_SESSION: OnceLock<Mutex<Option<ManualSession>>> = OnceLock::new();
+static MANUAL_SESSION: OnceLock<Mutex<std::collections::HashMap<String, ManualSession>>> =
+    OnceLock::new();
 
+#[derive(Clone)]
 struct ManualSession {
     verifier: String,
     dpop_key_pem: String,
     redirect_uri: String,
-    /// 本次登录的 ticket_id（授权 URL 的 state 同源值）：手动粘贴回调 URL 时
-    /// 比对，防本机其他进程/页面注入伪造 code（登录 CSRF）
-    ticket_id: String,
 }
 
 fn progress(state: &AppState, stage: &str, message: &str, auth_url: Option<&str>) {
@@ -115,7 +117,7 @@ fn exchange_and_store(
         dump_identity_debug(&state.data_dir, &creds, &token);
         return Err(format!(
             "无法确定账号稳定标识（user_id 与 domain_id 均为空；身份查询失败：{identity_err}）。\
-             已将探针原始响应与 STS 响应写入 codearts_identity_debug.json，请把该文件发给开发者。\
+             已将探针原始响应与 STS 响应写入 data/codearts_identity_debug.json，请把该文件发给开发者。\
              已换取的凭据已丢弃，不会产生半绑定账号。"
         ));
     }
@@ -342,16 +344,21 @@ fn parse_identity_body(body: &str) -> Result<(String, String), String> {
 }
 
 /// 身份排查诊断：探针原始响应 + 脱敏 STS 响应落盘
-/// `codearts_identity_debug.json`（凭据字段脱敏，仅写结构与身份候选）。
+/// `data/codearts_identity_debug.json`（凭据字段脱敏，仅写结构与身份候选）。
 fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token: &Value) {
     use crate::tasks::codearts_sign;
     use serde_json::json;
 
     // STS 响应脱敏：递归抹掉敏感值（ak/sk/token/secret 等），保留键集与短值
     fn scrub(v: &Value, depth: usize) -> Value {
-        const SENSITIVE: [&str; 8] = [
+        // 敏感键表（14 键，2026-12-01 移植 main 98d6c44f M3）：ak/sk/secret_key/
+        // client_secret/code_verifier/dpop_key_pem 补录——键名在响应里可能以缩写
+        // 或别名出现，漏一个就明文落盘；比对统一小写化（大小写不敏感，覆盖
+        // camelCase/Snake 形态漂移）
+        const SENSITIVE: [&str; 14] = [
             "access_key_id", "secret_access_key", "security_token", "refresh_token",
             "access_token", "id_token", "secret", "password",
+            "ak", "sk", "secret_key", "client_secret", "code_verifier", "dpop_key_pem",
         ];
         if depth > 5 {
             return Value::Null;
@@ -359,9 +366,15 @@ fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token:
         if let Some(o) = v.as_object() {
             let mut m = serde_json::Map::new();
             for (k, val) in o {
-                if SENSITIVE.contains(&k.as_str()) {
+                let kl = k.to_lowercase();
+                if SENSITIVE.contains(&kl.as_str()) {
                     let len = val.as_str().map(|s| s.len()).unwrap_or(0);
                     m.insert(k.clone(), json!(if len > 0 { format!("<{len} chars>") } else { "<empty>".to_string() }));
+                } else if val.as_str().is_some_and(|s| s.len() > 64) {
+                    // 未知键的超长字符串值（token 类载荷典型长度）统一打长度戳：
+                    // 键名保留（诊断价值在字段名），值不落盘防未知敏感字段泄漏
+                    let len = val.as_str().map(|s| s.len()).unwrap_or(0);
+                    m.insert(k.clone(), json!(format!("<{len} chars>")));
                 } else {
                     m.insert(k.clone(), scrub(val, depth + 1));
                 }
@@ -427,8 +440,12 @@ fn dump_identity_debug(data_dir: &std::path::Path, creds: &CodeartsCreds, token:
         "member_roles": probe(&format!("{base}/snap-manager/v1/member/roles")),
         "sts_caller_identity_status": sts_status,
     });
-    let path = data_dir.join("codearts_identity_debug.json");
+    // 落 data/ 子目录（2026-12-01 移植 main 98d6c44f，对齐 codearts_diag 的
+    // data/codearts_diag.json）：此前写到 data_dir 根，与错误文案宣称的
+    // codearts_identity_debug.json 路径不符，用户按文案找文件会扑空
+    let path = data_dir.join("data").join("codearts_identity_debug.json");
     if let Ok(s) = serde_json::to_string_pretty(&out) {
+        let _ = std::fs::create_dir_all(data_dir.join("data"));
         let _ = std::fs::write(&path, s);
     }
 }
@@ -494,15 +511,18 @@ pub fn codearts_oauth_login(state: &AppState) -> Result<String, String> {
 
     {
         let mut slot = MANUAL_SESSION
-            .get_or_init(|| Mutex::new(None))
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *slot = Some(ManualSession {
-            verifier,
-            dpop_key_pem: dpop_key,
-            redirect_uri,
-            ticket_id: ticket_id.clone(),
-        });
+        // 按 ticket_id 入槽（不覆盖既有会话：多会话并存，各回调用各自材料）
+        slot.insert(
+            ticket_id.clone(),
+            ManualSession {
+                verifier,
+                dpop_key_pem: dpop_key,
+                redirect_uri,
+            },
+        );
     }
 
     let auth_url = oauth::build_authorize_url(CALLBACK_PORT, &ticket_id, &challenge);
@@ -521,8 +541,11 @@ pub fn codearts_oauth_cancel() -> Result<(), String> {
     // 取消同时清掉手动粘贴兜底会话：残留的 PKCE 材料 + ticket_id 会让下一次
     // 登录用新 ticket 校验失败（CSRF 防线虽兜住注入，但用户粘贴合法回调也
     // 换不到凭据，还提示「state 不匹配」莫名其妙）
-    if let Ok(mut slot) = MANUAL_SESSION.get_or_init(|| Mutex::new(None)).lock() {
-        *slot = None;
+    if let Ok(mut slot) = MANUAL_SESSION
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        slot.clear();
     }
     Ok(())
 }
@@ -548,19 +571,20 @@ pub fn codearts_oauth_submit_code(state: &AppState, code: String) -> Result<(), 
     if extracted.len() < 8 {
         return Err("授权码过短，请确认粘贴的是完整回调链接或授权码".into());
     }
-    // state/ticket_id 校验（与桌面版自动回调同口径）：URL 带 state 时必须与本次
-    // 登录发起时的 ticket_id 一致，防本机其他进程/页面注入伪造 code。URL 不带
-    // state（用户只粘裸 code 或上游省略）时放行——材料本就一次性、consumed 后失效。
-    // 先在校验中 peek 材料，校验通过后才 take 消费：粘错链接（state 不匹配）时
-    // 保留 PKCE 材料，用户可直接重粘正确链接而不必重新走完整登录流程。
+    // state/ticket_id 校验（与桌面版自动回调同口径）：URL 带 state 时按 ticket
+    // 精确取对应会话的槽（多会话并存，2026-12-01 移植 main 98d6c44f），防本机
+    // 其他进程/页面注入伪造 code。URL 不带 state（用户只粘裸 code 或上游省略）
+    // 时仅剩一个待粘贴会话则按它消费，多个并存无法归属则拒绝——材料本就一次性、
+    // consumed 后失效。粘错链接（state 不匹配）时保留 PKCE 材料，用户可直接重粘
+    // 正确链接而不必重新走完整登录流程。
     let session = {
         let mut slot = MANUAL_SESSION
-            .get_or_init(|| Mutex::new(None))
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let session = slot.as_ref().ok_or_else(|| {
-            "当前没有待粘贴的登录会话（请先点击登录获取授权链接）".to_string()
-        })?;
+        if slot.is_empty() {
+            return Err("当前没有待粘贴的登录会话（请先点击登录获取授权链接）".to_string());
+        }
         let marker = raw
             .split(['?', '&'])
             .find_map(|seg| {
@@ -568,16 +592,33 @@ pub fn codearts_oauth_submit_code(state: &AppState, code: String) -> Result<(), 
                     .or_else(|| seg.strip_prefix("ticket_id="))
             })
             .filter(|s| !s.is_empty());
-        if let Some(st) = marker {
-            if st != session.ticket_id {
-                return Err("回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接".into());
+        let session = match marker {
+            Some(st) => slot.remove(st).ok_or_else(|| {
+                "回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接"
+                    .to_string()
+            })?,
+            None => {
+                if slot.len() > 1 {
+                    return Err(format!(
+                        "存在 {} 个待粘贴登录会话且链接不带 state，无法归属——请粘贴完整回调链接（含 state 参数）",
+                        slot.len()
+                    ));
+                }
+                slot.values().next().expect("len==1 已检查").clone()
             }
+        };
+        if marker.is_none() {
+            slot.clear(); // 唯一会话已按裸 code 消费
         }
-        slot.take().expect("session 刚刚校验过存在")
+        session
     };
     let result = exchange_and_store(state, &extracted, &session.verifier, &session.dpop_key_pem, &session.redirect_uri);
     match result {
         Ok((id, name)) => {
+            // 入池成功即热重载网关池（2026-12-01 移植 main 98d6c44f，对齐手工
+            // AK/SK 链路 accounts.rs 同款）：此前 OAuth 链路漏了 reload，新账号
+            // 对网关不可见直至网关重载
+            crate::api_server::runtime::reload_pools_after_change(state);
             progress(state, "done", "手动粘贴授权完成，凭据已入池", None);
             done(state, true, &id, &name, "CodeArts 登录成功");
             Ok(())

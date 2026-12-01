@@ -181,8 +181,43 @@ pub fn codearts_settings_get(state: &AppState) -> CodeartsSettings {
     load_settings(state)
 }
 
+/// HH:MM 形态校验（2026-12-01 审查修复，移植 main 98d6c44f 的入口校验）：
+/// 与前端 CodeArtsSettings.tsx isValidHHMM 同口径
+fn validate_hhmm(s: &str) -> Result<(), String> {
+    let b = s.as_bytes();
+    let ok = b.len() == 5
+        && b[2] == b':'
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && (b[0] < b'2' || (b[0] == b'2' && b[1] <= b'3'))
+        && b[3] <= b'5';
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("时刻格式无效：{s:?}（应为 HH:MM）"))
+    }
+}
+
 /// CodeArts 设置写入（patch 全量覆盖单字段设置）
 pub fn codearts_settings_set(state: &AppState, patch: CodeartsSettings) -> Result<(), String> {
+    // 入口校验（与前端 CodeArtsSettings.tsx 同口径）：此前 patch 直接落库，
+    // 畸形时刻/模式会让调度器对应分支静默空转
+    validate_hhmm(&patch.checkin_hhmm)?;
+    if !matches!(
+        patch.usage_sync_mode.as_str(),
+        "off" | "hourly" | "every_hours" | "daily"
+    ) {
+        return Err(format!(
+            "usage_sync_mode 仅支持 off/hourly/every_hours/daily，收到 {:?}",
+            patch.usage_sync_mode
+        ));
+    }
+    // hhmm 仅 daily 必填：hourly/every_hours 不消费该字段，off 无同步
+    if patch.usage_sync_mode == "daily" {
+        validate_hhmm(&patch.usage_sync_hhmm)?;
+    }
     crate::store::db(&state.data_dir).kv_set("codearts_settings", &patch)
 }
 

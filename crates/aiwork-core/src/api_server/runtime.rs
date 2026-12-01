@@ -626,6 +626,25 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
                 });
             }));
     }
+    {
+        // CodeArts 预估逼近保留线 → 主动积分快照（2026-12-01 审查修复，移植
+        // main 98d6c44f：此前缺挂，只能等 6h 兜底续期）；run_snapshot_task 仅持
+        // &AppState（运行池拨新在其内部经 gateway_shared() 判定完成）
+        let st = state.clone();
+        shared
+            .codearts_pool
+            .set_credit_refresh_hook(std::sync::Arc::new(move || {
+                let st = st.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = crate::tasks::codearts_credits::run_snapshot_task(&st) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("积分预估-主动刷新: codearts池失败(不影响使用) {e}"),
+                        );
+                    }
+                });
+            }));
+    }
 
     // 启动积分保鲜（issue #91 缓存问题；审查 C3）：池内存在陈旧/缺时间戳的
     // 积分快照时后台刷新一次——reserve 过滤对陈旧快照 fail-open，刷新拨新后
@@ -668,7 +687,11 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
             // 快照陈旧时过滤 fail-open，低余额账号照样被调度秃号，与 Trae/WB/Qoder
             // 三池「启动即拨新」口径不一致
             let buddy_ai_stale = shared2.buddy_ai_pool.has_stale_credits();
-            if !trae_stale && !wb_stale && !qoder_stale && !buddy_ai_stale {
+            // CodeArts 池保鲜补全（2026-12-01 审查修复，移植 main 98d6c44f）：此前
+            // 遗漏（仅四池检查），快照陈旧时 reserve fail-open——run_snapshot_task
+            // 内部经 gateway_shared() 按 ok 行三键拨新（与 Qoder 池口径一致）
+            let codearts_stale = shared2.codearts_pool.has_stale_credits();
+            if !trae_stale && !wb_stale && !qoder_stale && !buddy_ai_stale && !codearts_stale {
                 return;
             }
             fs_utils::app_log(&st2.data_dir, "API服务启动-积分保鲜: 检测到陈旧积分快照, 后台刷新中");
@@ -744,6 +767,24 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
                     Err(e) => fs_utils::app_log(
                         &st2.data_dir,
                         &format!("API服务启动-积分保鲜: Buddy-AI池刷新失败(不影响使用) {}", e),
+                    ),
+                }
+            }
+            if codearts_stale {
+                // 拨新在 run_snapshot_task 内部经 gateway_shared() 完成（ok 行三键
+                // 拨新）；永久失效账号（needs_relogin）其内部已落日志，这里只汇总
+                match crate::tasks::codearts_credits::run_snapshot_task(&st2) {
+                    Ok(v) => {
+                        let n = v.get("accounts").and_then(serde_json::Value::as_i64).unwrap_or(0);
+                        let ok = v.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(true);
+                        fs_utils::app_log(
+                            &st2.data_dir,
+                            &format!("API服务启动-积分保鲜: CodeArts池拨新完成 ok={ok} accounts={n}"),
+                        );
+                    }
+                    Err(e) => fs_utils::app_log(
+                        &st2.data_dir,
+                        &format!("API服务启动-积分保鲜: CodeArts池刷新失败(不影响使用) {}", e),
                     ),
                 }
             }

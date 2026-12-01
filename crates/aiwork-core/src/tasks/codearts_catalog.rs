@@ -255,9 +255,14 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
     let token_store = crate::store::docs::codearts_token_store_load(&crate::store::db(&state.data_dir));
     let url = model_builtin_url();
     let mut last_err: Option<String> = None;
+    // 永久失效单独留槽（M5 修复，2026-12-01 移植 main 98d6c44f）：修复前仅按最后
+    // 一条 last_err 判 permanent——排在后面的失效账号（needs_relogin 覆盖 last_err）
+    // 会把前面账号的暂态失败（网络/5xx，应可 30min 冷却重试）吞成 permanent，当日
+    // 整轮被放弃
+    let mut perm_err: Option<String> = None;
     // NEEDS_RELOGIN 属单账号状态：即时回写该账号池徽标，但目录是全局缓存，
     // 任一健康账号成功即可收口——失效账号 continue 后继续尝试后续账号；
-    // 仅当遍历完仍无成功时按 last_err 判定 permanent（当日不再重试）。
+    // 仅当遍历完仍无成功时按暂态/永久分流（暂态 Err 交调度器冷却重试）。
     // 此前的 permanent_fail 短路 break 会阻断池中排在失效账号之后的健康账号。
     for a in &accounts {
         let Some(id) = a.get("id").and_then(Value::as_str) else {
@@ -273,7 +278,7 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
                         id,
                         e.trim_start_matches(NEEDS_RELOGIN_TAG),
                     );
-                    last_err = Some(e);
+                    perm_err = Some(e);
                     continue;
                 }
                 last_err = Some(format!("凭证读取失败: {e}"));
@@ -370,19 +375,21 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
             Err(e) => last_err = Some(format!("model/builtin 目录落盘失败: {e}")),
         }
     }
-    match last_err {
-        // 遍历完仍无成功：若最后失败原因是永久失效（needs_relogin），当日不再重试
-        Some(e) if codearts_common::is_needs_relogin_err(&e) => {
-            Ok(json!({
-                "ok": false,
-                "permanent": true,
-                "message": e.trim_start_matches(NEEDS_RELOGIN_TAG).to_string(),
-            }))
-        }
-        Some(e) => Err(e),
+    match (last_err, perm_err) {
+        // 遍历完仍无成功，按失败性质分流（M5 双槽位，2026-12-01 移植 main 98d6c44f）：
+        // 存在任一暂态失败 → Err 交调度器 30 分钟冷却重试（修复前仅看最后一条
+        // last_err——排在最后的失效账号会把前面账号的暂态失败吞成 permanent，
+        // 当日可重试的整轮被放弃）；全部为永久失效（needs_relogin）才收 permanent
+        // 当日不再重试
+        (Some(e), _) => Err(e),
+        (None, Some(e)) => Ok(json!({
+            "ok": false,
+            "permanent": true,
+            "message": e.trim_start_matches(NEEDS_RELOGIN_TAG).to_string(),
+        })),
         // 账号存在但全部无凭证/无 id 的兜底：凭证缺失路径已计入 last_err（上方修复），
         // 此分支仅剩畸形账号行（缺 id）触达，保持 Ok 跳过语义
-        None => Ok(json!({ "ok": true, "skipped": "无可用 CodeArts 凭证" })),
+        (None, None) => Ok(json!({ "ok": true, "skipped": "无可用 CodeArts 凭证" })),
     }
 }
 

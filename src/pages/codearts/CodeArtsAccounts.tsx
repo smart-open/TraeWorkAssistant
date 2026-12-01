@@ -872,15 +872,26 @@ export default function CodeArtsAccounts() {
         </div>
       </Modal>
 
-      {/* 导入预览（勾选后按索引导入） */}
+      {/* 导入预览（勾选后按索引导入）。关闭时清空 importContent（2026-12-01
+          移植 main 98d6c44f）：textarea 里残留的是含明文 AK/SK 的导入原文，
+          不应在弹层关闭后继续驻留内存/界面 */}
       <Modal
         open={!!importPreviewData}
-        onClose={() => setImportPreviewData(null)}
+        onClose={() => {
+          setImportPreviewData(null);
+          setImportContent('');
+        }}
         title="导入预览"
         size="lg"
         footer={
           <>
-            <button onClick={() => setImportPreviewData(null)} className="btn-ghost">
+            <button
+              onClick={() => {
+                setImportPreviewData(null);
+                setImportContent('');
+              }}
+              className="btn-ghost"
+            >
               取消
             </button>
             <button onClick={() => void confirmImport()} disabled={fileImporting} className="btn-primary">

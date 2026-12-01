@@ -79,7 +79,10 @@ export default function CodeArtsSettings() {
       pushToast('error', `签到时刻格式无效：${codeartsSettings.checkin_hhmm}（应为 HH:MM）`);
       return;
     }
-    if (codeartsSettings.usage_sync_mode !== 'off' && !isValidHHMM(codeartsSettings.usage_sync_hhmm ?? '')) {
+    // hhmm 校验仅对 daily 生效：hourly/every_hours 不消费该时刻字段，
+    // off 无同步——此前对非 off 全部校验，选 hourly 时被无关的 hhmm 挡住保存
+    //（2026-12-01 移植 main 98d6c44f）
+    if (codeartsSettings.usage_sync_mode === 'daily' && !isValidHHMM(codeartsSettings.usage_sync_hhmm ?? '')) {
       pushToast('error', `同步时刻格式无效：${codeartsSettings.usage_sync_hhmm}（应为 HH:MM）`);
       return;
     }

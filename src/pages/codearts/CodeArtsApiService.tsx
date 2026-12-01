@@ -745,7 +745,7 @@ export default function CodeArtsApiService() {
                       </span>
                     </span>
                   </label>
-                  {/* 会话粘性开关（CodeArts 池显式独立开关，默认关） */}
+                  {/* 会话粘性开关（CodeArts 池显式独立开关，默认开） */}
                   <label className="flex cursor-pointer items-start gap-2.5 rounded-md px-1.5 py-1.5 transition hover:bg-slate-50 dark:hover:bg-zinc-800/50">
                     <input
                       type="checkbox"
@@ -756,7 +756,7 @@ export default function CodeArtsApiService() {
                     <span className="min-w-0">
                       <span className="block text-xs text-slate-700 dark:text-zinc-200">启用会话粘性</span>
                       <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                        显式 conversationId / 消息指纹在粘性 TTL 内绑定同一账号（默认关）
+                        显式 conversationId / 消息指纹在粘性 TTL 内绑定同一账号（默认开，保上游 prompt cache）
                       </span>
                     </span>
                   </label>

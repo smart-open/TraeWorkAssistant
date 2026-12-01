@@ -331,7 +331,16 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         other => Err(format!("未知任务: {other}")),
     };
     match result {
-        Ok(v) => { println!("{}", serde_json::to_string(&v).unwrap_or_default()); 0 }
+        Ok(v) => {
+            println!("{}", serde_json::to_string(&v).unwrap_or_default());
+            // codearts-diag 的退出码经 {"exit": n} 透传（2026-12-01 移植 main
+            // 98d6c44f：统一收尾此前恒返 0，脚本层把诊断失败当成功）；其余任务
+            // 无该键不受影响
+            if let Some(code) = v.get("exit").and_then(serde_json::Value::as_i64) {
+                return code.clamp(0, 255) as i32;
+            }
+            0
+        }
         Err(e) => { println!("{}", serde_json::json!({"ok": false, "error": e})); 1 }
     }
 }

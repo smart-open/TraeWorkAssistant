@@ -30,12 +30,31 @@ pub fn codearts_checkin_start(
         user_ids,
         skip_checked: skip_checked_in.unwrap_or(true),
     };
-    // I17（对齐 qoder/oauth）：命名线程；spawn 失败直接返回错误
+    // I17（对齐 qoder/oauth）：命名线程；spawn 失败直接返回错误。
+    // catch_unwind（2026-12-01 审查修复，移植 main 98d6c44f）：此前无 panic 捕获
+    // ——panic 时 exit 终态永不发出，前端运行态永久悬挂
     let spawned = std::thread::Builder::new()
         .name("codearts-checkin".into())
         .spawn(move || {
-            let mut sink = |ev: &serde_json::Value| emit_event(&st, ev);
-            let done = codearts_checkin::run_checkin_round(&st, &opts, &mut sink);
+            let st_round = st.clone();
+            let dd = st.data_dir.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut sink = |ev: &serde_json::Value| emit_event(&st_round, ev);
+                codearts_checkin::run_checkin_round(&st_round, &opts, &mut sink)
+            }));
+            // panic 轮次不外泄：exit 终态照常下发（ok=0），否则前端运行态永挂
+            let done = match result {
+                Ok(done) => done,
+                Err(_) => {
+                    crate::fs_utils::app_log(
+                        &dd,
+                        "CodeArts 签到轮次线程 panic（已捕获，exit 终态 ok=0 下发）",
+                    );
+                    // failed=1（而非 0）：前端 done 语气按 realFailed>0 判 warn——
+                    // 全 0 会以 success 语气播报「成功 0，已签 0」，掩盖轮次异常
+                    json!({ "type": "done", "ok": 0, "already": 0, "failed": 1 })
+                }
+            };
             // exit 终态（前端据此收尾）
             let ok = done.get("ok").and_then(serde_json::Value::as_i64).unwrap_or(0);
             emit_event(&st, &json!({"type":"exit","ok":ok,"done":done}));

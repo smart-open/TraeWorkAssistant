@@ -414,4 +414,31 @@ mod tests {
         assert!(defs_load(&state).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 孤儿自愈不得误删 CodeArts（ca-）绑定（2026-12-01 移植 main 98d6c44f 回归）：
+    /// codearts_accounts 已并入已知账号集合，ca- 绑定不得被当孤儿清理；
+    /// 真孤儿（各池账号清单均无此 uid）应被清理
+    #[test]
+    fn tags_list_spares_codearts_bindings() {
+        let (dir, state) = tmp_state("heal_ca");
+        let store = crate::store::db(&state.data_dir);
+        let t1 = create_inner(&state, "码道".into(), "#0af".into()).unwrap();
+        store
+            .row_upsert("codearts_accounts", "ca-1", &serde_json::json!({ "id": "ca-1" }))
+            .unwrap();
+        crate::store::docs::account_tags_set(&store, "ca-1", &[t1.clone()]).unwrap();
+        // 真孤儿：各池账号清单均无此 uid
+        crate::store::docs::account_tags_set(&store, "orphan-x", &[t1.clone()]).unwrap();
+        tags_list(&state);
+        let map = crate::store::docs::account_tags_map(&store);
+        assert!(
+            map.get("ca-1").map(|v| v.contains(&t1)).unwrap_or(false),
+            "ca- 绑定不得被当孤儿清理"
+        );
+        assert!(
+            map.get("orphan-x").map(|v| v.is_empty()).unwrap_or(true),
+            "真孤儿绑定应被清理"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

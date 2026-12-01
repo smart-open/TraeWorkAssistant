@@ -151,9 +151,9 @@ pub struct ApiSharedState {
     /// CodeArts 凭证解析回调：入参账号 id，返回 AK/SK（vault 解密，内存签名，零明文日志）
     pub codearts_identity:
         Option<std::sync::Arc<dyn Fn(&str) -> Result<crate::tasks::codearts_common::CodeartsCreds, String> + Send + Sync>>,
-    /// CodeArts 慢请求竞速对冲阈值毫秒（0 = 关闭；预留，精简版未接线对冲）
+    /// CodeArts 慢请求竞速对冲阈值毫秒（0 = 关闭；run_codearts_stream 首字对冲已接线）
     pub codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64,
-    /// CodeArts 会话粘性开关（默认关；预留，精简版未接线显式粘性）
+    /// CodeArts 会话粘性开关（默认开，serde default=true，保上游 prompt cache）
     pub codearts_sticky_enabled: std::sync::atomic::AtomicBool,
     /// CodeArts 会话粘性存储（"c:" 命名空间，与 wb/qoder 互不串绑）
     pub codearts_sticky: wb_sticky::StickyStore,

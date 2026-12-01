@@ -10,11 +10,11 @@
 
 ## 功能
 
-- **账号管理**：OAuth 登录（Trae 粘贴回调 / WorkBuddy 扫码轮询）与手动凭证录入、分组管理、JWT 解析与自动续期（临期 48h 懒刷新）、账号导入导出（导入前预览）
-- **一键签到**：批量签到、按分组/手动勾选、跳过已签/过期、失败自动重试（30s/90s 两轮）、近 N 天趋势图；WorkBuddy 成长中心自动化（旅行/盲盒/任务领奖）
-- **积分看板**：Trae 积分排行与三线趋势、每日快照自动采集；WorkBuddy 积分三件套 + 官方请求用量 + 本地 Token 统计（缓存命中率/热力图）
+- **账号管理**：OAuth 登录（Trae 粘贴回调 / WorkBuddy·Buddy 国际版扫码轮询 / Qoder SSO 轮询 / CodeArts PKCE + DPoP 授权码粘贴）与手动凭证录入、分组管理、JWT/token 解析与自动续期（临期懒刷新）、账号导入导出（导入前预览）
+- **一键签到**：各应用批量签到、按分组/手动勾选、跳过已签/过期、失败自动重试（30s/90s 两轮）、近 N 天趋势图；覆盖 Trae / WorkBuddy / Qoder / CodeArts（每日最高 1000 积分）/ Buddy 国际版（活跃打卡）；WorkBuddy 成长中心自动化（旅行/盲盒/任务领奖）
+- **积分看板**：Trae 积分排行与三线趋势、每日快照自动采集；WorkBuddy 积分三件套 + 官方请求用量 + 本地 Token 统计（缓存命中率/热力图）；Qoder / CodeArts / Buddy 国际版积分快照与用量同步（CodeArts 含官方用量明细）
 - **API 网关**：内嵌 OpenAI / Anthropic / Codex Responses 三协议兼容 API 服务——Trae 账号池 + WorkBuddy 池 + Qoder 池 + CodeArts 池 + 自定义 OpenAI 兼容模型多池调度（smart 智能策略/优先级/模型级覆盖）、会话粘性、ck\_ 子 Key 配额、四段模型路由、审核指纹清洗、生图双端点、web\_search 工具代执行
-- **内置调度器**：单后台线程每日 7 任务自动执行——JWT 续期（05:30）、模型列表同步（05:40）、双端签到（09:00/09:10）、WB token 兜底续期（10:30）、双端积分快照（23:30/23:40）；任务可在环境配置页开关，失败 30 分钟冷却自动重试
+- **内置调度器**：单后台线程每日 26 项任务自动执行——凭证兜底续期（Trae JWT 05:30 / WorkBuddy / Qoder / CodeArts / Buddy 国际版，刷新类按 6h 周期）、模型目录同步（Trae 05:40 / WB 05:45 / Qoder 05:50 / Buddy 国际版 05:55 / CodeArts 05:58 错峰）、签到（Trae 09:00 / WorkBuddy 09:10 / Buddy 国际版打卡 09:20 / Qoder·CodeArts 10:15）、WorkBuddy 每日成长、积分快照与官方用量同步（23:30–23:50 错峰）；任务可在环境配置页开关/改时刻，失败 30 分钟冷却自动重试
 - **通知渠道**：Bark / Server酱 / 通用 Webhook 三渠道推送（签到完成、任务失败），设置页可发测试通知
 - **数据全部本地存储**（SQLite，WAL 模式），出网仅 Trae / 腾讯上游，不上传任何服务器
 
@@ -26,7 +26,7 @@
 
 ```bash
 # 1. 拉取镜像（版本号随发布更新，也可用 latest / docker_main / sha-xxxxxxx）
-docker pull ghcr.io/smart-open/traeworkassistant:1.0.0
+docker pull ghcr.io/smart-open/traeworkassistant:1.7.0
 
 # 2. 启动（数据持久化在 ./data；TZ 默认 Asia/Shanghai 已内置镜像）
 #    注意：docker run 的 -v 源路径必须为绝对路径（Linux/macOS 用 $PWD，Windows PowerShell 用 ${PWD}）
@@ -35,7 +35,7 @@ docker run -d --name aiwork-server \
   -p 8080:8080 \
   -v "$PWD/data:/app/data" \
   --restart unless-stopped \
-  ghcr.io/smart-open/traeworkassistant:1.0.0
+  ghcr.io/smart-open/traeworkassistant:1.7.0
 
 # 3. 等待 healthy 后获取管理令牌（未注入 AIWORK_ADMIN_TOKEN 时自动生成）
 docker exec aiwork-server cat /app/data/conf/admin_token
@@ -43,7 +43,7 @@ docker exec aiwork-server cat /app/data/conf/admin_token
 # 4. 浏览器访问 http://<服务器IP>:8080 ，粘贴令牌登录
 ```
 
-**镜像 Tag 说明**：`1.0.0` 版本号（随每次发布更新）· `latest`（main 分支最新）· `docker_main`（开发线最新）· `sha-xxxxxxx`（提交快照，用于锁定版本回溯）。仅构建 `linux/amd64` 架构。
+**镜像 Tag 说明**：`1.7.0` 版本号（随每次发布更新）· `latest`（main 分支最新）· `docker_main`（开发线最新）· `sha-xxxxxxx`（提交快照，用于锁定版本回溯）。仅构建 `linux/amd64` 架构。
 
 **支持的环境变量**（均可通过 `docker run -e` 或 compose `environment` 注入）：
 

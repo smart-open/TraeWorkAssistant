@@ -922,8 +922,8 @@ pub fn resolve_target(
     // per_model / 绑定序可能只写了部分池：其余可用源追加尾部，保证多源回退有序
     // per_model / 绑定序可能只写了部分池：其余可用源按 POOL_FIXED_ORDER 追加尾部，
     // 保证多源回退有序（issue #90 修复③a：前缀锁定 = 单池候选，不追加。
-    // v3：custom 尾部兜底位——默认候选序 = [buddy, trae, qoder, codearts, buddy-ai, custom]，
-    // 与 unified_catalog 显示层兜底回退同源 A2）
+    // v3：custom 尾部兜底位——默认候选序 = [buddy, trae, qoder, buddy-ai, codearts, custom]，
+    // 与 unified_catalog 显示层兜底回退同源 A2（注释序修正 2026-12-01，移植 main 98d6c44f）
     if forced_pool.is_none() {
         for p in POOL_FIXED_ORDER {
             if !order.contains(&p) {

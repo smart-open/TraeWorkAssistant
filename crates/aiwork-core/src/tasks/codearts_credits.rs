@@ -587,8 +587,34 @@ pub fn fetch_credits(
     Ok(out)
 }
 
+/// 运行池拨新快照收集（对齐 qoder_credits 同名函数，issue #102 运行期保鲜）：
+/// ok 行且 total 有值才进；expire 取行内 credits_expire_at（i64 秒时间戳，
+/// None = 响应未携带，拨新时覆盖旧值不留 stale）
+fn collect_running_pool_snapshot(
+    rows: &[Value],
+) -> std::collections::HashMap<String, (f64, Option<i64>)> {
+    let mut m = std::collections::HashMap::new();
+    for r in rows {
+        if r.get("ok").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let (Some(aid), Some(total)) = (
+            r.get("user_id").and_then(Value::as_str),
+            r.get("total").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        let expire = r.get("credits_expire_at").and_then(Value::as_i64);
+        m.insert(aid.to_string(), (total, expire));
+    }
+    m
+}
+
 /// 每日快照任务（调度器/CLI 共用）：fresh 拉全量 + 快照落库 + 池回写。
 /// 空池自然空转；暂态失败返 Err 交调度器冷却重试，永久失败返 Ok 停止重试。
+/// docker 适配（对齐 qoder-credits-snapshot 的 issue #102 口径）：server 单体
+/// 网关常驻，运行池三键拨新在函数内经 gateway_shared() 判定完成，无需 main 侧的
+/// runtime 句柄传参——网关未注册（CLI 独立任务模式）时静默跳过。
 pub fn run_snapshot_task(state: &AppState) -> Result<Value, String> {
     let db = crate::store::db(&state.data_dir);
     let pool = crate::store::docs::codearts_pool_load(&db);
@@ -602,6 +628,16 @@ pub fn run_snapshot_task(state: &AppState) -> Result<Value, String> {
     }
     let ok = parsed.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let rows = parsed.get("accounts").and_then(Value::as_array).cloned().unwrap_or_default();
+    // 运行池三键拨新（2026-12-01 审查修复，移植 main 98d6c44f，运行期保鲜）：网关
+    // 运行中（server 单体常驻）时把 ok 行快照同步进 codearts_pool——内存池三键钉死
+    // 在装配时刻，不拨新则签到充值/续期后账号仍被零积分/到期过滤持续排除，直到
+    // 网关重启（对齐 Qoder issue #102 先例）；网关未注册（CLI 独立任务模式）跳过
+    if let Some(shared) = crate::api_server::runtime::gateway_shared() {
+        let m = collect_running_pool_snapshot(&rows);
+        if !m.is_empty() {
+            shared.codearts_pool.update_credits_snapshot(&m);
+        }
+    }
     let failed: Vec<&Value> = rows
         .iter()
         .filter(|r| r.get("ok").and_then(Value::as_bool) != Some(true))
