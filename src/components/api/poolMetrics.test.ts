@@ -149,6 +149,11 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
       qoderPoolCredits: null,
       qoderTotalCredits: null,
       qoderAccountTotal: 0,
+      codeartsEnabled: false,
+      codeartsPoolCount: 0,
+      codeartsPoolCredits: null,
+      codeartsTotalCredits: null,
+      codeartsAccountTotal: 0,
       customEnabledCount: 0,
       customModelTotal: 0,
     });

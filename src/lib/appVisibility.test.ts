@@ -10,7 +10,14 @@ const s = (app_order: unknown[]): Settings => ({ app_order }) as unknown as Sett
 describe('getOrderedApps', () => {
   it('null settings / 空 app_order 返回全默认顺序', () => {
     expect(getOrderedApps(null)).toEqual(ALL_APPS);
-    expect(getOrderedApps(s([]))).toEqual(['trae', 'buddy', 'qoder', 'doubao', 'buddy-ai']);
+    expect(getOrderedApps(s([]))).toEqual([
+      'trae',
+      'buddy',
+      'qoder',
+      'codearts',
+      'doubao',
+      'buddy-ai',
+    ]);
   });
 
   it('自定义顺序按 app_order 存储顺序输出，未提及项默认补尾', () => {
@@ -19,6 +26,7 @@ describe('getOrderedApps', () => {
       'trae',
       'buddy',
       'qoder',
+      'codearts',
       'buddy-ai',
     ]);
   });
@@ -29,6 +37,7 @@ describe('getOrderedApps', () => {
       'doubao',
       'trae',
       'buddy',
+      'codearts',
       'buddy-ai',
     ]);
   });
@@ -38,6 +47,7 @@ describe('getOrderedApps', () => {
       'buddy',
       'trae',
       'qoder',
+      'codearts',
       'doubao',
       'buddy-ai',
     ]);
@@ -49,6 +59,7 @@ describe('getOrderedApps', () => {
       'trae',
       'buddy',
       'qoder',
+      'codearts',
       'buddy-ai',
     ]);
   });

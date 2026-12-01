@@ -185,12 +185,17 @@ pub(crate) fn networksetup_apply_services(
     bypass: &str,
     services: &[String],
 ) -> Result<(), String> {
-    // server 仅 enable=true 时需要（off 分支硬编码 0.0.0.0/0）——off 路径调用方
-    // 传 ("", "")，提前解析会把「地址格式非法」误报给合法的关闭操作
+    // server 仅 enable=true 时需要（off 分支走 -setwebproxystate 无需地址）——
+    // off 路径调用方传 ("", "")，提前解析会把「地址格式非法」误报给合法的关闭操作
     let (host, port) = if enable {
         let (h, p) = server
             .rsplit_once(':')
             .ok_or_else(|| format!("系统代理地址格式非法（应为 host:port）: {server}"))?;
+        // issue #230 防御：enable=true 写入无效端点（0.0.0.0/端口 0）等价于把
+        // 代理打开到死地址，直接拒绝
+        if !is_valid_proxy_endpoint(h, p) {
+            return Err(format!("系统代理地址无效（0.0.0.0/端口 0 不得作为代理端点）: {server}"));
+        }
         (h.to_string(), p.to_string())
     } else {
         (String::new(), String::new())
@@ -205,9 +210,11 @@ pub(crate) fn networksetup_apply_services(
             .err()
         };
         if enable {
+            // -setwebproxy 第 4 位置参数是 authenticated（认证代理）而非开关状态，
+            // 不带该参默认即启用——传 "on" 会被解释为「认证代理开启但无凭证」
             for args in [
-                vec!["-setwebproxy", svc.as_str(), host.as_str(), port.as_str(), "on"],
-                vec!["-setsecurewebproxy", svc.as_str(), host.as_str(), port.as_str(), "on"],
+                vec!["-setwebproxy", svc.as_str(), host.as_str(), port.as_str()],
+                vec!["-setsecurewebproxy", svc.as_str(), host.as_str(), port.as_str()],
             ] {
                 if let Some(e) = run(&args) {
                     errs.push(format!("{svc}: {e}"));
@@ -231,10 +238,13 @@ pub(crate) fn networksetup_apply_services(
                 }
             }
         } else {
-            // off 态仍需带 domain/port 形参（networksetup 语法要求，off 时被忽略）
+            // issue #230：off 必须用 -setwebproxystate/-setsecurewebproxystate 只关开关。
+            // -setwebproxy 没有「开关状态」参数（第 4 位置参数是 authenticated），
+            // 旧写法 `-setwebproxy svc 0.0.0.0 0 off` 实际把代理写入 0.0.0.0:0
+            // 且 Enabled: Yes → 退出还原后浏览器全走死地址断网
             for args in [
-                vec!["-setwebproxy", svc, "0.0.0.0", "0", "off"],
-                vec!["-setsecurewebproxy", svc, "0.0.0.0", "0", "off"],
+                vec!["-setwebproxystate", svc, "off"],
+                vec!["-setsecurewebproxystate", svc, "off"],
             ] {
                 if let Some(e) = run(&args) {
                     errs.push(format!("{svc}: {e}"));
@@ -298,7 +308,9 @@ fn networksetup_read() -> Option<Vec<(String, String, String)>> {
         else {
             continue;
         };
-        if host.is_empty() || port.is_empty() {
+        // issue #230：无效形态（0.0.0.0 / 端口 0）= 坏还原残留，跳过该服务——
+        // 纳入快照会被当用户 VPN 透传并在停止时写回（毒化循环）
+        if !is_valid_proxy_endpoint(&host, &port) {
             continue;
         }
         // bypass 取同服务 -getproxybypassdomains（逐行域列表；未设置时输出说明行）。
@@ -320,6 +332,17 @@ fn networksetup_read() -> Option<Vec<(String, String, String)>> {
         result.push((svc.clone(), format!("{host}:{port}"), bypass));
     }
     (!result.is_empty()).then_some(result)
+}
+
+/// 代理端点有效性判定（issue #230）：0.0.0.0 / 端口 0 / 空值为无效形态——
+/// 坏还原残留（旧 off 分支误用 -setwebproxy 写出 0.0.0.0:0 且 Enabled: Yes），
+/// 读路径不得把该形态当「用户 VPN」纳入快照（否则透传死地址并在停止时写回，
+/// 毒化循环）。跨平台纯函数（mac 读/写路径 + Windows get_existing_win_proxy
+/// 对齐过滤 + 测试）；第三平台目标下无调用方，allow 约定同 parse_enabled
+#[allow(dead_code)]
+pub(crate) fn is_valid_proxy_endpoint(host: &str, port: &str) -> bool {
+    // 端口按数值判定：拒绝 0、"00"/"000" 等等值形态与非数字串
+    !host.is_empty() && host != "0.0.0.0" && port.parse::<u32>().is_ok_and(|p| p > 0)
 }
 
 /// networksetup 读输出 Enabled 行解析（Yes/No；缺行返回 None）。
@@ -397,11 +420,11 @@ pub fn clear_stale_local_proxy_port(port: u16) -> Result<usize, String> {
             )
             .err()
         };
-        // off 态仍需带 domain/port 形参（networksetup 语法要求，off 时被忽略）；
-        // web/secure 成对关闭——set_win_proxy 接管时两键成对写（残留在两键一致）
+        // off 态必须用 -setwebproxystate（issue #230 同款修复）：
+        // -setwebproxy 0.0.0.0 0 off 会把代理写成 0.0.0.0:0 且 Enabled: Yes
         for args in [
-            vec!["-setwebproxy", svc, "0.0.0.0", "0", "off"],
-            vec!["-setsecurewebproxy", svc, "0.0.0.0", "0", "off"],
+            vec!["-setwebproxystate", svc, "off"],
+            vec!["-setsecurewebproxystate", svc, "off"],
         ] {
             if let Some(e) = run(&args) {
                 errs.push(format!("{svc}: {e}"));
@@ -446,6 +469,22 @@ mod tests {
         // 两路都未启用 / 不可读 → None（不纳入快照）
         assert_eq!(pick_proxy_text(off.clone(), off.clone()), None);
         assert_eq!(pick_proxy_text(None, None), None);
+    }
+
+    #[test]
+    fn is_valid_proxy_endpoint_无效形态判定() {
+        // issue #230：坏还原残留形态（0.0.0.0:0 Enabled Yes）不得当用户 VPN
+        assert!(!is_valid_proxy_endpoint("0.0.0.0", "0"));
+        assert!(!is_valid_proxy_endpoint("", "8899"));
+        assert!(!is_valid_proxy_endpoint("127.0.0.1", ""));
+        assert!(!is_valid_proxy_endpoint("127.0.0.1", "0"));
+        // 等值 0 形态与非数字串均判无效
+        assert!(!is_valid_proxy_endpoint("127.0.0.1", "00"));
+        assert!(!is_valid_proxy_endpoint("127.0.0.1", "000"));
+        assert!(!is_valid_proxy_endpoint("127.0.0.1", "http"));
+        // 端口 0 但地址合法、地址含前导 0 形态（非 0.0.0.0）应放行
+        assert!(is_valid_proxy_endpoint("127.0.0.1", "8899"));
+        assert!(is_valid_proxy_endpoint("10.0.0.2", "8080"));
     }
 
     #[test]

@@ -225,13 +225,16 @@ impl ResolvedKey {
 }
 
 /// 解析 bind_pool 字段为静态池标识（空/非法→None）；buddy-ai（国际版独立池）
-/// 随阶段 2 放行；custom（v3 决策 C：绑定 custom = custom 优先 + 不可用按序回退）
+/// 随阶段 2 放行；custom（v3 决策 C：绑定 custom = custom 优先 + 不可用按序回退）；
+/// codearts（CodeArts 池绑定：前端候选已放行，后端此前缺分支导致归一化为 None
+/// 静默退回全局策略——绑定闭环补齐）
 pub fn parse_bind_pool(s: &str) -> Option<&'static str> {
     match s.trim().to_lowercase().as_str() {
         "trae" => Some("trae"),
         "buddy" => Some("buddy"),
         "buddy-ai" => Some("buddy-ai"),
         "qoder" => Some("qoder"),
+        "codearts" => Some("codearts"),
         "custom" => Some("custom"),
         _ => None,
     }
@@ -457,6 +460,10 @@ static KEYS_STATE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMa
 struct KeysEntry {
     file: ApiKeysFile,
     dirty: bool,
+    /// fail-closed 标记：vault 记录存在但反序列化失败时为 true（file 为空表）。
+    /// 置位期间 save/modify/flush 一律拒绝落盘——空表是防御性占位而非权威副本，
+    /// 整表写回会把 vault 原始记录（虽不可解析但可人工取证修复）销毁
+    fail_closed: bool,
 }
 
 /// 从 vault 加载 Key 注册表：vault 有记录 → 反序列化返回（加密权威存储）。
@@ -465,10 +472,10 @@ struct KeysEntry {
 /// 迁移成功后遗留库仅为**迁移时点的快照**且不再写入——vault 异常时只能恢复
 /// 迁移时点的 Key，迁移后在 vault 中新增/编辑的内容不可从遗留库恢复。
 /// 日志只记条数，不落 Key 值。
-fn registry_load(data_dir: &Path) -> ApiKeysFile {
+fn registry_load(data_dir: &Path) -> (ApiKeysFile, bool) {
     if let Some(v) = crate::vault::ns_get(data_dir, VAULT_NS, VAULT_KEY) {
         match serde_json::from_value::<ApiKeysFile>(v) {
-            Ok(f) => return f,
+            Ok(f) => return (f, false),
             // 审查修复（M4/H2，对齐 store/migrate.rs）：vault 有记录但解析失败 =
             // 权威存储「状态未知而非不存在」——不得走 legacy 迁移路径把迁移时点
             // 快照覆盖写回 vault（vault 中新增/编辑/删除的 Key 全部回滚，被删 Key
@@ -479,7 +486,7 @@ fn registry_load(data_dir: &Path) -> ApiKeysFile {
                 eprintln!(
                     "[api_keys] vault 注册表反序列化失败（fail-closed 返回空表，不覆盖 vault 原记录）: {e}"
                 );
-                return ApiKeysFile::default();
+                return (ApiKeysFile::default(), true);
             }
         }
     }
@@ -497,7 +504,7 @@ fn registry_load(data_dir: &Path) -> ApiKeysFile {
             "[api_keys] 迁移至 vault 失败（迁移未完成，遗留明文存储仍为当前数据源，下次加载重试）: {e}"
         ),
     }
-    legacy
+    (legacy, false)
 }
 
 /// 持久化 Key 注册表到 vault（加密整表单条记录）；SQLite/JSON 明文遗留存储不再写入
@@ -511,9 +518,13 @@ fn entry_or_load<'a>(
     reg: &'a mut std::collections::HashMap<std::path::PathBuf, KeysEntry>,
     data_dir: &'a Path,
 ) -> &'a mut KeysEntry {
-    reg.entry(data_dir.to_path_buf()).or_insert_with(|| KeysEntry {
-        file: registry_load(data_dir),
-        dirty: false,
+    reg.entry(data_dir.to_path_buf()).or_insert_with(|| {
+        let (file, fail_closed) = registry_load(data_dir);
+        KeysEntry {
+            file,
+            dirty: false,
+            fail_closed,
+        }
     })
 }
 
@@ -528,10 +539,26 @@ pub fn load(data_dir: &Path) -> ApiKeysFile {
 /// 常携带打开设置页时的旧计数，直接覆盖会系统性回退当日记账（R2；同时消除
 /// save 与 flusher 锁外写库交错的窄竞态）。合并后标脏，flusher 兜底再落一次盘
 /// 收敛交错窗口；入 vault 失败保留脏标记由 flusher 重试（不静默丢编辑）。
-pub fn save(data_dir: &Path, f: &ApiKeysFile) {
+/// fail-closed 拒绝时返回 Err——此前仅 eprintln 静默吞掉，调用方（UI/ccswitch）
+/// 收到「保存成功」假象，重启后编辑全部丢失。
+pub fn save(data_dir: &Path, f: &ApiKeysFile) -> Result<(), String> {
     let merged = {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entry_or_load(&mut reg, data_dir);
+        // fail-closed：vault 记录不可解析时空表不是权威副本，整表写回会销毁
+        // vault 原始记录——拒绝本次保存（内存也不更新，避免「看似保存成功、
+        // 重启后全丢」），等人工修复 vault 后重启进程自愈
+        if entry.fail_closed {
+            eprintln!(
+                "[api_keys] save 被拒绝：vault 注册表反序列化失败处于 fail-closed 状态，禁止空表写回覆盖原始记录（请人工修复 vault 后重启）: {}",
+                data_dir.display()
+            );
+            return Err(
+                "API Key 注册表处于保护状态（vault 记录不可解析），本次保存未生效；\
+                 请人工修复 vault 后重启应用再试"
+                    .to_string(),
+            );
+        }
         let mut nf = f.clone();
         for k in &mut nf.keys {
             if let Some(cur) = entry.file.keys.iter().find(|c| c.id == k.id) {
@@ -545,8 +572,10 @@ pub fn save(data_dir: &Path, f: &ApiKeysFile) {
         nf
     };
     if let Err(e) = registry_save(data_dir, &merged) {
+        // 内存已生效且已标脏，flusher 将重试落盘——非致命，不阻断调用方
         eprintln!("[api_keys] save 入 vault 失败（内存已生效，flusher 将重试）: {e}");
     }
+    Ok(())
 }
 
 /// 原子修改（命令层引用清理路径用）：全程持 KEYS_STATE 锁，对内存权威副本执行
@@ -558,6 +587,14 @@ pub fn modify<F: FnOnce(&mut ApiKeysFile) -> bool>(data_dir: &Path, f: F) -> boo
     let snapshot = {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entry_or_load(&mut reg, data_dir);
+        // fail-closed：同 save，拒绝把空表当权威副本写回 vault
+        if entry.fail_closed {
+            eprintln!(
+                "[api_keys] modify 被拒绝：vault 注册表反序列化失败处于 fail-closed 状态，禁止空表写回覆盖原始记录（请人工修复 vault 后重启）: {}",
+                data_dir.display()
+            );
+            return false;
+        }
         if !f(&mut entry.file) {
             return false;
         }
@@ -610,6 +647,36 @@ pub fn flush_dirty(data_dir: &Path) -> bool {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         match reg.get_mut(&data_dir.to_path_buf()) {
             Some(e) if e.dirty => {
+                // fail-closed：空表不是权威副本，拒绝落盘且保留脏标记，
+                // 防空表整表写回销毁 vault 原始记录
+                if e.fail_closed {
+                    // 日志节流（60s 一次）：flusher 2s 一轮，不节流会在 fail-closed
+                    // 期间只要有人触发记账就每 2 秒刷一条 stderr
+                    const THROTTLE_SECS: u64 = 60;
+                    static LAST_LOG: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let prev = LAST_LOG.load(std::sync::atomic::Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= THROTTLE_SECS
+                        && LAST_LOG
+                            .compare_exchange(
+                                prev,
+                                now,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        eprintln!(
+                            "[api_keys] flush 被拒绝：fail-closed 状态禁止空表写回（60s 节流）: {}",
+                            data_dir.display()
+                        );
+                    }
+                    return false;
+                }
                 e.dirty = false;
                 Some(e.file.clone())
             }
@@ -662,7 +729,7 @@ mod tests {
         // 迁移后的编辑走 vault，遗留库不再写入（旧值保持不变）
         let mut f2 = load(&dir);
         f2.keys[0].name = "renamed-in-vault".into();
-        save(&dir, &f2);
+        let _ = save(&dir, &f2);
         let _ = flush_dirty(&dir);
         assert_eq!(vault_file(&dir).keys[0].name, "renamed-in-vault");
         assert_eq!(
@@ -808,7 +875,7 @@ mod tests {
         let mut e = entry("k1", "ck-x", true, 0);
         e.bind_pool = "trae".into();
         f.keys.push(e);
-        save(&dir, &f);
+        let _ = save(&dir, &f);
         let loaded = load(&dir);
         assert_eq!(loaded.keys[0].bind_pool, "trae");
         let _ = std::fs::remove_dir_all(&dir);
@@ -867,7 +934,7 @@ mod tests {
         e.schedule_mode = MODE_DEDICATED.into();
         e.dedicated_account = "wb-9".into();
         f.keys.push(e);
-        save(&dir, &f);
+        let _ = save(&dir, &f);
         let loaded = load(&dir);
         // 非空文件原样读盘
         assert_eq!(loaded.keys.len(), 1);
@@ -887,7 +954,7 @@ mod tests {
             keys: vec![entry("k1", "ck-a", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f);
+        let _ = save(&dir, &f);
         // R2：save 合并后标脏，由 flusher 兜底收敛一次
         assert!(flush_dirty(&dir), "save 标脏由 flusher 收敛");
         assert!(!flush_dirty(&dir), "收敛后无脏标记不应落盘");
@@ -921,12 +988,12 @@ mod tests {
             keys: vec![entry("k1", "ck-a", true, 0)],
             auth_disabled: false,
         };
-        save(&dir, &f);
+        let _ = save(&dir, &f);
         assert_eq!(load(&dir).keys.len(), 1);
         // R2 计数合并：save 携带旧快照（used_today=0）不得回退内存已记账的计数
         let _ = verify_and_consume_locked(&dir, "ck-a", "d1");
         f.keys[0].name = "renamed".into();
-        save(&dir, &f);
+        let _ = save(&dir, &f);
         let loaded = load(&dir);
         assert_eq!(loaded.keys[0].name, "renamed", "编辑字段生效");
         assert_eq!(loaded.keys[0].used_today, 1, "旧快照不得回退内存计数");

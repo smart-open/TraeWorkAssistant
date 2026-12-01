@@ -68,9 +68,10 @@ pub fn tags_list(state: State<AppState>) -> Vec<TagView> {
         .collect()
 }
 
-/// 孤儿绑定自愈（tags_list 顺带执行）：清理指向已删除账号（三池账号清单均无此
-/// uid）的 account_tags 行 + 记日志 + org 索引失效——此前对孤儿行静默展示
-/// （计数虚高且永不可清，账号删除路径遗漏时会长期残留）。
+/// 孤儿绑定自愈（tags_list 顺带执行）：清理指向已删除账号（各池账号清单均无此
+/// uid；Trae / wb / qoder / buddy-ai / codearts）的 account_tags 行 + 记日志
+/// + org 索引失效——此前对孤儿行静默展示（计数虚高且永不可清，账号删除路径
+/// 遗漏时会长期残留）。
 /// 防误删：任一源表读失败，或三池账号清单全空（读取降级成空与真空库不可区分）
 /// 时跳过自愈；单条清理失败记日志，不影响列表返回。
 fn heal_orphan_bindings(state: &AppState, store: &crate::store::Store, bound_uids: Vec<String>) {
@@ -78,10 +79,11 @@ fn heal_orphan_bindings(state: &AppState, store: &crate::store::Store, bound_uid
         return;
     }
     // 源表读失败（rows_all Err）→ 清点不可信，宁可不清理也不误删
-    let (Ok(wb_rows), Ok(qoder_rows), Ok(buddy_ai_rows)) = (
+    let (Ok(wb_rows), Ok(qoder_rows), Ok(buddy_ai_rows), Ok(codearts_rows)) = (
         store.rows_all("wb_accounts"),
         store.rows_all("qoder_accounts"),
         store.rows_all("buddy_ai_accounts"),
+        store.rows_all("codearts_accounts"),
     ) else {
         return;
     };
@@ -112,12 +114,20 @@ fn heal_orphan_bindings(state: &AppState, store: &crate::store::Store, bound_uid
     let wb = pool_ids(wb_rows);
     let qoder = pool_ids(qoder_rows);
     let buddy_ai = pool_ids(buddy_ai_rows);
-    if trae.is_empty() && wb.is_empty() && qoder.is_empty() && buddy_ai.is_empty() {
+    let codearts = pool_ids(codearts_rows);
+    if trae.is_empty() && wb.is_empty() && qoder.is_empty() && buddy_ai.is_empty() && codearts.is_empty()
+    {
         return; // 全池空：真空库（无需清理）或读取降级，跳过防整表误删
     }
     let orphans: Vec<String> = bound_uids
         .into_iter()
-        .filter(|u| !trae.contains(u) && !wb.contains(u) && !qoder.contains(u) && !buddy_ai.contains(u))
+        .filter(|u| {
+            !trae.contains(u)
+                && !wb.contains(u)
+                && !qoder.contains(u)
+                && !buddy_ai.contains(u)
+                && !codearts.contains(u)
+        })
         .collect();
     if orphans.is_empty() {
         return;
@@ -255,6 +265,7 @@ fn delete_inner(
             &mut pool_file.wb_tag_ids,
             &mut pool_file.qoder_tag_ids,
             &mut pool_file.buddy_ai_tag_ids,
+            &mut pool_file.codearts_tag_ids,
         ] {
             if ids.iter().any(|t| t == id) {
                 ids.retain(|t| t != id);
@@ -371,6 +382,7 @@ mod tests {
             data_dir: d.clone(),
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -409,6 +421,38 @@ mod tests {
         let map = crate::store::docs::account_tags_map(&crate::store::db(&state.data_dir));
         assert!(map.get("wb-abc").map(|v| v.is_empty()).unwrap_or(true), "绑定应被清理");
         assert!(defs_load(&state).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heal_orphan_keeps_codearts_bindings() {
+        // 审查修复 ① 回归：孤儿自愈的存活集合此前漏读 codearts_accounts，
+        // ca- uid 绑定会被误判孤儿清理（同库仅 Trae/WB/Qoder/buddy-ai 账号时）
+        let (dir, state) = tmp_state("codearts");
+        let store = crate::store::db(&state.data_dir);
+        // 种一个真实 CodeArts 账号 + 一个标签
+        crate::store::docs::codearts_pool_save(
+            &store,
+            &serde_json::json!({ "accounts": [{ "id": "ca-x1", "name": "码道账号" }] }),
+        )
+        .unwrap();
+        let t1 = create_inner(&state, "码道标签".into(), "#0af".into()).unwrap();
+        account_tags_set_inner(&state, "ca-x1", &[t1.clone()]).unwrap();
+        account_tags_set_inner(&state, "ca-ghost", &[t1.clone()]).unwrap();
+
+        // 自愈：ca-ghost 无对应账号应被清理，ca-x1 必须存活
+        let bound: Vec<String> = vec!["ca-x1".into(), "ca-ghost".into()];
+        heal_orphan_bindings(&state, &store, bound);
+        let map = crate::store::docs::account_tags_map(&store);
+        assert_eq!(
+            map.get("ca-x1").map(|v| v.as_slice()),
+            Some(vec![t1.clone()].as_slice()),
+            "存活 CodeArts 账号的绑定不应被误清理"
+        );
+        assert!(
+            map.get("ca-ghost").map(|v| v.is_empty()).unwrap_or(true),
+            "真孤儿绑定应被清理"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

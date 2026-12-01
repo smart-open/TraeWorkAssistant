@@ -43,8 +43,170 @@ pub struct SecretEntry {
 /// 全局 vault 句柄缓存：按 data_dir 分条懒加载（生产单 data_dir 只有一条缓存，
 /// 与旧「全局单例」行为一致；分条隔离让多 data_dir 场景——如单元测试各用临时目录——
 /// 互不串库）。持有锁期间完成读写 + 快照落盘，串行化访问
-static VAULTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Option<Stronghold>>>> =
+static VAULTS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Option<VaultHandle>>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 缓存句柄 + 打开/最近一次本进程写盘时观察到的快照文件 mtime。
+/// 他进程重写过快照（mtime 变化）→ 下次访问丢弃缓存重开：缓存里的 client 是
+/// 陈旧状态，缺他进程新写的键（续期后的 refresh_token / 新账号凭据）——这是
+/// 「跨进程丢失更新」（快照整文件覆盖写）的读侧防线（2026-11-24 实测事故：
+/// 旧 GUI 进程陈旧 client save() 抹掉 18:47 新录入的 CodeArts 凭据）
+struct VaultHandle {
+    sh: Stronghold,
+    disk_stamp: Option<std::time::SystemTime>,
+}
+
+fn snapshot_stamp(path: &Path) -> Option<std::time::SystemTime> {
+    // 0 字节空快照（首启建文件后崩溃残留，审查修复 低-5）不得作为「快照已存在」
+    // 依据：错配防护（issue #139）以 cur_stamp.is_some() 判定，若空文件返回
+    // Some，首次创建路径 load_client 失败会被误判为「密钥与快照错配」而拒开，
+    // 空残留反而永久卡死 vault——与 snapshot_has_data 同口径，空文件返回 None
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.len() > 0)
+        .and_then(|m| m.modified().ok())
+}
+
+// ---------------- vault 写入跨进程互斥 ----------------
+//
+// mtime 重校验只解决「陈旧缓存读/写」；两个进程**同时**走「重校验→改→save」
+// 仍会互相覆盖（都基于同一基线）。写序列全程持命名互斥体串行化：
+// 后到者进锁时 mtime 已变 → 重开拿到对方键 → 再写自己的，互不吞键。
+// 锁名 `Global\AIWorkAssistant.vault.save.{data_dir哈希前16}`（新增保护，
+// 无历史命名兼容包袱；scope 单段点分——内核对象命名空间无目录层级）
+struct VaultWriteGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    /// 仅占类型（零大小），使 windows 版 Self 不实现 Send——ReleaseMutex 须由
+    /// 获得所有权的线程调用，跨线程释放静默失败（对齐 tasks 侧 CrossProcLock）
+    #[cfg(windows)]
+    _not_send: std::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(windows)]
+impl VaultWriteGuard {
+    fn acquire(data_dir: &Path, wait_ms: u64) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let mut h = Sha256::new();
+        h.update(data_dir.to_string_lossy().as_bytes());
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let name: Vec<u16> = format!("Global\\AIWorkAssistant.vault.save.{}", &hex[..16])
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY：name 以 NUL 结尾；CreateMutexW 不拥有调用方内存
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("vault 写锁创建失败（GetLastError={err}）"));
+        }
+        let wait = unsafe { WaitForSingleObject(handle, wait_ms as u32) };
+        match wait {
+            // ABANDONED = 前持有者进程死亡，锁已被系统释放：照常接管（写入幂等且
+            // mtime 重校验会兜底一致性），不算失败
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self { handle, _not_send: std::marker::PhantomData }),
+            WAIT_TIMEOUT => {
+                unsafe { CloseHandle(handle) };
+                Err("vault 写锁被其他进程长期持有（超时），本轮放弃写入".into())
+            }
+            code => {
+                unsafe { CloseHandle(handle) };
+                Err(format!("vault 写锁等待失败（wait=0x{code:08X}）"))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for VaultWriteGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::ReleaseMutex;
+        // SAFETY：handle 为本结构 acquire 成功时创建，Drop 前无人释放
+        unsafe {
+            ReleaseMutex(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// macOS 实装：flock(2) 锁文件，对齐 Windows 命名 Mutex 的「进程崩溃由 OS 回收」
+/// 语义（fd 关闭即自动释放）。锁文件 `data_dir/conf/vault.save.{hash16}`，hash16
+/// 为 data_dir 短哈希。平台语义差异：flock 不可重入（同线程二次获取即 EWOULDBLOCK）；
+/// vault 写路径均为单次 acquire→改→drop，无嵌套。
+/// 审查 2026-12-01：csprng_fill/secret.rs 已有 macOS 实装，vault 写路径真实可达，
+/// 原 no-op 占位会使「重校验→改→save」并发窗口在 mac 上互不串行化（陈旧 GUI 进程
+/// save 可抹掉新录入凭据——2026-11-24 事故场景），故补实装而非占位。
+#[cfg(target_os = "macos")]
+struct VaultWriteGuard {
+    /// 持有锁文件句柄：Drop 关闭 fd 即释放 flock
+    _file: std::fs::File,
+}
+
+#[cfg(target_os = "macos")]
+impl VaultWriteGuard {
+    fn acquire(data_dir: &Path, wait_ms: u64) -> Result<Self, String> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::io::AsRawFd;
+        let mut h = Sha256::new();
+        h.update(data_dir.to_string_lossy().as_bytes());
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let lock_dir = data_dir.join("conf");
+        std::fs::create_dir_all(&lock_dir)
+            .map_err(|e| format!("vault 写锁目录创建失败（{}）", e))?;
+        let path = lock_dir.join(format!("vault.save.{}", &hex[..16]));
+        // truncate(false)：多进程并发打开同一锁文件，截断会互相破坏 fd 偏移语义
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .read(true)
+            .open(&path)
+            .map_err(|e| format!("vault 写锁文件创建失败（{}）", e))?;
+        // 轮询至 deadline（wait_ms=0 仅试一次）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(format!("vault 写锁等待失败（{}）", err));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("vault 写锁被其他进程长期持有（超时），本轮放弃写入".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for VaultWriteGuard {
+    fn drop(&mut self) {
+        // flock 随 fd 关闭自动释放；显式 unlock 仅为对称语义
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// 其他平台占位（本项目仅 Windows/macOS 发布，保 CI 单测可编译）。
+#[cfg(not(any(windows, target_os = "macos")))]
+struct VaultWriteGuard;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl VaultWriteGuard {
+    fn acquire(_data_dir: &Path, _wait_ms: u64) -> Result<Self, String> {
+        Ok(Self)
+    }
+}
 
 // ---------------- DPAPI（Windows 数据保护 API） ----------------
 
@@ -386,15 +548,40 @@ pub(crate) fn convert_to_v2_impl(key_path: &Path, blob: &[u8], pwd: &[u8], data_
 }
 
 /// 打开（并缓存）data_dir 对应的 vault，然后在持锁状态下执行 `f(sh)`。
-/// 首次调用时加载快照或创建新 client；主密码/快照打开失败保留 None 条目待下次重试。
+/// `write=true` 标记写路径：进锁前先取跨进程写互斥（防并发覆盖），save 成功后
+/// 记录新 mtime。首次调用时加载快照或创建新 client；主密码/快照打开失败保留
+/// None 条目待下次重试。
 fn with_open<T>(
     data_dir: &Path,
+    write: bool,
     f: impl FnOnce(&Stronghold) -> Result<T, String>,
 ) -> Result<T, String> {
+    // 写路径先拿跨进程互斥再进 VAULTS 临界区（锁序：vaultsave → VAULTS，
+    // 无反向获取路径，不成环）
+    let _write_guard = if write {
+        Some(VaultWriteGuard::acquire(data_dir, 10_000)?)
+    } else {
+        None
+    };
     // 锁中毒恢复：另一线程在持锁期间 panic 毒化锁时，直接恢复内部数据继续使用，
     // 而不是让「vault 锁已被毒化」错误在所有后续调用上永久传播
     let mut guard = VAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = data_dir.join("conf").join("vault.stronghold");
+    // 快照存在性必须在 Stronghold::new 之前判定（new 可能立即创建空快照文件）
+    let cur_stamp = snapshot_stamp(&path);
     let entry = guard.entry(data_dir.to_path_buf()).or_insert(None);
+    if let Some(h) = entry {
+        if h.disk_stamp != cur_stamp {
+            // 他进程重写过快照：缓存的是陈旧 client，缺他进程新写的键。
+            // 丢弃重开（读侧也重载——陈旧读会让 ensure_fresh 拿到已消耗的
+            // refresh_token，与写侧覆盖同等致命）
+            log_once(
+                data_dir,
+                "[vault] 快照已被其他进程更新，缓存已重载（检测到多进程并发访问 vault）",
+            );
+            *entry = None;
+        }
+    }
     if entry.is_none() {
         let conf = data_dir.join("conf");
         let _ = std::fs::create_dir_all(&conf);
@@ -414,7 +601,7 @@ fn with_open<T>(
         // 密钥/快照错配防护（issue #139）：快照存在但 load_client 失败，大概率是 vault_key.bin
         // 与快照不匹配（如共享迁移期间替换过密钥）——拒绝打开，禁止空 client 经 save() 覆盖原快照
         if sh.load_client(CLIENT_PATH.to_vec()).is_err() {
-            if snapshot_exists {
+            if cur_stamp.is_some() {
                 return Err(format!(
                     "vault 快照已存在但 client 加载失败（{}）：大概率 vault_key.bin 与快照不匹配（如迁移期间替换过密钥）。已拒绝打开，防止空 client 覆盖快照；请恢复匹配的密钥或快照备份",
                     path.display()
@@ -423,9 +610,36 @@ fn with_open<T>(
             sh.create_client(CLIENT_PATH.to_vec())
                 .map_err(|e| format!("创建 vault client 失败: {e}"))?;
         }
-        *entry = Some(sh);
+        *entry = Some(VaultHandle { sh, disk_stamp: cur_stamp });
     }
-    f(entry.as_ref().expect("with_open: 条目刚初始化必有句柄"))
+    let result = f(&entry.as_ref().expect("with_open: 条目刚初始化必有句柄").sh);
+    match result {
+        Ok(v) => {
+            if write {
+                // 本进程刚重写快照：记录新 mtime，省掉下一次访问的必要重载。
+                // 全程持写锁，stat 与 save 之间不会有他进程插入写盘
+                if let Some(h) = entry.as_mut() {
+                    h.disk_stamp = snapshot_stamp(&path);
+                }
+            }
+            Ok(v)
+        }
+        Err(e) => {
+            // 失败即弃缓存：client 状态可能已被改了一半（insert 成功 save 失败），
+            // 下次访问强制重开拿到权威磁盘状态
+            *entry = None;
+            Err(e)
+        }
+    }
+}
+
+/// 写路径统一入口：跨进程写互斥 + mtime 重校验 + 快照落盘串行化。
+/// 所有会 `sh.save()` 的调用（ns_set / ns_remove / Trae 家族账号凭据写删）必须走此入口
+fn with_open_write<T>(
+    data_dir: &Path,
+    f: impl FnOnce(&Stronghold) -> Result<T, String>,
+) -> Result<T, String> {
+    with_open(data_dir, true, f)
 }
 
 // ---------------- 通用命名空间凭证（WB / Qoder / 豆包等非 Trae 家族） ----------------
@@ -445,7 +659,7 @@ fn ns_vault_key(ns: &str, key: &str) -> Vec<u8> {
 /// 借此把故障期误判为 no_credential 的情况识别出来，避免触发永久禁用等
 /// 不可自愈的下游处置。
 pub fn available(data_dir: &Path) -> bool {
-    with_open(data_dir, |sh| {
+    with_open(data_dir, false, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -470,7 +684,7 @@ pub fn ns_get(data_dir: &Path, ns: &str, key: &str) -> Option<serde_json::Value>
     if ns.is_empty() || key.is_empty() {
         return None;
     }
-    with_open(data_dir, |sh| {
+    with_open(data_dir, false, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -494,7 +708,7 @@ pub fn ns_set(data_dir: &Path, ns: &str, key: &str, v: &serde_json::Value) -> Re
     if ns.is_empty() || key.is_empty() {
         return Err("命名空间凭证 key 为空".into());
     }
-    with_open(data_dir, |sh| {
+    with_open_write(data_dir, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -509,7 +723,7 @@ pub fn ns_set(data_dir: &Path, ns: &str, key: &str, v: &serde_json::Value) -> Re
 
 /// 删除命名空间凭证（失败仅日志，不阻断上层删除流程——残留加密记录无碍安全）
 pub fn ns_remove(data_dir: &Path, ns: &str, key: &str) {
-    let result = with_open(data_dir, |sh| {
+    let result = with_open_write(data_dir, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -576,7 +790,7 @@ pub fn load_accounts(state: &AppState) -> AccountsFile {
     // vault 不可用：降级返回 JSON 原样（占位 jwt 视为空，上层自行报错）；
     // 降级去重日志（macos_main 保留项）：读路径调用极频繁，仅首条落日志，
     // 恢复成功后复位（避免诊断盲区——本机曾因该静默降级整晚 401 无从定位）
-    match with_open(&state.data_dir, |sh| {
+    match with_open(&state.data_dir, false, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -662,7 +876,7 @@ fn wipe_placeholders(accounts: &mut AccountsFile) {
 
 /// 把非空凭据写入 vault：读旧值做字段级合并（防止空字段覆盖 vault 中的有效值），最后快照落盘
 fn write_vault_secrets(state: &AppState, accounts: &AccountsFile) -> Result<(), String> {
-    with_open(&state.data_dir, |sh| {
+    with_open_write(&state.data_dir, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -718,7 +932,7 @@ fn merge_entry(existing: Option<SecretEntry>, jwt_new: &str, rt_new: &str) -> Se
 
 /// 删除账号时同步清理 vault 记录（失败仅记录，不阻断账号删除）
 pub fn remove_secret(state: &AppState, uid: &str) {
-    let result = with_open(&state.data_dir, |sh| {
+    let result = with_open_write(&state.data_dir, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -828,6 +1042,13 @@ pub fn migrate_ns_on_startup(state: &AppState) {
             &state.data_dir,
             &format!("启动迁移: Qoder 凭证入 vault 失败（数据库未改动，明文保留待重试）: {e}"),
         ),
+    }
+    // ②-b CodeArts token store（codearts_tokens 表；AK/SK 明文挪入 vault）
+    if let Err(e) = crate::tasks::codearts_common::migrate_token_store(&state.data_dir) {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("启动迁移: CodeArts 凭证入 vault 失败（数据库未改动，明文保留待重试）: {e}"),
+        );
     }
     // ③ 豆包账号池（doubao_accounts 表）
     {

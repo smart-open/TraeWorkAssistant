@@ -30,15 +30,20 @@ use crate::tasks::qoder_upstream;
 /// Qoder 追加尾部：双源/三源模型的默认命中顺序保持改造前行为
 ///（Buddy → Trae），Qoder 池仅在前两者不可用或单源时接管（§9.1 零行为差异）
 pub fn default_priority() -> Vec<String> {
-    vec!["buddy".into(), "trae".into(), "qoder".into()]
+    vec!["buddy".into(), "trae".into(), "qoder".into(), "codearts".into()]
 }
 /// A2 审查修复：固定候选序共享常量（与缺省 priority 序对齐的尾部补全序）。
 /// dispatch 尾部补全与 unified_catalog 显示层「无显式序命中」回退共用——
 /// 此前显示层按 sources 插入序（trae→buddy→…）回退，与调度侧固定序漂移。
-pub const POOL_FIXED_ORDER: [TargetPool; 5] = [
+/// main 合并修正（2026-12）：default_priority 引入 CodeArts 第 4 位后，
+/// 尾部补全序必须与之一致（旧序 BuddyAi 在 CodeArts 前 → 实际候选序与
+/// 本常量错位，t12/t15/t16 系列断言失败暴露）。锁定池序：
+/// buddy → trae → qoder → codearts → buddy-ai → custom
+pub const POOL_FIXED_ORDER: [TargetPool; 6] = [
     TargetPool::Buddy,
     TargetPool::Trae,
     TargetPool::Qoder,
+    TargetPool::CodeArts,
     TargetPool::BuddyAi,
     TargetPool::Custom,
 ];
@@ -60,6 +65,9 @@ pub enum TargetPool {
     Custom,
     /// Qoder 上游（p3-3，gateway.qoder.com.cn 推理网关；Qoder 目录命中即源）
     Qoder,
+    /// CodeArts 上游（华为云码道，snap-access 推理网关；AK/SK 签名请求，
+    /// 目录命中即源；开关默认关，用户在资源调度页显式开启）
+    CodeArts,
 }
 
 impl TargetPool {
@@ -70,6 +78,7 @@ impl TargetPool {
             TargetPool::BuddyAi => "buddy-ai",
             TargetPool::Custom => "custom",
             TargetPool::Qoder => "qoder",
+            TargetPool::CodeArts => "codearts",
         }
     }
 
@@ -79,6 +88,7 @@ impl TargetPool {
             "buddy" => Some(TargetPool::Buddy),
             "buddy-ai" => Some(TargetPool::BuddyAi),
             "qoder" => Some(TargetPool::Qoder),
+            "codearts" => Some(TargetPool::CodeArts),
             // v3 拍板：custom 转正——前缀锁池（custom/xxx）与 per_model/priority
             // 写入 "custom" 随 parse 打通自然生效
             "custom" => Some(TargetPool::Custom),
@@ -225,6 +235,8 @@ pub enum DispatchError {
     WbDisabled,
     /// 仅 Qoder 源模型且 qoder_enabled=false（同 WbDisabled 语义镜像）
     QoderDisabled,
+    /// 仅 CodeArts 源模型且 codearts_enabled=false（同 WbDisabled 语义镜像）
+    CodeArtsDisabled,
     /// 仅 Trae 源模型且 trae_enabled=false（同族镜像；Trae 开关默认开，
     /// 关闭属用户显式动作，与"池耗尽 503"区分开）
     TraeDisabled,
@@ -248,6 +260,10 @@ pub enum DispatchError {
     /// 仅两处生产构造点（提前终止/循环尾，dispatch.rs 下部）携带真实链
     ///（pool_reasons 就地可用）；测试直调可传 None（无链即不产注记）
     NoHealthyWithOrder(TargetPool, Vec<TargetPool>, Option<String>),
+    /// 池内账号全部处于软冷却（上游限流）：应回 429 + 退避秒数，
+    /// 而非 503「无健康账号」——限流是瞬时的，退避后重试即可成功。
+    /// .0 = 目标池，.1 = 最早恢复秒数
+    PoolCooling(TargetPool, i64),
 }
 
 /// 选池结果
@@ -287,6 +303,10 @@ pub struct PoolCandidate {
 enum FallbackReason {
     NoHealthyAccount,
     ModelCooldown,
+    /// 池内账号全部处于**软冷却**（上游限流等短冷却），非「池空/无健康账号」。
+    /// 与 NoHealthyAccount 区分：前者应回 429 + 退避秒数（可立即重试），
+    /// 后者回 503（配置/凭据问题，重试无意义）。
+    PoolCooling,
 }
 
 impl FallbackReason {
@@ -294,6 +314,7 @@ impl FallbackReason {
         match self {
             FallbackReason::NoHealthyAccount => "no_healthy_account",
             FallbackReason::ModelCooldown => "model_cooldown",
+            FallbackReason::PoolCooling => "pool_cooling",
         }
     }
 }
@@ -324,6 +345,9 @@ struct ModelSources {
     /// Qoder 源（p3-3）：Qoder 目录命中（Some(目录归一化 id)）；
     /// upstreamKey/efforts 等请求素材由执行路径经 qoder_upstream::resolve 再查
     qoder: Option<String>,
+    /// CodeArts 源：CodeArts 目录命中（Some(目录归一化 model_id)）；
+    /// upstreamKey 等请求素材由执行路径经 codearts_catalog::resolve 再查
+    codearts: Option<String>,
     /// custom 上游组（P1::find_enabled_all 结果，空 = 无 custom 源；v3 第四源：
     /// 与 buddy/trae/qoder 并列参与源集合判定与 fallback 管线，组内选路/熔断
     /// 由 custom_lb 在执行路径自理，pool_health 仅判「任一上游未熔断」）
@@ -340,6 +364,7 @@ impl ModelSources {
         wb_enabled: bool,
         qoder_enabled: bool,
         buddy_ai_enabled: bool,
+        codearts_enabled: bool,
     ) -> usize {
         let mut n = 0;
         if self.trae && trae_enabled {
@@ -358,6 +383,9 @@ impl ModelSources {
             n += 1;
         }
         if self.qoder.is_some() && qoder_enabled {
+            n += 1;
+        }
+        if self.codearts.is_some() && codearts_enabled {
             n += 1;
         }
         // custom 上游组（v3 第四源）：组非空即独立失败域计数（组内熔断细节由
@@ -379,6 +407,7 @@ impl ModelSources {
                 self.buddy.is_some() && (self.buddy_intl_only || self.buddy_in_both)
             }
             TargetPool::Qoder => self.qoder.is_some(),
+            TargetPool::CodeArts => self.codearts.is_some(),
             TargetPool::Custom => !self.custom.is_empty(),
         }
     }
@@ -391,6 +420,7 @@ impl ModelSources {
         wb_enabled: bool,
         qoder_enabled: bool,
         buddy_ai_enabled: bool,
+        codearts_enabled: bool,
     ) -> bool {
         match pool {
             TargetPool::Trae => self.trae && trae_enabled,
@@ -404,6 +434,7 @@ impl ModelSources {
                     && (self.buddy_intl_only || self.buddy_in_both)
             }
             TargetPool::Qoder => self.qoder.is_some() && qoder_enabled,
+            TargetPool::CodeArts => self.codearts.is_some() && codearts_enabled,
             // v3：custom 为真源判定（原恒 false 仅为匹配穷尽）——组非空即可候选，
             // 全熔断由 pool_health 拦截走 fallback
             TargetPool::Custom => !self.custom.is_empty(),
@@ -469,6 +500,9 @@ fn bind_pool_order(b: &str) -> Vec<TargetPool> {
     } else if b == "buddy-ai" {
         // buddy-ai 绑定：国际档优先，国内 Buddy 兜底（同源回退不跨账号体系）
         vec![TargetPool::BuddyAi, TargetPool::Buddy, TargetPool::Trae]
+    } else if b == "codearts" {
+        // CodeArts 绑定：CodeArts 优先，Buddy/Trae 兜底
+        vec![TargetPool::CodeArts, TargetPool::Buddy, TargetPool::Trae]
     } else {
         vec![TargetPool::Buddy, TargetPool::Trae]
     }
@@ -507,15 +541,22 @@ pub fn resolve_target(
     // ② 模型名归一化（四段管线）+ Buddy 源判定：管线命中目录 → Buddy 源存在
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = super::wb_catalog::load(&state.data_dir);
-    let r = wb_model_route::resolve(&cfg, &catalog, model);
-    // Intl 目录动态化（2026-10-15）：动态抓取结果优先（kv buddy_ai_model_catalog），
-    // 缺失回落内置静态表——/v3/config 实抓成功后倍率/上下文即随动态目录生效
-    let intl_catalog = super::wb_catalog::buddy_ai_load(&state.data_dir);
     // buddy-ai 国际档开关（阶段 2）：显式开启制，默认关（前移读取：Intl 专属
-    // id 折入与双收录判定均以本开关为前提）
+    // id 折入与双收录判定均以本开关为前提；Intl 直连判定（⓪）同样要先于 resolve）
     let buddy_ai_enabled = state
         .buddy_ai_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
+    // Intl 目录动态化（2026-10-15）：动态抓取结果优先（kv buddy_ai_model_catalog），
+    // 缺失回落内置静态表——/v3/config 实抓成功后倍率/上下文即随动态目录生效
+    // 先于 resolve 加载：Intl 直连判定（⓪）需要它——否则 gpt-*/gemini-* 真实模型
+    // 会被内置系列通配改写成 CN 目录模型（详见 resolve_with_intl 注释）
+    let intl_catalog = super::wb_catalog::buddy_ai_load(&state.data_dir);
+    let r = wb_model_route::resolve_with_intl(
+        &cfg,
+        &catalog,
+        if buddy_ai_enabled { Some(&intl_catalog) } else { None },
+        model,
+    );
     // 审查修复（buddy-ai Intl 专属模型误路由）：CN 目录未命中时并查 Intl 目录
     //（§4.4 Global 专属模型可路由）——deepseek-v4.1-flash / gpt-* 等 Intl 专属 id
     // 不在 CN 目录，原实现 buddy_hit=None → 落 Trae 透传语义被误路由 Trae 上游。
@@ -624,13 +665,16 @@ pub fn resolve_target(
     // v1 不做路由后缀剥离（-thinking/-max 是 WB/Trae 侧机制），请求素材由执行路径按条目再查
     let qoder_hit = qoder_upstream::resolve(model, qoder_upstream::QoderRegion::Cn)
         .and_then(|entry| entry.get("id").and_then(Value::as_str).map(str::to_string));
+    // ③⁻ CodeArts 源判定：目录 canonical 命中（upstream_key/model_id 由执行路径
+    // 再查 codearts_catalog::resolve；此处只做源存在性与归一化 id 判定）
+    let codearts_hit = crate::tasks::codearts_catalog::resolve(model).map(|(_, id)| id);
     let trae_final = if buddy_hit.0.is_none() {
         if in_trae(model) {
             // 整名命中：真模型名透传，不做任何后缀剥离
             (model.to_string(), None, false)
-        } else if qoder_hit.is_some() {
-            // Qoder 目录命中且整名未命中 Trae 列表：跳过后缀剥离，整名保留
-            // （剥离只服务 WB/Trae 侧机制，此处剥离会把 Qoder 专属模型改写为
+        } else if qoder_hit.is_some() || codearts_hit.is_some() {
+            // Qoder / CodeArts 目录命中且整名未命中 Trae 列表：跳过后缀剥离，整名保留
+            // （剥离只服务 WB/Trae 侧机制，此处剥离会把其专属模型改写为
             // 基名误路由 Trae）
             (model.to_string(), None, false)
         } else if let Some((base, hint)) = wb_model_route::strip_route_suffix(model, &cfg)
@@ -679,7 +723,10 @@ pub fn resolve_target(
     // 否则 Priority 策略下 Trae 排在 custom 之前，自建中转模型会被截胡打到
     // Trae 上游报「模型不存在」；Smart 下仅靠「Trae 未声明倍率后置」侥幸正确
     let trae_hit = !trae_model_disabled
-        && ((buddy_hit.0.is_none() && qoder_hit.is_none() && custom_group.is_empty())
+        && ((buddy_hit.0.is_none()
+            && qoder_hit.is_none()
+            && codearts_hit.is_none()
+            && custom_group.is_empty())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
     let sources = ModelSources {
         buddy: buddy_hit.0,
@@ -692,6 +739,7 @@ pub fn resolve_target(
         trae: trae_hit,
         trae_final,
         qoder: qoder_hit,
+        codearts: codearts_hit,
         // v3 第四源：custom 上游组（P1 find_enabled_all，与 buddy/qoder 判定并列
         // 全量收集后按序筛选同构；命中信息由执行路径重新按 data_dir 读取一致性
         // 由 config_cache 5s TTL 保证，此处仅做源存在性与健康判定）
@@ -704,6 +752,9 @@ pub fn resolve_target(
         .load(std::sync::atomic::Ordering::Relaxed);
     let trae_enabled = state
         .trae_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let codearts_enabled = state
+        .codearts_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
     // 仅 Buddy 源模型 + wb_enabled=false → 显式报错（§4.3：保持现有
     // wb_upstream_disabled 语义；"关闭"与"不可用"是两个概念）。
@@ -721,8 +772,10 @@ pub fn resolve_target(
             wb_enabled,
             qoder_enabled,
             buddy_ai_enabled,
+            codearts_enabled,
         )
         && !(sources.qoder.is_some() && qoder_enabled)
+        && !(sources.codearts.is_some() && codearts_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::WbDisabled);
@@ -732,15 +785,27 @@ pub fn resolve_target(
         && !sources.trae
         && sources.buddy.is_none()
         && !qoder_enabled
+        && sources.codearts.is_none()
         && sources.custom.is_empty()
     {
         return Err(DispatchError::QoderDisabled);
+    }
+    // 仅 CodeArts 源模型 + codearts_enabled=false → 同语义镜像
+    if sources.codearts.is_some()
+        && !sources.trae
+        && sources.buddy.is_none()
+        && sources.qoder.is_none()
+        && !codearts_enabled
+        && sources.custom.is_empty()
+    {
+        return Err(DispatchError::CodeArtsDisabled);
     }
     // 仅 Trae 源模型 + trae_enabled=false → 同族镜像（Trae 开关默认开，
     // 关闭属用户显式动作，与"池耗尽 503"区分开）
     if sources.trae
         && sources.buddy.is_none()
         && sources.qoder.is_none()
+        && sources.codearts.is_none()
         && !trae_enabled
         && sources.custom.is_empty()
     {
@@ -777,7 +842,7 @@ pub fn resolve_target(
         };
         if let Some(pool) = sticky_pool {
             if bind.map_or(true, |b| pool.as_str() == b)
-                && sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled)
+                && sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
                 && pool_healthy(state, pool, &sources, wb_enabled, key_allowed_for(pool).as_ref())
             {
                 record_sticky(state, sk, pool);
@@ -815,7 +880,7 @@ pub fn resolve_target(
                         // Custom 胜出不收链（审查 A-L3：无消费者）；同池去重（审查 A-M3）
                         if p == pool
                             || p == TargetPool::Custom
-                            || !sources.available(p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled)
+                            || !sources.available(p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
                         {
                             continue;
                         }
@@ -849,7 +914,7 @@ pub fn resolve_target(
         // issue #90 修复③a：单池候选（不追加其他池，无跨池回退）
         vec![p]
     } else if let Some(b) = bind {
-        // b 经 parse_bind_pool 归一化，仅可能为 "trae"/"buddy"/"buddy-ai"/"qoder"/"custom"，无需再 parse
+        // b 经 parse_bind_pool 归一化，仅可能为 "trae"/"buddy"/"buddy-ai"/"qoder"/"codearts"/"custom"，无需再 parse
         bind_pool_order(b)
     } else {
         policy
@@ -863,12 +928,13 @@ pub fn resolve_target(
     };
     // per_model / 绑定序可能只写了部分池：其余可用源追加尾部，保证多源回退有序
     // （issue #90 修复③a：前缀锁定 = 单池候选，不追加。v3：custom 尾部兜底位——
-    // 默认候选序 = [buddy, trae, qoder, custom]）
+    // 默认候选序 = [buddy, trae, qoder, codearts, buddy-ai, custom]）
     if forced_pool.is_none() {
-        // 尾部补全固定序与缺省 priority 序对齐（[buddy, trae, qoder, buddy-ai,
-        // custom]）——审查修复：旧序把 buddy-ai 插在 trae 之前，Key 绑定 custom
-        // 等部分序回退时 buddy-ai 会先于 trae/qoder 接管，与默认候选序口径不一
-        // （A2 审查修复：序抽 POOL_FIXED_ORDER 共享常量，与显示层回退同源）
+        // 尾部补全固定序与缺省 priority 序对齐（[buddy, trae, qoder, codearts,
+        // buddy-ai, custom]，序抽 POOL_FIXED_ORDER 共享常量）——审查修复：旧序把
+        // buddy-ai 插在 trae 之前，Key 绑定 custom 等部分序回退时 buddy-ai 会先于
+        // trae/qoder 接管，与默认候选序口径不一（序漂移修复：与 default_priority
+        // 同源，CodeArts 位次插在 qoder 之后 buddy-ai 之前）
         for p in POOL_FIXED_ORDER {
             if !order.contains(&p) {
                 order.push(p);
@@ -881,7 +947,7 @@ pub fn resolve_target(
     if forced_pool.is_none() && bind.is_none()
         && policy.strategy == DispatchStrategy::Smart
         && policy.per_model.get(&canonical).is_none()
-        && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled) >= 2
+        && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) >= 2
     {
         order = smart_pool_order(state, &order, &canonical, &catalog, &intl_catalog, &sources);
     }
@@ -889,7 +955,7 @@ pub fn resolve_target(
     let preferred = order
         .iter()
         .copied()
-        .find(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled));
+        .find(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled));
 
     let mut fallback_from: Option<(TargetPool, FallbackReason)> = None;
     // issue #136 逐池归因：记录候选序中每个池的失败原因（switch_off/no_source / 账号不健康 /
@@ -901,7 +967,7 @@ pub fn resolve_target(
     let mut win: Option<(TargetPool, String, Option<String>, bool)> = None;
     let mut chain: Vec<PoolCandidate> = Vec::new();
     for (i, pool) in order.iter().copied().enumerate() {
-        if !sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled) {
+        if !sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) {
             // 审查 F-3 修复（issue #186 移植）：原 unavailable 二义（「上游开关未启用」
             // 与「该池无此模型源」混用），用户无从判断该开开关还是换模型——细分为
             // switch_off（源存在，去开开关）/ no_source（该池目录不含此模型）
@@ -985,9 +1051,9 @@ pub fn resolve_target(
                 //（旧 is_dual 把已停用池也计入家族数）
                 let has_next = order[i + 1..]
                     .iter()
-                    .any(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled));
+                    .any(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled));
                 let can_fallback = policy.fallback
-                    && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled) >= 2
+                    && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) >= 2
                     && has_next;
                 if !can_fallback {
                     // issue #136：提前终止（无更多回退目标）同样落逐池归因——实证
@@ -1023,6 +1089,25 @@ pub fn resolve_target(
                             )
                             .unwrap_or(0) as i64;
                             DispatchError::ModelCooling(secs, TargetPool::Qoder)
+                        }
+                        // CodeArts 模型级冷却同构映射：独立静态表（与 WB 池隔离）
+                        (TargetPool::CodeArts, FallbackReason::ModelCooldown) => {
+                            let secs = super::codearts_route::model_cooling_remaining_secs(
+                                &sources.codearts.clone().unwrap_or_default(),
+                            )
+                            .unwrap_or(0) as i64;
+                            DispatchError::ModelCooling(secs, TargetPool::CodeArts)
+                        }
+                        // CodeArts 池全在软冷却（上游限流）：回 429 + 退避秒数，
+                        // 不回 503「无健康账号」——限流瞬时，退避后重试即可成功
+                        (TargetPool::CodeArts, FallbackReason::PoolCooling) => {
+                            let secs = state
+                                .codearts_pool
+                                .soft_cooldown_stats()
+                                .1
+                                .map(|t| t.saturating_sub(now_ts()).max(1))
+                                .unwrap_or(60);
+                            DispatchError::PoolCooling(TargetPool::CodeArts, secs)
                         }
                         // 审查修复：提前终止路径同样携带实际候选序——普通
                         // NoHealthy 会让 routes 层回退 POOL_FIXED_ORDER 硬编码序，
@@ -1136,6 +1221,7 @@ fn smart_pool_order(
     let wb_stats = state.wb_pool.stats();
     let buddy_ai_stats = state.buddy_ai_pool.stats();
     let qoder_stats = state.qoder_pool.stats();
+    let codearts_stats = state.codearts_pool.stats();
     // 倍率数据源：Buddy = wb 目录原始值（0 = 免费）；Trae = 官网同步声明值（None = 未声明）；
     // Qoder = 目录 credits 文本解析（"x0.1 credits" → 0.1）。
     // 各列表均为内存缓存，热路径零磁盘读
@@ -1185,6 +1271,28 @@ fn smart_pool_order(
                 .and_then(Value::as_str)
                 .and_then(qoder_upstream::credits_rate_of)
         });
+    // CodeArts 倍率键：目录条目 rate 直接取（未声明 None 后置）
+    // 目录经 list_models()（kv 缓存）逐条 canonical 匹配——resolve 返回
+    // (upstream_key, model_id) 无 rate，故此处自取条目 JSON。
+    // 审查修复 2026-12-01（M1）：sources.codearts 存的是条目原始大小写 id
+    //（"GLM-5.2" 等），此前与 canonical_of(条目) 比较恒不命中 → Smart 策略下
+    // CodeArts 倍率排序静默失效；两侧同 canonical 后再比对
+    let codearts_rate = sources
+        .codearts
+        .as_ref()
+        .and_then(|id| {
+            let target = crate::tasks::codearts_catalog::canonical_of(id);
+            if target.is_empty() {
+                return None;
+            }
+            crate::tasks::codearts_catalog::list_models().into_iter().find(|m| {
+                let cid = m.get("id").and_then(Value::as_str).unwrap_or("");
+                let cname = m.get("name").and_then(Value::as_str).unwrap_or("");
+                crate::tasks::codearts_catalog::canonical_of(cid) == target
+                    || crate::tasks::codearts_catalog::canonical_of(cname) == target
+            })
+        })
+        .and_then(|m| m.get("rate").and_then(Value::as_f64));
     // custom 组倍率键（v3 四池参与）：组内最小 rate 正常参与（rate=0 免费上游
     // 可在 Smart 下自然胜出）；到期/积分两键无数据按后置处理，不阻塞排序
     let custom_rate = sources
@@ -1200,6 +1308,7 @@ fn smart_pool_order(
             // 未收录 Intl 目录回退 CN 目录值；R-9 同账号体系定价同构），积分快照取国际池
             TargetPool::BuddyAi => (buddy_ai_stats, buddy_ai_rate),
             TargetPool::Qoder => (qoder_stats, qoder_rate),
+            TargetPool::CodeArts => (codearts_stats, codearts_rate),
             // custom：到期 = i64::MAX 后置、倍率 = 组内最小 rate 正常参与、
             // 积分和 = f64::MIN（-total = f64::MAX，第三键后置）
             TargetPool::Custom => ((None, f64::MIN), custom_rate),
@@ -1308,6 +1417,30 @@ fn pool_health(
             }
             Ok(())
         }
+        TargetPool::CodeArts => {
+            // 模型级冷却预检（与 Buddy/Qoder 同构）：上游 429 后窗口内快速回退——
+            // 多源交由后续池，单源在 resolve_target 显式 429
+            if super::codearts_route::model_cooling_remaining_secs(
+                &sources.codearts.clone().unwrap_or_default(),
+            )
+            .is_some()
+            {
+                return Err(FallbackReason::ModelCooldown);
+            }
+            // 池级软冷却预检（main 侧 PoolCooling 语义）：全部账号处于软冷却
+            // （上游限流）→ 区别于「无健康账号」，可退避重试；
+            // soft_cooldown_stats 返回 (冷却中账号数, 最早解冻时间)——健康账号
+            // 总数 ≥ 冷却数才有可选账号，恒等时全池冷却
+            let entries_total = state.codearts_pool.count();
+            let (cooling_count, _) = state.codearts_pool.soft_cooldown_stats();
+            if entries_total > 0 && cooling_count >= entries_total {
+                return Err(FallbackReason::PoolCooling);
+            }
+            if !state.codearts_pool.has_selectable_in(allowed, false) {
+                return Err(FallbackReason::NoHealthyAccount);
+            }
+            Ok(())
+        }
         // v3：custom 上游组健康判定——任一上游未熔断且（若 Key 绑定白名单）
         // 在 allowed 内即可候选（组内选路跳过熔断与白名单外条目；全不可选 →
         // NoHealthyAccount 走现有 fallback 按序回退下一池）。审查修复：预检
@@ -1360,6 +1493,8 @@ fn final_model_for(pool: TargetPool, sources: &ModelSources, request_model: &str
         TargetPool::Trae => sources.trae_final.0.clone(),
         // Qoder：目录归一化 id（去空白形态，执行路径据此 resolve 请求素材）
         TargetPool::Qoder => sources.qoder.clone().unwrap_or_default(),
+        // CodeArts：目录归一化 model_id（执行路径据此查 upstream_key）
+        TargetPool::CodeArts => sources.codearts.clone().unwrap_or_default(),
         TargetPool::Custom => request_model.to_string(),
     }
 }
@@ -1371,6 +1506,8 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
         TargetPool::Trae => sources.trae_final.1.clone(),
         // Qoder：v1 无路由级 effort 通道（思考档位由执行路径按目录条目解析）
         TargetPool::Qoder => None,
+        // CodeArts：v1 无路由级 effort 通道
+        TargetPool::CodeArts => None,
         TargetPool::Custom => None,
     }
 }
@@ -1380,7 +1517,7 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
 fn max_mode_for(pool: TargetPool, sources: &ModelSources) -> bool {
     match pool {
         TargetPool::Trae => sources.trae_final.2,
-        TargetPool::Buddy | TargetPool::BuddyAi | TargetPool::Custom | TargetPool::Qoder => false,
+        TargetPool::Buddy | TargetPool::BuddyAi | TargetPool::Custom | TargetPool::Qoder | TargetPool::CodeArts => false,
     }
 }
 
@@ -1414,6 +1551,8 @@ fn pool_sticky_ttl_secs(state: &ApiSharedState, pool: TargetPool) -> u64 {
         TargetPool::Buddy => &state.wb_pool_sticky_ttl_secs,
         TargetPool::BuddyAi => &state.buddy_ai_pool_sticky_ttl_secs,
         TargetPool::Qoder => &state.qoder_pool_sticky_ttl_secs,
+        // CodeArts：per-pool 独立配置（models.rs 定义 + api_pool.json 读写/热更新）
+        TargetPool::CodeArts => &state.codearts_pool_sticky_ttl_secs,
     };
     cell.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1558,6 +1697,15 @@ mod tests {
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
+            codearts_pool: super::super::pool::ApiPool::new(),
+            codearts_enabled: AtomicBool::new(false),
+            codearts_identity: None,
+            codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),
+            codearts_sticky_enabled: AtomicBool::new(false),
+            codearts_sticky: super::super::wb_sticky::StickyStore::default(),
+            codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
+            codearts_sanitize: AtomicBool::new(true),
             custom_upstream_sticky: std::sync::Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
         });
@@ -2266,6 +2414,7 @@ mod tests {
                 TargetPool::Buddy,
                 TargetPool::BuddyAi,
                 TargetPool::Trae,
+                TargetPool::CodeArts,
                 TargetPool::Custom,
             ],
         );
@@ -2290,12 +2439,14 @@ mod tests {
             // 提前终止发生在首个「有源但无后继可用源」的失败池 = Buddy
             TargetPool::Buddy,
             // per_model [buddy-ai, trae] + 尾部按 POOL_FIXED_ORDER 补全
-            // （Buddy 不在 per_model 序中，补全时排在 Trae 之后）
+            // （Buddy/Qoder 不在 per_model 序中，补全时排在其后；main 合并后
+            // default_priority 含 codearts，补全尾序多出 CodeArts 位）
             &[
                 TargetPool::BuddyAi,
                 TargetPool::Trae,
                 TargetPool::Buddy,
                 TargetPool::Qoder,
+                TargetPool::CodeArts,
                 TargetPool::Custom,
             ],
         );
@@ -2520,7 +2671,7 @@ mod tests {
 
     // ---------- 策略加载与合法性 ----------
 
-    /// 策略文件缺失 → 默认 ["buddy","trae","qoder"]；非法池名被过滤
+    /// 策略文件缺失 → 默认 ["buddy","trae","qoder","codearts"]；非法池名被过滤
     #[test]
     fn t21_policy_missing_and_invalid_values() {
         let dir = std::env::temp_dir().join(format!("twa_policy_{}", std::process::id()));
@@ -2529,7 +2680,7 @@ mod tests {
         let p = load_policy(&dir);
         assert_eq!(
             p.priority,
-            vec!["buddy".to_string(), "trae".to_string(), "qoder".to_string()]
+            vec!["buddy".to_string(), "trae".to_string(), "qoder".to_string(), "codearts".to_string()]
         );
         assert!(p.fallback);
         // 非法值（kv 直写）
@@ -2941,6 +3092,7 @@ mod tests {
                 TargetPool::Trae,
                 TargetPool::Buddy,
                 TargetPool::Qoder,
+                TargetPool::CodeArts,
                 TargetPool::BuddyAi,
                 TargetPool::Custom,
             ],
@@ -3143,6 +3295,7 @@ mod tests {
             trae: false,
             trae_final: (m.to_string(), None, false),
             qoder: None,
+            codearts: None,
             custom: Vec::new(),
         };
         let sources = mk_sources("kimi");
@@ -3376,6 +3529,50 @@ mod tests {
         );
     }
 
+    /// 种一个 CodeArts 目录条目（tests 模块）。codearts_catalog::resolve 走
+    /// 进程级 DATA_DIR（OnceLock，生产由启动装配注册），fixture 的临时目录
+    /// 不可见——故统一种入本进程唯一的共享目录并注册之（get_or_init 幂等，
+    /// 各测试种同一模型条目，SQLite 并发写有锁保护，目录内容一致无竞态）。
+    /// codearts_enabled 由各测试自行控制（默认关，t41b 需关态、t42b+ 需开态）
+    fn seed_codearts(model: &str) {
+        use crate::tasks::codearts_catalog;
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let d = std::env::temp_dir().join(format!(
+                "twa_dispatch_codearts_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("data")).unwrap();
+            codearts_catalog::set_data_dir(&d);
+            d
+        });
+        let entry = serde_json::json!({
+            "modelId": model,
+            "upstreamKey": format!("ca_{}", model),
+            "rate": 1.0,
+        });
+        codearts_catalog::seed_for_test(dir, model, &entry);
+    }
+
+    /// 种 CodeArts 池健康账号（main 侧 seed_codearts 的账号语义，路由测试用——
+    /// 目录条目只决定源存在性，池健康由账号决定）
+    fn seed_codearts_account(f: &Fixture, uids: &[&str]) {
+        let accounts: Vec<super::super::pool::CodeartsSyncAccount> = uids
+            .iter()
+            .map(|uid| super::super::pool::CodeartsSyncAccount {
+                uid: (*uid).into(),
+                name: "ca-acc".into(),
+                enabled: true,
+                credits: Some(100.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+            })
+            .collect();
+        let enabled: Vec<String> = uids.iter().map(|u| (*u).to_string()).collect();
+        f.state.codearts_pool.sync_from_codearts(&accounts, &enabled);
+    }
+
     /// 仅 Qoder 源模型（MiniMax-M2.7 为 Qoder 目录独有；Sonus 已按产品决策
     /// 下线，见 qoder_upstream::REMOVED_MODEL_IDS）+ 池健康 → Qoder 接管
     #[test]
@@ -3479,5 +3676,73 @@ mod tests {
         let r = f.resolve("glm-5.3").unwrap();
         assert_eq!(r.pool, TargetPool::Buddy);
         assert!(r.fallback_from.is_none(), "源剔除不算回退");
+    }
+
+    // ---------- CodeArts 源（main 侧移植） ----------
+
+    /// 仅 CodeArts 源模型 + codearts_enabled=false → 显式报错（WbDisabled 镜像语义）
+    #[test]
+    fn t41b_codearts_only_disabled_errors() {
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        // codearts-test-model 不命中 WB 内置表/Trae 列表/Qoder 兜底表
+        //（glm-5.3 在 WB 内置表会引入 buddy 源；claude-* 会被 wb_model_route
+        // 通配改写为 glm-5.3，均不能用作 codearts 独有名）
+        seed_codearts("codearts-test-model");
+        f.state
+            .codearts_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            f.resolve("codearts-test-model").unwrap_err(),
+            DispatchError::CodeArtsDisabled
+        );
+    }
+
+    /// 仅 CodeArts 源 + 池空 → 503 NoHealthyWithOrder(CodeArts)，不跨池回退
+    #[test]
+    fn t42b_codearts_only_exhausted_errors() {
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f.state
+            .codearts_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        seed_codearts("codearts-test-model");
+        assert_no_healthy_with_order(
+            f.resolve("codearts-test-model").unwrap_err(),
+            TargetPool::CodeArts,
+            &POOL_FIXED_ORDER,
+        );
+    }
+
+    /// buddy+codearts 双源模型：wb_enabled=false 且 codearts_enabled=true
+    /// → 不误报 WbDisabled，路由 CodeArts（三源早退对称性，CodeArts 版 t43）
+    #[test]
+    fn t43b_buddy_codearts_dual_source_wb_off_routes_codearts() {
+        // hy4 仅在 WB 内置目录（Trae 内置表无 → trae 源不存在，t12 同证），
+        // codearts 共享目录种同条目 → 双源；wb 关 + codearts 开 → 路由 CodeArts
+        let f = fixture(&[], None, Some(&policy_default()));
+        seed_codearts("hy4");
+        seed_codearts_account(&f, &["ca-a"]);
+        f.state
+            .codearts_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .wb_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let r = f.resolve("hy4").unwrap();
+        assert_eq!(r.pool, TargetPool::CodeArts);
+    }
+
+    /// buddy+codearts 双源模型：wb 与 codearts 双双关闭 → WbDisabled 先命中
+    /// （默认优先级 Buddy 居首，关闭侧语义以 Buddy 为准，CodeArts 版 t44）
+    #[test]
+    fn t44b_buddy_codearts_dual_source_both_off_errors() {
+        let f = fixture(&[], None, Some(&policy_default()));
+        seed_codearts("hy4");
+        f.state
+            .wb_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            f.resolve("hy4").unwrap_err(),
+            DispatchError::WbDisabled
+        );
     }
 }

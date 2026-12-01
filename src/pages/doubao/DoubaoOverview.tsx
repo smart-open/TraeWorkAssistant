@@ -197,7 +197,8 @@ function CheckinResultsCard({ trend }: { trend: DoubaoCheckinTrendPoint[] }) {
         <h3 className="font-medium">近 30 天签到结果</h3>
         <div className="flex items-center gap-1.5 text-xs">
           <Badge tone={sums.ok > 0 ? 'green' : 'slate'}>成功 {sums.ok}</Badge>
-          {sums.skip > 0 && <Badge tone="slate">跳过 {sums.skip}</Badge>}
+          {/* 汇总徽标须含跳过段，与下方堆叠柱（ok+already+skip+failed）合计一致 */}
+          <Badge tone={sums.skip > 0 ? 'amber' : 'slate'}>跳过 {sums.skip}</Badge>
           <Badge tone={sums.failed > 0 ? 'red' : 'slate'}>失败 {sums.failed}</Badge>
         </div>
       </div>

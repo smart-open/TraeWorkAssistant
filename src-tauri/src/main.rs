@@ -461,8 +461,10 @@ fn main() {
             commands::api_server::pool_status,
             commands::api_server::wb_pool_status,
             commands::api_server::qoder_pool_status,
+            commands::api_server::codearts_pool_status,
             commands::api_server::buddy_ai_pool_status,
             commands::api_server::qoder_catalog_sync,
+            commands::api_server::codearts_catalog_sync,
             commands::api_server::api_logs_list,
             commands::api_server::api_logs_detail,
             commands::api_server::api_logs_search,
@@ -476,6 +478,7 @@ fn main() {
             commands::api_server::api_buddy_ai_usage_stats,
             commands::api_server::api_custom_usage_stats,
             commands::api_server::api_qoder_usage_stats,
+            commands::api_server::api_codearts_usage_stats,
             commands::api_server::api_keys_list,
             commands::api_server::api_keys_save,
             commands::api_server::api_wb_catalog_sync,
@@ -500,6 +503,9 @@ fn main() {
             commands::api_server::retry_budget_set,
             commands::api_server::pseudo_keepalive_get,
             commands::api_server::pseudo_keepalive_set,
+            // 伪流式首字降级阈值（issue #213 P3-3）
+            commands::api_server::pseudo_ttft_fallback_get,
+            commands::api_server::pseudo_ttft_fallback_set,
             commands::api_server::api_unified_models,
             commands::api_server::dispatch_policy_get,
             commands::api_server::dispatch_policy_set,
@@ -684,6 +690,30 @@ fn main() {
             commands::qoder::qoder_accounts_import,
             commands::qoder::qoder_env_reset_items,
             commands::qoder::qoder_env_reset,
+            // CodeArts（华为云码道，国内站）：AK/SK 入池 + 每日签到 + 积分
+            commands::codearts::codearts_settings_get,
+            commands::codearts::codearts_settings_set,
+            commands::codearts::codearts_accounts_list,
+            commands::codearts::codearts_accounts_export,
+            commands::codearts::codearts_accounts_import_preview,
+            commands::codearts::codearts_accounts_import,
+            commands::codearts::codearts_account_import_ak_sk,
+            commands::codearts::codearts_account_save,
+            commands::codearts::codearts_account_remove,
+            commands::codearts::codearts_checkin_start,
+            commands::codearts::codearts_checkin_results,
+            commands::codearts::codearts_checkin_task_register,
+            commands::codearts::codearts_checkin_task_status,
+            commands::codearts::codearts_checkin_task_unregister,
+            commands::codearts::codearts_credits_fetch,
+            commands::codearts::codearts_credits_history_list,
+            commands::codearts::codearts_usage_sync,
+            commands::codearts::codearts_usage_daily_query,
+            commands::codearts::codearts_usage_status,
+            commands::codearts::codearts_usage_sessions_query,
+            commands::codearts::codearts_oauth_login,
+            commands::codearts::codearts_oauth_cancel,
+            commands::codearts::codearts_oauth_submit_code,
             tasks::scheduler::scheduler_status,
         ])
         .setup(|app| {
@@ -1041,6 +1071,13 @@ fn main() {
                 let app2 = app.handle().clone();
                 let st = app.state::<AppState>();
                 commands::qoder::startup_auto_checkin(&app2, &st);
+            }
+
+            // CodeArts 启动自动补签：独立开关，与 Qoder/WB 补签互不影响
+            {
+                let app2 = app.handle().clone();
+                let st = app.state::<AppState>().inner().clone();
+                commands::codearts::startup_auto_checkin(app2, st);
             }
 
             // CodeBuddy CLI 五重防护自动轮换（F-59）：独立后台线程按检查间隔执行，

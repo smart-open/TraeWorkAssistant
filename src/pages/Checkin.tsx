@@ -459,7 +459,7 @@ export default function Checkin() {
       <CheckinCalendarCard
         title="活动档期日历"
         days={calDays}
-        footnote="档期：每日定时任务到点自动签到（时刻见环境配置） · Windows 计划任务兜底 · 汇总趋势（无逐账号明细）"
+        footnote="档期：每日定时任务到点自动签到（时刻见环境配置） · 应用内调度器驱动 · 汇总趋势（无逐账号明细）"
       />
 
       <div className="mt-5 text-xs text-slate-400">

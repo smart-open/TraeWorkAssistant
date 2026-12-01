@@ -82,6 +82,15 @@ const TASKS: &[SchedTask] = &[
     // F-80 Qoder 每日签到：默认 10:15 单次覆盖「0 点签到」与「10:00 登录奖励」双活动
     //（§2.2 调度设计结论；settings.qoder_checkin_hhmm 可改，任务配置页）
     SchedTask { key: "qoder-checkin", name: "Qoder 每日签到", hhmm: "10:15", kind: "fix" },
+    // CodeArts 每日签到（华为云码道，积分制套餐用户每日最高 1000 积分）：
+    // 默认 10:15（与 codearts_settings.checkin_hhmm 默认一致，settings 可改错峰）
+    SchedTask { key: "codearts-checkin", name: "CodeArts 每日签到", hhmm: "10:15", kind: "fix" },
+    // CodeArts 积分数据同步：每日 23:40 落快照（与 Trae/Qoder 同款 credits 模式）
+    SchedTask { key: "codearts-credits-snapshot", name: "CodeArts 积分数据同步", hhmm: "23:40", kind: "credits" },
+    // CodeArts 官方用量数据同步（每日拉官网 SyncUserDailyIndicators 明细落库，积分看板
+    // 官方源 tab 数据源）：默认 daily 23:50 错峰积分快照 23:40；模式/时刻由
+    // codearts_settings.usage_sync_mode/usage_sync_hhmm 独立维护（环境配置页任务配置）
+    SchedTask { key: "codearts-usage-sync", name: "CodeArts 官方用量数据同步", hhmm: "23:50", kind: "credits" },
     // Buddy 国际版每日活跃打卡（阶段 3b，§4.5 补篇）：网页会话 + 沙箱 ACP 跑完一轮
     // → completed 后服务端自动入账 30/50 积分（无 claim 端点）；默认 09:20 可改
     //（settings.buddy_ai_checkin_hhmm）；开关独立（buddy_ai_checkin_enabled，默认关）
@@ -110,6 +119,9 @@ const TASKS: &[SchedTask] = &[
     // 空池空转；开关/间隔独立（settings.qoder_token_renew_enabled /
     // qoder_token_renew_interval_hours，默认开/6h，环境配置页可改）
     SchedTask { key: "qoder-refresh", name: "Qoder 凭证定时刷新", hhmm: "06:00", kind: "refresh" },
+    // CodeArts OAuth 凭证 6h 兜底刷新（kind "refresh" → EveryHours(6)；hhmm 不参与判定）：
+    // 提前 7h 窗口续期，跨进程锁防 refresh_token 争抢（STS5.1806 事故根因）
+    SchedTask { key: "codearts-refresh", name: "CodeArts 凭证定时刷新", hhmm: "06:10", kind: "refresh" },
     // Qoder 会话流水定时合并（kind "compact" → EveryHours(6)；hhmm 不参与判定）：
     // 每 6 小时把「7 天前」的请求级流水按 (date, uid, preview) 合并为单行
     // （幂等自愈，积分/token 合计不变；历史行 session_id 为随机值，按 preview
@@ -127,6 +139,9 @@ const TASKS: &[SchedTask] = &[
     // Buddy 国际版模型目录同步（2026-10-16）：/v3/config 直连拉取（动态目录替换，
     // 与 API 服务启动挂点互补）；开关/时刻独立（默认开，05:55 错峰）
     SchedTask { key: "buddy-ai-catalog-sync", name: "Buddy 国际版模型目录同步", hhmm: "05:55", kind: "models" },
+    // CodeArts 模型目录同步：签名 GET /v1/model/builtin → 原子替换 kv 缓存；
+    // 默认开（无账号时内部静默跳过），05:58 错峰 Buddy 国际版
+    SchedTask { key: "codearts-catalog-sync", name: "CodeArts 模型目录同步", hhmm: "05:58", kind: "models" },
 ];
 
 /// 启动调度线程（main.rs setup 调用；启动 90s 后首跑，避开启动高峰）
@@ -218,6 +233,24 @@ enum SchedPlan {
 /// credits 类任务的同步模式（空/未知值按各平台默认处理——every_hours 每2小时
 /// （issue #82 会话明细定时落盘），state::settings 已归一空值，此处兜底未知值）
 fn credits_sync_mode(st: &AppState, key: &str) -> String {
+    // CodeArts 官方用量同步：模式存 codearts_settings（off/hourly/every_hours/daily）；
+    // 独立 early-return（local String 无法以 &str 并入下方 match），非法值归一 every_hours
+    if key == "codearts-usage-sync" {
+        let m = crate::commands::codearts::load_settings(st).usage_sync_mode;
+        return match m.trim() {
+            // 仅接受前端四档（off/hourly/every_hours/daily）——every_days 无配套
+            // 间隔配置（credits_sync_days 未列本任务），接受会落 EveryDays(1)
+            // 语义漂移（随机时刻、忽略 usage_sync_hhmm）
+            "off" | "hourly" | "daily" | "every_hours" => m.trim().to_string(),
+            _ => "every_hours".to_string(),
+        };
+    }
+    // CodeArts 积分快照：恒每日（该平台无 hourly/every_hours 档位，23:40 恒开，
+    // 见 run_codearts_credits_snapshot 注释）；走下方 match 会被 Trae 的
+    // trae_credits_sync_mode 误吞，独立 early-return 兜底。
+    if key == "codearts-credits-snapshot" {
+        return "daily".to_string();
+    }
     let s = st.settings();
     let raw = match key {
         "wb-credits-snapshot" => s.wb_credits_sync_mode.as_str(),
@@ -234,6 +267,12 @@ fn credits_sync_mode(st: &AppState, key: &str) -> String {
 
 /// credits 类任务 every_hours 模式的间隔小时数：非法/越界回退 2（1..=24）
 fn credits_sync_hours(st: &AppState, key: &str) -> i64 {
+    // CodeArts 官方用量同步：codearts_settings 无独立间隔字段（前端固定「每 2 小时」），
+    // 必须显式固定为 2——落 default 分支会误读 Trae 的 trae_credits_sync_hours，
+    // 用户改 Trae 间隔会把 CodeArts 用量同步静默拖慢
+    if key == "codearts-usage-sync" {
+        return 2;
+    }
     let s = st.settings();
     let raw = match key {
         "wb-credits-snapshot" => s.wb_credits_sync_hours.as_str(),
@@ -299,6 +338,11 @@ fn board_platform(key: &str) -> Option<&'static str> {
         // T3 审查修复：buddy-ai 积分同步任务写入 buddy_ai_credits_cache 与池快照
         // 后，BuddyAi 看板同款联动（此前缺映射致看板数据滞后到下次手动刷新）
         "buddy-ai-credits-sync" => Some("buddy-ai"),
+        // CodeArts 官方用量同步落库后积分看板（官方源 tab）静默重读
+        "codearts-usage-sync" => Some("codearts"),
+        // CodeArts 积分快照同款联动：每日 23:40 快照落库后常开的 CodeArts 积分
+        // 看板静默重读（此前缺映射，看板滞后到手动刷新——与 usage-sync 同属遗漏）
+        "codearts-credits-snapshot" => Some("codearts"),
         _ => None,
     }
 }
@@ -543,6 +587,8 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "wb-credits-snapshot" => Some(st.settings().wb_credits_sync_hhmm),
         "trae-credits-snapshot" => Some(st.settings().trae_credits_sync_hhmm),
         "qoder-checkin" => Some(st.settings().qoder_checkin_hhmm),
+        "codearts-checkin" => Some(crate::commands::codearts::load_settings(st).checkin_hhmm),
+        "codearts-usage-sync" => Some(crate::commands::codearts::load_settings(st).usage_sync_hhmm),
         "buddy-ai-checkin" => Some(st.settings().buddy_ai_checkin_hhmm),
         "buddy-ai-renew" => Some(st.settings().buddy_ai_renew_hhmm),
         "buddy-ai-credits-sync" => Some(st.settings().buddy_ai_credits_sync_hhmm),
@@ -551,6 +597,7 @@ fn effective_hhmm(st: &AppState, t: &SchedTask) -> String {
         "wb-catalog-sync" => Some(st.settings().wb_catalog_sync_hhmm),
         "trae-models-sync" => Some(st.settings().trae_models_sync_hhmm),
         "qoder-catalog-sync" => Some(st.settings().qoder_catalog_sync_hhmm),
+        "codearts-catalog-sync" => Some(st.settings().codearts_catalog_sync_hhmm),
         "doubao-checkin" => Some(st.settings().doubao_checkin_hhmm),
         "doubao-sync" => Some(st.settings().doubao_sync_hhmm),
         _ => None,
@@ -589,6 +636,15 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "wb-growth" => st.settings().wb_growth_enabled,
         // F-80 Qoder：签到跟随环境配置开关（qoder_settings.auto_checkin 默认开）
         "qoder-checkin" => crate::commands::qoder::load_settings(st).auto_checkin,
+        // CodeArts：签到跟随 codearts_settings.auto_checkin（默认开）
+        "codearts-checkin" => crate::commands::codearts::load_settings(st).auto_checkin,
+        // CodeArts 积分快照：每日一次恒开（无独立模式开关）
+        "codearts-credits-snapshot" => true,
+        // CodeArts 凭证兜底续期：每 6h 惰性刷新（默认开，环境配置页任务配置可关；
+        // 空池空转，永久失败落 needs_relogin）
+        "codearts-refresh" => crate::commands::codearts::load_settings(st).token_renew_enabled,
+        // CodeArts 官方用量数据同步：usage_sync_mode=off 即关闭（默认 daily）
+        "codearts-usage-sync" => credits_sync_mode(st, key) != "off",
         // Buddy 国际版每日活跃打卡（阶段 3b）：独立开关（默认关，国际档显式开启制）
         "buddy-ai-checkin" => crate::commands::workbuddy::buddy_ai_checkin_enabled(st),
         // Buddy 国际版凭证兜底续期（2026-10-16，默认开，任务配置页可关）
@@ -614,6 +670,8 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "buddy-ai-catalog-sync" => st.settings().buddy_ai_catalog_sync_enabled,
         "trae-models-sync" => st.settings().trae_models_sync_enabled,
         "qoder-catalog-sync" => st.settings().qoder_catalog_sync_enabled,
+        // CodeArts 模型目录同步（CodeArts 资源调度页可改；空池内部静默跳过）
+        "codearts-catalog-sync" => st.settings().codearts_catalog_sync_enabled,
         // 其余任务幂等且低风险，恒开（Trae 签到 run_round 自带状态核验）
         _ => true,
     }
@@ -1027,6 +1085,33 @@ fn run_task(
         // runtime 传入网关运行态，成功行快照三键拨新进 qoder_pool（issue #102
         // 运行期保鲜，对齐 trae-credits-snapshot 的 issue #67 口径）
         "qoder-credits-snapshot" => super::qoder_credits::run_snapshot_task(st, runtime),
+        // CodeArts 每日签到：与 CLI 同款；空池豁免 + 暂态失败返 Err 交冷却重试，
+        // 永久认证失败与"未到刷新时间"剔除（重试注定失败/无意义）
+        "codearts-checkin" => {
+            let pool = crate::store::docs::codearts_pool_load_checked(&crate::store::db(&st.data_dir))
+                .map_err(|e| format!("CodeArts 账号池读取失败：{e}"))?;
+            if pool.get("accounts").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true) {
+                return Ok(json!({ "ok": true, "skipped": "无 CodeArts 账号", "skipped_empty_pool": true }));
+            }
+            let opts = super::codearts_checkin::CodeartsCheckinOpts::daily();
+            let done = super::codearts_checkin::run_checkin_round(st, &opts, &mut |_| {});
+            let failed = done.get("failed").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let failed_empty = done.get("failed_empty_campaigns").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let failed_perm = done.get("failed_permanent").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            if failed - failed_empty - failed_perm > 0 {
+                return Err(format!("CodeArts 签到：{failed} 个账号失败（稍后自动重试）"));
+            }
+            Ok(done)
+        }
+        // CodeArts 积分快照（与 CLI 同款；空池空转）；runtime 传入网关运行态，
+        // 成功行快照三键拨新进 codearts_pool（issue #102 同族运行期保鲜）
+        "codearts-credits-snapshot" => super::codearts_credits::run_snapshot_task(st, runtime),
+        // CodeArts 官方用量数据同步（每日拉官网用量明细落库，积分看板官方源数据源；
+        // 空池空转，全失败返 Err 冷却重试）
+        "codearts-usage-sync" => super::codearts_usage::run_usage_sync_task(st),
+        // CodeArts OAuth 凭证 6h 兜底刷新（与 CLI 同款；跨进程锁防 refresh_token 争抢，
+        // 暂态失败返 Err 交调度器 30 分钟冷却重试，永久失败落 needs_relogin 徽标）
+        "codearts-refresh" => super::codearts_refresh::run_task(st),
         // Qoder Token 定时刷新：与 `--task-run qoder-refresh` 同款（6h 周期，lazy 7h 惰性门；
         // 有账号刷新失败时返 Err，交由调度器 30 分钟冷却重试）
         "qoder-refresh" => super::qoder_refresh::run_task(st),
@@ -1045,6 +1130,9 @@ fn run_task(
         // Qoder 模型目录同步：与 `--task-run qoder-catalog-sync` 同款（真签名拉
         // model/list → adopt_remote；空池/无凭证空转，网络失败返 Err 冷却重试）
         "qoder-catalog-sync" => super::qoder_catalog::run_task(st),
+        // CodeArts 模型目录同步：签名 GET /v1/model/builtin → 原子替换 kv 缓存
+        //（空池/无凭证空转，网络失败返 Err 冷却重试）
+        "codearts-catalog-sync" => super::codearts_catalog::run_task(st),
         // Buddy 国际版凭证兜底续期（lazy 48h）：无临期账号空转，全失败返 Err 冷却重试。
         // 审查 #16：Intl 刷新失败有意不标 needs_relogin（防误杀真实凭证），永久失效
         // 账号会每日 + 每 30 分钟重试——调度侧熔断：连续 3 轮全败当日暂停（kv 与打卡
@@ -1490,7 +1578,7 @@ fn write_entry(st: &AppState, key: &str, entry: Value) {
 fn success_pushable(task_key: &str) -> bool {
     matches!(
         task_key,
-        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "wb-growth"
+        "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "codearts-checkin" | "wb-growth"
     )
 }
 
@@ -1615,6 +1703,7 @@ mod tests {
             data_dir: dir,
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -1768,6 +1857,49 @@ mod tests {
         );
     }
 
+    /// CodeArts 官方用量同步调度计划：默认 daily 23:50；模式存 codearts_settings——
+    /// off 关闭 / every_hours 每 N 小时 / daily 时刻可改；非法模式回退 every_hours
+    #[test]
+    fn codearts_usage_sync_plan() {
+        let st = temp_state("ca_usage");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-usage-sync").unwrap();
+        let set = |v: Value| {
+            crate::store::db(&st.data_dir).kv_set("codearts_settings", &v).unwrap();
+        };
+        // 默认（无 kv）：daily 模式，时刻取任务默认 23:50
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "23:50"));
+        assert!(enabled(&st, "codearts-usage-sync"));
+        // off → Skip 且 enabled=false
+        set(json!({ "usage_sync_mode": "off" }));
+        assert!(!enabled(&st, "codearts-usage-sync"));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
+        // every_hours 每 2 小时（默认间隔，本任务未提供 hours 配置）；非法模式回退 every_hours
+        set(json!({ "usage_sync_mode": "every_hours", "usage_sync_hhmm": "09:00" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(2)));
+        set(json!({ "usage_sync_mode": "weekly" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(2)));
+        // daily 时刻可改；非法时刻回退任务默认
+        set(json!({ "usage_sync_mode": "daily", "usage_sync_hhmm": "06:30" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "06:30"));
+        set(json!({ "usage_sync_mode": "daily", "usage_sync_hhmm": "99:99" }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Daily(hhmm) if hhmm == "23:50"));
+    }
+
+    /// CodeArts 凭证续期开关（codearts_settings.token_renew_enabled）：默认开；
+    /// 显式关闭后 Skip 且 enabled=false
+    #[test]
+    fn codearts_refresh_plan() {
+        let st = temp_state("ca_refresh");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-refresh").unwrap();
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        assert!(enabled(&st, "codearts-refresh"));
+        crate::store::db(&st.data_dir)
+            .kv_set("codearts_settings", &json!({ "token_renew_enabled": false }))
+            .unwrap();
+        assert!(!enabled(&st, "codearts-refresh"));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
+    }
+
     /// 豆包额度巡检空池跳过（issue #147）：`skipped_empty_pool` 豁免口径（审查 #15
     /// 对齐，不 mark_run 保留当日补打窗口），不返 Err
     #[test]
@@ -1884,10 +2016,14 @@ mod tests {
         assert_eq!(board_platform("trae-usage-sync"), Some("trae"));
         assert_eq!(board_platform("qoder-credits-snapshot"), Some("qoder"));
         assert_eq!(board_platform("buddy-ai-credits-sync"), Some("buddy-ai"));
+        assert_eq!(board_platform("codearts-credits-snapshot"), Some("codearts"));
+        assert_eq!(board_platform("codearts-usage-sync"), Some("codearts"));
         assert_eq!(board_platform("qoder-refresh"), None);
         assert_eq!(board_platform("qoder-checkin"), None);
         assert_eq!(board_platform("buddy-ai-checkin"), None);
         assert_eq!(board_platform("buddy-ai-renew"), None);
+        assert_eq!(board_platform("codearts-refresh"), None);
+        assert_eq!(board_platform("codearts-checkin"), None);
     }
 
     /// 失败退避（issue #66 健壮性④）：无记录/首败 30 分钟起步，连续失败 ×2

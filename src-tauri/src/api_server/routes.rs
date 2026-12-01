@@ -172,9 +172,18 @@ fn resolve_wb_target(
 ) -> Option<(String, Option<String>, WbOrigin)> {
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
-    let r = wb_model_route::resolve(&cfg, &catalog, model);
     // Intl 目录动态化（2026-10-15）：动态抓取结果优先，缺失回落内置静态表
+    // 先于 resolve 加载：Intl 直连判定（⓪）需要它（见 resolve_with_intl 注释）
     let intl_catalog = wb_catalog::buddy_ai_load(&state.data_dir);
+    let intl_on = state
+        .buddy_ai_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let r = wb_model_route::resolve_with_intl(
+        &cfg,
+        &catalog,
+        if intl_on { Some(&intl_catalog) } else { None },
+        model,
+    );
     // 审查修复：CN 目录未命中并查 Intl 目录（/v1/responses 同 dispatch 源判定，
     // Intl 专属 id 如 deepseek-v4.1-flash 不得 404）；issue #11：来源域随命中
     // 结论一并返回，供端点按域分流
@@ -410,6 +419,13 @@ pub(crate) fn dispatch_error_response(
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
+            DispatchError::CodeArtsDisabled => (
+                StatusCode::BAD_REQUEST,
+                "codearts",
+                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）".to_string(),
+                "codearts_upstream_disabled",
+                "invalid_request_error",
+            ),
             DispatchError::TraeDisabled => (
                 StatusCode::BAD_REQUEST,
                 "trae",
@@ -453,6 +469,19 @@ pub(crate) fn dispatch_error_response(
                 },
                 "no_healthy_account",
                 "api_error",
+            ),
+            // 池内全账号软冷却（上游限流）：429 + 退避秒数（可重试），与 503
+            // 「无健康账号」（配置/凭据问题）语义分离——限流瞬时，退避重试即可
+            DispatchError::PoolCooling(pool, secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                pool.as_str(),
+                format!(
+                    "pool {} accounts are temporarily rate-limited upstream, retry after {}s（上游限流，非账号故障；退避后重试即可）",
+                    pool.as_str(),
+                    secs
+                ),
+                "pool_cooling",
+                "rate_limit_error",
             ),
         };
     // issue #29 修复1：uid/acct 置空（调度阶段未取号），error 携带失败原因
@@ -633,6 +662,7 @@ pub(crate) fn no_healthy_detail_with_model(
         TargetPool::Buddy => &state.wb_pool,
         TargetPool::BuddyAi => &state.buddy_ai_pool,
         TargetPool::Qoder => &state.qoder_pool,
+        TargetPool::CodeArts => &state.codearts_pool,
         // custom 池无账号列表，无 healthier 账号枚举——直接按错误矩阵基准文案返回
         // （v3：组内全熔断 → NoHealthy(Custom) 走此处；前缀锁池即 503 单池语义）
         TargetPool::Custom => return "no healthy account available".to_string(),
@@ -652,6 +682,23 @@ pub(crate) fn no_healthy_detail_with_model(
     } else {
         String::new()
     };
+    // buddy-ai 11140 事故实证：池内账号被上游风控限制禁用（Forbidden）时，客户端
+    // 只见 "no healthy account"，无从分辨「登录失效（可重登自愈）」与「上游风控
+    // 限制（重登无效，重试只会放大风控）」——按 diagnose 真实禁用类别显式分流。
+    // 注意：此处依赖 pool::diagnose 的 disabled(Forbidden) reason 口径（两处同源，
+    // diagnose 由 note_error_until 写入 kind.as_str()）
+    let restricted_cnt = pool_ref
+        .diagnose()
+        .iter()
+        .filter(|d| d.reason == "disabled(Forbidden)")
+        .count();
+    let restricted_note = if restricted_cnt > 0 {
+        format!(
+            " upstream_restricted={restricted_cnt} (account restricted by upstream risk control; re-login won't help — wait for the restriction to lift or appeal, avoid retry storms)"
+        )
+    } else {
+        String::new()
+    };
     // issue #186：池空归因——healthy=0 且池内 0 账号时明示「账号未入池/被标签
     // 过滤」，与「池内有账号但全冷却/积分耗尽」（hard_note 已覆盖）区分，
     // 直接给出修复入口
@@ -661,6 +708,7 @@ pub(crate) fn no_healthy_detail_with_model(
             TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「资源池管理」的 WB 上游池设置中勾选账号入池",
             TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
+            TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
             // 防御性注释：Custom 池在本函数入口的 match 已 early-return（见上方
             // 「custom 池无账号列表」分支），此臂不可达；Rust match 穷尽匹配要求
             // 必须保留该臂，勿删
@@ -674,7 +722,7 @@ pub(crate) fn no_healthy_detail_with_model(
         .map(|m| skipped_pool_note(state, pool, m, order))
         .unwrap_or_default();
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
     // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁
@@ -843,7 +891,20 @@ fn cooldown_key_candidates(state: &ApiSharedState, model: &str) -> Vec<String> {
     let mut keys = vec![model.to_string()];
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
-    let routed = wb_model_route::resolve(&cfg, &catalog, model).model;
+    // PR #234 口径对齐：dispatch 实际路由已含 ⓪ Intl 直连层（buddy-ai 开启时
+    // 真实模型原样透传、不再被系列通配改写），本诊断归一必须同口径，否则直连
+    // 模型会被算出旧映射键、503 归因误把无关池的冷却算进来
+    let intl_catalog = wb_catalog::buddy_ai_load(&state.data_dir);
+    let intl_on = state
+        .buddy_ai_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let routed = wb_model_route::resolve_with_intl(
+        &cfg,
+        &catalog,
+        if intl_on { Some(&intl_catalog) } else { None },
+        model,
+    )
+    .model;
     if !routed.is_empty() && !keys.contains(&routed) {
         keys.push(routed.clone());
     }
@@ -967,7 +1028,9 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
     // buddy-ai 独立池（§3.4 隔离清单）：healthz 四池化——仅部署 Intl 账号时探活同样正常
     let buddy_ai_enabled = state.buddy_ai_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let buddy_ai_ok = buddy_ai_enabled && state.buddy_ai_pool.has_selectable();
-    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok {
+    let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let codearts_ok = codearts_enabled && state.codearts_pool.has_selectable();
+    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok {
         (
             StatusCode::OK,
             axum::Json(json!({
@@ -976,6 +1039,7 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
                 "wb_available": wb_ok,
                 "qoder_available": qoder_ok,
                 "buddy_ai_available": buddy_ai_ok,
+                "codearts_available": codearts_ok,
             })),
         )
             .into_response()
@@ -1161,6 +1225,9 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     // Qoder 源旗标（p3-3）：条目始终入表（开关关闭时徽章置灰）
     let qoder_enabled = state.qoder_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let qoder_ok = state.qoder_pool.has_selectable();
+    // CodeArts 源旗标（阶段2）：条目入表（开关关闭时徽章置灰）
+    let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let codearts_ok = state.codearts_pool.has_selectable();
     // buddy-ai 源旗标（阶段 2 审查修复）：Intl 静态目录入统一目录（Intl 专属 id
     // 可被发现/加入白名单），徽章 = 开关 && 池健康
     let buddy_ai_enabled = state
@@ -1186,6 +1253,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             Some((qoder_enabled, qoder_ok)),
             Some((buddy_ai_enabled, buddy_ai_ok)),
             qoder_flash_free,
+            Some((codearts_enabled, codearts_ok)),
         )
     })
     .await
@@ -1350,6 +1418,13 @@ pub async fn chat_completions(
                     return super::qoder_route::qoder_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain, std::collections::HashSet::new());
                 }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
+            }
+            TargetPool::CodeArts => {
+                // CodeArts 上游（阶段2）：AK/SK 签名推理，OpenAI 兼容 SSE
+                if stream {
+                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                }
+                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Trae 池 effort 通道（默认思考两池对齐）——
@@ -1758,6 +1833,12 @@ pub async fn messages(
                 }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
             }
+            TargetPool::CodeArts => {
+                if stream {
+                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                }
+                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
+            }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Anthropic thinking 参数视为显式请求
                 //（enabled → high 档；disabled → 空串短路默认思考与路由提示）
@@ -1917,6 +1998,12 @@ pub async fn completions(
                     return super::qoder_route::qoder_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain, std::collections::HashSet::new());
                 }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
+            }
+            TargetPool::CodeArts => {
+                if stream {
+                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                }
+                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：text completions 无 effort 字段 → 仅默认思考生效
@@ -2175,7 +2262,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         let sticky_key = SessionKey::from_slice(&body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<String> = if sticky_usable {
+        let sticky0: Option<(String, bool)> = if sticky_usable {
             state
                 .trae_sticky
                 .resolve(&sticky_key, now_ts() as i64)
@@ -2183,7 +2270,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                     if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                    state
+                        .pool
+                        .pick_by_uid(&b.uid, false)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
@@ -2191,10 +2281,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（Trae 上游无
         // 会话 id 复用语义，仅落库留档满足非空校验）
         let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
+        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false)
+                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2870,7 +2960,7 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
         let sticky_key = SessionKey::from_slice(&body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<String> = if sticky_usable {
+        let sticky0: Option<(String, bool)> = if sticky_usable {
             state
                 .trae_sticky
                 .resolve(&sticky_key, now_ts() as i64)
@@ -2878,17 +2968,20 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                     if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                    state
+                        .pool
+                        .pick_by_uid(&b.uid, false)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
         };
         // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（仅落库留档）
         let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
+        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false)
+                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -3524,7 +3617,7 @@ fn race_trae_first_byte(
                 upstream_hdr,
             })
         }
-        Err(()) => Err(()),
+        Err(_) => Err(()),
     }
 }
 
@@ -4200,6 +4293,14 @@ mod tests {
             qoder_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
             qoder_sanitize: std::sync::atomic::AtomicBool::new(true),
             qoder_sticky: super::super::wb_sticky::StickyStore::default(),
+            codearts_pool: super::super::pool::ApiPool::new(),
+            codearts_enabled: std::sync::atomic::AtomicBool::new(false),
+            codearts_identity: None,
+            codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),
+            codearts_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
+            codearts_sticky: super::super::wb_sticky::StickyStore::default(),
+            codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
+            codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
             trae_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),
@@ -4212,6 +4313,7 @@ mod tests {
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
             custom_upstream_sticky: std::sync::Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
         });

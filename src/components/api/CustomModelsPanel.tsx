@@ -327,7 +327,7 @@ export default function CustomModelsPanel({
           <button
             className="btn-ghost !p-1.5 disabled:opacity-40"
             disabled={togglingId != null}
-            title={m.enabled ? '禁用（禁用后该模型名回落 Trae/Buddy/Qoder 调度）' : '启用'}
+            title={m.enabled ? '禁用（禁用后该模型名回落 Trae/Buddy/Qoder/CodeArts 调度）' : '启用'}
             onClick={() => void toggleEnabled(m)}
           >
             <Power size={14} className={m.enabled ? 'text-emerald-500' : 'text-slate-400'} />
@@ -368,7 +368,7 @@ export default function CustomModelsPanel({
       {models.length === 0 ? (
         <p className="py-6 text-center text-sm text-slate-400">
           暂无自定义模型 — 点击「新建模型」接入任意 OpenAI 兼容 API（中转站 / 自建服务）；
-          同名多条组成上游组负载均衡，参与统一调度，未命中回落 Trae/Buddy/Qoder
+          同名多条组成上游组负载均衡，参与统一调度，未命中回落 Trae/Buddy/Qoder/CodeArts
         </p>
       ) : (
         <div className="overflow-x-auto">
@@ -573,7 +573,7 @@ export default function CustomModelsPanel({
                   checked={form.enabled}
                   onChange={(e) => set('enabled', e.target.checked)}
                 />
-                启用（禁用后该模型名回落 Trae/Buddy/Qoder 调度）
+                启用（禁用后该模型名回落 Trae/Buddy/Qoder/CodeArts 调度）
               </label>
               <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-zinc-300">
                 <input
@@ -628,7 +628,7 @@ export default function CustomModelsPanel({
       >
         <div className="text-sm">
           确认删除模型「{deleteFor?.name}」？
-          <div className="mt-1 text-xs text-slate-400">删除后该模型名将回落 Trae/Buddy/Qoder 统一调度管线（如内置目录存在同名模型）。</div>
+          <div className="mt-1 text-xs text-slate-400">删除后该模型名将回落 Trae/Buddy/Qoder/CodeArts 统一调度管线（如内置目录存在同名模型）。</div>
         </div>
       </Modal>
     </div>

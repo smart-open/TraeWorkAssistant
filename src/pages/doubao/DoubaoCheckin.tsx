@@ -160,12 +160,22 @@ export default function DoubaoCheckin() {
             reward?: number;
             // P3-13 审查修复：后端 success 分支显式标记（false = 服务端确认中形态）
             reward_present?: boolean;
-          };
+          } | null;
+          skipped?: string;
           probe_keepalive_error?: string | null;
         };
         // 首因语义（审查 L-2）：首个非空值胜——probe_keepalive_error 仅首个触发
         // 保活的账号响应携带，覆盖语义（最后非空值胜）与注释口径矛盾
         if (r.probe_keepalive_error && !probeErr) probeErr = r.probe_keepalive_error;
+        if (r.skipped) {
+          // 跨进程轮次锁未取得（调度/另一进程正在签到）：不计失败不计成功
+          skipped += 1;
+          setLines((prev) => [
+            ...prev,
+            { userId: a.user_id, name: a.name, status: 'skip', message: r.skipped },
+          ]);
+          continue;
+        }
         const o = r.outcome;
         const st = o?.status;
         if (st === 'fail') {

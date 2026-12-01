@@ -682,6 +682,17 @@ pub fn proxy_status(
 #[cfg(target_os = "windows")]
 pub(crate) fn apply_proxy(enable: bool, server: &str, override_: &str) -> Result<(), String> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    // enable=true 写入无效端点直接拒绝（对齐 mac proxy_ctl.rs 同款 #230 防御）：
+    // ProxyServer=0.0.0.0:0 + ProxyEnable=1 是断网形态（还原链路误判上游时会把
+    // 死地址写回）。现实写源均已被读侧过滤，此为纵深防御
+    if enable {
+        let (host, port) = server
+            .rsplit_once(':')
+            .ok_or_else(|| format!("系统代理地址格式非法（应为 host:port）: {server}"))?;
+        if !crate::platform::proxy_ctl::is_valid_proxy_endpoint(host, port) {
+            return Err(format!("系统代理地址无效（0.0.0.0/端口 0 不得作为代理端点）: {server}"));
+        }
+    }
     run_reg(key, "ProxyEnable", "REG_DWORD", if enable { "1" } else { "0" })?;
     if enable {
         run_reg(key, "ProxyServer", "REG_SZ", server)?;
@@ -910,6 +921,22 @@ pub(crate) fn get_existing_win_proxy() -> Option<(bool, String, String)> {
     }
     let server = reg_query_value(key, "ProxyServer").unwrap_or_default();
     if server.is_empty() {
+        return None;
+    }
+    // issue #230 对齐（macOS 读路径同款防御）：外部软件写坏注册表形态
+    // （ProxyEnable=1 + ProxyServer=0.0.0.0:0）不得当用户 VPN 透传死上游。
+    // 兼容多形态（host:port 与 http=..;https=..;socks=..），所有端点均无效
+    // 才视为无有效系统代理；混合形态（部分有效）保持原值透传
+    let all_invalid = server
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| p.rsplit_once('=').map(|(_, v)| v.trim()).unwrap_or(p))
+        .all(|ep| {
+            let (h, pt) = ep.rsplit_once(':').unwrap_or((ep, ""));
+            !crate::platform::proxy_ctl::is_valid_proxy_endpoint(h, pt)
+        });
+    if all_invalid {
         return None;
     }
     let override_ = reg_query_value(key, "ProxyOverride").unwrap_or_default();

@@ -80,6 +80,16 @@ impl PoolStrategy {
         })
     }
 
+    /// CodeArts 池生效策略：codearts_strategy 独立配置优先；空 = 跟随 Trae 池。
+    /// 隔离理由同 resolve_qoder
+    pub fn resolve_codearts(strategy: &str, codearts_strategy: &str) -> Self {
+        Self::parse(if codearts_strategy.is_empty() {
+            strategy
+        } else {
+            codearts_strategy
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ExpireFirst => "expire_first",
@@ -97,6 +107,11 @@ impl PoolStrategy {
 /// 调度秃号，fail-closed 反而额外误杀；恢复靠启动保鲜（do_start 后台刷新）
 /// 与运行期 update_credits 拨新。24h 与 trae-credits-snapshot daily 模式对齐
 const RESERVE_STALE_SECS: i64 = 24 * 3600;
+
+/// 预估逼近保留阈值 → 主动余额刷新的池级节流窗口（秒）：
+/// 「短频率」主动查询的上限——两次触发至少间隔该值，防高频请求风暴打爆
+/// 上游余额接口；窗口内仍按预估值过滤调度
+const CREDIT_REFRESH_THROTTLE_SECS: i64 = 120;
 
 /// 公平轮转：即将到期判定窗口（7 天）与相对权重（2:1）。
 /// 权重只改变份额，不构成硬门槛——无到期时间的账号仍按 1 份持续参与
@@ -149,6 +164,12 @@ pub struct PoolEntry {
     /// 积分快照采集时间（Unix 秒，issue #91 缓存保鲜）：
     /// None = 无时间信息（升级前旧数据/无快照），reserve 过滤同样不生效
     pub credits_fetched_at: Option<i64>,
+    /// 预估记账（reserve 盲窗修复 2026-11-22）：自上次积分快照拨新以来已服务
+    /// 请求数（touch_last_used / 主取号路径服务点 +1；拨新时归零）
+    pub reqs_since_snapshot: u32,
+    /// 校准均耗（credits/请求）：update_credits_snapshot 以「余额差分 / 请求数」
+    /// 平滑更新；0 = 未知（无消耗历史）→ 预估不生效（fail-open 不误杀）
+    pub cost_per_req: f64,
     pub disabled: bool,
     /// 配置级禁用（2026-11-05 审查 M-3）：仅由 sync_from_* 从持久化配置落地时置位
     /// （WB = needs_relogin；Trae = 冷却表 SessionDead/refresh_token_invalid），
@@ -265,6 +286,11 @@ pub struct ApiPool {
     /// 公平轮转运行态（FairRotation 专用）：实际消耗记账 + 单调取号序号。
     /// 池条目重建不重置——保证热重载/重启后的公平份额连续
     fair: Mutex<FairState>,
+    /// 预估逼近保留阈值时的主动余额刷新钩子（do_start 按池注册对应刷新 impl，
+    /// 体内自行异步执行）；None = 未注册（测试/未启动），maybe_trigger 不触发
+    credit_refresh_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// 上次主动余额刷新触发时刻（Unix 秒，池级节流，0 = 从未触发）
+    last_credit_refresh_at: std::sync::atomic::AtomicI64,
 }
 
 /// 安全获取 Mutex 锁：若锁被毒化（panic 导致），仍恢复内部数据继续运行
@@ -283,13 +309,122 @@ impl ApiPool {
             reserve_credits: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             log_ctx: Mutex::new(None),
             fair: Mutex::new(FairState::default()),
+            credit_refresh_hook: Mutex::new(None),
+            last_credit_refresh_at: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
-    /// 余额观察：把「余额下降」累计为实际积分消耗（公平份额的数据源）。
-    /// 只统计下降（消耗）；充值/签到回升不计为负消耗，历史份额不冲抵。
-    /// 锁序：调用方若持 entries 锁，此处再取 fair —— 全库统一 entries → fair
-    fn observe_balance(fair: &mut FairState, uid: &str, credits: Option<f64>, weight: f64) {
+    /// 装配冷却/禁用标记的日志上下文：池标签 + 数据目录（do_start 启动时调用）；
+    /// 未装配（测试/未启动网关）时 note_error 不落 app.log，无副作用
+    pub fn set_log_ctx(&self, data_dir: &std::path::Path, label: &str) {
+        *safe_lock(&self.log_ctx) = Some((data_dir.to_path_buf(), label.to_string()));
+    }
+
+    /// 注册主动余额刷新钩子（do_start 按池装配）：预估逼近保留阈值时由取号
+    /// 路径节流触发；钩子体内自行开线程异步执行（不得阻塞取号）
+    pub fn set_credit_refresh_hook(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *safe_lock(&self.credit_refresh_hook) = Some(hook);
+    }
+
+    /// 读取刷新钩子（克隆 Arc，锁即取即放，不与 entries 锁嵌套）
+    fn credit_refresh_hook(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        safe_lock(&self.credit_refresh_hook).clone()
+    }
+
+    /// 预估逼近保留阈值 → 节流触发主动余额刷新（2026-11-22 用户需求：先用
+    /// 预估值，差不多到保留线时按短频率主动异步实时查询剩余积分）。
+    /// 触发条件：任一非 disabled 且快照新鲜的账号满足「预估余额 − 均耗 ≤
+    /// reserve」——下一次请求可能跌破保留线（含已被预估过滤暂停者，需尽快
+    /// 核实真实余额拨新恢复）。防御：reserve=0（过滤关闭）/ 未注册钩子 /
+    /// 均耗未知（cost_per_req=0，无从预估）不触发；池级
+    /// CREDIT_REFRESH_THROTTLE_SECS 节流。钩子异步执行，本方法不阻塞取号。
+    /// 在未持有 entries 锁时调用（内部自取锁；取号路径入口统一调用，
+    /// 取号失败路径同样覆盖——全池被预估暂停时也能触发刷新自愈）
+    pub fn maybe_trigger_credit_refresh(&self) {
+        if self.reserve_credits() <= 0.0 {
+            return;
+        }
+        let Some(hook) = self.credit_refresh_hook() else {
+            return;
+        };
+        let now = now_ts();
+        let last = self
+            .last_credit_refresh_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if last > 0 && now - last < CREDIT_REFRESH_THROTTLE_SECS {
+            return;
+        }
+        let reserve = self.reserve_credits();
+        let near = {
+            let entries = safe_lock(&self.entries);
+            entries.values().any(|e| {
+                if e.disabled || !e.reserve_filter_active(now) {
+                    return false;
+                }
+                let Some(c) = e.credits else { return false };
+                if e.reqs_since_snapshot == 0 || e.cost_per_req <= 0.0 {
+                    return false;
+                }
+                let est = c - e.reqs_since_snapshot as f64 * e.cost_per_req;
+                est - e.cost_per_req <= reserve
+            })
+        };
+        if near {
+            // CAS 抢占节流窗口（并发竞态修复）：load 与 store 非原子，并发取号
+            // 突发下多线程可同时通过节流检查、各自 spawn 全池刷新——恰与
+            // 「防高频请求风暴」目标相悖。CAS 失败 = 他线程已在窗口内触发，
+            // 本次放弃；expected 用先前 load 值，窗口内新值必然不等 → 仅一者胜出
+            if self
+                .last_credit_refresh_at
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                hook();
+            }
+        }
+    }
+
+    /// 观察账号余额（公平轮转「实际消耗」记账，PR #187）：
+    /// 余额下降 → 记入加权虚拟时间 `消耗 / 权重`（权重高 → 递增慢 → 份额大）。
+    /// 余额上升/相等/账号不在账本中仅刷新基线。
+    /// 锁序与全文件一致：先取 entries 权重再锁 fair（entries → fair，不得反转）
+    fn observe_balance(&self, uid: &str, balance: f64, now: i64) {
+        let in_pool = {
+            let entries = safe_lock(&self.entries);
+            let present = entries.contains_key(uid);
+            let weight = entries.get(uid).map(|e| fair_weight(e, now)).unwrap_or(1.0);
+            (present, weight)
+        };
+        let mut fair = safe_lock(&self.fair);
+        let prev = fair.last_balance.insert(uid.to_string(), balance);
+        // 账号已不在池内（sync_from_* 全量重建后被移除）：余额差分可能来自
+        // 池外使用/其他工具，记入 score 属幽灵消耗——只刷新基线不入账
+        //（审查 F-2 修复）
+        if in_pool.0 {
+            if let Some(old) = prev {
+                let delta = old - balance;
+                if delta > 0.0 {
+                    let w = if in_pool.1 > 0.0 { in_pool.1 } else { 1.0 };
+                    *fair.score.entry(uid.to_string()).or_insert(0.0) += delta / w;
+                }
+            }
+        }
+    }
+
+    /// observe_balance 的锁守卫直传变体（HEAD 口径）：调用方已持 fair 锁时
+    /// 使用（pick_fair 试选循环）；entries→fair 权重由调用方预先取出。
+    /// `present=false` 时只刷新基线不入账（审查 F-2 幽灵消耗防护）
+    fn observe_balance_locked(
+        fair: &mut FairState,
+        uid: &str,
+        credits: Option<f64>,
+        weight: f64,
+    ) {
         let Some(c) = credits else { return };
         if let Some(prev) = fair.last_balance.insert(uid.to_string(), c) {
             let delta = prev - c;
@@ -338,7 +473,10 @@ impl ApiPool {
         let mut fair = safe_lock(&self.fair);
         for e in cands {
             let w = fair_weight(e, now);
-            Self::observe_balance(&mut fair, &e.uid, e.credits, w);
+            // 锁守卫直传（HEAD 口径）：本函数已持 fair 锁，且调用方（sticky 让位
+            // 路径）持有 entries 锁——实例方法 Self::observe_balance 会重取两把
+            // 锁，std Mutex 不可重入必死锁。消耗观察内联为关联函数
+            Self::observe_balance_locked(&mut fair, &e.uid, e.credits, w);
         }
         let mut best: Option<(&'a PoolEntry, (u8, f64, u32, u64))> = None;
         for e in cands {
@@ -376,6 +514,14 @@ impl ApiPool {
         let next = fair.seq + 1;
         fair.seq = next;
         fair.last_seq.insert(uid.to_string(), next);
+    }
+
+    /// 定选记账别名（main PR #187 调用点口径保留）：与 [`Self::commit_fair_pick`]
+    /// 同语义——两阶段定选后才记 `1/权重` 份额 + 单调序号。权重取条目实时值
+    ///（调用点已持有 `&PoolEntry`），与主路径 `commit_fair_pick` 记账口径一致，
+    /// 防止 sticky 让位路径漏记份额造成轮转失衡
+    fn record_fair_pick(&self, uid: &str, weight: f64, _now: i64) {
+        self.commit_fair_pick(uid, weight);
     }
 
     /// 统一选号入口（策略分派）：保持 pick_by_strategy 纯函数语义，
@@ -431,22 +577,27 @@ impl ApiPool {
         u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
     }
 
-    /// 装配冷却/禁用标记的日志上下文：池标签 + 数据目录（do_start 启动时调用）；
-    /// 未装配（测试/未启动网关）时 note_error 不落 app.log，无副作用
-    pub fn set_log_ctx(&self, data_dir: &std::path::Path, label: &str) {
-        *safe_lock(&self.log_ctx) = Some((data_dir.to_path_buf(), label.to_string()));
-    }
-
     /// 更新账号 last_used（PR #187 审查修复，main 侧移植）：粘性直连/专一锁定等服务路径
     /// 不经过主取号流程的 last_used 更新点，需单独记录；缺失会导致活跃粘性
     /// 账号 last_used 恒为 0 → pick_fair 饥饿首键恒判 starving，
     /// 非粘性流量持续抢占粘性账号（粘性 KV cache 收益被破坏）。
-    /// 仅在未持有 entries 锁时调用（内部自取锁，std Mutex 不可重入）
+    /// 仅在未持有 entries 锁时调用（内部自取锁，std Mutex 不可重入）。
+    /// 尾部附带预估逼近触发检查（2026-11-23 覆盖缺口修复）：本方法覆盖粘性
+    /// 直连/专一锁定/回退粘性等全部非主路径服务点——纯粘性负载（agent CLI
+    /// 会话均带指纹）此前永不主动刷新，预估值逼近保留线直至跌破、账号被暂停
+    /// 请求失败才由主取号失败路径兜底，违背「跌破前主动核实」设计意图
     fn touch_last_used(&self, uid: &str) {
-        let mut entries = safe_lock(&self.entries);
-        if let Some(e) = entries.get_mut(uid) {
-            e.last_used = now_ts();
+        {
+            let mut entries = safe_lock(&self.entries);
+            if let Some(e) = entries.get_mut(uid) {
+                e.last_used = now_ts();
+                // 预估记账（2026-11-22）：服务一次 → 未记账请求数 +1（拨新时归零校准）
+                e.reqs_since_snapshot = e.reqs_since_snapshot.saturating_add(1);
+            }
         }
+        // 预估逼近触发检查：锁外调用（maybe_trigger 自取 entries 锁；
+        // 本方法前置条件即「调用方未持 entries 锁」，无重入风险）
+        self.maybe_trigger_credit_refresh();
     }
 
     /// 设置账号并发上限（F-77，pool_set 热应用；0 = 不限）
@@ -472,8 +623,14 @@ impl ApiPool {
         f64::from_bits(self.reserve_credits.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// 是否存在积分快照陈旧/缺时间戳的账号（issue #91 启动保鲜判定）：
+    /// 是否存在积分快照陈旧/缺时间戳/缺余额的账号（issue #91 启动保鲜判定）：
     /// 此类账号 reserve 过滤 fail-open 不生效，由 do_start 后台刷新拨新恢复。
+    /// credits=None（从未同步过余额，如新导入账号）同样计入——selectable 对
+    /// 无余额账号不做任何积分过滤，保留阈值对它恒失效，须触发刷新补齐快照
+    /// （reserve 失效修复 2026-11-22：此前仅 credits.is_some() 参与判定，
+    /// 新导入账号漏网，保留阈值形同虚设）。
+    /// disabled 账号排除——刷新注定 401 永久失败，计入只会让每次启动都触发
+    /// 注定失败的全池刷新（对齐 has_zero_or_expired_credits 口径）。
     /// reserve 阈值关闭（0）时新鲜度判定无意义（reserve 过滤恒不生效），短路返回
     /// false——避免每次启动都触发全量余额刷新的网络副作用（B2，审查 2026-10-13）
     pub fn has_stale_credits(&self) -> bool {
@@ -482,9 +639,9 @@ impl ApiPool {
         }
         let entries = safe_lock(&self.entries);
         let now = now_ts();
-        entries
-            .values()
-            .any(|e| e.credits.is_some() && !e.reserve_filter_active(now))
+        entries.values().any(|e| {
+            !e.disabled && (e.credits.is_none() || !e.reserve_filter_active(now))
+        })
     }
 
     /// Qoder 池启动保鲜判定（issue #102）：是否存在会被 selectable 持续排除的
@@ -628,6 +785,8 @@ impl ApiPool {
                         // 快照文件级采集时间（issue #91 缓存保鲜）：一次刷新
                         // 全量写入 credits 与 updated_at，时间戳对全体条目生效
                         credits_fetched_at,
+                        reqs_since_snapshot: 0,
+                        cost_per_req: 0.0,
                         disabled,
                         config_disabled: disabled,
                         err_count: cd.error_count,
@@ -665,16 +824,41 @@ impl ApiPool {
     /// 未提及的账号保持原值，不触碰冷却/inflight/禁用等运行态（与 sync_from_accounts
     /// 全量重建互补——后者会重置 hard_until/last_used 等运行状态）
     pub fn update_credits_snapshot(&self, snapshot: &HashMap<String, (f64, Option<i64>)>) {
-        // mac 侧口径：只更新条目余额，公平份额在 pick_fair 取号时按
-        // last_balance 差分惰性记账（与 main 侧推送式记账等价且免重复锁序）
-        let mut entries = safe_lock(&self.entries);
-        let now = now_ts();
-        for (uid, (c, expire)) in snapshot {
-            if let Some(e) = entries.get_mut(uid) {
-                e.credits = Some(*c);
-                e.credits_fetched_at = Some(now);
-                e.credits_expire_at = *expire;
+        {
+            let mut entries = safe_lock(&self.entries);
+            let now = now_ts();
+            for (uid, (c, expire)) in snapshot {
+                if let Some(e) = entries.get_mut(uid) {
+                    // 预估均耗校准（2026-11-22）：余额差分 / 请求数 → 指数平滑
+                    //（α=0.5，新样本权重高、单次噪声不翻盘；首样本直接采纳）。
+                    // reqs=0（无消耗）不更新均耗，差分为负（外部充值/赠送）同样
+                    // 不采样——负均耗会让预估值反向膨胀。计数归零开启新一轮窗口
+                    if e.reqs_since_snapshot > 0 {
+                        let base = e.credits.unwrap_or(*c);
+                        let delta = base - *c;
+                        if delta > 0.0 {
+                            let sample = delta / e.reqs_since_snapshot as f64;
+                            e.cost_per_req = if e.cost_per_req > 0.0 {
+                                e.cost_per_req * 0.5 + sample * 0.5
+                            } else {
+                                sample
+                            };
+                        }
+                        e.reqs_since_snapshot = 0;
+                    }
+                    e.credits = Some(*c);
+                    e.credits_fetched_at = Some(now);
+                    e.credits_expire_at = *expire;
+                }
             }
+        }
+        // 公平轮转记账（PR #187）：余额下降视为实际消耗 → 记入加权虚拟时间
+        //（observe_balance 内部以 last_balance 差分基线判断，余额上升仅刷新
+        // 基线不回扣账本——公平以「消耗」为唯一口径）。entries 锁已随块结束
+        // 释放，observe_balance 内部先 entries 后 fair，维持锁序不嵌套
+        let now = now_ts();
+        for (uid, (c, _expire)) in snapshot {
+            self.observe_balance(uid, *c, now);
         }
     }
 
@@ -694,6 +878,9 @@ impl ApiPool {
             let base = e.credits.unwrap_or(0.0).max(0.0);
             e.credits = Some((base + delta).max(0.0));
             e.credits_fetched_at = Some(now_ts());
+            // 签到充值同属一次余额观察：归零计数开启新窗口（旧窗口的预估
+            // 基线已失效），避免旧请求数在新余额上继续折算
+            e.reqs_since_snapshot = 0;
         }
     }
 
@@ -719,6 +906,8 @@ impl ApiPool {
                     credits: a.credits,
                     credits_expire_at: a.credits_expire_at,
                     credits_fetched_at: a.credits_fetched_at,
+                    reqs_since_snapshot: 0,
+                    cost_per_req: 0.0,
                     disabled: a.needs_relogin,
                     config_disabled: a.needs_relogin,
                     err_count: 0,
@@ -768,6 +957,8 @@ impl ApiPool {
                     credits: a.credits,
                     credits_expire_at: a.credits_expire_at,
                     credits_fetched_at: a.credits_fetched_at,
+                    reqs_since_snapshot: 0,
+                    cost_per_req: 0.0,
                     disabled: a.needs_relogin,
                     config_disabled: a.needs_relogin,
                     err_count: 0,
@@ -795,10 +986,67 @@ impl ApiPool {
         self.rebase_fair_baselines(&entries);
     }
 
+    /// 从 CodeArts 账号同步池（阶段2）：专用池实例，全量重建语义同 sync_from_wb。
+    /// AK/SK 明文不入池（jwt 槽位留空），请求期真凭证由 codearts_identity 回调
+    /// 按次解析；enabled 列表即生效入池白名单，空令牌账号（无 AK/SK）跳过。
+    pub fn sync_from_codearts(&self, accounts: &[CodeartsSyncAccount], enabled: &[String]) {
+        let mut entries = safe_lock(&self.entries);
+        entries.clear();
+        let enabled_set: HashSet<&str> = enabled.iter().map(|s| s.as_str()).collect();
+        for a in accounts {
+            if !enabled_set.contains(a.uid.as_str()) || !a.enabled {
+                continue;
+            }
+            entries.insert(
+                a.uid.clone(),
+                PoolEntry {
+                    uid: a.uid.clone(),
+                    name: a.name.clone(),
+                    // AK/SK 零明文：池内凭证槽位恒空
+                    jwt: String::new(),
+                    credits: a.credits,
+                    credits_expire_at: a.credits_expire_at,
+                    credits_fetched_at: a.credits_fetched_at,
+                    disabled: false,
+                    err_count: 0,
+                    until: 0,
+                    reason: String::new(),
+                    device_id: String::new(),
+                    machine_id: String::new(),
+                    hard_until: 0,
+                    last_used: 0,
+                    successes: 0,
+                    failures: 0,
+                    cb_trips: 0,
+                    domain: String::new(),
+                    enterprise_id: String::new(),
+                    global_region: false,
+                    refresh_invalid: false,
+                    config_disabled: false,
+                    reqs_since_snapshot: 0,
+                    cost_per_req: 0.0,
+                },
+            );
+        }
+        {
+            let mut inflight = safe_lock(&self.inflight);
+            inflight.retain(|uid, _| entries.contains_key(uid));
+        }
+        // 审查修复（minor）：全量重建后重立公平账本余额基线（对齐 sync_from_* 其余
+        // 路径 L815/L935/L986）——否则持久层快照低于上次观察基线时，下次 pick_fair
+        // 差分把「重建回填差」误记为真实消耗、score 虚增。调用方持 entries 锁，
+        // rebase 内取 fair，锁序 entries → fair 一致
+        self.rebase_fair_baselines(&entries);
+    }
+
     /// 指定 uid 取号（T2.4 会话粘性）：账号 healthy 时返回其凭证，否则 None。
     /// `skip_credit_filters`：跳过积分维度过滤（issue #111 免费模型豁免，
     /// 仅 Qoder 免费模型取号路径传 true），见 [`selectable`]
     pub fn pick_by_uid(&self, uid: &str, skip_credit_filters: bool) -> Option<PickedAccount> {
+        // 注意：本方法在 sticky0 探测路径被高频调用（仅校验不服务），不得在此
+        // 记预估/last_used——实际服务点由 pick_excluding_constrained_ev_matching
+        // （dedicated 分支 + 主路径直写）与 pick_sticky_yield（三分支）记账，
+        // 避免探测/二次取号双计数
         let entries = safe_lock(&self.entries);
         let now = now_ts();
         let tried = HashSet::new();
@@ -890,14 +1138,22 @@ impl ApiPool {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() ^ (d.subsec_nanos() as u64).wrapping_mul(0x9e3779b97f4a7c15))
             .unwrap_or(0);
-        let mut picked = if busy_fallback {
+        let picked = if busy_fallback {
             all_cands
                 .iter()
                 .copied()
                 .min_by_key(|e| inflight_of(e, &inflight))
         } else {
             self.pick_candidates(&cands, strategy, rand_seed, now, &inflight)
-        }?;
+        };
+        if picked.is_none() {
+            // 全池不可取（含预估暂停/零积分/冷却）：锁外触发预估逼近检查——
+            // 全部候选被预估过滤暂停时同样需要尽快核实真实余额（拨新恢复调度）
+            drop(entries);
+            self.maybe_trigger_credit_refresh();
+            return None;
+        }
+        let mut picked = picked.unwrap();
 
         // 防惊群：100ms 内重复选中同一 uid 且还有其他候选 → 让位（T2.2）；
         // 全 busy 降级路径不参与——min(inflight) 本身即负载分散，策略让位反而
@@ -959,15 +1215,34 @@ impl ApiPool {
         };
         // FairRotation 定选记账（2026-11-05 审查 M-2）：试选不记账、定选才记，
         // 防惊群让位后 picked 已是替补，首次试选的账号不留幽灵份额；
-        // busy_fallback 降级路径不记账（未走策略试选，min(inflight) 本身即分散）
-        if strategy == PoolStrategy::FairRotation && !busy_fallback {
-            self.commit_fair_pick(&picked.uid, fair_weight(picked, now));
-        }
+        // busy_fallback 降级路径不记账（未走策略试选，min(inflight) 本身即分散）。
+        // 审查修复（major，双计）：此处不再提前 commit_fair_pick——drop(entries)
+        // 后统一由 record_fair_pick 记账（commit 的三参别名），提前 + 后置各记
+        // 一次会把 1/权重 份额与序号双计（序号 +2 等于跳过一个轮转位）
+        // 后置记账权重：定选瞬间快照（drop entries 前捕获，picked 借用随锁释放失效）
+        let picked_weight = if strategy == PoolStrategy::FairRotation && !busy_fallback {
+            Some(fair_weight(picked, now))
+        } else {
+            None
+        };
         drop(cands); // 释放 entries 不可变借用后再更新 last_used
         if let Some(e) = entries.get_mut(&account.uid) {
             e.last_used = now;
+            // 预估记账（2026-11-22）：主取号路径直写点同步 +1（持锁内联，
+            // 不能走 touch_last_used——std Mutex 不可重入）
+            e.reqs_since_snapshot = e.reqs_since_snapshot.saturating_add(1);
         }
-        drop(entries);
+        drop(entries); // 先释放 entries 锁：record_fair_pick 内部按 entries→fair 取锁，
+        // std Mutex 不可重入，持锁重入会死锁
+        // 公平轮转记账后置（PR #187 审查修复）：防惊群让位/busy_fallback 降级
+        // 都可能改选——仅对最终确定服务的账号记 `1/权重` 基准成本与取号序号
+        if let Some(w) = picked_weight {
+            self.record_fair_pick(&account.uid, w, now);
+        }
+        // 预估逼近触发检查（2026-11-22）：取号成功同样可能正逼近保留线（预估
+        // 已低于但未跌破 reserve 的窗口），节流触发主动余额刷新；锁外调用
+        //（maybe_trigger 自取锁）
+        self.maybe_trigger_credit_refresh();
         Some((account, event))
     }
 
@@ -975,18 +1250,38 @@ impl ApiPool {
     /// 空闲健康候选时让位改走调度策略（并发健康优先于上游 KV cache 复用）；
     /// 全候选 busy / 未启用并发上限（limit=0）/ 无其他候选时保持粘性锁定。
     /// 返回 (账号, 调度事件)：事件非 None 时由调用方记 [SCHED] 日志
-    /// （sticky_yield=让位改选 / sticky_fallback=全 busy 保持粘性）。
+    /// （sticky_yield=让位改选 / sticky_fallback=全 busy 保持粘性 / 
+    /// sticky_expire_yield=到期让位改选）。
+    /// 2026-11-23 新增「到期让位」（sticky_expire_yield）：ExpireFirst 策略下，
+    /// 指纹绑定 60s 滚动续期令活跃会话可全天粘住晚到期账号——先到期账号闲置到
+    /// 过期（实测单账号日吞 250 请求、其余账号 0 请求）。粘住账号空闲但存在
+    /// 「更早到期 ≥12h」的空闲候选时让位改选；路由侧 clean success 后按实际
+    /// 服务者回绑（bind 覆盖旧绑定），后续请求自愈迁移到临期账号。
+    /// `explicit`（显式 conversationId 绑定，用户手动固定 + 30m TTL）不让位：
+    /// 用户意图优先于策略收益。
     pub fn pick_sticky_yield(
         &self,
         sticky_uid: &str,
         allowed: Option<&HashSet<String>>,
         skip_credit_filters: bool,
+        explicit: bool,
     ) -> Option<(PickedAccount, Option<String>)> {
         let sticky = self.pick_by_uid(sticky_uid, skip_credit_filters)?;
         let limit = self.concurrency_limit();
         let inflight = self.inflight_snapshot();
         let sticky_inflight = inflight.get(sticky_uid).copied().unwrap_or(0);
         if limit == 0 || sticky_inflight < limit {
+            // 到期让位（ExpireFirst 专属，2026-11-23）：粘住账号空闲也可能压着
+            // 临期账号不放——判定存在更早到期的空闲候选时让位一次。让位失败
+            // （无更早候选/间隙消失）保持粘性，与 busy 让位回退口径一致；
+            // 显式绑定不让位（用户固定意图优先）
+            if !explicit {
+                if let Some((yielded, event)) =
+                    self.sticky_expire_yield(sticky_uid, allowed, skip_credit_filters)
+                {
+                    return Some((yielded, Some(event)));
+                }
+            }
             // 快照判定空闲：绑定语义交路由侧 CAS 复核（TOCTOU 收紧）；
             // limit=0 未启用上限，CAS 侧按无条件绑定处理
             let mut sticky = sticky;
@@ -1002,12 +1297,14 @@ impl ApiPool {
             let entries = safe_lock(&self.entries);
             let now = now_ts();
             let tried = HashSet::new();
+            // has_other：fold 只遍历已通过 selectable/allowed 过滤的条目，
+            // 能进到闭包即说明存在其他健康候选
             entries
                 .values()
                 .filter(|e| e.uid != sticky_uid && selectable(e, &tried, now, reserve, skip_credit_filters))
-                .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
-                .fold((false, false), |(any, idle), e| {
-                    (any || true, idle || inflight_of(e, &inflight) < limit)
+                .filter(|e| allowed.is_none_or(|a| a.contains(&e.uid)))
+                .fold((false, false), |(_any, idle), e| {
+                    (true, idle || inflight_of(e, &inflight) < limit)
                 })
         };
         if !has_other {
@@ -1047,7 +1344,12 @@ impl ApiPool {
             // 加权策略的闲置补偿因子失真（持续服务却像闲置）
             if let Some(e) = entries.get_mut(sticky_uid) {
                 e.last_used = now;
+                // 预估记账（2026-11-22）：让位回退粘性直写点同步 +1（持锁内联）
+                e.reqs_since_snapshot = e.reqs_since_snapshot.saturating_add(1);
             }
+            // 预估逼近触发检查：先放 entries 锁再调（maybe_trigger 自取锁，不可重入）
+            drop(entries);
+            self.maybe_trigger_credit_refresh();
             return Some((sticky, None));
         };
         let account = PickedAccount {
@@ -1065,14 +1367,111 @@ impl ApiPool {
             "sticky_yield from={sticky_uid} to={} inflight={} limit={}",
             picked.uid, sticky_inflight, limit
         ));
-        // FairRotation 定选记账（对齐主路径两阶段口径）
-        if strategy == PoolStrategy::FairRotation {
-            self.commit_fair_pick(&picked.uid, fair_weight(picked, now));
-        }
+        // FairRotation 定选记账（对齐主路径两阶段口径）。先捕获权重——picked
+        // 借用自 entries 锁内的 idle 快照，get_mut/drop(entries) 之后不可再解引用。
+        // 审查修复（major，双计）：此处只捕获权重不记账，drop(entries) 后统一由
+        // record_fair_pick 记账——原「提前 commit + 后置 record」各记一次，
+        // 份额与序号双计（序号 +2 等于跳过一个轮转位）
+        let picked_weight = if strategy == PoolStrategy::FairRotation {
+            Some(fair_weight(picked, now))
+        } else {
+            None
+        };
         if let Some(e) = entries.get_mut(&account.uid) {
             e.last_used = now;
+            // 预估记账（2026-11-22）：让位改选直写点同步 +1（持锁内联）
+            e.reqs_since_snapshot = e.reqs_since_snapshot.saturating_add(1);
         }
-        drop(entries);
+        drop(entries); // 先释放 entries 锁：record_fair_pick 内部按 entries→fair 取锁
+        // 公平轮转记账后置（PR #187 审查修复）：仅对最终确定服务的账号记账，
+        // 口径与主取号路径一致（见 pick_excluding_constrained_ev 同名注释）
+        if let Some(w) = picked_weight {
+            self.record_fair_pick(&account.uid, w, now);
+        }
+        // 预估逼近触发检查（2026-11-23 覆盖缺口修复）：busy 让位改选同样可能
+        // 逼近保留线，与主取号路径成功口径一致；锁外调用
+        self.maybe_trigger_credit_refresh();
+        Some((account, event))
+    }
+
+    /// 到期让位判定（2026-11-23，expire_first 穿透粘性层）：
+    /// 仅 `ExpireFirst` 策略生效；粘住账号空闲时，若存在「到期更早 ≥12h」的
+    /// 空闲健康候选则让位改选之（沿用 busy 让位的候选口径：selectable +
+    /// allowed 约束 + inflight < limit）。12h 迟滞防抖动：临期窗口内双方到期
+    /// 相近时保持粘性（KV cache 收益 > 顺序收益）；让位后路由侧 clean success
+    /// 回绑，绑定迁移到临期账号，下一请求直接粘住新账号（自愈闭环）。
+    /// 返回 None = 不让位（非 ExpireFirst / 无更早候选 / 候选间隙消失）
+    const STICKY_EXPIRE_YIELD_MARGIN_SECS: i64 = 12 * 3600;
+
+    fn sticky_expire_yield(
+        &self,
+        sticky_uid: &str,
+        allowed: Option<&HashSet<String>>,
+        skip_credit_filters: bool,
+    ) -> Option<(PickedAccount, String)> {
+        let strategy = *safe_lock(&self.strategy);
+        if strategy != PoolStrategy::ExpireFirst {
+            return None;
+        }
+        let inflight = self.inflight_snapshot();
+        let limit = self.concurrency_limit();
+        let reserve = self.reserve_credits();
+        let mut entries = safe_lock(&self.entries);
+        let now = now_ts();
+        // 粘住账号自身到期（None/0 = 无到期时间 → 排在一切有到期账号之后，
+        // 不构成让位基准——与 ExpireFirst 排序「有到期优先于无到期」同口径）
+        let sticky_exp = entries.get(sticky_uid).and_then(|e| e.credits_expire_at).filter(|t| *t > 0);
+        // 空闲候选中找「比粘住账号早到期 ≥12h」者（ExpireFirst 最优者）。
+        // limit=0（未启用并发上限）时无 busy 概念，不过滤在途数——`x < 0` 恒假
+        // 曾把到期让位通道整体堵死（审查修复）
+        let tried = HashSet::new();
+        let target = entries
+            .values()
+            .filter(|e| e.uid != sticky_uid && selectable(e, &tried, now, reserve, skip_credit_filters))
+            .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
+            .filter(|e| limit == 0 || inflight_of(e, &inflight) < limit)
+            .filter(|e| {
+                e.credits_expire_at
+                    .map_or(false, |t| {
+                        t > 0
+                            && sticky_exp
+                                .map_or(true, |s| s - t >= Self::STICKY_EXPIRE_YIELD_MARGIN_SECS)
+                    })
+            })
+            .min_by_key(|e| e.credits_expire_at.unwrap_or(i64::MAX))
+            .map(|e| {
+                (
+                    e.uid.clone(),
+                    e.jwt.clone(),
+                    e.device_id.clone(),
+                    e.machine_id.clone(),
+                    e.domain.clone(),
+                    e.enterprise_id.clone(),
+                    e.global_region,
+                )
+            })?;
+        // 让位成功 → 粘住账号本次不服务请求，不记账：与 busy 让位成功路径
+        // 口径一致（仅对最终确定服务的账号 last_used/reqs +1，L1201 注释）。
+        // 若对 sticky 也 +1，其预估消耗被虚增 → reserve 过滤与主动余额刷新
+        // 被提前触发；last_used 虚新则让加权策略闲置补偿失真
+        if let Some(e) = entries.get_mut(&target.0) {
+            e.last_used = now;
+            e.reqs_since_snapshot = e.reqs_since_snapshot.saturating_add(1);
+        }
+        let event = format!("sticky_expire_yield from={sticky_uid} to={}", target.0);
+        let account = PickedAccount {
+            uid: target.0,
+            jwt: target.1,
+            device_id: target.2,
+            machine_id: target.3,
+            domain: target.4,
+            enterprise_id: target.5,
+            global_region: target.6,
+            // 候选取自快照空闲集：绑定语义交路由侧 CAS 复核（TOCTOU 收紧）
+            over_limit: false,
+        };
+        drop(entries); // 释放 entries 锁：maybe_trigger 内部自取锁（不可重入）
+        self.maybe_trigger_credit_refresh();
         Some((account, event))
     }
 
@@ -1123,6 +1522,44 @@ impl ApiPool {
         self.note_error(uid, kind);
     }
 
+    /// 秒级短让位冷却（审查修复 major ④）：绕过 [`Self::note_error_until`]
+    /// 的 [now+60s, now+7d] 下限钳制。适用场景：并发名额满（CodeArts
+    /// TM.00001041）等**容量信号**只需 3s 量级短让位等名额释放——被钳到 60s
+    /// 会让多账号池在十几秒内被同一条 1041 逐个打冷（换号路失效）。仅接受
+    /// 调用方按上游语义自算的短时长（仍封 7d 上限防异常值钉死账号）；
+    /// failures 计数 / reason / 冷却日志与 note_error_until 口径一致，
+    /// 不触碰熔断计数（err_count 清零对齐 SoftRate 分支）。
+    pub fn note_error_short(&self, uid: &str, kind: ErrKind, secs: u64) {
+        let now = now_ts();
+        let until = now + secs.max(1).min(7 * 24 * 3600) as i64;
+        let mut entries = safe_lock(&self.entries);
+        let mut logged: Option<(String, String)> = None;
+        if let Some(e) = entries.get_mut(uid) {
+            e.failures = e.failures.saturating_add(1);
+            e.until = until;
+            e.reason = kind.as_str().to_string();
+            e.err_count = 0;
+            logged = Some((
+                e.name.clone(),
+                format!(
+                    "action=cooldown secs={} until={} (短让位)",
+                    until - now,
+                    fmt_local_ts(until)
+                ),
+            ));
+        }
+        drop(entries);
+        if let Some((name, ev)) = logged {
+            let ctx = safe_lock(&self.log_ctx).clone();
+            if let Some((dir, label)) = ctx {
+                crate::fs_utils::app_log(
+                    &dir,
+                    &format!("account cooldown: pool={label} acct={name} uid={uid} kind={} {ev}", kind.as_str()),
+                );
+            }
+        }
+    }
+
     /// 记录错误并冷却，可携带上游文案解析出的**账号级**精确解冻时刻（issue #159）。
     /// 根因背景：单账号限额（6004/429 带解冻话术）此前会连带把模型级冷却表写至
     /// 解冻时刻 → 整池同名模型被 pool_health 跳过（无视其余健康账号）→ 回退池
@@ -1133,11 +1570,18 @@ impl ApiPool {
     /// - PlanLimit/SoftRate/NotFound → until = unfreeze（缺省回退固定时长）；
     /// - SessionDead/Forbidden（禁用）与 Server/Client/None（熔断/计数）忽略该值，
     ///   维持既有行为。
-    /// unfreeze 有效性钳制（防调用侧解析异常）：[now+60s, now+7d]。
+    /// unfreeze 有效性钳制（防调用侧解析异常）：[now+60s, now+7d]；
+    /// 秒级短让位走 [`Self::note_error_short`]（绕过 60s 下限）。
     /// 冷却/禁用标记发生时同步落一条 app.log（F-80 可观测）：
     /// `account cooldown: pool=<池> acct=<名称> uid=<uid> kind=<错误分类> action=<处置>`，
     /// 排查「账号何时、为何被打冷却→选池 no_healthy_account→跨池回退」链路时可直接定位
     pub fn note_error_until(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>) {
+        self.note_error_until_inner(uid, kind, unfreeze, true);
+    }
+
+    /// [`Self::note_error_until`] 内核：`clamp=false` 时 unfreeze 原样生效
+    /// （秒级短让位通道，见 [`Self::note_error_short`]）
+    fn note_error_until_inner(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>, clamp: bool) {
         let now = now_ts();
         let mut entries = safe_lock(&self.entries);
         let mut cooldown_ev: Option<(String, String)> = None;
@@ -1184,7 +1628,13 @@ impl ApiPool {
                 }
                 ErrKind::PlanLimit | ErrKind::SoftRate | ErrKind::NotFound => {
                     let until = match unfreeze {
-                        Some(u) => clamp_unfreeze(u, now),
+                        Some(u) => {
+                            if clamp {
+                                clamp_unfreeze(u, now)
+                            } else {
+                                u
+                            }
+                        }
                         None => now + kind.cooldown_duration().as_secs() as i64,
                     };
                     e.until = until;
@@ -1283,8 +1733,14 @@ impl ApiPool {
         for e in entries.values_mut() {
             e.until = 0;
             e.hard_until = 0;
-            e.reason.clear();
             e.err_count = 0;
+            // 禁用条目的 reason 承载禁用归因（note_error_until 写入的
+            // Forbidden/SessionDead 类别），diagnose 与 503 upstream_restricted
+            // 注记依赖它——清冷却不得连带抹掉，否则 buddy-ai 11140 事故的
+            // 误导场景（Forbidden 被标回 SessionDead）复发
+            if !e.disabled {
+                e.reason.clear();
+            }
         }
         count
     }
@@ -1421,6 +1877,39 @@ impl ApiPool {
         (count, earliest)
     }
 
+    /// 软冷却（账号级限流冷却）统计：返回 (处于软冷却中的账号数, 最早恢复
+    /// 时刻 Unix 秒)。与 [Self::hard_credit_stats] 互补——hard 是「积分耗尽，
+    /// 等次日 04:00」，软冷却是「上游限流，等几十秒」。
+    ///
+    /// 用途：池内账号全部处于软冷却时，`has_selectable_in` 为 false，
+    /// 调度会判「无健康账号」并回 503——但真实根因是「上游限流中，稍后
+    /// 重试」，应回 429 + 退避秒数，否则客户端把瞬时限流当网关故障。
+    ///
+    /// 排除连续错误熔断（`reason == "consecutive_errors"`，Server/Client 类
+    /// 连续 5xx/4xx 触发）：熔断与限流共用 `until` 字段，但语义不同——
+    /// 全池因上游故障熔断时按限流回 429「rate-limited」会误导客户端退避
+    /// 策略（应回 503 无健康账号，附逐账号诊断）。
+    pub fn soft_cooldown_stats(&self) -> (usize, Option<i64>) {
+        let entries = safe_lock(&self.entries);
+        let now = now_ts();
+        let mut count = 0usize;
+        let mut earliest: Option<i64> = None;
+        for e in entries.values() {
+            if e.until > now
+                && !e.disabled
+                && e.hard_until <= now
+                && e.reason != "consecutive_errors"
+            {
+                count += 1;
+                earliest = Some(match earliest {
+                    Some(t) => t.min(e.until),
+                    None => e.until,
+                });
+            }
+        }
+        (count, earliest)
+    }
+
     /// 诊断：返回所有账号被过滤的原因（用于 "no healthy account" 排查）
     pub fn diagnose(&self) -> Vec<PoolDiagnosis> {
         let entries = safe_lock(&self.entries);
@@ -1432,7 +1921,18 @@ impl ApiPool {
                 let reason = if e.refresh_invalid {
                     "disabled(refresh_token_invalid)".to_string()
                 } else if e.disabled {
-                    "disabled(SessionDead)".to_string()
+                    // 禁用类别按真实 reason 显示（buddy-ai 11140 事故实证的误导点）：
+                    // Forbidden=上游风控限制（重登/续期无效，防重试放大），SessionDead=
+                    // 登录失效（可重登自愈）。原硬编码把 Forbidden 禁用也标成
+                    // SessionDead，把排障方向带偏到重新登录。
+                    // 仅透出规范类别值（note_error_until 写入 kind.as_str()）——快照
+                    // 恢复路径（sync_from_wb）的 CooldownEntry.reason 是与 error_type
+                    // 独立的自由文案字段（签到侧可写任意串），非规范值一律回退
+                    // SessionDead 原口径（禁用恢复语义本就只针对 SessionDead）
+                    match e.reason.as_str() {
+                        "SessionDead" | "Forbidden" => format!("disabled({})", e.reason),
+                        _ => "disabled(SessionDead)".to_string(),
+                    }
                 } else if e.hard_until > 0 && now < e.hard_until {
                     format!("hard_credit(until_0400={}s)", e.hard_until - now)
                 } else if e.until > 0 && now < e.until {
@@ -1544,6 +2044,21 @@ pub struct QoderSyncAccount {
     pub credits_fetched_at: Option<i64>,
 }
 
+/// CodeArts 账号入池同步结构（阶段2）：uid 即 codearts 账号 id（token store 键）。
+/// AK/SK 明文不随本结构入池（池内 jwt 槽位恒空，真凭证由 identity 回调按需解析）。
+pub struct CodeartsSyncAccount {
+    pub uid: String,
+    pub name: String,
+    /// 是否入池（有凭证 = true；无凭证账号跳过）
+    pub enabled: bool,
+    /// 余额快照（无快照/旧数据 = None，reserve 过滤 fail-open）
+    pub credits: Option<f64>,
+    /// 最早积分包到期（Unix 秒）；None = 无到期信息
+    pub credits_expire_at: Option<i64>,
+    /// 余额快照采集时间（Unix 秒）
+    pub credits_fetched_at: Option<i64>,
+}
+
 /// 候选过滤：healthy + 未 tried + 积分未过期 + 非零积分 + 非 hard_credit 冷却
 /// `reserve`：账号保留剩余积分阈值（issue #91，≥ 0；0 = 仅过滤零积分）
 /// `skip_credit_filters`：跳过积分维度过滤（issue #111 免费模型豁免）——
@@ -1575,6 +2090,20 @@ fn selectable(
         if let Some(c) = e.credits {
             if c <= 0.0 || (c <= reserve && e.reserve_filter_active(now)) {
                 return false;
+            }
+            // 预估过滤（2026-11-22 快照盲窗修复）：快照新鲜且有均耗校准时，
+            // 预估余额 = 快照余额 − 未记账请求数 × 均耗；预估 ≤ reserve 暂停
+            // 调度（真实余额以快照为准，预估值不回写 credits）。均耗未知
+            //（cost_per_req=0，无消耗历史）不判定——fail-open 不误杀。
+            // 校准后预估值清零，被误暂停的账号自动恢复
+            if e.reserve_filter_active(now)
+                && e.cost_per_req > 0.0
+                && e.reqs_since_snapshot > 0
+            {
+                let est = c - e.reqs_since_snapshot as f64 * e.cost_per_req;
+                if est <= reserve {
+                    return false;
+                }
             }
         }
     }
@@ -1876,8 +2405,86 @@ mod tests {
         assert_eq!(until3, Some(earlier), "剩余最早恢复时刻取未禁用账号");
     }
 
-    // ==================== F-80：冷却/禁用标记落 app.log ====================
+    // ==================== soft_cooldown_stats（上游限流软冷却） ====================
 
+    /// 软冷却（上游限流）统计：池内账号全部处于软冷却时，调度不能再报
+    /// 「无健康账号」503——真实根因是「上游限流中」，应回 429 + 退避秒数。
+    #[test]
+    fn soft_cooldown_stats_counts_and_earliest() {
+        let pool = build_pool(&[("ca-a", 50.0, 0), ("ca-b", 50.0, 0), ("ca-c", 50.0, 0)]);
+        let (n0, until0) = pool.soft_cooldown_stats();
+        assert_eq!(n0, 0, "初始无软冷却账号");
+        assert!(until0.is_none(), "初始无恢复时刻");
+
+        // SoftRate（限流）→ 进入软冷却
+        pool.note_error("ca-a", ErrKind::SoftRate);
+        let (n1, until1) = pool.soft_cooldown_stats();
+        assert_eq!(n1, 1, "SoftRate 后应计 1 个软冷却账号");
+        let until = until1.expect("应有恢复时刻");
+        assert!(until > now_ts(), "恢复时刻应在未来");
+
+        // 多账号取最早恢复时刻
+        {
+            let mut entries = safe_lock(&pool.entries);
+            if let Some(e) = entries.get_mut("ca-a") {
+                e.until = now_ts() + 120;
+            }
+            if let Some(e) = entries.get_mut("ca-b") {
+                e.until = now_ts() + 60;
+            }
+        }
+        let (n2, until2) = pool.soft_cooldown_stats();
+        assert_eq!(n2, 2, "两个账号软冷却应计 2 个");
+        assert!(until2.is_some_and(|t| t <= now_ts() + 61), "应取最早恢复时刻");
+
+        // 硬冷却（积分耗尽）账号不计入软冷却——两者的恢复语义不同
+        pool.note_error("ca-c", ErrKind::HardCredit);
+        let (n3, _) = pool.soft_cooldown_stats();
+        assert_eq!(n3, 2, "hard_credit 账号不计入软冷却统计");
+
+        // 禁用账号不计入：需重新登录，与限流退避无关
+        {
+            let mut entries = safe_lock(&pool.entries);
+            if let Some(e) = entries.get_mut("ca-b") {
+                e.disabled = true;
+            }
+        }
+        let (n4, _) = pool.soft_cooldown_stats();
+        assert_eq!(n4, 1, "禁用账号不计入软冷却统计");
+
+        // 连续错误熔断（Server 类 ×3 触发熔断器，reason=consecutive_errors）不计入：
+        // 上游故障熔断按限流回 429 会误导客户端退避策略
+        pool.note_error("ca-a", ErrKind::Server);
+        pool.note_error("ca-a", ErrKind::Server);
+        pool.note_error("ca-a", ErrKind::Server);
+        let (n5, _) = pool.soft_cooldown_stats();
+        assert_eq!(n5, 0, "熔断条目（consecutive_errors）不计入软冷却统计");
+    }
+
+    /// 短让位通道（2026-12-01 审查修复）：秒级容量信号（码道并发满 3s 让位）
+    /// 不得被 note_error_until 的 clamp_unfreeze 60s 下限静默钳掉——60s 曾让
+    /// 多账号池十几秒内被同一条 1041 逐个打冷、换号路失效
+    #[test]
+    fn note_error_short_bypasses_sixty_second_floor() {
+        let pool = build_pool(&[("ca-a", 50.0, 0)]);
+        pool.note_error_short("ca-a", ErrKind::SoftRate, 3);
+        let until = {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("ca-a").unwrap();
+            assert_eq!(e.reason, ErrKind::SoftRate.as_str());
+            e.until
+        };
+        assert!(
+            until > now_ts() && until <= now_ts() + 3,
+            "3s 让位应原样生效（不得被钳到 60s）：until={until}"
+        );
+        // 常规通道 60s 下限契约不变（issue #159：防上游异常文案让冷却形同虚设）
+        pool.note_error_until("ca-a", ErrKind::SoftRate, Some(now_ts() + 3));
+        let until2 = safe_lock(&pool.entries).get("ca-a").unwrap().until;
+        assert!(until2 >= now_ts() + 60, "常规通道仍应钳 60s 下限：until={until2}");
+    }
+
+    // ==================== F-80：冷却/禁用标记落 app.log ====================
     #[test]
     fn cooldown_event_logged_when_ctx_assembled() {
         let dir = std::env::temp_dir().join(format!("aiwa_f80_on_{}", std::process::id()));
@@ -2115,6 +2722,172 @@ mod tests {
         );
         assert!(!pool.has_stale_credits());
         assert_eq!(pool.selectable_stats_in(None, false), (0, 0));
+    }
+
+    #[test]
+    fn has_stale_credits_covers_missing_credits_entry() {
+        // reserve 失效修复 2026-11-22：credits=None（从未同步过余额，如新导入
+        // 账号）同样计入 stale——selectable 对无余额账号不做积分过滤，保留阈值
+        // 对它恒 fail-open，须触发启动刷新补齐快照。此前仅 credits.is_some()
+        // 参与判定，新导入账号漏网，被调度消耗空后保留阈值形同虚设
+        let pool = ApiPool::new();
+        pool.set_reserve_credits(100.0);
+        let accounts: Vec<crate::models::RawAccount> = vec![acct("uid_new", "uid_new")];
+        let enabled = vec!["uid_new".to_string()];
+        // 空 credits/expires 映射 = 快照缺失（credits=None）
+        pool.sync_from_accounts(
+            &accounts,
+            &enabled,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(pool.has_stale_credits(), "credits=None 账号应触发保鲜刷新");
+        // reserve 关闭时短路 false（不触发无谓的全量刷新）
+        pool.set_reserve_credits(0.0);
+        assert!(!pool.has_stale_credits());
+        pool.set_reserve_credits(100.0);
+        // 拨新补齐快照后不再判陈旧
+        pool.update_credits_snapshot(
+            &[("uid_new".to_string(), (500.0, None))].into_iter().collect(),
+        );
+        assert!(!pool.has_stale_credits(), "拨新后不应判陈旧");
+    }
+
+    #[test]
+    fn has_stale_credits_excludes_disabled_entries() {
+        // reserve 失效修复 2026-11-22：disabled（Forbidden/needs_relogin）账号
+        // 排除判定——刷新注定 401，计入会让每次启动都触发注定失败的全池刷新
+        //（对齐 has_zero_or_expired_credits 口径）
+        let pool = build_pool(&[("uid_stale", 30.0, 4_000_001_000)]);
+        pool.set_reserve_credits(100.0);
+        let now = now_ts();
+        {
+            let mut entries = safe_lock(&pool.entries);
+            for e in entries.values_mut() {
+                e.credits_fetched_at = Some(now - RESERVE_STALE_SECS - 60);
+            }
+        }
+        assert!(pool.has_stale_credits(), "陈旧快照前置条件");
+        pool.note_error("uid_stale", ErrKind::Forbidden);
+        assert!(
+            !pool.has_stale_credits(),
+            "disabled 账号不应触发保鲜刷新（刷新注定失败）"
+        );
+    }
+
+    // ── 预估逼近保留阈值 → 短频率主动余额刷新（2026-11-22 快照盲窗修复）──
+
+    /// 预估过滤：快照余额 200、均耗 10、已服务 15 次 → 预估 50 ≤ reserve 100
+    /// 暂停调度（真实快照 200 仍高于 reserve，纯预估口径拦截）；拨新校准后恢复
+    #[test]
+    fn estimated_credits_reserve_filter_pauses_scheduling() {
+        let pool = build_pool(&[("uid_e", 200.0, 0)]);
+        pool.set_reserve_credits(100.0);
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_e").unwrap();
+            e.cost_per_req = 10.0;
+            e.reqs_since_snapshot = 15;
+        }
+        // 预估 200 - 15*10 = 50 ≤ 100 → 暂停
+        assert_eq!(pool.selectable_stats_in(None, false), (0, 0));
+        // 未记账（reqs=0）或均耗未知（cost=0）→ fail-open 不拦截
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_e").unwrap();
+            e.reqs_since_snapshot = 0;
+        }
+        assert_eq!(pool.selectable_stats_in(None, false), (1, 1));
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_e").unwrap();
+            e.reqs_since_snapshot = 15;
+            e.cost_per_req = 0.0;
+        }
+        assert_eq!(pool.selectable_stats_in(None, false), (1, 1));
+        // 拨新：余额差分 200→60（delta=140>0，15 次）校准均耗 ≈ (0+140/15)/2=4.67，
+        // 计数归零 → 预估失效；但新余额 60 本身 ≤ reserve=100，被真实 reserve
+        // 过滤正确拦截（此处断言的是过滤结果，校准值在下方单独断言）
+        pool.update_credits_snapshot(
+            &[("uid_e".to_string(), (60.0, None))].into_iter().collect(),
+        );
+        assert_eq!(pool.selectable_stats_in(None, false), (0, 0), "余额 60 ≤ reserve 100 应被真实过滤");
+        {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("uid_e").unwrap();
+            // cost_per_req 已被前一步清零 → 首样本直接采纳 140/15 ≈ 9.33
+            assert!((e.cost_per_req - 140.0 / 15.0).abs() < 1e-6, "均耗校准 {:?}", e.cost_per_req);
+            assert_eq!(e.reqs_since_snapshot, 0);
+        }
+        // 再拨新到高位（reqs=0 不采样均耗，仅刷新余额）→ 预估与真实过滤同时解除
+        pool.update_credits_snapshot(
+            &[("uid_e".to_string(), (200.0, None))].into_iter().collect(),
+        );
+        assert_eq!(pool.selectable_stats_in(None, false), (1, 1), "拨新恢复调度");
+    }
+
+    /// 预估逼近触发节流刷新：预估余额 − 均耗 ≤ reserve 时触发钩子（节流窗口内
+    /// 只触发一次）；条件不满足（远离阈值/reserve 关闭/均耗未知）不触发
+    #[test]
+    fn maybe_trigger_credit_refresh_throttles() {
+        let pool = build_pool(&[("uid_t", 200.0, 0)]);
+        pool.set_reserve_credits(100.0);
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits2 = hits.clone();
+        pool.set_credit_refresh_hook(std::sync::Arc::new(move || {
+            hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        // 远离阈值（预估 200）：不触发
+        pool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // 均耗未知：不触发（无从预估）
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_t").unwrap();
+            e.cost_per_req = 10.0;
+            e.reqs_since_snapshot = 9; // 预估 110，110-10=100 ≤ 100 → 逼近
+        }
+        pool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "逼近阈值应触发");
+        // 节流窗口内（120s）：不重复触发
+        pool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // 拨新校准（reqs 归零、余额刷新）后窗口外新触发需重新逼近
+        pool.update_credits_snapshot(
+            &[("uid_t".to_string(), (195.0, None))].into_iter().collect(),
+        );
+        pool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "reqs=0 远离阈值不触发");
+    }
+
+    /// 服务记账：pick_excluding_constrained 成功 → reqs_since_snapshot +1；
+    /// sticky0 探测路径（pick_by_uid）不计——防探测/服务双计数
+    #[test]
+    fn served_request_accounting_single_count() {
+        let pool = build_pool(&[("uid_s", 200.0, 0)]);
+        let before = {
+            let entries = safe_lock(&pool.entries);
+            entries.get("uid_s").unwrap().reqs_since_snapshot
+        };
+        // sticky0 探测：不计
+        assert!(pool.pick_by_uid("uid_s", false).is_some());
+        let after_probe = {
+            let entries = safe_lock(&pool.entries);
+            entries.get("uid_s").unwrap().reqs_since_snapshot
+        };
+        assert_eq!(after_probe, before, "pick_by_uid 探测路径不记账");
+        // 调度取号（真实服务）：+1
+        assert!(pool.pick_excluding_constrained(&HashSet::new(), None, None).is_some());
+        let after_served = {
+            let entries = safe_lock(&pool.entries);
+            entries.get("uid_s").unwrap().reqs_since_snapshot
+        };
+        assert_eq!(after_served, after_probe + 1, "服务一次计一次");
     }
 
     /// issue #109 运行期保鲜（Trae 池）：网关启动后新登录/新刷新的账号池内
@@ -2381,26 +3154,28 @@ mod tests {
         let e_a = crate::api_server::pool::PoolEntry {
             uid: "a".into(), name: String::new(), jwt: String::new(),
             credits: Some(100.0), credits_expire_at: None,
-            credits_fetched_at: Some(now_ts()), disabled: false,
-            config_disabled: false,
+            credits_fetched_at: Some(now_ts()), reqs_since_snapshot: 0,
+            cost_per_req: 0.0, disabled: false,
             err_count: 0, until: 0, reason: String::new(),
             device_id: String::new(), machine_id: String::new(),
             hard_until: 0, last_used: 1000, successes: 0, failures: 0, cb_trips: 0,
             domain: String::new(), enterprise_id: String::new(), global_region: false,
             refresh_invalid: false,
+            config_disabled: false,
         };
         let e_b = crate::api_server::pool::PoolEntry {
             last_used: 1000 - 3 * 3600, // 闲置 3 小时
             ..crate::api_server::pool::PoolEntry {
                 uid: "b".into(), name: String::new(), jwt: String::new(),
                 credits: Some(100.0), credits_expire_at: None,
-                credits_fetched_at: Some(now_ts()), disabled: false,
-                config_disabled: false,
+                credits_fetched_at: Some(now_ts()), reqs_since_snapshot: 0,
+                cost_per_req: 0.0, disabled: false,
                 err_count: 0, until: 0, reason: String::new(),
                 device_id: String::new(), machine_id: String::new(),
                 hard_until: 0, last_used: 0, successes: 0, failures: 0, cb_trips: 0,
                 domain: String::new(), enterprise_id: String::new(), global_region: false,
                 refresh_invalid: false,
+                config_disabled: false,
             }
         };
         let now = 1000 + 60;
@@ -2439,8 +3214,9 @@ mod tests {
             credits: Some(credits),
             credits_expire_at: None,
             credits_fetched_at: Some(now_ts()),
+            reqs_since_snapshot: 0,
+            cost_per_req: 0.0,
             disabled: false,
-            config_disabled: false,
             err_count: 0,
             until: 0,
             reason: String::new(),
@@ -2455,6 +3231,7 @@ mod tests {
             enterprise_id: String::new(),
             global_region: false,
             refresh_invalid: false,
+            config_disabled: false,
         }
     }
 
@@ -2484,6 +3261,63 @@ mod tests {
         pool.note_error("uid_b", ErrKind::Forbidden);
         assert_eq!(pool.status_list()[1].state, "Forbidden");
         assert!(pool.pick_excluding_constrained(&HashSet::new(), None, None).unwrap().uid != "uid_b");
+    }
+
+    /// buddy-ai 11140 事故回归：diagnose 禁用原因按真实 kind 显示——Forbidden
+    /// （上游风控限制，重登无效）不得再被硬编码误标为 SessionDead（登录失效），
+    /// 否则排障方向被带偏到重新登录；reason 为空的旧快照回退原口径
+    #[test]
+    fn diagnose_disabled_reason_reflects_kind() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0), ("uid_c", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::Forbidden);
+        pool.note_error("uid_b", ErrKind::SessionDead);
+        let reason_of = |uid: &str| {
+            pool.diagnose()
+                .into_iter()
+                .find(|d| d.uid == uid)
+                .unwrap()
+                .reason
+        };
+        assert_eq!(reason_of("uid_a"), "disabled(Forbidden)");
+        assert_eq!(reason_of("uid_b"), "disabled(SessionDead)");
+        // 快照恢复路径的自由文案 reason（CooldownEntry.reason 与 error_type 独立，
+        // 签到侧可写任意串）与非空但不规范的值 → 回退 SessionDead 原口径
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_c").unwrap();
+            e.disabled = true;
+            e.reason.clear();
+        }
+        assert_eq!(reason_of("uid_c"), "disabled(SessionDead)");
+        {
+            let mut entries = safe_lock(&pool.entries);
+            entries.get_mut("uid_c").unwrap().reason = "签到接口异常".to_string();
+        }
+        assert_eq!(reason_of("uid_c"), "disabled(SessionDead)");
+    }
+
+    /// 审查修复：clear_cooldowns 不得抹掉禁用条目的归因 reason——该字段是
+    /// diagnose 与 503 upstream_restricted 注记的数据源，清掉后 Forbidden
+    /// 禁用会退回 SessionDead 误标（buddy-ai 11140 误导场景复发）
+    #[test]
+    fn clear_cooldowns_preserves_disabled_reason() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::Forbidden);
+        pool.note_error("uid_b", ErrKind::Server);
+        pool.clear_cooldowns();
+        let reason_of = |uid: &str| {
+            pool.diagnose()
+                .into_iter()
+                .find(|d| d.uid == uid)
+                .unwrap()
+                .reason
+        };
+        assert_eq!(reason_of("uid_a"), "disabled(Forbidden)");
+        // 非禁用条目 reason 照常清空（不留处置残留）
+        {
+            let entries = safe_lock(&pool.entries);
+            assert!(entries.get("uid_b").unwrap().reason.is_empty());
+        }
     }
 
     #[test]
@@ -3016,7 +3850,7 @@ mod tests {
         // 粘性账号 busy（inflight≥limit=1）且存在空闲候选 → 让位改选空闲账号
         let pool = build_pool(&[("uid_sticky", 10.0, 0), ("uid_idle", 10.0, 0)]);
         pool.inflight_handle("uid_sticky").fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false).unwrap();
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
         assert_eq!(p.uid, "uid_idle", "busy 粘性账号应让位给空闲账号");
         let ev = ev.unwrap();
         assert!(
@@ -3031,7 +3865,7 @@ mod tests {
         let pool = build_pool(&[("uid_sticky", 10.0, 0), ("uid_b", 10.0, 0)]);
         pool.inflight_handle("uid_sticky").fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         pool.inflight_handle("uid_b").fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false).unwrap();
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
         assert_eq!(p.uid, "uid_sticky", "全 busy 时应保持粘性");
         assert!(ev.unwrap().starts_with("sticky_fallback"));
     }
@@ -3040,7 +3874,7 @@ mod tests {
     fn sticky_kept_when_idle() {
         // 粘性账号空闲 → 正常锁定，无调度事件
         let pool = build_pool(&[("uid_sticky", 10.0, 0), ("uid_b", 10.0, 0)]);
-        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false).unwrap();
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
         assert_eq!(p.uid, "uid_sticky");
         assert!(ev.is_none());
     }
@@ -3052,7 +3886,7 @@ mod tests {
         pool.inflight_handle("uid_sticky").fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut allowed = HashSet::new();
         allowed.insert("uid_sticky".to_string());
-        let (p, ev) = pool.pick_sticky_yield("uid_sticky", Some(&allowed), false).unwrap();
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", Some(&allowed), false, false).unwrap();
         assert_eq!(p.uid, "uid_sticky", "无白名单内其他候选时保持粘性");
         assert!(ev.is_none());
     }
@@ -3063,8 +3897,166 @@ mod tests {
         let pool = build_pool(&[("uid_sticky", 10.0, 0), ("uid_b", 10.0, 0)]);
         pool.set_concurrency_limit(0);
         pool.inflight_handle("uid_sticky").fetch_add(5, std::sync::atomic::Ordering::Relaxed);
-        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false).unwrap();
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
         assert_eq!(p.uid, "uid_sticky");
+        assert!(ev.is_none());
+    }
+
+    // ==================== 粘性到期让位（2026-11-23，expire_first 穿透粘性层） ====================
+
+    #[test]
+    fn sticky_expire_yield_moves_to_earliest_expiry() {
+        // ExpireFirst + 指纹绑定：粘住账号到期晚（30 天后），空闲候选到期早
+        // （1 天后，差 ≥12h 迟滞）→ 到期让位改选早到期账号
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_urgent", "空闲候选早到期 ≥12h 应让位改选");
+        let ev = ev.expect("应产生 sticky_expire_yield 事件");
+        assert!(
+            ev.starts_with("sticky_expire_yield from=uid_sticky to=uid_urgent"),
+            "到期让位事件：{ev}"
+        );
+        // 记账口径（审查修复）：仅实际服务的 target +1，sticky 不虚增
+        let reqs = |uid: &str| {
+            safe_lock(&pool.entries).get(uid).unwrap().reqs_since_snapshot
+        };
+        assert_eq!(reqs("uid_sticky"), 0, "让位后 sticky 未服务，不记账");
+        assert_eq!(reqs("uid_urgent"), 1, "target 实际服务，+1");
+    }
+
+    #[test]
+    fn sticky_expire_yield_keeps_within_margin() {
+        // 候选只比粘住账号早 1h（< 12h 迟滞）→ 不让位，保持粘性防抖动
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 100.0, now + 13 * 3600),
+            ("uid_urgent", 50.0, now + 12 * 3600),
+        ]);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_sticky", "到期差 <12h 应保持粘性");
+        assert!(ev.is_none());
+    }
+
+    #[test]
+    fn note_error_short_bypasses_lower_clamp() {
+        // 审查修复 ④ 回归：note_error_short 是绕过 [now+60s, now+7d] 钳制的
+        // 短让位通道——3s 容量让位不得被下限钳制抬高到 60s（否则 CodeArts
+        // 并发满路径「冻结一分钟堵死换号路」复发）
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        let now = now_ts();
+        pool.note_error_short("uid_a", ErrKind::SoftRate, 3);
+        {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("uid_a").unwrap();
+            assert!(
+                (now + 3..=now + 10).contains(&e.until),
+                "3s 短让位不应被钳到 60s 下限: until={}",
+                e.until
+            );
+            assert_eq!(e.reason, ErrKind::SoftRate.as_str());
+            assert_eq!(e.failures, 1, "failures 计数口径与 note_error_until 一致");
+        }
+        // 异常值防御：超 7 天封顶
+        pool.note_error_short("uid_a", ErrKind::SoftRate, 30 * 24 * 3600);
+        {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("uid_a").unwrap();
+            assert!(
+                e.until <= now + 7 * 24 * 3600 + 10,
+                "短让位时长仍封 7 天上限: until={}",
+                e.until
+            );
+        }
+        // 不存在的 uid：静默忽略（对齐 note_error_until 口径）
+        pool.note_error_short("uid_none", ErrKind::SoftRate, 3);
+    }
+
+    #[test]
+    fn sticky_expire_yield_works_when_limit_zero() {
+        // 审查修复 ⑨ 回归：limit=0（未启用并发上限）时到期让位仍应生效——
+        // inflight_of < 0 恒假的老过滤会把让位通道整个堵死
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        pool.set_concurrency_limit(0);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_urgent", "limit=0 应让位到更早到期候选");
+        assert!(ev.is_some_and(|e| e.starts_with("sticky_expire_yield from=uid_sticky to=uid_urgent")));
+    }
+
+    #[test]
+    fn sticky_expire_yield_explicit_binding_kept() {
+        // 显式绑定（用户固定账号）不让位：用户意图优先于策略收益
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, true).unwrap();
+        assert_eq!(p.uid, "uid_sticky", "显式绑定不应被到期让位");
+        assert!(ev.is_none());
+    }
+
+    #[test]
+    fn sticky_expire_yield_only_expire_first() {
+        // 非 ExpireFirst（weighted）不触发到期让位——用户自选策略尊重之
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        pool.set_strategy(PoolStrategy::Weighted);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_sticky", "weighted 策略下不触发到期让位");
+        assert!(ev.is_none());
+    }
+
+    #[test]
+    fn sticky_expire_yield_no_earlier_candidate_keeps() {
+        // 候选无到期时间 / 候选到期更晚 → 不让位（ExpireFirst 排序：有到期
+        // 优先于无到期，但粘性优先级高于候选序——无更早候选即保持）
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 100.0, now + 5 * 86400),
+            ("uid_noexp", 50.0, 0),
+        ]);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_sticky", "无更早到期候选时保持粘性");
+        assert!(ev.is_none());
+    }
+
+    #[test]
+    fn sticky_expire_yield_works_without_concurrency_limit() {
+        // limit=0（未启用并发上限）：`inflight < 0` 恒假曾把到期让位通道
+        // 整体堵死（审查修复）——改选候选时 limit=0 不过滤在途数
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        pool.set_concurrency_limit(0);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_urgent", "limit=0 时到期让位仍应生效");
+        assert!(ev.is_some_and(|e| e.starts_with("sticky_expire_yield")), "应产生到期让位事件");
+    }
+
+    #[test]
+    fn sticky_expire_yield_urgent_busy_keeps_sticky() {
+        // 临期候选 busy（在途满）→ 不让位：让位只会换来同样排队，保 KV cache
+        let now = now_ts();
+        let pool = build_pool(&[
+            ("uid_sticky", 1000.0, now + 30 * 86400),
+            ("uid_urgent", 50.0, now + 1 * 86400),
+        ]);
+        pool.inflight_handle("uid_urgent").fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (p, ev) = pool.pick_sticky_yield("uid_sticky", None, false, false).unwrap();
+        assert_eq!(p.uid, "uid_sticky", "临期候选 busy 时保持粘性");
         assert!(ev.is_none());
     }
 

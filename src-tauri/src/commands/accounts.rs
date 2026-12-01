@@ -1756,6 +1756,10 @@ pub fn cooldown_clear_all(
                 // Qoder 模型级冷却（进程级静态表）：Server 类 5xx 渐进冷却最长
                 // 480s，清理后仍生效会让「清除冷却」对该池不完整
                 n += crate::api_server::qoder_route::clear_all_model_cooldowns();
+                // CodeArts 池内存冷却同口径清理（CodeArts 资源调度页「清除冷却」覆盖六池）
+                n += rt.shared.codearts_pool.clear_cooldowns();
+                // CodeArts 模型级冷却静态表同口径清理（与 Qoder 同构，HEAD 侧完备性延伸）
+                n += crate::api_server::codearts_route::clear_all_model_cooldowns();
                 // 模型级冷却两表（F-34，CN/Intl 独立实例）
                 for tbl in [
                     &rt.shared.model_cooldowns,
@@ -3003,6 +3007,7 @@ mod tests {
             data_dir: dir,
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),

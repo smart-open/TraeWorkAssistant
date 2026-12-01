@@ -1635,26 +1635,128 @@ fn try_refresh_variant(
     }
 }
 
-/// GetUserInfo：获取用户信息
-fn get_user_info(access_token: &str) -> Result<(String, String), String> {
-    let auth = if access_token.starts_with("Cloud-IDE-JWT ") {
-        access_token.to_string()
-    } else {
-        format!("Cloud-IDE-JWT {}", access_token)
+/// UIDFusionInfo：服务端账号 UID 融合信息（issue #231）
+/// 平台迁移账号：回调 URL userId 是旧 uid（OldUID），新签 JWT data.id 是融合后
+/// 新 uid（NewUID），两者合法地不一致
+#[derive(Debug, Clone, Default, PartialEq)]
+struct UidFusionInfo {
+    old_uid: Option<String>,
+    new_uid: Option<String>,
+    business_uid: Option<String>,
+    platform_migrated: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UserInfo {
+    user_id: String,
+    user_name: String,
+    fusion: Option<UidFusionInfo>,
+}
+
+/// 从 GetUserInfo 响应体解析 UIDFusionInfo（信封 data/result/Result 与字段
+/// 大小写/蛇形命名多形态兼容；服务端未给出融合信息时返回 None）
+fn parse_uid_fusion(body: &serde_json::Value) -> Option<UidFusionInfo> {
+    const FUSION_KEYS: [&str; 3] = ["UIDFusionInfo", "UidFusionInfo", "uid_fusion_info"];
+    let envelope = body
+        .get("data")
+        .or_else(|| body.get("result"))
+        .or_else(|| body.get("Result"));
+    let mut nodes: Vec<&serde_json::Value> = Vec::new();
+    if let Some(env) = envelope {
+        nodes.push(env);
+        for k in FUSION_KEYS {
+            if let Some(v) = env.get(k) {
+                nodes.push(v);
+            }
+        }
+    }
+    nodes.push(body);
+    for k in FUSION_KEYS {
+        if let Some(v) = body.get(k) {
+            nodes.push(v);
+        }
+    }
+
+    let pick_str = |v: &serde_json::Value, keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| v.get(*k))
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
     };
+
+    for node in nodes {
+        let old_uid = pick_str(node, &["OldUID", "old_uid", "OldUid"]);
+        let new_uid = pick_str(node, &["NewUID", "new_uid", "NewUid"]);
+        let business_uid = pick_str(node, &["BusinessUID", "business_uid", "BusinessUid"]);
+        let platform_migrated = ["PlatformMigrated", "platform_migrated"]
+            .iter()
+            .find_map(|k| node.get(*k))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        if old_uid.is_some() || new_uid.is_some() || business_uid.is_some() || platform_migrated {
+            return Some(UidFusionInfo {
+                old_uid,
+                new_uid,
+                business_uid,
+                platform_migrated,
+            });
+        }
+    }
+    None
+}
+
+/// 融合组权威校验（issue #231）：服务端返回的融合 ID 组（OldUID/NewUID/BusinessUID，
+/// 连同 JWT 解析 uid 本身）能否覆盖回调 uid 与 expect_uid——全覆盖即证实同属一组
+/// 融合 ID，放行；服务端未给出融合信息或有任一 uid 不在组内则无法证实（拒绝，
+/// 不轻信回调 URL 参数，保留防篡改安全边界）
+fn uid_fusion_group_confirms(
+    fusion: &UidFusionInfo,
+    jwt_uid: &str,
+    callback_uid: Option<&str>,
+    expect_uid: Option<&str>,
+) -> bool {
+    let mut group: Vec<&str> = vec![jwt_uid];
+    for v in [&fusion.old_uid, &fusion.new_uid, &fusion.business_uid] {
+        if let Some(s) = v.as_deref().filter(|s| !s.is_empty()) {
+            group.push(s);
+        }
+    }
+    // 服务端必须确实给出了至少一个融合 ID，否则校验无据
+    if group.len() == 1 {
+        return false;
+    }
+    let in_group = |u: &str| group.iter().any(|g| *g == u);
+    callback_uid.map(in_group).unwrap_or(true) && expect_uid.map(in_group).unwrap_or(true)
+}
+
+/// GetUserInfo：获取用户信息。
+/// IDE 实测请求形态（issue #231）：请求头 x-cloudide-token: <raw_jwt>（无
+/// Cloud-IDE-JWT 前缀），请求体 {"GetUIDFusionInfo": true}；响应信封
+/// data / result / Result 均兼容
+fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
+    let raw_token = access_token
+        .strip_prefix("Cloud-IDE-JWT ")
+        .or_else(|| access_token.strip_prefix("Bearer "))
+        .unwrap_or(access_token)
+        .trim();
 
     let resp = exchange_agent()?
         .post("https://api.trae.com.cn/cloudide/api/v3/trae/GetUserInfo")
-        .set("authorization", &auth)
+        .set("x-cloudide-token", raw_token)
         .set("content-type", "application/json")
         .set("accept", "*/*")
-        .send_json(ureq::json!({}))
+        .send_json(ureq::json!({"GetUIDFusionInfo": true}))
         .map_err(|e| format!("GetUserInfo 请求失败: {}", e))?;
 
     let body: serde_json::Value =
         resp.into_json().map_err(|e| format!("解析响应失败: {}", e))?;
 
-    let data = body.get("data").or(body.get("result")).ok_or("响应中缺少 data 字段")?;
+    let data = body
+        .get("data")
+        .or_else(|| body.get("result"))
+        .or_else(|| body.get("Result"))
+        .ok_or("响应中缺少 data 字段")?;
 
     let user_id = data
         .get("user_id")
@@ -1673,7 +1775,13 @@ fn get_user_info(access_token: &str) -> Result<(String, String), String> {
         .unwrap_or("")
         .to_string();
 
-    Ok((user_id, user_name))
+    let fusion = parse_uid_fusion(&body);
+
+    Ok(UserInfo {
+        user_id,
+        user_name,
+        fusion,
+    })
 }
 
 /// 取 uid 尾 6 位用于报错辨认，避免完整 uid 出现在提示中
@@ -1778,31 +1886,125 @@ pub fn oauth_login(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if let Some(cb_uid) = callback_uid {
-        if cb_uid != jwt_uid {
-            return Err(format!(
-                "回调 URL 中的账号 uid（尾号 {}）与凭证 JWT 解析结果（尾号 {}）不一致，已拒绝——请确认回调 URL 完整未被修改",
-                tail6(cb_uid),
-                tail6(&jwt_uid)
-            ));
+    // expect_uid 先 trim，空串视为未指定（前端对空输入曾回传 Some("")，导致重登必失败）
+    let expect_uid_norm = expect_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // 口径一致（回调 uid / expect_uid 均与 JWT uid 一致或缺省）时零额外请求直接放行
+    let cb_mismatch = callback_uid.map(|c| c != jwt_uid).unwrap_or(false);
+    let expect_mismatch = expect_uid_norm.map(|e| e != jwt_uid).unwrap_or(false);
+    // 融合校验路径中顺手取到的服务端用户名，供第 5 步免二次请求复用
+    let mut verified_user_name: Option<String> = None;
+
+    if cb_mismatch || expect_mismatch {
+        // issue #231：平台迁移（UID 融合）账号的回调 userId 携带旧 uid（OldUID），
+        // 服务端刚签发的 JWT data.id 是融合后的新 uid（NewUID），此前一律按「回调
+        // 被篡改」拒绝导致 OAuth 登录失败。现仅在口径不一致时用刚换到的服务端签发
+        // jwt 调 GetUserInfo({"GetUIDFusionInfo": true}) 取服务端权威 UIDFusionInfo
+        //（OldUID/NewUID/BusinessUID/PlatformMigrated）：证实 cb_uid 与 jwt_uid 同属
+        // 一组融合 ID（且 expect_uid 也在同组）即放行；查询失败或无法证实仍拒绝——
+        // 不轻信回调 URL 参数，保留防篡改安全边界
+        // 不一致方取值优先回调 uid，回调缺省时（仅重登防呆触发）用 expect_uid
+        let mismatch_uid = callback_uid.or(expect_uid_norm);
+        match get_user_info(&jwt) {
+            Ok(info) => {
+                let fusion = info.fusion.clone().unwrap_or_default();
+                if uid_fusion_group_confirms(&fusion, &jwt_uid, callback_uid, expect_uid_norm) {
+                    verified_user_name = Some(info.user_name.clone());
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "OAuth 登录：UID 融合校验通过（服务端权威）jwt uid 尾号 {}，回调 uid 尾号 {}，OldUID 尾号 {}，NewUID 尾号 {}，PlatformMigrated={}",
+                            tail6(&jwt_uid),
+                            callback_uid.map(tail6).unwrap_or_else(|| "-".into()),
+                            fusion.old_uid.as_deref().map(tail6).unwrap_or_else(|| "-".into()),
+                            fusion.new_uid.as_deref().map(tail6).unwrap_or_else(|| "-".into()),
+                            fusion.platform_migrated,
+                        ),
+                    );
+                    // 服务端已迁移 uid：库内旧 uid 账号原位改名到融合后新 uid，让下方
+                    // 合并路径复用原条目（避免迁移账号每次重登重复新增）；已存在同新
+                    // uid 条目时不改名（合并路径自然落在新条目上）
+                    let stale_uids: Vec<&str> = [
+                        fusion.old_uid.as_deref(),
+                        fusion.business_uid.as_deref(),
+                        callback_uid,
+                        expect_uid_norm,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.is_empty() && *s != jwt_uid.as_str())
+                    .collect();
+                    if !stale_uids.is_empty() {
+                        let mut accounts = crate::vault::load_accounts(&state);
+                        if !accounts
+                            .accounts
+                            .iter()
+                            .any(|a| a.user_id.as_deref() == Some(jwt_uid.as_str()))
+                        {
+                            let mut renamed: Option<String> = None;
+                            for acct in accounts.accounts.iter_mut() {
+                                let hit = acct
+                                    .user_id
+                                    .as_deref()
+                                    .filter(|uid| stale_uids.contains(uid))
+                                    .map(str::to_string);
+                                if let Some(old) = hit {
+                                    acct.user_id = Some(jwt_uid.clone());
+                                    renamed = Some(old);
+                                    break;
+                                }
+                            }
+                            if let Some(old) = renamed {
+                                crate::vault::save_accounts(&state, &mut accounts)?;
+                                // 审查修复 2026-12-01（M-1）：改名后同步迁移按 uid 键的
+                                // 标签/分组关联——否则旧 uid 键成孤儿，被孤儿自愈清理删除。
+                                // 失败降级为日志：迁移缺迁移劣于登录主链路失败
+                                if let Err(e) = crate::store::docs::rekey_uid_bindings(
+                                    &crate::store::db(&state.data_dir),
+                                    &old,
+                                    &jwt_uid,
+                                ) {
+                                    fs_utils::app_log(
+                                        &state.data_dir,
+                                        &format!(
+                                            "OAuth 登录：uid 改名后标签/分组关联迁移失败（旧关联将按孤儿清理）: {e}"
+                                        ),
+                                    );
+                                }
+                                fs_utils::app_log(
+                                    &state.data_dir,
+                                    &format!(
+                                        "OAuth 登录：服务端已将账号 uid 尾号 {} 迁移融合为尾号 {}，库内原条目已原位更新 uid（凭证随后由本次登录刷新）",
+                                        tail6(&old),
+                                        tail6(&jwt_uid)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    return Err(format!(
+                        "回调 URL 中的账号 uid（尾号 {}）与凭证 JWT 解析结果（尾号 {}）不一致，\
+                         且服务端 UIDFusionInfo 无法证实两者同属一组融合 ID，已拒绝——\
+                         请确认回调 URL 完整未被修改（若为行内重新登录，请确认浏览器中登录的是目标账号）",
+                        mismatch_uid.map(tail6).unwrap_or_default(),
+                        tail6(&jwt_uid)
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "回调 URL 中的账号 uid（尾号 {}）与凭证 JWT 解析结果（尾号 {}）不一致，\
+                     且 GetUserInfo 融合校验失败（{e}），已拒绝——请确认回调 URL 完整未被修改后重试",
+                    mismatch_uid.map(tail6).unwrap_or_default(),
+                    tail6(&jwt_uid)
+                ));
+            }
         }
     }
     let user_id = jwt_uid;
-
-    // 重新登录防呆：行内「重新登录」携带目标账号 uid，
-    // 浏览器误登其他账号时直接拒绝——此刻尚未做任何落库/设备回写，零副作用。
-    // 取 uid 尾 6 位用于报错辨认，避免完整 uid 出现在提示中；
-    // expect_uid 先 trim，空串视为未指定（前端对空输入曾回传 Some("")，导致重登必失败）
-    if let Some(expected) = expect_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if expected != user_id {
-            return Err(format!(
-                "登录账号与目标账号不一致：本次授权的账号 uid 尾号 {}，目标账号 uid 尾号 {}。\
-                 已取消且未改动任何数据，请确认浏览器中登录的是同一账号后重试（若浏览器当前为其他账号，请先退出登录）",
-                tail6(&user_id),
-                tail6(expected)
-            ));
-        }
-    }
 
     // 4.5 issue #76 次因修复：新 JWT 绑定本次登录设备，立即回写 device_map——
     // 签到/积分查询经 get_device_for/resolve_device 取该设备，x-device-id 与 JWT
@@ -1830,10 +2032,17 @@ pub fn oauth_login(
     // 5. 尝试获取用户名
     let name = account_name
         .or(callback_info.user_name.clone())
+        .or(verified_user_name.filter(|s| !s.is_empty()))
         .or_else(|| {
             // 尝试调用 GetUserInfo
             get_user_info(&jwt)
-                .map(|(uid, uname)| if uname.is_empty() { uid } else { uname })
+                .map(|info| {
+                    if info.user_name.is_empty() {
+                        info.user_id
+                    } else {
+                        info.user_name
+                    }
+                })
                 .ok()
         })
         .unwrap_or_else(|| {
@@ -2146,5 +2355,133 @@ mod oauth_tests {
             select_unbound_credential(&creds, &DeviceMap::new(), &[]),
             None
         );
+    }
+
+    // ── issue #231：UID 融合校验（平台迁移账号 OAuth 登录）──────────────────
+
+    /// 大写 Result 信封 + UIDFusionInfo 嵌套节点（IDE 实测形态）可解析
+    #[test]
+    fn parse_uid_fusion_reads_uppercase_result_envelope() {
+        let body = serde_json::json!({
+            "ResponseMetadata": {"Action": ""},
+            "Result": {
+                "UserID": "7000001",
+                "UIDFusionInfo": {
+                    "OldUID": "1000001",
+                    "NewUID": "7000001",
+                    "BusinessUID": "7000001",
+                    "PlatformMigrated": true
+                }
+            }
+        });
+        let f = parse_uid_fusion(&body).expect("必须解析出融合信息");
+        assert_eq!(f.old_uid.as_deref(), Some("1000001"));
+        assert_eq!(f.new_uid.as_deref(), Some("7000001"));
+        assert_eq!(f.business_uid.as_deref(), Some("7000001"));
+        assert!(f.platform_migrated);
+    }
+
+    /// 小写 data 信封 + 蛇形字段名兼容
+    #[test]
+    fn parse_uid_fusion_reads_lowercase_data_and_snake_fields() {
+        let body = serde_json::json!({
+            "data": {"uid_fusion_info": {"old_uid": "1000001", "new_uid": "7000001"}}
+        });
+        let f = parse_uid_fusion(&body).expect("必须解析出融合信息");
+        assert_eq!(f.old_uid.as_deref(), Some("1000001"));
+        assert_eq!(f.new_uid.as_deref(), Some("7000001"));
+        assert!(!f.platform_migrated);
+    }
+
+    /// 无融合信息时返回 None（正常未迁移账号）
+    #[test]
+    fn parse_uid_fusion_none_when_absent() {
+        assert!(parse_uid_fusion(&serde_json::json!({"Result": {"UserID": "1"}})).is_none());
+        assert!(parse_uid_fusion(&serde_json::json!({})).is_none());
+    }
+
+    /// 迁移账号：jwt 新 uid + 回调旧 uid / expect 旧 uid 均在融合组内 → 放行；
+    /// 任一 uid 不在组内 → 拒绝（防篡改边界保留）
+    #[test]
+    fn fusion_confirms_migrated_ids_and_rejects_outsiders() {
+        let f = UidFusionInfo {
+            old_uid: Some("old".into()),
+            new_uid: Some("new".into()),
+            business_uid: None,
+            platform_migrated: true,
+        };
+        assert!(uid_fusion_group_confirms(&f, "new", Some("old"), None));
+        assert!(uid_fusion_group_confirms(&f, "new", Some("old"), Some("old")));
+        assert!(uid_fusion_group_confirms(&f, "new", None, Some("old")));
+        // 回调 uid 与融合组无关 → 拒绝
+        assert!(!uid_fusion_group_confirms(&f, "new", Some("attacker"), None));
+        // 重登目标不在融合组内 → 拒绝
+        assert!(!uid_fusion_group_confirms(&f, "new", Some("old"), Some("other")));
+    }
+
+    /// 服务端未给出融合信息 → 无法证实，一律拒绝
+    #[test]
+    fn fusion_rejects_when_no_fusion_info() {
+        let f = UidFusionInfo::default();
+        assert!(!uid_fusion_group_confirms(&f, "new", Some("old"), None));
+        assert!(!uid_fusion_group_confirms(&f, "new", None, Some("old")));
+    }
+
+    /// M7 绑定迁移回归（对齐上游 98d6c44f）：标签并集迁移 + 分组原位改 uid
+    #[test]
+    fn rekey_migrates_tags_and_group_membership() {
+        let d = std::env::temp_dir().join(format!("twa_oauth_rekey_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let store = crate::store::db(&d);
+        crate::store::docs::account_tags_set(&store, "old", &["t1".into(), "t2".into()]).unwrap();
+        crate::store::docs::account_tags_set(&store, "new", &["t2".into(), "t3".into()]).unwrap();
+        store
+            .with_conn(|c| c.execute("INSERT INTO group_members(uid, group_id) VALUES('old','g1')", []))
+            .unwrap();
+        crate::store::docs::rekey_uid_bindings(&store, "old", "new").expect("迁移不得失败");
+        let map = crate::store::docs::account_tags_map(&store);
+        // 标签并集去重（旧 t1/t2 + 新 t2/t3 → t1/t2/t3），旧行删除
+        assert_eq!(map.get("new"), Some(&vec!["t2".into(), "t3".into(), "t1".into()]));
+        assert!(map.get("old").map(|v| v.is_empty()).unwrap_or(true), "旧 uid 标签行应删除");
+        let gid: String = store
+            .with_conn(|c| {
+                c.query_row("SELECT group_id FROM group_members WHERE uid = 'new'", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(gid, "g1", "分组归属应原位迁到新 uid");
+        let n: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM group_members WHERE uid = 'old'", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 0, "旧 uid 分组行应删除");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 冲突回归：新 uid 已在**别的**分组时不得 UPDATE 违反主键——保留新绑定删旧行
+    #[test]
+    fn rekey_group_conflict_cross_group_keeps_new_binding() {
+        let d = std::env::temp_dir().join(format!("twa_oauth_rekey_conflict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let store = crate::store::db(&d);
+        crate::store::docs::account_tags_set(&store, "old", &["t1".into()]).unwrap();
+        store
+            .with_conn(|c| {
+                c.execute("INSERT INTO group_members(uid, group_id) VALUES('old','g1'),('new','g2')", [])
+            })
+            .unwrap();
+        crate::store::docs::rekey_uid_bindings(&store, "old", "new").expect("跨组冲突不得使迁移失败");
+        let (old_n, new_gid): (i64, String) = store
+            .with_conn(|c| {
+                let o = c.query_row("SELECT COUNT(*) FROM group_members WHERE uid = 'old'", [], |r| r.get(0))?;
+                let g = c.query_row("SELECT group_id FROM group_members WHERE uid = 'new'", [], |r| r.get(0))?;
+                Ok((o, g))
+            })
+            .unwrap();
+        assert_eq!(old_n, 0, "旧 uid 分组行应删除（不得残留孤儿行）");
+        assert_eq!(new_gid, "g2", "新 uid 既有分组归属保留");
+        let map = crate::store::docs::account_tags_map(&store);
+        assert_eq!(map.get("new"), Some(&vec!["t1".into()]), "标签迁移不受分组冲突影响");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

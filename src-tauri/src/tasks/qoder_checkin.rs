@@ -2231,7 +2231,9 @@ pub fn run_checkin_round(
             );
             let done = json!({
                 "type": "done", "ok": 0, "already": 0, "failed": 1,
-                "failed_empty_campaigns": 0, "failed_permanent": 0,
+                // 口径与正常出口对齐：done 契约键为 skipped_empty_campaigns
+                //（此处为池读取失败前置分支，值恒 0 仅保持键位一致）
+                "skipped_empty_campaigns": 0, "failed_permanent": 0,
                 "message": format!("账号池读取失败: {e}"),
             });
             emit(&done);
