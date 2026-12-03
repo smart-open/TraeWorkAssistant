@@ -1623,7 +1623,12 @@ pub async fn responses_api(
     // 复用 dispatch 解析（Key 约束/开关/回退链）并由 DuMate 执行层以
     // Protocol::Responses 回投影；其余模型继续走下方既有 WB 管线，行为不变。
     if is_dumate_responses_candidate(&model) {
-        match dispatch::resolve_target(&state, &model, &chat_body, Some(&key_str)) {
+        let model_lock = header_model_lock(&headers)
+            || peek
+                .get("aiwork_model_lock")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        match dispatch::resolve_target(&state, &model, &chat_body, Some(&key_str), model_lock) {
             Ok(r) if r.pool == TargetPool::DuMate => {
                 let mut chat_body = chat_body;
                 chat_body["stream"] = json!(stream);
