@@ -243,6 +243,8 @@ pub enum DispatchError {
     CodeArtsDisabled,
     /// 显式锁定的 DuMate 目录没有该模型；不得回退或静默改写。
     UnknownDuMateModel(String),
+    /// 仅 DuMate 源模型且 dumate_enabled=false（同 WbDisabled 语义镜像）
+    DumateDisabled,
     /// 仅 Trae 源模型且 trae_enabled=false（同族镜像；Trae 开关默认开，
     /// 关闭属用户显式动作，与"池耗尽 503"区分开）
     TraeDisabled,
@@ -374,6 +376,7 @@ impl ModelSources {
         qoder_enabled: bool,
         buddy_ai_enabled: bool,
         codearts_enabled: bool,
+        dumate_enabled: bool,
     ) -> usize {
         let mut n = 0;
         if self.trae && trae_enabled {
@@ -397,7 +400,7 @@ impl ModelSources {
         if self.codearts.is_some() && codearts_enabled {
             n += 1;
         }
-        if self.dumate.is_some() {
+        if self.dumate.is_some() && dumate_enabled {
             n += 1;
         }
         // custom 上游组（v3 第四源）：组非空即独立失败域计数（组内熔断细节由
@@ -434,6 +437,7 @@ impl ModelSources {
         qoder_enabled: bool,
         buddy_ai_enabled: bool,
         codearts_enabled: bool,
+        dumate_enabled: bool,
     ) -> bool {
         match pool {
             TargetPool::Trae => self.trae && trae_enabled,
@@ -448,8 +452,8 @@ impl ModelSources {
             }
             TargetPool::Qoder => self.qoder.is_some() && qoder_enabled,
             TargetPool::CodeArts => self.codearts.is_some() && codearts_enabled,
-            // DuMate 无独立调度开关：目录命中即源，账号健康由 pool_health 判定。
-            TargetPool::DuMate => self.dumate.is_some(),
+            // DuMate 独立池开关（dumate_enabled，默认关）：关闭后目录命中也不成源。
+            TargetPool::DuMate => self.dumate.is_some() && dumate_enabled,
             // v3：custom 为真源判定（原恒 false 仅为匹配穷尽）——组非空即可候选，
             // 全熔断由 pool_health 拦截走 fallback
             TargetPool::Custom => !self.custom.is_empty(),
@@ -799,6 +803,9 @@ pub fn resolve_target(
     let codearts_enabled = state
         .codearts_enabled
         .load(std::sync::atomic::Ordering::Relaxed);
+    let dumate_enabled = state
+        .dumate_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
     // 仅 Buddy 源模型 + wb_enabled=false → 显式报错（§4.3：保持现有
     // wb_upstream_disabled 语义；"关闭"与"不可用"是两个概念）。
     // 三源扩展（p3-3 审查修复）：Qoder 源可用时 Buddy 关闭不构成"无源可用"，
@@ -816,10 +823,11 @@ pub fn resolve_target(
             qoder_enabled,
             buddy_ai_enabled,
             codearts_enabled,
+            dumate_enabled,
         )
         && !(sources.qoder.is_some() && qoder_enabled)
         && !(sources.codearts.is_some() && codearts_enabled)
-        && sources.dumate.is_none()
+        && !(sources.dumate.is_some() && dumate_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::WbDisabled);
@@ -830,7 +838,7 @@ pub fn resolve_target(
         && sources.buddy.is_none()
         && !qoder_enabled
         && sources.codearts.is_none()
-        && sources.dumate.is_none()
+        && !(sources.dumate.is_some() && dumate_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::QoderDisabled);
@@ -841,10 +849,21 @@ pub fn resolve_target(
         && sources.buddy.is_none()
         && sources.qoder.is_none()
         && !codearts_enabled
-        && sources.dumate.is_none()
+        && !(sources.dumate.is_some() && dumate_enabled)
         && sources.custom.is_empty()
     {
         return Err(DispatchError::CodeArtsDisabled);
+    }
+    // 仅 DuMate 源模型 + dumate_enabled=false → 同语义镜像（默认关，显式开启制）
+    if sources.dumate.is_some()
+        && !sources.trae
+        && sources.buddy.is_none()
+        && sources.qoder.is_none()
+        && sources.codearts.is_none()
+        && !dumate_enabled
+        && sources.custom.is_empty()
+    {
+        return Err(DispatchError::DumateDisabled);
     }
     // 仅 Trae 源模型 + trae_enabled=false → 同族镜像（Trae 开关默认开，
     // 关闭属用户显式动作，与"池耗尽 503"区分开）
@@ -852,7 +871,7 @@ pub fn resolve_target(
         && sources.buddy.is_none()
         && sources.qoder.is_none()
         && sources.codearts.is_none()
-        && sources.dumate.is_none()
+        && !(sources.dumate.is_some() && dumate_enabled)
         && !trae_enabled
         && sources.custom.is_empty()
     {
@@ -893,7 +912,7 @@ pub fn resolve_target(
         };
         if let Some(pool) = sticky_pool {
             if bind.map_or(true, |b| pool.as_str() == b)
-                && sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                && sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled)
                 && pool_healthy(state, pool, &sources, wb_enabled, key_allowed_for(pool).as_ref())
             {
                 // 审查 A-3：粘性命中也构建跨池回退链——粘性池耗尽后可移交下一池，
@@ -926,7 +945,7 @@ pub fn resolve_target(
                     for p in order {
                         if p == pool
                             || sticky_chain.iter().any(|c| c.pool == p)
-                            || !sources.available(p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                            || !sources.available(p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled)
                             || !pool_healthy(state, p, &sources, wb_enabled, key_allowed_for(p).as_ref())
                         {
                             continue;
@@ -948,7 +967,7 @@ pub fn resolve_target(
                 // 正确语义误报成异常（审查 Low 修复）
                 let policy_first = if let Some(b) = bind {
                     bind_pool_order(b).into_iter().find(|p| {
-                        sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                        sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled)
                     })
                 } else {
                     policy
@@ -959,7 +978,7 @@ pub fn resolve_target(
                         .iter()
                         .filter_map(|s| TargetPool::parse(s))
                         .find(|p| {
-                            sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                            sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled)
                         })
                 };
                 if policy_first.map_or(true, |first| first != pool) {
@@ -1037,7 +1056,7 @@ pub fn resolve_target(
     if forced_pool.is_none() && bind.is_none()
         && policy.strategy == DispatchStrategy::Smart
         && policy.per_model.get(&canonical).is_none()
-        && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) >= 2
+        && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled) >= 2
     {
         order = smart_pool_order(state, &order, &canonical, &catalog, &sources);
     }
@@ -1045,7 +1064,7 @@ pub fn resolve_target(
     let preferred = order
         .iter()
         .copied()
-        .find(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled));
+        .find(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled));
 
     let mut fallback_from: Option<(TargetPool, FallbackReason)> = None;
     // issue #136 逐池归因：记录候选序中每个池的失败原因（unavailable / 账号不健康 /
@@ -1057,7 +1076,7 @@ pub fn resolve_target(
     let mut win: Option<(TargetPool, String, Option<String>, bool)> = None;
     let mut chain: Vec<PoolCandidate> = Vec::new();
     for (i, pool) in order.iter().copied().enumerate() {
-        if !sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) {
+        if !sources.available(pool, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled) {
             // 审查 F-3 修复：原 unavailable 二义（「上游开关未启用」与「该池无此
             // 模型源」混用），用户无从判断该开开关还是换模型——细分为
             // switch_off（源存在，去开开关）/ no_source（该池目录不含此模型）
@@ -1132,9 +1151,9 @@ pub fn resolve_target(
                 //（旧 is_dual 把已停用池也计入家族数）
                 let has_next = order[i + 1..]
                     .iter()
-                    .any(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled));
+                    .any(|p| sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled));
                 let can_fallback = policy.fallback
-                    && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled) >= 2
+                    && sources.available_count(trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled, dumate_enabled) >= 2
                     && has_next;
                 if !can_fallback {
                     // issue #136：提前终止（无更多回退目标）同样落逐池归因——实证
@@ -1800,6 +1819,7 @@ mod tests {
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: AtomicBool::new(true),
             dumate_pool: super::super::pool::ApiPool::new(),
+            dumate_enabled: std::sync::atomic::AtomicBool::new(false),
             dumate_identity: None,
             dumate_tokens: super::super::dumate_route::DuMateTokenCache::default(),
             dumate_endpoints: std::sync::Mutex::new(
@@ -2036,6 +2056,10 @@ mod tests {
                 has_credential: true,
                 added_at: 0,
             }]);
+        // 独立池开关（默认关）：测试显式开启后 DuMate 才参与调度
+        f.state
+            .dumate_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let r = f.resolve_no_session("dumate/model-text").unwrap();
         assert_eq!(r.pool, TargetPool::DuMate);
         assert_eq!(r.model, "model-text", "目录 id 不得改写成其他模型");
@@ -2623,6 +2647,9 @@ mod tests {
                 has_credential: true,
                 added_at: 0,
             }]);
+        f.state
+            .dumate_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         f.seed_key("k-dm", "dumate", &[]);
         let r = f.resolve_key("model-text", "k-dm").unwrap();
         assert_eq!(r.pool, TargetPool::DuMate, "绑定池优先");
@@ -2706,8 +2733,56 @@ mod tests {
                 added_at: 0,
             }]);
         f.state.wb_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .dumate_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let r = f.resolve_no_session("dumate/model-text").unwrap();
         assert_eq!(r.pool, TargetPool::DuMate);
+    }
+
+    /// 独立池开关（默认关）：关闭时不选 DuMate（前缀锁池显式 DumateDisabled，
+    /// 裸名不成源），开启后恢复调度；账号配置不受开关影响，随时可重新开启。
+    #[test]
+    fn t93_dumate_switch_gates_selection_and_recovers() {
+        let f = fixture(&["model-text"], None, Some(&policy_default()));
+        f.seed_healthy(true);
+        f.state
+            .dumate_pool
+            .sync_from_dumate(&[crate::tasks::dumate_common::DuMateAccount {
+                id: "dm-sw".into(),
+                name: "du".into(),
+                cookie_masked: "BDUSS=****".into(),
+                group_id: String::new(),
+                note: String::new(),
+                enabled: true,
+                has_credential: true,
+                added_at: 0,
+            }]);
+        // 关闭（默认）：DuMate 唯一源（glm-53 不在 Trae/Buddy 目录）显式报
+        // DumateDisabled（前缀与裸名同语义），不静默换池
+        assert!(matches!(
+            f.resolve_no_session("dumate/glm-53").unwrap_err(),
+            DispatchError::DumateDisabled
+        ));
+        assert!(matches!(
+            f.resolve_no_session("glm-53").unwrap_err(),
+            DispatchError::DumateDisabled
+        ));
+        // 关闭：多源裸名不选 DuMate（Trae 源服务，链上也不出现 DuMate）
+        let r = f.resolve_no_session("model-text").unwrap();
+        assert_eq!(r.pool, TargetPool::Trae);
+        assert!(!r.fallback_chain.iter().any(|c| c.pool == TargetPool::DuMate));
+        // 账号配置仍保留（开关不删账号）
+        assert_eq!(f.state.dumate_pool.count(), 1);
+        // 开启：恢复调度，恢复后前缀直达、裸名链上出现 DuMate
+        f.state
+            .dumate_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = f.resolve_no_session("dumate/glm-53").unwrap();
+        assert_eq!(r.pool, TargetPool::DuMate);
+        assert_eq!(r.model, "glm-53");
+        let r = f.resolve_no_session("model-text").unwrap();
+        assert!(r.fallback_chain.iter().any(|c| c.pool == TargetPool::DuMate));
     }
 
     /// 双源 + wb_enabled=false → Buddy 源剔除，走 Trae

@@ -659,15 +659,25 @@ fn failure_response(proto: Protocol, f: &Failure) -> Response {
     let sc = StatusCode::from_u16(f.status).unwrap_or(StatusCode::BAD_GATEWAY);
     match proto {
         Protocol::Anthropic => anthropic_error(sc, stream_error_type(f.status), &f.msg),
+        // Responses 客户端（Codex）按 error 对象解析，复用 OpenAI 壳
         _ => openai_error(sc, "dumate_upstream_error", &f.msg),
     }
 }
 
-fn completion_for(proto: Protocol, value: &Value, chat_id: &str, model: &str) -> Value {
+fn completion_for(
+    proto: Protocol,
+    value: &Value,
+    chat_id: &str,
+    model: &str,
+    encoded: &HashSet<String>,
+) -> Value {
     match proto {
         Protocol::Anthropic => wb_sse::completion_to_anthropic(value, chat_id, model, None),
         Protocol::OpenAiText => wb_sse::completion_to_text(value, model),
-        _ => value.clone(),
+        Protocol::Responses => {
+            super::wb_responses::completion_to_responses(value, chat_id, model, encoded)
+        }
+        Protocol::OpenAi => value.clone(),
     }
 }
 
@@ -952,6 +962,7 @@ pub async fn dumate_aggregate_chat(
     proto: Protocol,
     key_id: String,
     guard: InflightGuard,
+    encoded: HashSet<String>,
 ) -> Response {
     let result = super::stream_runtime()
         .spawn_blocking(move || {
@@ -1123,8 +1134,9 @@ pub async fn dumate_aggregate_chat(
                 return Ok(completion_for(
                     proto,
                     &value,
-                    &format!("chatcmpl-{}", now_ms()),
+                    &format!("resp_{}", now_ms()),
                     &model,
+                    &encoded,
                 ));
             }
         })
@@ -1617,6 +1629,96 @@ mod tests {
     }
 
 
+    /// /v1/responses 非流式：DuMate 上游返回 chat 完成 → 投影为 Responses 对象
+    /// （output_text / usage），不泄漏 Cookie/token。
+    #[test]
+    fn responses_non_stream_projects_completion() {
+        let dir = std::env::temp_dir().join(format!("aiwork_dumate_rs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = MockServer::start(vec![
+            token_json("2099-01-01T00:00:00Z"),
+            MockResp::json(json!({
+                "id": "chatcmpl-up",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "你好"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+            })),
+        ]);
+        let state = e2e_state(dir.clone(), srv.endpoints());
+        let resp = super::super::stream_runtime().block_on(dumate_aggregate_chat(
+            state.clone(),
+            br#"{"model":"model-text","stream":false,"input":"hi"}"#.to_vec(),
+            "model-text".to_string(),
+            false,
+            Instant::now(),
+            Protocol::Responses,
+            "anonymous".to_string(),
+            state.inflight_guard(),
+            HashSet::new(),
+        ));
+        assert_eq!(resp.status(), 200);
+        let body = super::super::stream_runtime().block_on(async {
+            axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap()
+        });
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["object"], json!("response"));
+        assert_eq!(v["status"], json!("completed"));
+        assert_eq!(v["output"][0]["type"], json!("message"));
+        assert_eq!(v["output"][0]["content"][0]["type"], json!("output_text"));
+        assert_eq!(v["output"][0]["content"][0]["text"], json!("你好"));
+        assert_eq!(v["usage"]["input_tokens"], json!(3));
+        assert_eq!(v["usage"]["output_tokens"], json!(2));
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(!text.contains(FAKE_COOKIE));
+        assert!(!text.contains(FAKE_TOKEN));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// /v1/responses 流式：上游 chat SSE → Responses 事件序列
+    /// （created / item.added / text.delta / item.done / completed，无 [DONE]）。
+    #[test]
+    fn responses_stream_emits_responses_events() {
+        let dir = std::env::temp_dir().join(format!("aiwork_dumate_rss_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = MockServer::start(vec![
+            token_json("2099-01-01T00:00:00Z"),
+            MockResp::sse(
+                r#"data: {"choices":[{"delta":{"content":"he"}}]}
+
+data: {"choices":[{"delta":{"content":"llo"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}
+
+data: [DONE]
+
+"#,
+            ),
+        ]);
+        let state = e2e_state(dir.clone(), srv.endpoints());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        run_dumate_stream(
+            &state,
+            br#"{"model":"model-text","stream":true,"input":"hi"}"#,
+            "model-text",
+            Protocol::Responses,
+            "anonymous",
+            "resp-rs",
+            &tx,
+            Instant::now(),
+            state.inflight_guard(),
+            &HashSet::new(),
+            &[],
+        );
+        drop(tx);
+        let out = drain(&mut rx);
+        assert!(out.contains("event: response.created"), "{out}");
+        assert!(out.contains("event: response.output_item.added"), "{out}");
+        assert!(out.contains("event: response.output_text.delta"), "{out}");
+        assert!(out.contains("event: response.output_item.done"), "{out}");
+        assert!(out.contains("event: response.completed"), "{out}");
+        assert!(!out.contains("[DONE]"), "Responses 流不应出现 OpenAI [DONE] 帧");
+        assert!(!out.contains(FAKE_COOKIE));
+        assert!(!out.contains(FAKE_TOKEN));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 构造一个可注入 mock 端点的共享状态：单账号 dm-e2e，Cookie 回调返回合成值。
     fn e2e_state(dir: std::path::PathBuf, ep: DuMateEndpoints) -> std::sync::Arc<ApiSharedState> {
         let mut st = super::super::test_shared_state(dir.clone());
@@ -1706,6 +1808,7 @@ mod tests {
             Protocol::OpenAi,
             "anonymous".to_string(),
             state.inflight_guard(),
+            HashSet::new(),
         ));
         assert_eq!(resp.status(), 404, "模型级错误须以 404 显式失败");
         let st = &state.dumate_pool.status_list()[0];

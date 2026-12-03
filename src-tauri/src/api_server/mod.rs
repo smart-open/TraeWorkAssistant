@@ -218,6 +218,8 @@ pub struct ApiSharedState {
     // ── DuMate 上游（网页 Cookie → app token，普通资源池）────────────────────
     /// DuMate 账号池：只存非敏感账号快照，Cookie 由 identity 回调按需从 vault 读取。
     pub dumate_pool: ApiPool,
+    /// DuMate 上游开关（api_pool.json.dumate_enabled；默认关，资源调度页显式开启）
+    pub dumate_enabled: std::sync::atomic::AtomicBool,
     pub dumate_identity: Option<Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
     /// 每账号内存 token 缓存与刷新单飞；不落盘。
     pub dumate_tokens: dumate_route::DuMateTokenCache,
@@ -316,6 +318,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
         dumate_pool: pool::ApiPool::new(),
+        dumate_enabled: std::sync::atomic::AtomicBool::new(false),
         dumate_identity: None,
         dumate_tokens: dumate_route::DuMateTokenCache::default(),
         dumate_endpoints: Mutex::new(dumate_route::DuMateEndpoints::default()),
@@ -1252,6 +1255,7 @@ mod inflight_tests {
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
             dumate_pool: pool::ApiPool::new(),
+            dumate_enabled: std::sync::atomic::AtomicBool::new(false),
             dumate_identity: None,
             dumate_tokens: dumate_route::DuMateTokenCache::default(),
             dumate_endpoints: Mutex::new(dumate_route::DuMateEndpoints::default()),

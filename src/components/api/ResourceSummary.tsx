@@ -994,15 +994,19 @@ export default function ResourceSummary() {
         <div className="mb-3 flex items-center gap-2">
           <Server size={16} className="text-sky-500" />
           <span className="text-sm font-medium text-slate-800 dark:text-zinc-100">DuMate 池</span>
-          <Badge tone={metrics.dumatePoolCount > 0 ? 'green' : 'slate'}>
-            {metrics.dumatePoolCount > 0 ? '有可用账号' : '暂无可用账号'}
+          <Badge tone={!metrics.dumateEnabled ? 'amber' : metrics.dumatePoolCount > 0 ? 'green' : 'slate'}>
+            {!metrics.dumateEnabled
+              ? '上游未启用'
+              : metrics.dumatePoolCount > 0
+                ? '有可用账号'
+                : '暂无可用账号'}
           </Badge>
         </div>
         <div className="space-y-1.5">
           <Row label="池内账号数" value={metrics.dumatePoolCount} />
           <Row label="账号总数" value={metrics.dumateAccountTotal} />
           <Row label="消耗口径" value="—（上游未公开倍率）" />
-          <Row label="调度语义" value="有可用账号即源，无独立开关" />
+          <Row label="调度语义" value="默认关闭；开关开启且有可用账号才成源" />
         </div>
         <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
           详情（Cookie 入池 / 模型目录）见 DuMate 应用；不在本卡回显任何凭证。

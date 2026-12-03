@@ -1003,6 +1003,8 @@ export interface ApiPoolFile {
   codearts_group_ids?: string[];
   /** CodeArts 池标签筛选；空 = 不限 */
   codearts_tag_ids?: string[];
+  /** DuMate 上游开关（网页 Cookie 池）：开启后 DuMate 目录模型路由到 DuMate 账号池（默认关，显式开启制） */
+  dumate_enabled?: boolean;
 }
 
 /** CC Switch 协同状态（T5.7/F-43） */

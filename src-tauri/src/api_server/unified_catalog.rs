@@ -291,7 +291,7 @@ pub fn unified_models_whitelisted_ex(
     .collect()
 }
 
-/// HTTP 目录包装：显式传入 DuMate 池可用性，无 dumate_enabled 开关。
+/// HTTP 目录包装：DuMate 源旗标 = (dumate_enabled, 池健康)——开关关闭时徽章置灰。
 pub fn unified_models_whitelisted_ex_with_dumate(
     data_dir: &Path,
     wb_enabled: bool,
@@ -301,7 +301,7 @@ pub fn unified_models_whitelisted_ex_with_dumate(
     buddy_ai: Option<(bool, bool)>,
     qoder_flash_free: bool,
     codearts: Option<(bool, bool)>,
-    dumate_ok: bool,
+    dumate: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
     let wl = load_whitelist(data_dir);
     unified_models_ex_with_dumate(
@@ -313,7 +313,7 @@ pub fn unified_models_whitelisted_ex_with_dumate(
         buddy_ai,
         qoder_flash_free,
         codearts,
-        dumate_ok,
+        dumate,
     )
     .into_iter()
     .filter(|m| whitelist_allows(&wl, &m.id))
@@ -484,7 +484,8 @@ pub fn unified_models_ex(
     )
 }
 
-/// 管理端目录包装：显式传入 DuMate 池可用性，无 dumate_enabled 开关。
+/// 管理端目录包装：DuMate 源旗标 = (dumate_enabled, 池健康)；
+/// 未提供旗标（旧签名路径/测试）不参与聚合。
 pub fn unified_models_ex_with_dumate(
     data_dir: &Path,
     wb_enabled: bool,
@@ -494,7 +495,7 @@ pub fn unified_models_ex_with_dumate(
     buddy_ai: Option<(bool, bool)>,
     qoder_flash_free: bool,
     codearts: Option<(bool, bool)>,
-    dumate_ok: bool,
+    dumate: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
     unified_models_ex_impl(
         data_dir,
@@ -505,7 +506,7 @@ pub fn unified_models_ex_with_dumate(
         buddy_ai,
         qoder_flash_free,
         codearts,
-        Some(dumate_ok),
+        dumate,
     )
 }
 
@@ -518,7 +519,7 @@ fn unified_models_ex_impl(
     buddy_ai: Option<(bool, bool)>,
     qoder_flash_free: bool,
     codearts: Option<(bool, bool)>,
-    dumate_ok: Option<bool>,
+    dumate_ok: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
     let l1 = load_meta(data_dir);
     // 注（issue #38-4 排查决策）：Trae 侧快照（kv api_models）无条件参与聚合，
@@ -540,7 +541,7 @@ fn unified_models_ex_impl(
         TargetPool::Qoder => qoder.map_or(false, |(e, ok)| e && ok),
         // CodeArts：开关 && 池健康（同 Qoder 口径，未提供旗标时不参与聚合）
         TargetPool::CodeArts => codearts.map_or(false, |(e, ok)| e && ok),
-        TargetPool::DuMate => dumate_ok.unwrap_or(false),
+        TargetPool::DuMate => dumate_ok.map_or(false, |(e, ok)| e && ok),
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -1059,11 +1060,13 @@ fn unified_models_ex_impl(
     }
 
     // 源7：DuMate（七个证据模型）；只追加非敏感目录声明，rate 恒 None。
+    // 旗标 = (dumate_enabled, 池健康)：徽章 = 开关 && 池健康（与其它池同口径）。
+    let dumate_enabled_of = dumate_ok.map_or(false, |(e, ok)| e && ok);
     for m in dumate_ok
         .into_iter()
         .flat_map(|_| crate::tasks::dumate_catalog::MODELS)
     {
-        let dumate_ok = dumate_ok.unwrap_or(false);
+        let dumate_ok = dumate_enabled_of;
         let canonical = canonical_id(m.id);
         match acc.get_mut(&canonical) {
             Some(u) => {
@@ -1521,7 +1524,7 @@ mod tests {
     fn t_dumate_source_rate_none_and_enabled_flag() {
         let f = fixture(&[], &[], None);
         let list =
-            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, true);
+            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, Some((true, true)));
         let m = find(&list, "glm-53");
         let s = m
             .sources
@@ -1532,7 +1535,7 @@ mod tests {
         assert!(s.enabled);
         assert_eq!(m.rate, None);
         let list =
-            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, false);
+            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, Some((true, false)));
         let m = find(&list, "glm-53");
         assert!(
             !m.sources
@@ -1540,6 +1543,18 @@ mod tests {
                 .find(|s| s.pool == "dumate")
                 .unwrap()
                 .enabled
+        );
+        // 独立开关关闭（dumate_enabled=false）：池健康也不发布可用徽章
+        let list =
+            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, Some((false, true)));
+        let m = find(&list, "glm-53");
+        assert!(
+            !m.sources
+                .iter()
+                .find(|s| s.pool == "dumate")
+                .unwrap()
+                .enabled,
+            "开关关闭时 DuMate 源不得标记可用"
         );
     }
 

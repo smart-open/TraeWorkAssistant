@@ -1100,6 +1100,8 @@ export const api = {
         codeartsTagIds?: string[] | null;
         /** CodeArts 池内调度策略（空串 = 跟随 Trae 池）；null/未传 = 保留原值 */
         codeartsStrategy?: string;
+        /** DuMate 上游开关（网页 Cookie 池，默认关）；null/未传 = 保留原值 */
+        dumateEnabled?: boolean;
       },
       wbStrategy?: string,
     ) =>
@@ -1155,6 +1157,7 @@ export const api = {
         codeartsGroupIds: wbFlags?.codeartsGroupIds ?? null,
         codeartsTagIds: wbFlags?.codeartsTagIds ?? null,
         codeartsStrategy: wbFlags?.codeartsStrategy ?? null,
+        dumateEnabled: wbFlags?.dumateEnabled ?? null,
         wbStrategy: wbStrategy ?? null,
       }),
     poolStatus: () => invoke<PoolStatus[]>('pool_status'),

@@ -163,11 +163,26 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
       codeartsPoolCredits: null,
       codeartsTotalCredits: null,
       codeartsAccountTotal: 0,
+      dumateEnabled: false,
       dumatePoolCount: 0,
       dumateAccountTotal: 0,
       customEnabledCount: 0,
       customModelTotal: 0,
     });
+  });
+
+  it('DuMate 池：开关默认关（安全 opt-in）；池内计数只算启用且凭证可读账号', () => {
+    const dm = (id: string, enabled: boolean, has_credential: boolean) =>
+      ({ id, name: id, enabled, has_credential }) as DuMateAccountView;
+    const accounts = [dm('a', true, true), dm('b', true, true), dm('c', false, true), dm('d', true, false)];
+    const off = computePoolMetrics({ enabled_uids: [] } as ApiPoolFile, [], [], [], [], [], [], [], accounts);
+    expect(off.dumateEnabled).toBe(false);
+    expect(off.dumatePoolCount).toBe(2);
+    const on = computePoolMetrics(
+      { enabled_uids: [], dumate_enabled: true } as ApiPoolFile,
+      [], [], [], [], [], [], [], accounts,
+    );
+    expect(on.dumateEnabled).toBe(true);
   });
 
   it('Qoder 池：fail-open = 全部含凭证账号入池（无独立白名单），无凭证账号永不入池', () => {

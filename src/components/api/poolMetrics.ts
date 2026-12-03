@@ -80,6 +80,8 @@ export interface PoolMetrics {
   codeartsTotalCredits: number | null;
   /** CodeArts 账号总数 */
   codeartsAccountTotal: number;
+  /** DuMate 上游开关（默认关） */
+  dumateEnabled: boolean;
   /** DuMate 池内账号数（启用且凭证存在；与后端 sync_from_dumate 同口径） */
   dumatePoolCount: number;
   /** DuMate 账号总数（含凭证缺失与停用） */
@@ -221,6 +223,7 @@ export function computePoolMetrics(
       ? codeartsCredAccounts.reduce((s, a) => s + (a.credits_balance ?? 0), 0)
       : null,
     codeartsAccountTotal: codeartsAccounts.length,
+    dumateEnabled: pool?.dumate_enabled ?? false,
     dumatePoolCount: dumateAccounts.filter((a) => a.enabled && a.has_credential).length,
     dumateAccountTotal: dumateAccounts.length,
     customEnabledCount: customModels.filter((m) => m.enabled).length,

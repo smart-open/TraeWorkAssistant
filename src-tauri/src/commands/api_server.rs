@@ -260,7 +260,11 @@ pub async fn do_start(
 
     fs_utils::app_log(
         &state.data_dir,
-        &format!("API服务启动-DuMate池: accounts={}", dumate_pool.count()),
+        &format!(
+            "API服务启动-DuMate池: enabled={} accounts={}",
+            pool_file.dumate_enabled,
+            dumate_pool.count(),
+        ),
     );
 
     // Qoder 池启动概况（p3-3 + 池内策略）：开关默认 false，未启用时不产生告警噪音；
@@ -526,6 +530,7 @@ pub async fn do_start(
         ),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
         dumate_pool,
+        dumate_enabled: std::sync::atomic::AtomicBool::new(pool_file.dumate_enabled),
         dumate_identity: Some({
             let data_dir = state.data_dir.clone();
             std::sync::Arc::new(move |id: &str| {
@@ -1783,6 +1788,8 @@ fn merge_pool_set(
     // buddy-ai（国际版）显式会话粘性开关 + 池粘性 TTL（§4.2）；None = 保留原值
     buddy_ai_sticky_enabled: Option<bool>,
     buddy_ai_pool_sticky_ttl_secs: Option<u64>,
+    // DuMate 上游开关（默认关）；本函数恒保留 existing，pool_set 命令 merge 后追加应用
+    _dumate_enabled: Option<bool>,
 ) -> ApiPoolFile {
     // Trae 池白名单剥离 wb- 前缀条目：WB 账号归属独立白名单 wb_enabled_uids，
     // 旧版混存于共享 enabled_uids（历史兼容形态），保存时迁移归位防丢失
@@ -1877,6 +1884,7 @@ fn merge_pool_set(
         codearts_tag_ids: existing.codearts_tag_ids.clone(),
         codearts_hedge_threshold_ms: existing.codearts_hedge_threshold_ms,
         codearts_sticky_enabled: existing.codearts_sticky_enabled,
+        dumate_enabled: existing.dumate_enabled,
         codearts_account_concurrency_limit: existing.codearts_account_concurrency_limit,
         codearts_pool_sticky_ttl_secs: existing.codearts_pool_sticky_ttl_secs,
         codearts_sticky_ttl_secs: existing.codearts_sticky_ttl_secs,
@@ -1967,6 +1975,8 @@ pub fn pool_set(
     codearts_sticky_ttl_secs: Option<u64>,
     codearts_hedge_threshold_ms: Option<u64>,
     codearts_sticky_enabled: Option<bool>,
+    // DuMate 池上游开关（默认关，显式开启制）；None = 保留原值
+    dumate_enabled: Option<bool>,
 ) -> Result<(), String> {
     // B1（审查修复清单 v1.4.9）：api_pool 整文档覆盖写互斥——3 个写点
     // （本命令 / shared_groups ③段 / tags ③段）并发「load→merge→kv_set」互相
@@ -2008,6 +2018,7 @@ pub fn pool_set(
         trae_enabled,
         buddy_ai_sticky_enabled,
         buddy_ai_pool_sticky_ttl_secs,
+        dumate_enabled,
     );
     // 标签筛选在 merge 后追加应用（merge_pool_set 纯函数签名不动，存量单测零改动）：
     // 显式空数组 = 清空标签筛选，None = 保留
@@ -2058,6 +2069,8 @@ pub fn pool_set(
     if let Some(v) = codearts_sticky_ttl_secs { pool_file.codearts_sticky_ttl_secs = v; }
     if let Some(v) = codearts_hedge_threshold_ms { pool_file.codearts_hedge_threshold_ms = v; }
     if let Some(v) = codearts_sticky_enabled { pool_file.codearts_sticky_enabled = v; }
+    // DuMate 开关 merge 后追加应用（对齐 codearts_* 先例）
+    if let Some(v) = dumate_enabled { pool_file.dumate_enabled = v; }
     crate::store::db(&state.data_dir).kv_set("api_pool", &pool_file)?;
     drop(_cfg);
     // 热应用（配置锁外）：运行中即改内存池策略（Buddy 池空值沿用 Trae 池策略，与启动逻辑一致）
@@ -2207,6 +2220,11 @@ pub fn pool_set(
             pool_file.codearts_pool_sticky_ttl_secs, std::sync::atomic::Ordering::Relaxed,
         );
         rt.shared.codearts_sticky.set_explicit_ttl(pool_file.codearts_sticky_ttl_secs as i64);
+        // DuMate 上游开关热应用（默认关，显式开启制）
+        rt.shared.dumate_enabled.store(
+            pool_file.dumate_enabled,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
     // 成员/分组热应用：此前仅策略/参数热生效，成员变更要求重启服务；
     // 现统一走凭据/成员变更联动热重载，保存账号池后立即生效
@@ -3029,6 +3047,7 @@ pub fn api_unified_models(
         qoder_flash_free,
         codearts_enabled,
         codearts_ok,
+        dumate_enabled,
         dumate_ok,
     ) = match safe_lock(&runtime).as_ref() {
         Some(rt) => {
@@ -3049,7 +3068,11 @@ pub fn api_unified_models(
                     .load(std::sync::atomic::Ordering::Relaxed),
                 s.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed),
                 s.codearts_pool.has_selectable(),
-                s.dumate_pool.has_selectable(),
+                // DuMate 开关（默认关）：管理端徽章同口径展示开启状态
+                s.dumate_enabled.load(std::sync::atomic::Ordering::Relaxed),
+                // DuMate 开关 && 池健康（与其余池徽章同口径）
+                s.dumate_enabled.load(std::sync::atomic::Ordering::Relaxed)
+                    && s.dumate_pool.has_selectable(),
             )
         }
         None => {
@@ -3065,7 +3088,9 @@ pub fn api_unified_models(
                 pf.qoder_flash_free_rate,
                 pf.codearts_enabled,
                 true,
-                crate::tasks::dumate_common::has_usable_accounts(&state.data_dir),
+                pf.dumate_enabled,
+                pf.dumate_enabled
+                    && crate::tasks::dumate_common::has_usable_accounts(&state.data_dir),
             )
         }
     };
@@ -3079,7 +3104,7 @@ pub fn api_unified_models(
         Some((buddy_ai_enabled, buddy_ai_ok)),
         qoder_flash_free,
         Some((codearts_enabled, codearts_ok)),
-        dumate_ok,
+        Some((dumate_enabled, dumate_ok)),
     );
     if available_only.unwrap_or(false) {
         // issue #145：可用口径须含 L1 静态禁用——disabled 源不承接请求，不能计为可用
@@ -3542,6 +3567,7 @@ mod pool_merge_tests {
             codearts_account_concurrency_limit: 1,
             codearts_pool_sticky_ttl_secs: 300,
             codearts_sticky_ttl_secs: 1800,
+            dumate_enabled: true,
         }
     }
 
@@ -3557,6 +3583,8 @@ mod pool_merge_tests {
             // buddy-ai 粘性开关 + 池粘性 TTL 未传 → 保留原值
             None, None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
+            None,
+            // DuMate 开关未传 → 保留原值
             None,
         );
         assert_eq!(m.enabled_uids, vec!["u2".to_string()]);
@@ -3592,6 +3620,8 @@ mod pool_merge_tests {
         assert!(m.trae_enabled);
         // buddy-ai 池内策略未传 → 保留原值（pool_set 在 merge 后追加应用，本函数恒保留）
         assert_eq!(m.buddy_ai_strategy, "credit_first");
+        // DuMate 独立开关未传 → 保留原值（merge 不消费，pool_set 在 merge 后追加应用）
+        assert!(m.dumate_enabled);
         // issue #213：伪流式/重试预算/keep-alive 未传 → 原样保留（merge 不消费）
         assert!(m.wb_pseudo_stream);
         assert!(m.buddy_ai_pseudo_stream);
@@ -3617,6 +3647,8 @@ mod pool_merge_tests {
             None, None, None, None, None, None,
             None, None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
+            None,
+            // DuMate 开关未传 → 保留原值
             None,
         );
         // Trae 白名单剥离 wb- 条目
@@ -3730,6 +3762,8 @@ mod pool_merge_tests {
             None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            // DuMate 开关未传 → 保留原值
+            None,
         );
         assert_eq!(m.wb_enabled_uids, vec!["wb-new".to_string()]);
         assert_eq!(m.enabled_uids, vec!["u1".to_string()]);
@@ -3823,6 +3857,8 @@ mod pool_merge_tests {
             None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
             None,
+            // DuMate 开关未传 → 保留原值
+            None,
         );
         assert_eq!(m.strategy, "p2c");
         assert_eq!(m.wb_strategy, "");
@@ -3859,6 +3895,8 @@ mod pool_merge_tests {
             None, None, None, None, None, None, None, None, None, None,
             None, None,
             None,
+            // DuMate 开关未传 → 保留原值
+            None,
         );
         assert_eq!(m.enabled_uids.len(), 2);
         assert_eq!(m.group_ids, vec!["g2".to_string()]);
@@ -3879,6 +3917,8 @@ mod pool_merge_tests {
             None, None, None, None, None, None,
             None, None,
             // Qwen3.8-Flash 免费活动覆盖未传 → 保留原值
+            None,
+            // DuMate 开关未传 → 保留原值
             None,
         );
         assert_eq!(m.strategy, "");
