@@ -68,11 +68,12 @@ const STRATEGY_LABELS: Record<string, string> = {
 };
 
 const selectCls =
-  'h-11 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none focus-visible:border-brand-500 focus-visible:ring-2 focus-visible:ring-brand-500/30 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200';
+  'h-8 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none focus-visible:border-brand-500 focus-visible:ring-2 focus-visible:ring-brand-500/30 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200';
 const inputCls =
-  'h-11 w-full min-w-0 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none placeholder:text-slate-400 focus-visible:border-brand-500 focus-visible:ring-2 focus-visible:ring-brand-500/30 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200';
+  'h-8 w-full min-w-0 rounded-md border border-slate-200 bg-white px-2 text-xs text-slate-700 outline-none placeholder:text-slate-400 focus-visible:border-brand-500 focus-visible:ring-2 focus-visible:ring-brand-500/30 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200';
+const dangerHoverCls = 'hover:border-rose-300 hover:text-rose-500 dark:hover:border-rose-800 dark:hover:text-rose-400';
 const controlCls =
-  'inline-flex h-11 min-w-[44px] items-center justify-center rounded-md border border-slate-200 px-2 text-xs text-slate-600 transition-colors hover:border-brand-300 hover:text-brand-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-brand-500 dark:hover:text-brand-400';
+  'inline-flex h-7 min-w-[28px] items-center justify-center rounded-md border border-slate-200 px-2 text-xs text-slate-600 transition-colors hover:border-brand-300 hover:text-brand-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:border-brand-500 dark:hover:text-brand-400';
 
 interface NodeHealth {
   label: string;
@@ -174,16 +175,11 @@ function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEd
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-medium text-slate-800 dark:text-zinc-100">{DISPATCH_NODE_LABELS[node]}</span>
-                  <Badge tone={health[node].tone} className="max-w-full whitespace-normal text-left">{health[node].label}</Badge>
+                  {node !== 'auto' && <Badge tone={health[node].tone} className="max-w-full whitespace-normal text-left">{health[node].label}</Badge>}
                 </div>
                 <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400">{health[node].detail}</p>
-                {node === 'auto' && (
-                  <p className="mt-1 text-[11px] text-slate-500 dark:text-zinc-400">
-                    对其余可用池智能兜底：积分先到期优先 → 免费 / 倍率小优先 → 剩余积分多优先。
-                  </p>
-                )}
               </div>
-              <div className="flex w-full shrink-0 flex-wrap items-center gap-1 sm:w-auto">
+              <div className="flex shrink-0 items-center gap-1">
                 <button type="button" className={`${controlCls} aria-disabled:cursor-not-allowed aria-disabled:opacity-40`}
                   disabled={disabled} aria-disabled={i === 0}
                   aria-label={`上移${DISPATCH_NODE_LABELS[node]}，当前第${i + 1}位，共${nodes.length}位${i === 0 ? '，已到链首' : ''}`}
@@ -192,7 +188,7 @@ function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEd
                   disabled={disabled} aria-disabled={i === nodes.length - 1}
                   aria-label={`下移${DISPATCH_NODE_LABELS[node]}，当前第${i + 1}位，共${nodes.length}位${i === nodes.length - 1 ? '，已到链尾' : ''}`}
                   onClick={() => { if (i < nodes.length - 1) move(i, i + 1); }}><ArrowDown size={14} aria-hidden="true" /></button>
-                <button type="button" className={controlCls} disabled={disabled}
+                <button type="button" className={`${controlCls} ${dangerHoverCls}`} disabled={disabled}
                   aria-label={`从调度链删除${DISPATCH_NODE_LABELS[node]}`}
                   onClick={() => save(nodes.filter((_, index) => index !== i))}><X size={14} aria-hidden="true" /></button>
               </div>
@@ -358,7 +354,7 @@ function DispatchCenterCard({
     qoder: failed('Qoder 账号') || failed('资源池') ? unknownHealth('Qoder 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.qoder, snapshotMetrics.qoderEnabled, 'pool'),
     codearts: failed('CodeArts 账号') || failed('资源池') ? unknownHealth('CodeArts 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.codearts, snapshotMetrics.codeartsEnabled, 'pool'),
     custom: failed('自定义模型') ? unknownHealth('自定义模型') : poolNodeHealth(snapshotMetrics.dispatchHealth.trae, snapshotMetrics.customEnabledCount > 0, 'custom'),
-    auto: { label: 'auto 智能兜底', detail: '对其余可用池智能兜底', tone: 'slate' },
+    auto: { label: 'auto 智能兜底', detail: '对其余可用池智能兜底：积分先到期优先 → 免费 / 倍率小优先 → 剩余积分多优先。', tone: 'slate' },
   };
   if (healthLoading) {
     for (const node of ['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'custom'] as const) {
@@ -409,7 +405,7 @@ function DispatchCenterCard({
                 <div key={model} className="rounded-md border border-slate-100 p-3 dark:border-zinc-800">
                   <div className="mb-2 flex flex-wrap items-center gap-2">
                     <span className="min-w-0 flex-1 truncate font-mono text-xs text-slate-700 dark:text-zinc-200" title={model}>{model}</span>
-                    <button type="button" className={controlCls} disabled={saving}
+                    <button type="button" className={`${controlCls} ${dangerHoverCls}`} disabled={saving}
                       aria-label={`删除模型${model}的节点链`}
                       onClick={() => void savePolicy(withoutModelNodes(policy, model)).catch(() => {})}>
                       <X size={14} aria-hidden="true" /><span className="ml-1">删除模型链</span>
@@ -438,13 +434,13 @@ function DispatchCenterCard({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3 border-t border-slate-100 pt-3 text-xs dark:border-zinc-800">
-          <label className="flex min-h-[44px] items-center gap-2 text-slate-500 dark:text-zinc-400"
+          <label className="flex items-center gap-2 text-slate-500 dark:text-zinc-400"
             title="/v1/models 为多源同名模型附带池前缀别名，客户端可用前缀点名指定池；该池不可用时直接报错。">
             <input type="checkbox" className="h-5 w-5" checked={policy.model_source_labels}
               disabled={saving} onChange={(e) => void savePolicy({ ...policy, model_source_labels: e.target.checked }).catch(() => {})} />
             模型目录标注来源池
           </label>
-          <label className="flex min-h-[44px] flex-wrap items-center gap-2 text-slate-500 dark:text-zinc-400"
+          <label className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-zinc-400"
             title="剩余积分低于或等于该值的账号暂停调度；0 = 关闭。">
             <span>账号保留剩余积分</span>
             <input type="number" className={`${selectCls} w-24`} min={0} step={1}
