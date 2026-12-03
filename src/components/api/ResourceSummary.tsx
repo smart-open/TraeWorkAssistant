@@ -3,7 +3,7 @@
  * 全局与 per_model 共用 DispatchChainEditor；隐藏旧字段随整对象保存原样带回。
  * 节点健康复用下方六池已加载的 pool_list / 账号 / 自定义模型快照，不另造健康 API。
  */
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, Blocks, Bot, Boxes, Globe, GripVertical, Layers, Server, SlidersHorizontal, X } from 'lucide-react';
 import { Badge } from '../ui';
 import { api } from '../../lib/tauri';
@@ -14,6 +14,7 @@ import { computePoolMetrics, type PoolMetrics } from './poolMetrics';
 import {
   canonicalModelId,
   DISPATCH_NODE_LABELS,
+  dropNode,
   globalNodes,
   modelNodes,
   withGlobalNodes,
@@ -101,6 +102,50 @@ function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEd
   const save = (next: DispatchNode[]) => {
     if (!disabled) void onSave(next).catch(() => {});
   };
+  // 拖拽用 Pointer Events（同 GeneralSettingsPanel）：Tauri Windows 端 dragDropEnabled
+  // 默认开启，原生文件拖放处理器拦截 HTML5 DnD，draggable 在真实窗口里不可用
+  const listRef = useRef<HTMLOListElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => dragCleanupRef.current?.(), []);
+  const beginDrag = (node: DispatchNode) => (e: ReactPointerEvent) => {
+    if (disabled || e.button !== 0) return;
+    e.preventDefault();
+    let target: DispatchNode | null = null;
+    let after = false;
+    setDragging(node);
+    const finish = (commit: boolean) => {
+      setDragging(null);
+      setDropTarget(null);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      dragCleanupRef.current = null;
+      if (commit && target) {
+        const next = dropNode(nodes, node, target, after);
+        if (next.some((n, i) => n !== nodes[i])) save(next);
+      }
+    };
+    const onMove = (ev: PointerEvent) => {
+      // 按键已抬起却没收到 pointerup（焦点被抢走）：取消，不落盘
+      if (ev.buttons === 0) { finish(false); return; }
+      listRef.current?.querySelectorAll<HTMLElement>('[data-node]').forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (ev.clientY >= r.top && ev.clientY < r.bottom) {
+          const key = el.dataset.node as DispatchNode;
+          target = key === node ? null : key;
+          after = ev.clientY > r.top + r.height / 2;
+          setDropTarget(target);
+          setDropAfter(after);
+        }
+      });
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    dragCleanupRef.current = () => finish(false);
+  };
   const move = (from: number, to: number) => {
     const next = [...nodes];
     const [node] = next.splice(from, 1);
@@ -136,43 +181,15 @@ function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEd
           空链等同 [auto]：对其余可用池智能兜底。
         </p>
       ) : (
-        <ol className="space-y-2" aria-label={`${scope}调度节点链`}>
+        <ol ref={listRef} className="space-y-2" aria-label={`${scope}调度节点链`}>
           {nodes.map((node, i) => (
             <li
               key={node}
-              onDragOver={(e) => {
-                if (disabled || !dragging || dragging === node) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'move';
-                const rect = e.currentTarget.getBoundingClientRect();
-                setDropAfter(e.clientY > rect.top + rect.height / 2);
-                setDropTarget(node);
-              }}
-              onDragLeave={() => setDropTarget((current) => current === node ? null : current)}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (!disabled && dragging && dragging !== node) {
-                  const from = nodes.indexOf(dragging);
-                  const target = nodes.indexOf(node);
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const after = e.clientY > rect.top + rect.height / 2;
-                  let to = target + (after ? 1 : 0);
-                  if (from < to) to -= 1;
-                  move(from, to);
-                }
-                setDragging(null);
-                setDropTarget(null);
-              }}
-              onDragEnd={() => { setDragging(null); setDropTarget(null); }}
+              data-node={node}
               className={`flex flex-wrap items-center gap-2 rounded-lg border p-2 focus-within:ring-2 focus-within:ring-brand-500/30 sm:flex-nowrap ${dropTarget === node ? (dropAfter ? 'border-b-2 border-b-brand-500' : 'border-t-2 border-t-brand-500') : 'border-slate-200 dark:border-zinc-700'} ${dragging === node ? 'opacity-60' : ''}`}
             >
-              <span draggable={!disabled} aria-hidden="true"
-                onDragStart={(e) => {
-                  setDragging(node);
-                  e.dataTransfer.effectAllowed = 'move';
-                  e.dataTransfer.setData('text/plain', node);
-                }}
-                className="cursor-grab select-none text-slate-300 active:cursor-grabbing dark:text-zinc-600">
+              <span aria-hidden="true" onPointerDown={beginDrag(node)}
+                className="cursor-grab touch-none select-none text-slate-300 active:cursor-grabbing dark:text-zinc-600">
                 <GripVertical size={16} />
               </span>
               <span className="w-5 shrink-0 text-xs tabular-nums text-slate-400">{i + 1}</span>

@@ -83,6 +83,16 @@ export function moveNode(nodes: readonly DispatchNode[], from: number, to: numbe
   return next;
 }
 
+/** 拖拽落下：dragged 落在 target 的上半（after=false）插到其前，下半插到其后 */
+export function dropNode(nodes: readonly DispatchNode[], dragged: DispatchNode, target: DispatchNode, after: boolean): DispatchNode[] {
+  const from = nodes.indexOf(dragged);
+  const t = nodes.indexOf(target);
+  if (from < 0 || t < 0 || from === t) return [...nodes];
+  let to = t + (after ? 1 : 0);
+  if (from < to) to -= 1;
+  return moveNode(nodes, from, to);
+}
+
 export function addNode(nodes: readonly DispatchNode[], node: DispatchNode): DispatchNode[] {
   return nodes.includes(node) ? [...nodes] : [...nodes, node];
 }

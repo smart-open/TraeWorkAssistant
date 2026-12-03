@@ -5,6 +5,7 @@ import {
   addNode,
   availableNodes,
   canonicalModelId,
+  dropNode,
   globalNodes,
   modelNodes,
   moveNode,
@@ -89,5 +90,14 @@ describe('dispatchNodes（nodes 链纯函数）', () => {
     expect(removeNode(nodes, 1)).toEqual(['trae', 'qoder']);
     expect(removeNode(nodes, 8)).toEqual([...nodes]);
     expect(availableNodes(nodes)).toEqual(['buddy', 'buddy-ai', 'codearts', 'custom']);
+  });
+
+  it('dropNode 上半插前、下半插后，与拖拽指示线一致', () => {
+    const chain: DispatchNode[] = ['trae', 'buddy', 'qoder', 'auto'];
+    expect(dropNode(chain, 'qoder', 'trae', false)).toEqual(['qoder', 'trae', 'buddy', 'auto']);
+    expect(dropNode(chain, 'qoder', 'trae', true)).toEqual(['trae', 'qoder', 'buddy', 'auto']);
+    expect(dropNode(chain, 'trae', 'auto', true)).toEqual(['buddy', 'qoder', 'auto', 'trae']);
+    expect(dropNode(chain, 'trae', 'buddy', false)).toEqual(chain);
+    expect(dropNode(chain, 'trae', 'trae', true)).toEqual(chain);
   });
 });
