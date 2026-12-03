@@ -150,10 +150,14 @@ fn internal_error_response() -> Response {
 
 /// T5.2/F-61 四段模型路由解析（别名→规则→系列通配→后缀）+ T5.6③ 后台任务降级。
 /// 返回 (最终模型, 路由级 effort 注入提示)；全未命中目录 → None（走 SOLO 上游）。
+/// `model_lock`：issue #239 请求级逃生口（header/body 均在 responses_api 调用点
+/// 解析后传入；responses_to_chat 投影会丢未知字段，锁判定不得依赖 chat_body）。
+/// 锁定后跳过两个降档分支，指定模型刚性透传。
 fn resolve_wb_target(
     state: &ApiSharedState,
     model: &str,
     body: &Value,
+    model_lock: bool,
 ) -> Option<(String, Option<String>)> {
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
@@ -187,6 +191,7 @@ fn resolve_wb_target(
     let whitelist = unified_catalog::load_whitelist(&state.data_dir);
     let in_wl = |m: &str| unified_catalog::whitelist_allows(&whitelist, m);
     let (downgrade_reason, final_model) = if !intl_only
+        && !model_lock
         && state.wb_bg_downgrade.load(std::sync::atomic::Ordering::Relaxed)
         && wb_model_route::is_background_task(body)
     {
@@ -196,6 +201,7 @@ fn resolve_wb_target(
                 .unwrap_or(r.model.clone()),
         )
     } else if !intl_only
+        && !model_lock
         && state.wb_longctx_downgrade.load(std::sync::atomic::Ordering::Relaxed)
         && wb_model_route::estimate_input_tokens(body)
             >= wb_model_route::LONGCTX_TOKEN_THRESHOLD
@@ -1287,8 +1293,8 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
 
 /// issue #239 模型锁 header 解析：`X-Aiwork-Model-Lock: 1|true`（大小写不敏感）→ true。
 /// 请求级逃生口：锁定后跳过后台任务降级/长上下文降档，指定模型刚性透传。
-/// body 字段 `aiwork_model_lock` 在 dispatch::resolve_target 内解析（Anthropic 协议
-/// 转换会丢弃未知字段，此类客户端只能走 header）。
+/// body 字段 `aiwork_model_lock` 按端点原始请求体另行解析（resolve_target 内读
+/// peek；responses_api 调用点读 peek）——中间层会剥未知字段的客户端用 header 最稳妥。
 fn header_model_lock(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get("x-aiwork-model-lock")
@@ -1444,6 +1450,7 @@ pub async fn chat_completions(
 pub async fn responses_api(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1499,7 +1506,15 @@ pub async fn responses_api(
     let guard = state.inflight_guard();
 
     // T5.2/F-61 四段路由解析（Responses 仅支持 WB 上游模型）
-    let (resolved_model, route_hint) = match resolve_wb_target(&state, &model, &chat_body) {
+    // issue #239 模型锁：header `X-Aiwork-Model-Lock: 1` 或 Responses 原始 body
+    // 顶层字段 `aiwork_model_lock: true`（chat_body 投影会丢未知字段，锁判定
+    // 必须读 peek 原始体），跳过后台任务降级/长上下文降档
+    let model_lock = header_model_lock(&headers)
+        || peek
+            .get("aiwork_model_lock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let (resolved_model, route_hint) = match resolve_wb_target(&state, &model, &chat_body, model_lock) {
         Some(t) => t,
         None => {
             return openai_error(
@@ -3862,6 +3877,29 @@ fn safe_slice(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== 模型锁 header 解析（issue #239） ====================
+
+    #[test]
+    fn header_model_lock_accepts_1_and_true_case_insensitive() {
+        let mk = |v: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(
+                "x-aiwork-model-lock",
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+            h
+        };
+        // 1 / true / 大小写混合 / 带空白均锁定
+        for v in ["1", "true", "TRUE", "True", " 1 ", " true "] {
+            assert!(header_model_lock(&mk(v)), "value `{}` 应判锁定", v);
+        }
+        // 缺失 / 非 1|true 值 / 非 UTF-8 值不锁定
+        assert!(!header_model_lock(&axum::http::HeaderMap::new()));
+        for v in ["0", "false", "yes", "on", ""] {
+            assert!(!header_model_lock(&mk(v)), "value `{}` 不应判锁定", v);
+        }
+    }
 
     // ==================== 空 message 兜底（issue #71） ====================
 

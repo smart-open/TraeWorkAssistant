@@ -524,9 +524,11 @@ pub fn resolve_target(
     model_lock: bool,
 ) -> Result<Resolved, DispatchError> {
     // issue #239 模型锁：请求级逃生口——header `X-Aiwork-Model-Lock: 1`（路由层
-    // 解析后传入）或 body 字段 `aiwork_model_lock: true`（OpenAI 协议客户端直设；
-    // Anthropic 协议转换会丢未知字段，此类客户端走 header）。锁定后跳过后台任务
-    // 降级与长上下文降档，指定模型刚性透传，magpie 等中间路由可按需加锁
+    // 解析后传入）或 body 字段 `aiwork_model_lock: true`（本函数读端点原始请求
+    // 体 peek：chat/messages/responses 直设即生效；completions 端点传的是
+    // prompt→messages 投影体，该字段不存在只能走 header；客户端中间层若会剥
+    // 未知字段，header 是最稳妥口径）。锁定后跳过后台任务降级与长上下文降档，
+    // 指定模型刚性透传，magpie 等中间路由可按需加锁
     let model_lock = model_lock
         || body
             .get("aiwork_model_lock")
