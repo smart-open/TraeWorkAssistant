@@ -201,6 +201,17 @@ impl Failure {
         }
     }
 
+    /// 模型级拒绝（目录外/无权限）：非 401，chat 层不得据此强刷 token 重试
+    fn model_rejected(status: u16, msg: &str) -> Self {
+        Self {
+            status: status.max(404),
+            kind: ErrKind::PaidRestricted,
+            fatal: true,
+            retry_after: None,
+            msg: msg.to_string(),
+        }
+    }
+
     fn auth(msg: impl Into<String>) -> Self {
         Self {
             status: 401,
@@ -277,6 +288,7 @@ fn parse_failure(status: u16, body: &[u8], retry_after: Option<u64>) -> Failure 
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    // 目录外模型在 403/404 下的判定须先于 type 映射（否则 permission_error 落 Forbidden）
     let model_rejected = (kind_text == "permission_error"
         || kind_text == "invalid_request_error"
         || status == 403
@@ -314,7 +326,13 @@ fn parse_failure(status: u16, body: &[u8], retry_after: Option<u64>) -> Failure 
     };
     let mut f = Failure::new(status, kind, fatal);
     f.retry_after = retry_after;
-    f.msg = match status {
+    f.msg = message_for(status);
+    f
+}
+
+/// 状态码 → 固定对外文案（唯一来源；上游原文/凭证不得进入 Failure.msg）
+fn message_for(status: u16) -> String {
+    match status {
         400 => "DuMate 请求被上游拒绝（400），请检查请求参数".into(),
         401 => "DuMate 凭证无效或已过期（401）".into(),
         402 => "DuMate 账号额度不足（402）".into(),
@@ -323,8 +341,7 @@ fn parse_failure(status: u16, body: &[u8], retry_after: Option<u64>) -> Failure 
         429 => "DuMate 上游限流（429）".into(),
         s if s >= 500 => format!("DuMate 上游服务错误（HTTP {s}）"),
         _ => format!("DuMate 上游请求失败（HTTP {status}）"),
-    };
-    f
+    }
 }
 
 fn parse_retry_after(resp: &ureq::Response) -> Option<u64> {
@@ -542,6 +559,39 @@ fn cookie_for(state: &ApiSharedState, uid: &str) -> Result<String, Failure> {
         .ok_or_else(|| Failure::auth("DuMate 账号凭证不可用"))?;
     let cookie = ident(uid).map_err(|_| Failure::auth("DuMate 账号凭证不可用"))?;
     dumate_common::validate_cookie(&cookie).map_err(|_| Failure::auth("DuMate 账号凭证格式无效"))
+}
+
+/// 流内错误帧 / HTTP 200 内的错误体（code + msg）→ Failure。
+/// 这类错误不带结构化 error.type（或只有纯文本 message），`parse_failure(status, b"", None)`
+/// 只按状态码归因，会把「模型不可用」403/404 当成账号级 Forbidden/SessionDead 直接
+/// 停用账号；这里按 msg 关键字判定模型级拒绝（对齐参考实现的 model 分类，fatal 不换号）。
+/// 哨兵码 -9901/-9902 属账号无关故障：kind=None，不触发任何账号处置，文案换中文
+///（英文哨兵文案只供内部判别，不透传给客户端）。
+fn classify_stream_failure(code: i64, msg: &str) -> Failure {
+    let status = if (400..=599).contains(&code) {
+        code as u16
+    } else {
+        502
+    };
+    if super::is_empty_completion(code, msg) {
+        let mut f = Failure::new(502, ErrKind::None, false);
+        f.msg = "DuMate 上游返回空完成（无内容）".into();
+        return f;
+    }
+    if super::is_transport_cut(code, msg) {
+        let mut f = Failure::new(502, ErrKind::None, false);
+        f.msg = "DuMate 上游连接中断".into();
+        return f;
+    }
+    // 与 parse_failure 的 model_rejected 同口径：仅 403/404 才按模型级拒绝处理
+    let mut f = if (status == 403 || status == 404) && super::model_rejection_text(msg) {
+        Failure::model_rejected(status, &message_for(status.max(404)))
+    } else {
+        parse_failure(status, b"", None)
+    };
+    // 真实错误帧：上游 message 透传给客户端（诊断价值；日志侧 sanitize_log_value 已锚清洗）
+    f.msg = msg.to_string();
+    f
 }
 
 fn note_failure(state: &ApiSharedState, uid: &str, f: &Failure) {
@@ -834,12 +884,7 @@ pub(crate) fn run_dumate_stream(
                 return;
             }
             Some((code, msg)) if !sent_any && !failed_inline => {
-                let status = if (400..=599).contains(&code) {
-                    code as u16
-                } else {
-                    502
-                };
-                let f = parse_failure(status, b"", None);
+                let f = classify_stream_failure(code, &msg);
                 note_failure(state, &picked.uid, &f);
                 log_dumate(
                     state,
@@ -854,7 +899,7 @@ pub(crate) fn run_dumate_stream(
                     real_model.as_deref(),
                     Some(&msg),
                 );
-                last = Failure { msg, ..f };
+                last = f;
                 if last.fatal {
                     send_stream_error(tx, proto, last.status as i64, &last.msg);
                     return;
@@ -1035,12 +1080,7 @@ pub async fn dumate_aggregate_chat(
                                 continue;
                             }
                             (_, Some((code, msg))) => {
-                                let status = if (400..=599).contains(&code) {
-                                    code as u16
-                                } else {
-                                    502
-                                };
-                                let f = parse_failure(status, b"", None);
+                                let f = classify_stream_failure(code, &msg);
                                 note_failure(&state, &picked.uid, &f);
                                 let acct_name = state.dumate_pool.name_of(&picked.uid);
                                 log_dumate(
@@ -1059,7 +1099,7 @@ pub async fn dumate_aggregate_chat(
                                 if f.fatal {
                                     return Err(f);
                                 }
-                                last = Failure { msg, ..f };
+                                last = f;
                                 continue;
                             }
                         }
@@ -1574,6 +1614,178 @@ mod tests {
         assert!(!out.contains(FAKE_COOKIE));
         assert!(!out.contains(FAKE_TOKEN));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// 构造一个可注入 mock 端点的共享状态：单账号 dm-e2e，Cookie 回调返回合成值。
+    fn e2e_state(dir: std::path::PathBuf, ep: DuMateEndpoints) -> std::sync::Arc<ApiSharedState> {
+        let mut st = super::super::test_shared_state(dir.clone());
+        st.dumate_endpoints = std::sync::Mutex::new(ep);
+        st.dumate_identity = Some(Arc::new(|_| Ok(FAKE_COOKIE.to_string())));
+        st.dumate_pool
+            .sync_from_dumate(&[dumate_common::DuMateAccount {
+                id: "dm-e2e".into(),
+                name: "e2e".into(),
+                cookie_masked: "BDUSS=****".into(),
+                group_id: String::new(),
+                note: String::new(),
+                enabled: true,
+                has_credential: true,
+                added_at: 0,
+            }]);
+        Arc::new(st)
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::Receiver<Result<bytes::Bytes, std::io::Error>>) -> String {
+        let mut out = String::new();
+        while let Ok(Ok(b)) = rx.try_recv() {
+            out.push_str(&String::from_utf8_lossy(&b));
+        }
+        out
+    }
+
+
+    /// 流内「模型不可用」错误帧（HTTP 200 + SSE error）：必须判模型级 fatal 透传，
+    /// 不得把账号按 Forbidden/SessionDead 停用（审查缺陷 A 的回归）。
+    #[test]
+    fn stream_model_rejection_does_not_disable_account() {
+        let dir = std::env::temp_dir().join(format!("aiwork_dumate_mr_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = MockServer::start(vec![
+            token_json("2099-01-01T00:00:00Z"),
+            MockResp::sse(
+                "data: {\"error\":{\"message\":\"model glm-53 is not supported\",\"code\":403}}\n\n",
+            ),
+        ]);
+        let state = e2e_state(dir.clone(), srv.endpoints());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        run_dumate_stream(
+            &state,
+            br#"{"model":"model-text","stream":true}"#,
+            "model-text",
+            Protocol::OpenAi,
+            "anonymous",
+            "chatcmpl-mr",
+            &tx,
+            Instant::now(),
+            state.inflight_guard(),
+            &HashSet::new(),
+            &[],
+        );
+        drop(tx);
+        let out = drain(&mut rx);
+        assert!(out.contains("not supported"), "上游原因须透传: {out}");
+        assert!(out.contains("[DONE]"), "OpenAI 协议错误后须补 DONE: {out}");
+        assert!(!out.contains(FAKE_COOKIE));
+        assert!(!out.contains(FAKE_TOKEN));
+        let st = &state.dumate_pool.status_list()[0];
+        assert!(!st.disabled, "模型级拒绝不得停用账号（state={}）", st.state);
+        assert!(state.dumate_pool.has_selectable(), "账号须仍可被调度");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非流式 HTTP 200 + error 体：模型级错误映射 404 显式失败，账号不被停用，
+    /// 且不向客户端发假成功。
+    #[test]
+    fn aggregate_model_rejection_keeps_account_selectable() {
+        let dir = std::env::temp_dir().join(format!("aiwork_dumate_ag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let srv = MockServer::start(vec![
+            token_json("2099-01-01T00:00:00Z"),
+            MockResp::json(json!({"error":{
+                "type":"permission_error","code":"model_not_found","message":"model not found"
+            }})),
+        ]);
+        let state = e2e_state(dir.clone(), srv.endpoints());
+        let resp = super::super::stream_runtime().block_on(dumate_aggregate_chat(
+            state.clone(),
+            br#"{"model":"model-text","stream":false}"#.to_vec(),
+            "model-text".to_string(),
+            false,
+            Instant::now(),
+            Protocol::OpenAi,
+            "anonymous".to_string(),
+            state.inflight_guard(),
+        ));
+        assert_eq!(resp.status(), 404, "模型级错误须以 404 显式失败");
+        let st = &state.dumate_pool.status_list()[0];
+        assert!(!st.disabled, "模型级拒绝不得停用账号（state={}）", st.state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空完成哨兵（-9901）不得计入账号熔断（账号无关故障）。
+    #[test]
+    fn empty_completion_sentinel_never_penalizes_account() {
+        let dir = std::env::temp_dir().join(format!("aiwork_dumate_ec_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 3 次空完成：若按 Server 归因会在第 3 次触发 30m 熔断
+        let srv = MockServer::start(vec![
+            token_json("2099-01-01T00:00:00Z"),
+            MockResp::sse("data: [DONE]\n\n"),
+            MockResp::sse("data: [DONE]\n\n"),
+            MockResp::sse("data: [DONE]\n\n"),
+        ]);
+        let state = e2e_state(dir.clone(), srv.endpoints());
+        for i in 0..3 {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            run_dumate_stream(
+                &state,
+                br#"{"model":"model-text","stream":true}"#,
+                "model-text",
+                Protocol::OpenAi,
+                "anonymous",
+                &format!("chatcmpl-ec{i}"),
+                &tx,
+                Instant::now(),
+                state.inflight_guard(),
+                &HashSet::new(),
+                &[],
+            );
+            drop(tx);
+            let _ = drain(&mut rx);
+        }
+        let st = &state.dumate_pool.status_list()[0];
+        assert!(!st.disabled);
+        assert!(!st.cooling, "空完成不得触发账号冷却（state={}）", st.state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 分类矩阵：错误帧 code/msg → 状态码/ErrKind/fatal 的直接断言。
+    #[test]
+    fn stream_failure_classification_matrix() {
+        // 403 + 模型文案 → 404（与 parse_failure::model_rejected 的 status.max(404) 同口径）
+        let f = classify_stream_failure(403, "model glm-53 is not supported");
+        assert_eq!((f.status, f.kind, f.fatal), (404, ErrKind::PaidRestricted, true));
+        assert_eq!(f.msg, "model glm-53 is not supported", "真实错误帧透传上游原因");
+        let f = classify_stream_failure(404, "模型不存在");
+        assert_eq!((f.status, f.kind, f.fatal), (404, ErrKind::PaidRestricted, true));
+        let f = classify_stream_failure(403, "account forbidden");
+        assert_eq!((f.status, f.kind, f.fatal), (403, ErrKind::Forbidden, false));
+        let f = classify_stream_failure(401, "invalid token");
+        assert_eq!((f.status, f.kind, f.fatal), (401, ErrKind::SessionDead, false));
+        let f = classify_stream_failure(429, "slow down");
+        assert_eq!((f.status, f.kind, f.fatal), (429, ErrKind::SoftRate, false));
+        let f = classify_stream_failure(500, "boom");
+        assert_eq!((f.status, f.kind, f.fatal), (500, ErrKind::Server, false));
+        let f = classify_stream_failure(-9901, "empty completion: x");
+        assert_eq!((f.status, f.kind, f.fatal), (502, ErrKind::None, false));
+        assert!(!f.msg.contains("empty completion"), "英文哨兵文案不外泄: {}", f.msg);
+        let f = classify_stream_failure(-9902, "transport cut: reset");
+        assert_eq!((f.status, f.kind, f.fatal), (502, ErrKind::None, false));
+        assert!(!f.msg.contains("reset"), "传输层原文不得进入 Failure.msg");
+    }
+
+    /// HTTP 200 + 顶层 error 体（非 SSE）：prepare_stream / read_chat_json 走
+    /// parse_failure(200, body)，模型级拒绝同样须 fatal 且不误伤账号。
+    #[test]
+    fn http_200_error_body_model_rejection_is_fatal() {
+        let body = br#"{"error":{"type":"permission_error","code":"model_not_found","message":"model not found"}}"#;
+        let f = match prepare_stream(Box::new(Cursor::new(body.to_vec()))) {
+            Ok(_) => panic!("expected JSON error"),
+            Err(f) => f,
+        };
+        assert_eq!((f.status, f.kind, f.fatal), (404, ErrKind::PaidRestricted, true));
+        assert!(!f.msg.contains("permission_error"), "结构化 type 不得外泄");
     }
 
     #[test]

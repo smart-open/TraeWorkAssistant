@@ -36,7 +36,8 @@ pub fn default_priority() -> Vec<String> {
 /// 池固定序（A2 共享常量）：候选序尾部补全与统一目录显示层兜底回退共用同一
 /// 顺序，杜绝两处字面量漂移（unified_catalog 曾按 sources 插入序回退，buddy-ai
 /// 被插在 trae 之前与默认候选序不一致）。默认 priority 下尾部补全结果
-/// [buddy, trae, qoder, buddy-ai, codearts, custom]；custom 保持尾部兜底位。
+/// [buddy, trae, qoder, buddy-ai, codearts, custom, dumate]；custom 保持尾部兜底位，
+/// dumate 排末位（无名义倍率与积分，目录命中才成源）。
 pub const POOL_FIXED_ORDER: [TargetPool; 7] = [
     TargetPool::Buddy,
     TargetPool::Trae,
@@ -499,7 +500,9 @@ fn log_fallback(state: &ApiSharedState, model: &str, preferred: TargetPool, actu
 
 /// Key 绑定池候选序（issue #25/#90 绑定语义：绑定池优先 + 池内同构兜底位）。
 /// 主循环选池与粘性命中建链（审查 A-3）共用，防两处字面量漂移。
-/// b 经 parse_bind_pool 归一化，仅可能为 "trae"/"buddy"/"buddy-ai"/"qoder"/"codearts"/"custom"
+/// b 经 parse_bind_pool 归一化，仅可能为 "trae"/"buddy"/"buddy-ai"/"qoder"/"codearts"/"custom"/"dumate"；
+/// 绑定语义一律「偏好非硬限制」：绑定池优先，其余池由尾部补全循环追加为回退链
+/// （硬锁池只走模型名前缀 dumate/<模型名>）。
 fn bind_pool_order(b: &str) -> Vec<TargetPool> {
     if b == "trae" {
         vec![TargetPool::Trae, TargetPool::Buddy]
@@ -2599,6 +2602,112 @@ mod tests {
             FallbackReason::CreditReserve,
             "零积分（无条件过滤）应归因 credit_reserve，不是 no_healthy_account"
         );
+    }
+
+
+    /// DuMate 键绑定：偏好非硬限制——绑定时 DuMate 首选，池耗尽按序回退其余池；
+    /// 硬锁池只有模型名前缀一种方式（t90 已覆盖）。
+    #[test]
+    fn t92_bind_dumate_is_preference_with_fallback() {
+        let f = fixture(&["model-text"], None, Some(&policy_default()));
+        f.seed_healthy(true);
+        f.state
+            .dumate_pool
+            .sync_from_dumate(&[crate::tasks::dumate_common::DuMateAccount {
+                id: "dm-1".into(),
+                name: "du".into(),
+                cookie_masked: "BDUSS=****".into(),
+                group_id: String::new(),
+                note: String::new(),
+                enabled: true,
+                has_credential: true,
+                added_at: 0,
+            }]);
+        f.seed_key("k-dm", "dumate", &[]);
+        let r = f.resolve_key("model-text", "k-dm").unwrap();
+        assert_eq!(r.pool, TargetPool::DuMate, "绑定池优先");
+        assert!(
+            r.fallback_chain.iter().any(|c| c.pool == TargetPool::Trae),
+            "绑定非硬限制：链上须含其余池: {:?}",
+            r.fallback_chain.iter().map(|c| c.pool).collect::<Vec<_>>()
+        );
+        // 禁用池内唯一账号 → 绑定池不可用，按序回退 Trae 且记 fallback_from
+        f.state
+            .dumate_pool
+            .note_error("dm-1", super::super::ErrKind::Forbidden);
+        let r = f.resolve_key("model-text", "k-dm").unwrap();
+        assert_eq!(r.pool, TargetPool::Trae, "绑定池耗尽须按序回退");
+        assert_eq!(r.fallback_from, Some(TargetPool::DuMate));
+    }
+
+    /// DuMate 池健康归因：软冷却 → PoolCooling（429 + 退避秒数），
+    /// 无冷却但无可用账号 → NoHealthy；无积分维度不得误归因 CreditReserve。
+    #[test]
+    fn t92_dumate_pool_health_attribution() {
+        let f = fixture(&[], None, None);
+        let sync = |enabled: bool| {
+            f.state
+                .dumate_pool
+                .sync_from_dumate(&[crate::tasks::dumate_common::DuMateAccount {
+                    id: "dm-h".into(),
+                    name: "du".into(),
+                    cookie_masked: "BDUSS=****".into(),
+                    group_id: String::new(),
+                    note: String::new(),
+                    enabled,
+                    has_credential: true,
+                    added_at: 0,
+                }]);
+        };
+        let sources = ModelSources {
+            buddy: None,
+            buddy_intl_only: false,
+            buddy_in_both: false,
+            trae: false,
+            trae_final: ("m".into(), None, false),
+            qoder: None,
+            codearts: None,
+            custom: Vec::new(),
+            dumate: Some("model-text".into()),
+        };
+        sync(true);
+        assert!(pool_health(&f.state, TargetPool::DuMate, &sources, true, None).is_ok());
+        f.state
+            .dumate_pool
+            .note_error("dm-h", super::super::ErrKind::SoftRate);
+        assert_eq!(
+            pool_health(&f.state, TargetPool::DuMate, &sources, true, None),
+            Err(FallbackReason::PoolCooling),
+            "软冷却须归因 pool_cooling"
+        );
+        sync(false);
+        assert_eq!(
+            pool_health(&f.state, TargetPool::DuMate, &sources, true, None),
+            Err(FallbackReason::NoHealthyAccount),
+            "停用/无凭证账号不得归因 credit_reserve"
+        );
+    }
+
+    /// DuMate 与池开关互不误伤：DuMate 目录命中时其余池关闭不产生 *Disabled 错误。
+    #[test]
+    fn t92_dumate_source_bypasses_other_pool_switches() {
+        let f = fixture(&[], None, Some(&policy_default()));
+        f.seed_healthy(true);
+        f.state
+            .dumate_pool
+            .sync_from_dumate(&[crate::tasks::dumate_common::DuMateAccount {
+                id: "dm-s".into(),
+                name: "du".into(),
+                cookie_masked: "BDUSS=****".into(),
+                group_id: String::new(),
+                note: String::new(),
+                enabled: true,
+                has_credential: true,
+                added_at: 0,
+            }]);
+        f.state.wb_enabled.store(false, std::sync::atomic::Ordering::Relaxed);
+        let r = f.resolve_no_session("dumate/model-text").unwrap();
+        assert_eq!(r.pool, TargetPool::DuMate);
     }
 
     /// 双源 + wb_enabled=false → Buddy 源剔除，走 Trae

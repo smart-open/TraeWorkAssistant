@@ -628,7 +628,7 @@ export default function ApiKeysManager({
               { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退' },
               { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退' },
               { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退' },
-              { key: 'dumate', label: 'DuMate', title: '优先走 DuMate 已验证模型，异常不跨池回退' },
+              { key: 'dumate', label: 'DuMate', title: '优先走 DuMate 已验证模型，异常可回退' },
               // 应用显隐联动：新增 Key 不提供隐藏应用的池选项
             ].filter((p) => p.key === '' || isPoolVisible(settings, p.key)).map((p) => (
               <button
@@ -894,7 +894,7 @@ export default function ApiKeysManager({
                 { key: 'qoder', label: 'Qoder 池', desc: '优先走 Qoder，异常可回退' },
                 { key: 'codearts', label: 'CodeArts 池', desc: '优先走 CodeArts，异常可回退' },
                 { key: 'custom', label: '自定义上游池', desc: '优先走自定义上游组，异常可回退' },
-                { key: 'dumate', label: 'DuMate 池', desc: '仅已验证模型；锁池不跨池回退' },
+                { key: 'dumate', label: 'DuMate 池', desc: '优先走 DuMate 已验证模型，异常可回退' },
                 // 应用显隐联动：保留全量按钮（存量 bind_pool 指向隐藏池时需有选中态），
                 // 隐藏池加「已隐藏」徽标——隐藏不停功能、不删数据
               ].map((p) => (

@@ -249,7 +249,7 @@ ai-work-assistant/
 
 - `AppKey` 增加 `dumate`，`ViewKey` 增加 `dumate-accounts` / `dumate-api-service`；侧栏入口默认显示，可像 Trae/Buddy 一样在系统设置「应用显示」取消勾选（走 `hidden_apps`，后端 `is_valid_app_key` 已放行）。DuMate 只有账号管理与资源调度两页，不复制签到 / 积分 / 环境配置五页结构。
 - `lib/tauri.ts` 的 `api.dumate.*` 包五个命令：`accountsList` / `validateCookie` / `importCookie` / `accountUpdate` / `accountDelete`；池状态命令名为 `api.apiServer.dumatePoolStatus`。明文 Cookie 只在提交时出现，组件成功保存后立即清空；列表消费 `DuMateAccountView`，不存在完整 Cookie 字段。
-- 资源页与接口配置内的来源徽章识别 `sources.pool === "dumate"`，`rate` 为 `null` 时写「—」；API Key 可绑定 `dumate`，后端语义为锁定该池且不跨池回退。用量统计没有 DuMate 独立桶，不提供假筛选。
+- 资源页与接口配置内的来源徽章识别 `sources.pool === "dumate"`，`rate` 为 `null` 时写「—」；API Key 可绑定 `dumate`（绑定语义同其他池：优先 + 不可用按序回退，偏好非硬限制；硬锁池只走 `dumate/<模型名>` 前缀）。用量统计没有 DuMate 独立桶，不提供假筛选。
 
 ### 5.3 多池调度与统一模型目录（v3.3.x；2026-10-22 custom 上游组改造）
 

@@ -887,6 +887,26 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
         || lower.contains("套餐不支持")
 }
 
+/// 流内错误帧的「模型级拒绝」文案判定（DuMate 等只有 code/msg 的错误帧用）：
+/// 上游以 403/404 + 文案声明模型不存在/不可用时，属模型固有问题而非账号问题，
+/// 调用方须按 fatal 直接透传，不得冷却/停用账号。
+pub fn model_rejection_text(text: &str) -> bool {
+    let m = text.to_lowercase();
+    let model = m.contains("model") || m.contains("模型");
+    model
+        && (m.contains("not supported")
+            || m.contains("unsupported")
+            || m.contains("not found")
+            || m.contains("not exist")
+            || m.contains("not available")
+            || m.contains("does not exist")
+            || m.contains("permission")
+            || m.contains("无权")
+            || m.contains("不存在")
+            || m.contains("不可用")
+            || m.contains("不支持"))
+}
+
 /// 按 HTTP 状态码 + body 判定错误类别
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 4001：模型问题非账号问题，不冷却账号
@@ -1303,6 +1323,20 @@ mod classify_tests {
         // maintenance 的教训）
         assert!(!is_paid_restricted_error("planned maintenance"));
         assert!(!is_paid_restricted_error("plan limit exceeded"));
+    }
+
+    /// 流内错误帧的模型级拒绝文案：模型问题须可辨识（DuMate 403/404 错误帧
+    /// 无结构化 type，只靠文案），不含模型语义的 403 不得误判
+    #[test]
+    fn t01b_model_rejection_text() {
+        assert!(model_rejection_text("model glm-53 is not supported"));
+        assert!(model_rejection_text("The model does not exist"));
+        assert!(model_rejection_text("模型 不可用"));
+        assert!(model_rejection_text("模型不存在"));
+        assert!(model_rejection_text("no permission to use this model"));
+        assert!(!model_rejection_text("account forbidden"));
+        assert!(!model_rejection_text("rate limit exceeded"));
+        assert!(!model_rejection_text("模型调用频率超限"));
     }
 
     /// classify_error：付费受限在状态码兜底（403/400 → Forbidden/Client）之前
