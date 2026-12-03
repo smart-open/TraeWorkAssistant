@@ -2623,6 +2623,7 @@ mod tests {
     }
 
     /// v4 复核补缺：auto 后的显式节点保位，auto 不得提前消费它。
+    /// Qoder 源未提供时只断言 Trae 在 Buddy 之后的移交位置。
     #[test]
     fn tv4_auto_before_explicit_node_preserves_position() {
         let mut p = policy_default();
