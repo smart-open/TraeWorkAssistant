@@ -355,6 +355,8 @@ export const api = {
       }),
     // T6：按类型清理日志文件（all 为全清），返回删除的文件数
     logsClear: (logType: string) => invoke<number>('logs_clear', { logType }),
+    /** 打开数据目录下的 logs 目录（app.log 等所在；目录未创建时打开数据目录） */
+    openLogDir: () => invoke('open_log_dir'),
     /** 待取启动通知（一次性；后端启动期消息如分组统一迁移结果，拉取后即清） */
     startupNoticeTake: () => invoke<string | null>('startup_notice_take'),
     /** TraeWork 合并迁移升级引导：有迁移报告且未关闭过 → 返回报告；否则 null */

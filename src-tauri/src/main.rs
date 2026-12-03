@@ -426,6 +426,7 @@ fn main() {
             commands::misc::jwt_parse,
             commands::misc::logs_query,
             commands::misc::logs_clear,
+            commands::misc::open_log_dir,
             commands::misc::startup_notice_take,
             commands::misc::traework_migration_guide,
             commands::misc::traework_migration_guide_dismiss,

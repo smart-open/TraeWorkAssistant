@@ -722,6 +722,35 @@ pub fn logs_clear(state: State<AppState>, log_type: String) -> Result<u32, Strin
     Ok(removed)
 }
 
+// ---------------- 打开日志目录 ----------------
+
+/// 打开数据目录下的 logs 目录（app.log / proxy.log 等所在，issue #237 排障
+/// 取证：报告者反馈「data 文件夹的位置找了好久」，日志目录不再让用户手找）。
+/// logs 目录尚不存在（首次启动未落日志）时降级打开 data_dir 本身。
+/// 同步命令但仅 spawn 文件管理器（毫秒级），无阻塞网络 IO。
+#[tauri::command]
+pub fn open_log_dir(state: State<AppState>) -> Result<(), String> {
+    let logs = state.data_dir.join("logs");
+    let target = if logs.is_dir() {
+        logs
+    } else {
+        state.data_dir.clone()
+    };
+    // Windows 资源管理器；macOS Finder（desktop 端双平台）。目录不存在时上面
+    // 已降级为 data_dir，两者均存在性有保障
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg(&target);
+        c
+    } else {
+        let mut c = Command::new("explorer");
+        c.arg(&target);
+        c
+    };
+    cmd.spawn().map_err(|e| format!("打开日志目录失败: {e}"))?;
+    Ok(())
+}
+
 // ---------------- 设置 ----------------
 
 /// 待取启动通知（一次性）：后端启动期产生的用户可见消息（如分组统一迁移结果）
