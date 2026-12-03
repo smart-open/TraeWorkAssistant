@@ -1198,6 +1198,25 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     }))
 }
 
+/// 单源可见性谓词（§3.4 准入与别名发布共用同一门控）：
+/// 显式 L1 disabled 的源不可见；受独立开关控制的池（WB 系、DuMate）在开关关闭时
+/// 不可见（不因健康账号存在而放行，也不因无健康账号误判为关闭）；其余源默认可见。
+fn source_visible(
+    s: &unified_catalog::UnifiedSource,
+    wb_enabled: bool,
+    buddy_ai_enabled: bool,
+    dumate_enabled: bool,
+) -> bool {
+    if s.disabled {
+        return false;
+    }
+    match s.pool {
+        "buddy" | "buddy-ai" => wb_enabled || buddy_ai_enabled,
+        "dumate" => dumate_enabled,
+        _ => true,
+    }
+}
+
 /// 对外 /v1/models 条目可见性（issue #145）：
 /// ① 池准入口径——wb_enabled=false 时仅 WB 系源（buddy / buddy-ai）的条目不发布，
 ///    dumate_enabled=false 时仅 DuMate 源的条目不发布（两个开关都只放行「本池确有
@@ -1215,16 +1234,9 @@ fn models_entry_visible(
     dumate_enabled: bool,
 ) -> bool {
     !m.sources.iter().all(|s| s.disabled)
-        && m.sources.iter().any(|s| {
-            if s.disabled {
-                return false;
-            }
-            match s.pool {
-                "buddy" | "buddy-ai" => wb_enabled || buddy_ai_enabled,
-                "dumate" => dumate_enabled,
-                _ => true,
-            }
-        })
+        && m.sources
+            .iter()
+            .any(|s| source_visible(s, wb_enabled, buddy_ai_enabled, dumate_enabled))
 }
 
 pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoResponse {
@@ -1317,8 +1329,11 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
         // 别名随基础条目可见性派生（issue #145：全禁条目不生成别名）；
         // 被禁单源不发布前缀别名（trae/xxx 指向不可路由源无意义）
         for m in list.iter().filter(|m| entry_visible(m) && m.sources.len() >= 2) {
-            // v3：custom 入别名列表（custom/xxx 前缀锁池直达与其他池同语义）
-            for s in m.sources.iter().filter(|s| !s.disabled) {
+            // v3：custom 入别名列表（custom/xxx 前缀锁池直达与其他池同语义）；
+            // 别名生成共用逐源可见性谓词（避免 WB 关或 DuMate 关时发布不可用别名）
+            for s in m.sources.iter().filter(|s| {
+                source_visible(s, wb_enabled, buddy_ai_enabled, dumate_enabled)
+            }) {
                 data.push(json!({
                     "id": format!("{}/{}", s.pool, m.id),
                     "object": "model",
@@ -4387,6 +4402,60 @@ mod tests {
         // 仅 WB 系源不被 dumate 开关复活（无论 dumate 开关如何均保持 false）
         assert!(!models_entry_visible(&buddy_only, false, false, true));
         assert!(!models_entry_visible(&buddy_only, false, false, false));
+    }
+
+    #[test]
+    fn source_visible_and_alias_generation_match_switch_and_l1() {
+        // 多源模型（Trae + DuMate + Buddy）：
+        // ① L1 disabled 源恒不可见（无论任何上游开关）
+        let s_trae_dis = src("trae", true);
+        assert!(!source_visible(&s_trae_dis, true, true, true));
+
+        // ② DuMate 源受 dumate_enabled 严格控制，与其他开关正交
+        let s_dumate = src("dumate", false);
+        assert!(!source_visible(&s_dumate, false, false, false));
+        assert!(!source_visible(&s_dumate, true, true, false));
+        assert!(source_visible(&s_dumate, false, false, true));
+
+        // ③ WB 系源受 wb_enabled || buddy_ai_enabled 控制
+        let s_buddy = src("buddy", false);
+        assert!(!source_visible(&s_buddy, false, false, true));
+        assert!(source_visible(&s_buddy, true, false, false));
+        assert!(source_visible(&s_buddy, false, true, false));
+
+        // ④ 常规源（trae/custom/qoder/codearts 未被 L1 禁用）默认可见
+        let s_trae = src("trae", false);
+        assert!(source_visible(&s_trae, false, false, false));
+
+        // ⑤ 别名生成过滤逻辑（端到端镜像 models() 内循环）：
+        // 多源模型 model-text (Trae + DuMate) 在 dumate_enabled=false 时只保留 trae 别名，
+        // 不发布 dumate/model-text；dumate_enabled=true 时恢复发布 dumate 别名
+        let m = um("model-text", vec![src("trae", false), src("dumate", false)]);
+        let aliases_closed: Vec<&str> = m
+            .sources
+            .iter()
+            .filter(|s| source_visible(s, false, false, false))
+            .map(|s| s.pool)
+            .collect();
+        assert_eq!(aliases_closed, vec!["trae"]);
+
+        let aliases_open: Vec<&str> = m
+            .sources
+            .iter()
+            .filter(|s| source_visible(s, false, false, true))
+            .map(|s| s.pool)
+            .collect();
+        assert_eq!(aliases_open, vec!["trae", "dumate"]);
+
+        // ⑥ 三源模型 (Trae + Buddy + DuMate)：WB 关且 DuMate 关时仅 trae 别名
+        let tri = um("tri-model", vec![src("trae", false), src("buddy", false), src("dumate", false)]);
+        let tri_aliases: Vec<&str> = tri
+            .sources
+            .iter()
+            .filter(|s| source_visible(s, false, false, false))
+            .map(|s| s.pool)
+            .collect();
+        assert_eq!(tri_aliases, vec!["trae"]);
     }
 
     // ==================== P2 修复6：safe_slice 字符边界截断 ====================
