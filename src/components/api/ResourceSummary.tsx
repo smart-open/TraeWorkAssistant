@@ -93,6 +93,8 @@ interface ChainEditorProps {
 function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEditorProps) {
   const [dragging, setDragging] = useState<DispatchNode | null>(null);
   const [dropTarget, setDropTarget] = useState<DispatchNode | null>(null);
+  // 落点在目标上半 / 下半：指示线与实际插入位置必须一致
+  const [dropAfter, setDropAfter] = useState(false);
   const addId = useId();
   const remaining = (Object.keys(health) as DispatchNode[]).filter((node) => !nodes.includes(node));
 
@@ -142,6 +144,8 @@ function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEd
                 if (disabled || !dragging || dragging === node) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
+                const rect = e.currentTarget.getBoundingClientRect();
+                setDropAfter(e.clientY > rect.top + rect.height / 2);
                 setDropTarget(node);
               }}
               onDragLeave={() => setDropTarget((current) => current === node ? null : current)}
@@ -160,7 +164,7 @@ function DispatchChainEditor({ scope, nodes, health, disabled, onSave }: ChainEd
                 setDropTarget(null);
               }}
               onDragEnd={() => { setDragging(null); setDropTarget(null); }}
-              className={`flex flex-wrap items-center gap-2 rounded-lg border p-2 focus-within:ring-2 focus-within:ring-brand-500/30 sm:flex-nowrap ${dropTarget === node ? 'border-t-2 border-t-brand-500' : 'border-slate-200 dark:border-zinc-700'} ${dragging === node ? 'opacity-60' : ''}`}
+              className={`flex flex-wrap items-center gap-2 rounded-lg border p-2 focus-within:ring-2 focus-within:ring-brand-500/30 sm:flex-nowrap ${dropTarget === node ? (dropAfter ? 'border-b-2 border-b-brand-500' : 'border-t-2 border-t-brand-500') : 'border-slate-200 dark:border-zinc-700'} ${dragging === node ? 'opacity-60' : ''}`}
             >
               <span draggable={!disabled} aria-hidden="true"
                 onDragStart={(e) => {
