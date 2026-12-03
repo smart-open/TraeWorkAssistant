@@ -2599,6 +2599,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v4 复核补缺：Key 绑定优先于 nodes；绑定池无该模型源时按既有语义
+    /// 使用唯一可用源，不被全局链重排。
+    #[test]
+    fn tv4_key_binding_precedes_nodes() {
+        let mut p = policy_default();
+        p.nodes = Some(vec!["trae".into(), "buddy".into()]);
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&p));
+        f.seed_healthy(true);
+        f.seed_healthy(false);
+        f.seed_key("k-nodes-bind", "buddy", &["b1"]);
+        let bound = f.resolve_key("glm-5.3", "k-nodes-bind").unwrap();
+        assert_eq!(bound.pool, TargetPool::Buddy);
+        assert_eq!(
+            bound.fallback_chain.iter().map(|c| c.pool).collect::<Vec<_>>(),
+            vec![TargetPool::Trae],
+        );
+        // 绑定 Buddy 但目录无 Buddy 源：按既有「偏好非硬限制」语义使用 Trae。
+        let f2 = fixture(&["glm-5.3"], None, Some(&p));
+        f2.seed_healthy(true);
+        f2.seed_key("k-nodes-no-source", "buddy", &[]);
+        assert_eq!(f2.resolve_key("glm-5.3", "k-nodes-no-source").unwrap().pool, TargetPool::Trae);
+    }
+
+    /// v4 复核补缺：auto 后的显式节点保位，auto 不得提前消费它。
+    #[test]
+    fn tv4_auto_before_explicit_node_preserves_position() {
+        let mut p = policy_default();
+        p.nodes = Some(vec!["auto".into(), "trae".into(), "qoder".into()]);
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&p));
+        f.seed_healthy(true);
+        f.seed_healthy(false);
+        assert_eq!(f.resolve_no_session("glm-5.3").unwrap().pool, TargetPool::Buddy);
+        // 模拟执行期移交：Buddy 耗尽后，显式 Trae 先于 Qoder。
+        let r = f.resolve_no_session("glm-5.3").unwrap();
+        assert_eq!(r.fallback_chain.iter().map(|c| c.pool).collect::<Vec<_>>(), vec![TargetPool::Trae]);
+    }
+
     // ---------- 维度一：优先级 ----------
 
     /// 默认策略 ["buddy","trae"] + 双源 + 双池健康 → Buddy（与现状一致 §9.1）

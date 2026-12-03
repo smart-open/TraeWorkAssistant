@@ -59,11 +59,19 @@ describe('dispatchNodes（nodes 链纯函数）', () => {
     expect(added.fallback).toBe(true);
     expect(added.priority).toBe(before.priority);
     expect(modelNodes(added, 'GPT-4.1-Mini')).toEqual([]);
+    expect(modelNodes(added, '未绑定模型')).toEqual(globalNodes(added));
     expect(withGlobalNodes(before, [])).toMatchObject({ nodes: [], fallback: true });
     const removed = withoutModelNodes(added, ' GPT-4.1-Mini');
     expect(removed.per_model['gpt-4.1-mini']).toBeUndefined();
     expect(removed.per_model['gpt-4.1']).toEqual(['trae', 'auto']);
     expect(canonicalModelId(' A B ')).toBe('a b');
+  });
+
+  it('未绑定模型沿用全局链，显式空模型链仍等同 auto', () => {
+    const global = policy({ nodes: ['trae', 'auto'] });
+    expect(modelNodes(global, 'gpt-unbound')).toEqual(['trae', 'auto']);
+    expect(modelNodes({ ...global, per_model: { 'gpt-empty': [] } }, 'gpt-empty')).toEqual([]);
+    expect(globalNodes({ ...global, per_model: { 'gpt-empty': [] } })).toEqual(['trae', 'auto']);
   });
 
   it('移动/添加/删除不修改原数组，越界安全', () => {

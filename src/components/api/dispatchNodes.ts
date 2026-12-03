@@ -40,8 +40,9 @@ export function globalNodes(policy: DispatchPolicy): DispatchNode[] {
 
 /** 模型链的展示值；空数组合法，且不等同于“未绑定”。 */
 export function modelNodes(policy: DispatchPolicy, model: string): DispatchNode[] {
-  const nodes = normalizeNodes(policy.per_model[canonicalModelId(model)] ?? []);
-  return policy.fallback ? nodes : nodes.slice(0, 1);
+  const chain = policy.per_model[canonicalModelId(model)];
+  if (chain == null) return globalNodes(policy);
+  return policy.fallback ? chain : chain.slice(0, 1);
 }
 
 /** 保存全局链：保留所有隐藏旧字段，并解除旧 fallback=false 的截断。 */
