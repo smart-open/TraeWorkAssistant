@@ -111,6 +111,10 @@ export default function ApiService() {
 
   // F-83：网关端口（模型目录逐行复制片段使用；取不到回退默认 7864）
   const [gwPort, setGwPort] = useState(7864);
+  // 账号保持剩余积分阈值（issue #91，调度策略 dispatch_policy.reserve_credits；
+  // issue #237 口径对齐：「可用账号数」须感知该阈值，否则整池被保留积分排除时
+  // 指标卡仍显示「可被调度选中」，误导排查。取不到回退默认 50）
+  const [reserveCredits, setReserveCredits] = useState(50);
 
   useEffect(() => {
     void refreshAccounts();
@@ -120,6 +124,10 @@ export default function ApiService() {
     void loadTodayUsage();
     void loadModels();
     api.apiServer.gatewaySettingsGet().then((s) => setGwPort(s.port)).catch(() => {});
+    api.apiServer
+      .dispatchPolicyGet()
+      .then((p) => setReserveCredits(p.reserve_credits))
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshAccounts]);
 
@@ -491,11 +499,43 @@ export default function ApiService() {
   const running = status?.running ?? false;
   const poolCount = enabledUids.size;
 
-  // 池指标（§6.1）：可用 = 健康且未冷却（仅运行中可得实时值）；活跃 = 当日被调度使用；池内 = enabled_uids
+  // 池指标（§6.1）：可用 = 健康且未冷却且积分维度可调度（仅运行中可得实时值）；
+  // 活跃 = 当日被调度使用；池内 = enabled_uids
+  // issue #237 口径对齐：调度预检（pool::selectable）除 cooling/disabled 外还排除
+  // 零积分 / 积分过期 / 剩余积分 ≤ 保留阈值的账号——旧口径只看 cooling/disabled，
+  // 整池被「账号保持剩余积分」排除时指标卡仍显示 3 个「可被调度选中」，与实际
+  // 路由到其他池的事实矛盾。credits=null（快照缺失 fail-open）按可选计；
+  // 快照新鲜度前端不可知（陈旧快照后端 fail-open 仍调度），故 hint 注明以
+  // 网关调度预检为准。时间戳单位：后端 Unix 秒 → 前端比较乘 1000
+  // 审查 Low 修复：硬冷却（积分耗尽·次日 04:00 恢复）与保留积分暂停是两种
+  // 归因（排障动作不同），分开计数——混入同一 hint 会把「次日自动恢复」
+  // 误说成「调低阈值或补积分」
   const todayKey = new Date().toLocaleDateString('sv-SE');
+  const creditBlocked = (p: PoolStatus): boolean =>
+    p.credits != null &&
+    (p.credits <= 0 ||
+      p.credits <= reserveCredits ||
+      (p.credits_expire_at != null && p.credits_expire_at > 0 && p.credits_expire_at * 1000 < Date.now()));
+  const hardCreditCount = running
+    ? poolStatus.filter((p) => !p.cooling && !p.disabled && p.hard_credit === true).length
+    : 0;
+  const reserveBlockedCount = running
+    ? poolStatus.filter((p) => !p.cooling && !p.disabled && p.hard_credit !== true && creditBlocked(p)).length
+    : 0;
   const availableCount = running
-    ? poolStatus.filter((p) => !p.cooling && !p.disabled).length
+    ? poolStatus.filter((p) => !p.cooling && !p.disabled && p.hard_credit !== true && !creditBlocked(p)).length
     : null;
+  // 异常账号 hint 片段（保留积分暂停 / 硬冷却两归因分行拼接，均无则空串）
+  const availabilityHint = [
+    reserveBlockedCount > 0
+      ? `另有 ${reserveBlockedCount} 个账号剩余积分 ≤ 保留阈值(${reserveCredits})被暂停调度——调低「账号保持剩余积分」或补积分后恢复`
+      : '',
+    hardCreditCount > 0
+      ? `另有 ${hardCreditCount} 个账号积分耗尽进入硬冷却（次日 04:00 自动恢复）`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('；');
   const activeToday =
     usage.find((d) => d.date === todayKey)?.accounts.filter((a) => a.requests > 0).length ?? 0;
 
@@ -553,7 +593,13 @@ export default function ApiService() {
           label="可用账号数"
           value={availableCount ?? '—'}
           tone="green"
-          hint={running ? '健康且未冷却，可被调度选中' : 'API 服务未运行，无实时池状态'}
+          hint={
+            running
+              ? availabilityHint
+                ? `健康且未冷却；${availabilityHint}（以网关调度预检为准）`
+                : '健康且未冷却，可被调度选中'
+              : 'API 服务未运行，无实时池状态'
+          }
         />
         <StatCard
           label="活跃账号"

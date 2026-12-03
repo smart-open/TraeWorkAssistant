@@ -11,6 +11,7 @@ import {
   Pencil,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Tag,
   Tags,
   Trash2,
@@ -113,6 +114,8 @@ export default function CodeArtsAccounts() {
   const [tagEditing, setTagEditing] = useState<CodeartsAccountView | null>(null);
   // 今日签到状态映射（user_id → 优先级最高记录），表格列渲染用
   const [todayStatus, setTodayStatus] = useState<Map<string, CodeartsCheckinRecord>>(new Map());
+  // 手动凭证续期运行态（issue #236）
+  const [renewing, setRenewing] = useState(false);
 
   const refreshTags = useCallback(async () => {
     try {
@@ -433,6 +436,27 @@ export default function CodeArtsAccounts() {
     filter === 'all' ? true : filter === 'ungrouped' ? !a.group_id : a.group_id === filter,
   );
 
+  // 手动触发一轮全池凭证续期（issue #236）：调度 6h 空窗期内临期账号可手动补续
+  const renewCredentials = async () => {
+    setRenewing(true);
+    try {
+      const out = await api.codearts.credentialsRefresh();
+      if (out.skipped) {
+        pushToast('info', `续期未执行：${out.skipped}`);
+      } else {
+        pushToast(
+          'success',
+          `凭据续期完成：${out.refreshed ?? 0} 个账号已续期${out.needs_relogin ? `，${out.needs_relogin} 个需重新登录` : ''}`,
+        );
+        void refresh();
+      }
+    } catch (err) {
+      pushToast('error', `凭据续期失败：${String(err)}`);
+    } finally {
+      setRenewing(false);
+    }
+  };
+
   return (
     <div className="animate-fade-in">
       <PageHeader
@@ -454,6 +478,14 @@ export default function CodeArtsAccounts() {
             </button>
             <button className="btn-outline" onClick={() => void startOAuth()} disabled={oauthRunning}>
               <KeyRound size={15} /> OAuth 登录
+            </button>
+            <button
+              className="btn-outline"
+              onClick={() => void renewCredentials()}
+              disabled={renewing}
+              title="立即执行一轮 OAuth 凭据续期（临期账号提前换新；调度间隔之外的按需兜底）"
+            >
+              {renewing ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />} 刷新凭据
             </button>
             {/* 录入 AK/SK 与其他操作按钮统一 outline 风格（primary 仅保留弹框主操作） */}
             <button className="btn-outline" onClick={() => setShowImport(true)}>

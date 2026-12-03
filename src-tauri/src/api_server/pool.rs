@@ -1738,6 +1738,32 @@ impl ApiPool {
         (total, in_allowed)
     }
 
+    /// 积分维度被排除但账号级状态健康的账号数（诊断归因，issue #237）。
+    ///
+    /// 调度预检 `has_selectable_in(allowed, false)` = false 时存在两种根因，
+    /// 用户动作不同，须可区分：
+    /// ① 账号级状态不健康（冷却/禁用/熔断）——查账号状态或等待冷却；
+    /// ② 账号健康但被积分维度过滤整池排除（零积分 / 积分过期 / 低于
+    ///    「账号保持剩余积分」阈值，含预估余额暂停）——调低阈值或补积分。
+    /// 本方法返回 ② 的计数：healthy（含白名单过滤）且未通过 `selectable`
+    /// 标准口径（skip_credit_filters=false）即为积分维度排除——tried 传空集
+    /// （预检场景无 tried 概念），healthy 与 selectable 之间只剩积分过滤闸门，
+    /// 口径与调度预检严格同源、不会漂移。
+    pub fn credit_blocked_stats_in(&self, allowed: Option<&HashSet<String>>) -> usize {
+        let entries = safe_lock(&self.entries);
+        let now = now_ts();
+        let reserve = self.reserve_credits();
+        let tried = HashSet::new();
+        entries
+            .values()
+            .filter(|e| {
+                e.healthy(now)
+                    && allowed.map_or(true, |a| a.contains(&e.uid))
+                    && !selectable(e, &tried, now, reserve, false)
+            })
+            .count()
+    }
+
     /// hard_credit（积分耗尽）账号统计（issue #156）：返回 (处于次日 04:00 硬冷却
     /// 的账号数, 最早恢复时刻 Unix 秒)。供 exhaust_message / no_healthy_detail
     /// 携带「积分耗尽·次日 04:00 恢复」语义，使客户端可见冷却原因与恢复时间
@@ -2539,6 +2565,38 @@ mod tests {
         pool.set_reserve_credits(10.0);
         assert!(!pool.has_selectable());
         assert!(pool.has_selectable_in(None, true));
+    }
+
+    #[test]
+    fn credit_blocked_stats_in_attribution() {
+        // issue #237 归因：healthy 但被积分维度过滤排除的账号单独计数——
+        // 与「账号级状态不健康」（冷却/禁用）区分，供 pool_health / NoHealthy
+        // 详情区分「查冷却/禁用」与「调低保留阈值或补积分」两种排障方向。
+        // build_pool 快照新鲜（credits_fetched_at=now）→ reserve 过滤生效
+        let pool = build_pool(&[
+            ("uid_low", 10.0, 0),   // ≤ 保留阈值 50（快照新鲜）→ blocked
+            ("uid_zero", 0.0, 0),   // 零积分（无条件过滤）→ blocked
+            ("uid_ok", 100.0, 0),   // 健康
+        ]);
+        pool.set_reserve_credits(50.0);
+        assert_eq!(pool.credit_blocked_stats_in(None), 2);
+        // 白名单感知：blocked 账号在白名单外不计数
+        let ok_only: HashSet<String> = ["uid_ok".to_string()].into_iter().collect();
+        assert_eq!(pool.credit_blocked_stats_in(Some(&ok_only)), 0);
+        // 账号级状态不健康优先：uid_ok 禁用后不计入 blocked（归因 no_healthy_account）
+        pool.note_error("uid_ok", ErrKind::Forbidden);
+        assert!(!pool.has_selectable_in(None, false));
+        assert_eq!(pool.credit_blocked_stats_in(None), 2);
+        // 快照陈旧 fail-open：uid_low 恢复可选，不再计入 blocked（仅剩 uid_zero）
+        {
+            let mut entries = safe_lock(&pool.entries);
+            for (uid, e) in entries.iter_mut() {
+                if uid == "uid_low" {
+                    e.credits_fetched_at = Some(now_ts() - RESERVE_STALE_SECS - 60);
+                }
+            }
+        }
+        assert_eq!(pool.credit_blocked_stats_in(None), 1);
     }
 
     #[test]

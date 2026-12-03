@@ -683,6 +683,7 @@ fn main() {
             commands::codearts::codearts_settings_get,
             commands::codearts::codearts_settings_set,
             commands::codearts::codearts_accounts_list,
+            commands::codearts::codearts_credentials_refresh,
             commands::codearts::codearts_accounts_export,
             commands::codearts::codearts_accounts_import_preview,
             commands::codearts::codearts_accounts_import,

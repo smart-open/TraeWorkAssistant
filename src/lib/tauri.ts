@@ -930,6 +930,11 @@ export const api = {
       }),
     settingsGet: () => invoke<CodeartsSettings>('codearts_settings_get'),
     settingsSet: (patch: CodeartsSettings) => invoke('codearts_settings_set', { patch }),
+    /** 手动触发一轮全池凭证续期（与调度器 codearts-refresh 同款；调度 tick 同刻占用锁时返回 skipped） */
+    credentialsRefresh: () =>
+      invoke<{ ok: boolean; accounts?: number; refreshed?: number; needs_relogin?: number; skipped?: string }>(
+        'codearts_credentials_refresh',
+      ),
     /** 华为云浏览器 OAuth 登录（PKCE+DPoP）；返回授权 URL 供手动兜底 */
     oauthLogin: () => invoke<string>('codearts_oauth_login'),
     oauthCancel: () => invoke('codearts_oauth_cancel'),

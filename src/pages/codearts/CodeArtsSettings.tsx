@@ -11,7 +11,7 @@ import type { CodeartsSettings } from '../../types';
  * codearts-settings 环境配置（布局对齐 Trae 环境配置页）：
  * ① 左列「通用配置」= 诊断落盘
  * ② 右列「任务配置」= 签到行为（自动签到开关 + 触发时刻，含 Windows 计划任务兜底注册/卸载/状态）
- *   + Token 定时续期（codearts-refresh 每 6 小时惰性兜底刷新，标题行右侧「启用」开关）
+ *   + Token 定时续期（codearts-refresh 按配置间隔惰性兜底刷新，标题行右侧「启用」开关）
  *   + 官方数据同步（官网每日用量明细同步，模式/时刻随底部「保存」生效）
  * 交互对齐：dirty 追踪 +「撤销更改」+ 底部悬浮保存条 + 未保存角标；卸载走 Modal 确认。
  */
@@ -35,6 +35,7 @@ export default function CodeArtsSettings() {
       (codeartsSettings.auto_checkin ?? true) !== (savedSnap.auto_checkin ?? true) ||
       (codeartsSettings.checkin_hhmm ?? '') !== (savedSnap.checkin_hhmm ?? '') ||
       (codeartsSettings.token_renew_enabled ?? true) !== (savedSnap.token_renew_enabled ?? true) ||
+      (codeartsSettings.token_renew_interval_hours ?? 1) !== (savedSnap.token_renew_interval_hours ?? 1) ||
       (codeartsSettings.usage_sync_mode ?? 'daily') !== (savedSnap.usage_sync_mode ?? 'daily') ||
       (codeartsSettings.usage_sync_hhmm ?? '') !== (savedSnap.usage_sync_hhmm ?? '') ||
       (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false)
@@ -152,6 +153,7 @@ export default function CodeArtsSettings() {
   };
 
   const hhmm = codeartsSettings?.checkin_hhmm ?? '10:15';
+  const renewHours = codeartsSettings?.token_renew_interval_hours ?? 1;
   const usageMode = codeartsSettings?.usage_sync_mode ?? 'daily';
   const usageHhmm = codeartsSettings?.usage_sync_hhmm ?? '23:50';
 
@@ -337,13 +339,29 @@ export default function CodeArtsSettings() {
             </label>
           </h3>
           <p className="mb-3 text-xs text-slate-400">
-            应用运行期间每 6 小时自动兜底刷新临期 OAuth 凭证（惰性判定：凭证到期前 7 小时窗口内才真正刷新，
+            应用运行期间按所选间隔自动兜底刷新临期 OAuth 凭证（惰性判定：凭证到期前 7 小时窗口内才真正刷新，
             轮换次数不因调度加密而增加）。无凭证的账号自动跳过；刷新失败 30 分钟后自动重试。
           </p>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <label className="label !mb-0">调度节奏</label>
+            <select
+              className="input h-9 !w-32 text-sm"
+              disabled={settingsErr}
+              value={renewHours}
+              onChange={(e) =>
+                setCodeartsSettings((s) =>
+                  s ? { ...s, token_renew_interval_hours: Number(e.target.value) } : s,
+                )
+              }
+            >
+              <option value={1}>每 1 小时</option>
+              <option value={2}>每 2 小时</option>
+              <option value={3}>每 3 小时</option>
+              <option value={6}>每 6 小时</option>
+            </select>
             <span className="text-xs text-slate-400">
-              每 6 小时检查一次（是否真正刷新由凭证剩余时长自动判定）
+              每 {renewHours} 小时检查一次（是否真正刷新由凭证剩余时长自动判定；STS 临时凭据有效期约 2 小时，
+              建议不超过 2 小时）
             </span>
           </div>
 

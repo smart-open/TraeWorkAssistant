@@ -2263,8 +2263,10 @@ export interface CodeartsSettings {
   auto_checkin?: boolean;
   /** 签到时刻 HH:MM（老后端缺省 10:15） */
   checkin_hhmm?: string;
-  /** Token 定时续期开关（默认开）：codearts-refresh 每 6 小时惰性兜底刷新临期凭证 */
+  /** Token 定时续期开关（默认开）：codearts-refresh 按配置间隔惰性兜底刷新临期凭证 */
   token_renew_enabled?: boolean;
+  /** Token 续期调度间隔（小时，1..=6，默认 1；老后端缺省经 serde default 回填） */
+  token_renew_interval_hours?: number;
   /** 官方用量数据同步模式（默认 daily）：off/hourly/every_hours/daily */
   usage_sync_mode?: string;
   /** 官方用量同步 daily 模式触发时刻 HH:MM（默认 23:50） */

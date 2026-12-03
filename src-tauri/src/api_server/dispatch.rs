@@ -291,6 +291,10 @@ pub struct PoolCandidate {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FallbackReason {
     NoHealthyAccount,
+    /// 池内账号账号级状态健康，但被积分维度过滤整池排除（issue #237 归因细化）：
+    /// 零积分 / 积分过期 / 低于「账号保持剩余积分」阈值（含预估余额暂停）。
+    /// 与 NoHealthyAccount 区分：用户动作是调低保留阈值或补积分，而非查冷却/禁用
+    CreditReserve,
     ModelCooldown,
     /// 池内账号全部处于**软冷却**（上游限流等短冷却），非「池空/无健康账号」。
     /// 与 NoHealthyAccount 区分：前者应回 429 + 退避秒数（可立即重试），
@@ -302,6 +306,7 @@ impl FallbackReason {
     fn as_str(self) -> &'static str {
         match self {
             FallbackReason::NoHealthyAccount => "no_healthy_account",
+            FallbackReason::CreditReserve => "credit_reserve",
             FallbackReason::ModelCooldown => "model_cooldown",
             FallbackReason::PoolCooling => "pool_cooling",
         }
@@ -865,6 +870,38 @@ pub fn resolve_target(
                         });
                     }
                 }
+                // issue #237 可观测：粘性命中且 ≠ 当前策略首选可用池时落 [SCHED] 行——
+                // 用户调整池优先级后，TTL 内的同会话请求仍沿用旧池（软粘设计），
+                // 此前粘性命中零日志，「改了优先级不生效」无从排查。
+                // 粘性池即首选（正常命中）不落，避免逐请求噪声
+                // 首选池按**当前生效序**计算：Key 绑定 > per_model/priority（与主循环
+                // ④候选序同口径）。绑定 Key 的粘性命中本就应落绑定池——若按全局策略
+                // 序计算首选，绑定池 ≠ 全局首选时每次粘性命中都会落误导性日志，把
+                // 正确语义误报成异常（审查 Low 修复）
+                let policy_first = if let Some(b) = bind {
+                    bind_pool_order(b).into_iter().find(|p| {
+                        sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                    })
+                } else {
+                    policy
+                        .per_model
+                        .get(&canonical)
+                        .cloned()
+                        .unwrap_or_else(|| policy.priority.clone())
+                        .iter()
+                        .filter_map(|s| TargetPool::parse(s))
+                        .find(|p| {
+                            sources.available(*p, trae_enabled, wb_enabled, qoder_enabled, buddy_ai_enabled, codearts_enabled)
+                        })
+                };
+                if policy_first.map_or(true, |first| first != pool) {
+                    state.logger.log_sched_event(&format!(
+                        "落池(粘性): pool={} model={} 策略首选={} (会话粘性 TTL 内沿用上次池，TTL 过期或重启网关后恢复按策略选池)",
+                        pool.as_str(),
+                        model,
+                        policy_first.map(|p| p.as_str()).unwrap_or("-"),
+                    ));
+                }
                 record_sticky(state, sk, pool);
                 return Ok(Resolved {
                     pool,
@@ -1261,6 +1298,14 @@ fn pool_health(
             if !state.wb_pool.has_selectable_matching(allowed, false, &|uid| {
                 super::wb_route::account_model_cooling_remaining(&view, uid, &model).is_none()
             }) {
+                // issue #237 归因细化（与 Trae/Qoder/CodeArts 同构）：reserve_credits
+                // 对 wb_pool 同样生效（pool_set/策略热应用写全 5 池），账号级状态健康
+                // 但被积分维度（零积分/积分过期/低于保留阈值）整池排除时单独归因，
+                // 排障方向（调低阈值/补积分）与「查冷却/禁用」不同；硬冷却账号
+                // healthy=false 不计入，由 no_healthy_detail 的 credit_exhausted 归因
+                if state.wb_pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
+                }
                 return Err(FallbackReason::NoHealthyAccount);
             }
             Ok(())
@@ -1276,12 +1321,24 @@ fn pool_health(
             if !state.buddy_ai_pool.has_selectable_matching(allowed, false, &|uid| {
                 super::wb_route::account_model_cooling_remaining(&view, uid, &model).is_none()
             }) {
+                // issue #237 归因细化（与 Buddy 池同构）：buddy_ai_pool 同样受
+                // reserve_credits 约束，健康账号被积分维度整池排除时单独归因
+                if state.buddy_ai_pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
+                }
                 return Err(FallbackReason::NoHealthyAccount);
             }
             Ok(())
         }
         TargetPool::Trae => {
             if !state.pool.has_selectable_in(allowed, false) {
+                // issue #237 归因细化：账号级状态健康但被保留积分阈值/零积分
+                // 整池排除时单独归因——「调低账号保持剩余积分或补积分」与
+                // 「查账号冷却/禁用」排障方向不同，混用 no_healthy_account
+                // 会让用户对着健康的账号白白排查（保留积分整池排除即本 issue 实证形态）
+                if state.pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
+                }
                 return Err(FallbackReason::NoHealthyAccount);
             }
             Ok(())
@@ -1317,6 +1374,12 @@ fn pool_health(
                 })
                 .unwrap_or(false);
             if !state.qoder_pool.has_selectable_in(allowed, qoder_free) {
+                // issue #237 归因细化（审查 Low，与 Trae 池同构）：非免费口径下
+                // 账号级状态健康但被积分维度（零积分/积分过期/低于保留阈值）整池
+                // 排除时单独归因；免费模型豁免积分过滤，无此归因形态
+                if !qoder_free && state.qoder_pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
+                }
                 return Err(FallbackReason::NoHealthyAccount);
             }
             Ok(())
@@ -1335,6 +1398,12 @@ fn pool_health(
                 let (soft_cooling, _) = state.codearts_pool.soft_cooldown_stats();
                 if soft_cooling > 0 {
                     return Err(FallbackReason::PoolCooling);
+                }
+                // issue #237 归因细化（审查 Low，与 Trae 池同构）：账号级状态健康但被
+                // 积分维度（零积分/积分过期/低于保留阈值）整池排除时单独归因
+                // （skip_credit_filters=false 与预检同口径，不存在豁免形态）
+                if state.codearts_pool.credit_blocked_stats_in(allowed) > 0 {
+                    return Err(FallbackReason::CreditReserve);
                 }
                 return Err(FallbackReason::NoHealthyAccount);
             }
@@ -1696,6 +1765,31 @@ mod tests {
                     group_id: String::new(),
                 }],
                 &[uid.to_string()],
+            );
+        }
+
+        /// 往 Trae 池塞一个「健康但低于保留积分阈值」的账号（credits=10 <
+        /// 默认阈值 50，且积分快照新鲜 → reserve 过滤生效；issue #237 归因测试用）
+        fn seed_reserve_blocked_trae(&self) {
+            // Fixture 直构 ApiPool::new()，reserve 阈值为内存默认 0（不过滤）；
+            // 生产该值由 dispatch_policy.reserve_credits（默认 50）在启动/热应用时
+            // 写入池——此处对齐默认 50，模拟「账号保持剩余积分」配置生效形态
+            self.state.pool.set_reserve_credits(50.0);
+            self.state.pool.sync_from_wb(
+                &[super::super::pool::WbSyncAccount {
+                    uid: "t1".into(),
+                    name: "acc".into(),
+                    token: "tk".into(),
+                    domain: String::new(),
+                    enterprise_id: String::new(),
+                    global_region: false,
+                    credits: Some(10.0),
+                    credits_expire_at: None,
+                    credits_fetched_at: Some(now_ts()),
+                    needs_relogin: false,
+                    group_id: String::new(),
+                }],
+                &["t1".to_string()],
             );
         }
 
@@ -2140,6 +2234,178 @@ mod tests {
         let r = f.resolve("glm-5.3").unwrap();
         assert_eq!(r.pool, TargetPool::Buddy);
         assert_eq!(r.fallback_from, Some(TargetPool::Trae));
+    }
+
+    /// issue #237：Trae 池账号全部低于「账号保持剩余积分」阈值（快照新鲜）→
+    /// Trae 预检单独归因 credit_reserve，回退 Buddy；回退日志携带 credit_reserve
+    /// （此前归因 no_healthy_account，用户对着健康账号排冷却/禁用白查）
+    #[test]
+    fn t237_trae_reserve_blocked_falls_back_buddy() {
+        let mut p = policy_default();
+        p.strategy = DispatchStrategy::Priority;
+        p.priority = vec!["trae".into(), "buddy".into()];
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&p));
+        f.seed_reserve_blocked_trae();
+        f.seed_healthy(false);
+        let r = f.resolve("glm-5.3").unwrap();
+        assert_eq!(r.pool, TargetPool::Buddy);
+        assert_eq!(r.fallback_from, Some(TargetPool::Trae));
+        assert!(
+            f.app_log_contains("reason=credit_reserve"),
+            "跨池回退日志应携带 credit_reserve 归因"
+        );
+    }
+
+    /// issue #237：「关了 WB 也不行」的代码级实证——Trae 被保留积分整池排除 +
+    /// wb_enabled=false（Buddy 源剔除）→ 无可回退目标，NoHealthy 显式报错，
+    /// 逐池归因携带 credit_reserve（排障方向 = 调低阈值或补积分）
+    #[test]
+    fn t237_trae_reserve_blocked_wb_disabled_no_healthy_with_attribution() {
+        let mut p = policy_default();
+        p.strategy = DispatchStrategy::Priority;
+        p.priority = vec!["trae".into(), "buddy".into()];
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&p));
+        f.seed_reserve_blocked_trae();
+        f.set_wb_enabled(false);
+        assert!(
+            matches!(
+                f.resolve("glm-5.3").unwrap_err(),
+                DispatchError::NoHealthy(TargetPool::Trae, Some(ref reasons))
+                    if reasons.contains("trae=credit_reserve")
+            ),
+            "NoHealthy 应携带 trae=credit_reserve 归因"
+        );
+    }
+
+    /// 粘性日志 bind 感知（审查 Low 回归）：绑定 Key 的粘性命中绑定池是正确
+    /// 语义——生效序以绑定池为先，不得按全局策略序误报「落池(粘性)」；匿名
+    /// 会话粘性命中 ≠ 全局策略首选时仍应落日志（正面对照）
+    #[test]
+    fn t237_sticky_hit_bound_key_no_misleading_log() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(true);
+        f.seed_healthy(false);
+        f.seed_key("k1", "trae", &[]);
+        // 首轮：绑定序 [trae, buddy] → Trae，写粘性
+        assert_eq!(f.resolve_key("glm-5.3", "k1").unwrap().pool, TargetPool::Trae);
+        // 同会话再解析：粘性命中 Trae（= 绑定池）。全局策略首选是 Buddy，
+        // 修复前按全局策略序计算首选 → 每次粘性命中都落误导日志
+        assert_eq!(f.resolve_key("glm-5.3", "k1").unwrap().pool, TargetPool::Trae);
+        assert!(
+            !f.app_log_contains("落池(粘性)"),
+            "绑定 Key 粘性命中绑定池不应落「落池(粘性)」误导日志"
+        );
+        // 正面对照（独立夹具，对齐 t17 流程）：Buddy 先服务并粘性，策略热改为
+        // trae 优先后同会话粘性命中 Buddy ≠ 新策略首选 Trae → 落日志
+        // （可观测性本体不受 bind 修复影响）
+        let mut p = policy_default();
+        p.priority = vec!["trae".into(), "buddy".into()];
+        let f2 = fixture(&["glm-5.3"], Some(&["glm-5.3"]), None);
+        f2.seed_healthy(true);
+        f2.seed_healthy(false);
+        assert_eq!(f2.resolve("glm-5.3").unwrap().pool, TargetPool::Buddy);
+        crate::store::db(&f2.dir).kv_set("dispatch_policy", &p).unwrap();
+        super::super::config_cache::invalidate(&f2.dir, "dispatch_policy");
+        assert_eq!(f2.resolve("glm-5.3").unwrap().pool, TargetPool::Buddy);
+        // [SCHED] 行经 ApiLogger 异步批量落盘（100ms 周期），app_log_contains
+        // 直读文件与 flusher 存在竞态——轮询等待落盘后再断言
+        let mut logged = false;
+        for _ in 0..20 {
+            // needle 避开 " pool=" 锚字面量——sanitize_log_value 会把值内 " pool="
+            // 的前导空格替换为 ZWSP（B-7/M-3），含该锚的 needle 永远匹配不上
+            if f2.app_log_contains("落池(粘性)") && f2.app_log_contains("pool=buddy") {
+                logged = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            logged,
+            "匿名会话粘性命中 ≠ 策略首选应落「落池(粘性)」日志"
+        );
+    }
+
+    /// issue #237 归因扩展（审查 Low）：Qoder 池非免费口径下账号级状态健康但
+    /// 被保留积分阈值整池排除 → 单独归因 CreditReserve；免费豁免口径
+    /// （skip_credit_filters=true）积分过滤被跳过，账号照常可选
+    #[test]
+    fn t237_qoder_reserve_blocked_attribution() {
+        let f = fixture(&[], None, None);
+        f.state
+            .qoder_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // 对齐生产默认保留阈值 50（启动/热应用时写入全部池）
+        f.state.qoder_pool.set_reserve_credits(50.0);
+        f.state.qoder_pool.sync_from_qoder(
+            &[super::super::pool::QoderSyncAccount {
+                uid: "q1".into(),
+                name: "qacc".into(),
+                access_token: "tk".into(),
+                machine_id: String::new(),
+                needs_relogin: false,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: Some(now_ts()),
+            }],
+            &["q1".to_string()],
+        );
+        let sources = ModelSources {
+            buddy: None,
+            buddy_intl_only: false,
+            buddy_in_both: false,
+            trae: false,
+            trae_final: ("m".into(), None, false),
+            qoder: Some("qmodel".into()),
+            codearts: None,
+            custom: Vec::new(),
+        };
+        let reason = pool_health(&f.state, TargetPool::Qoder, &sources, true, None)
+            .expect_err("积分维度整池排除应判不健康");
+        assert_eq!(
+            reason,
+            FallbackReason::CreditReserve,
+            "10 ≤ 保留阈值 50（快照新鲜）应归因 credit_reserve，不是 no_healthy_account"
+        );
+        // 免费豁免口径：积分过滤被跳过 → 账号可选（归因分支不会被免费模型误触）
+        assert!(f.state.qoder_pool.has_selectable_in(None, true));
+    }
+
+    /// issue #237 归因扩展（审查 Low）：CodeArts 池零积分账号整池排除
+    /// （软冷却未触发）→ 单独归因 CreditReserve；软冷却优先级不变（t47 已覆盖）
+    #[test]
+    fn t237_codearts_zero_credit_attribution() {
+        let f = fixture(&[], None, None);
+        f.state
+            .codearts_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state.codearts_pool.sync_from_codearts(
+            &[super::super::pool::CodeartsSyncAccount {
+                uid: "ca-1".into(),
+                name: "ca-acc".into(),
+                enabled: true,
+                credits: Some(0.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+            }],
+            &["ca-1".to_string()],
+        );
+        let sources = ModelSources {
+            buddy: None,
+            buddy_intl_only: false,
+            buddy_in_both: false,
+            trae: false,
+            trae_final: ("m".into(), None, false),
+            qoder: None,
+            codearts: Some("camodel".into()),
+            custom: Vec::new(),
+        };
+        let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
+            .expect_err("零积分整池排除应判不健康");
+        assert_eq!(
+            reason,
+            FallbackReason::CreditReserve,
+            "零积分（无条件过滤）应归因 credit_reserve，不是 no_healthy_account"
+        );
     }
 
     /// 双源 + wb_enabled=false → Buddy 源剔除，走 Trae
@@ -2961,7 +3227,11 @@ mod tests {
     fn t39b_no_healthy_detail_attributes_model_cooldown_skip() {
         let f = fixture(&[], None, None);
         let view = super::super::wb_route::WbView::wb(f.state.clone());
-        // 渐进退避路径：无消息 → 模型冷却 10s（足以触发归因注记）
+        // 渐进退避路径：连注 3 次失败 → 40s 冷却窗口（10/20/40 封顶）。
+        // 单次注记仅 10s 窗口，并行全量跑时 t39b 线程被慢 IO（并行 fixture 开
+        // SQLite + 杀软扫描）挤过窗口会假失败——40s 留足余量，测试语义不变
+        super::super::wb_route::note_model_failure_ex(&view, "hy4", None);
+        super::super::wb_route::note_model_failure_ex(&view, "hy4", None);
         super::super::wb_route::note_model_failure_ex(&view, "hy4", None);
         let msg = super::super::routes::no_healthy_detail_with_model(
             &f.state,

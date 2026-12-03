@@ -676,16 +676,41 @@ pub(crate) fn no_healthy_detail_with_model(
     } else {
         ""
     };
-    // issue #159：模型上下文可用时归因「前置候选池因模型级冷却被整体跳过」
+    // issue #159：模型上下文可用时归因「前置候选池因模型级冷却被整体跳过」。
+    // 排序注意：此读（冷却表内存读）必须发生在下方 Key 快照 SQLite 读**之前**——
+    // no_healthy_detail 上游是渐进退避冷却（秒级窗口），db() 注册表锁内可能
+    // 撞上并行新建库的慢 Store::open，SQLite 读先做会把内存读挤出冷却窗口
+    // （t39b 并行失败实证：note→read 被拖到 15.7s）
     let skip_note = model
         .map(|m| skipped_pool_note(state, pool, m))
         .unwrap_or_default();
+    // issue #237：保留积分整池排除归因——账号级状态健康但剩余积分 ≤
+    // 「账号保持剩余积分」阈值（或零积分/积分过期）被调度预检整体排除时，
+    // healthy=0 的表象会误导用户去查冷却/禁用/Key 约束；显式给出排障入口。
+    // 白名单感知（审查 Low）：与调度预检 key_allowed_for 同口径（绑定池或
+    // 混合白名单 Key 才生效），否则白名单受限场景下计数含白名单外账号而虚大
+    let snapshot = super::api_keys::key_snapshot_for(&state.data_dir, key_str);
+    let key_allowed = snapshot.as_ref().and_then(|(_, rk)| {
+        if rk.bind_pool().is_none() && !rk.is_mixed_whitelist() {
+            return None;
+        }
+        rk.pool_constraints(pool.as_str()).and_then(|c| c.allowed.clone())
+    });
+    let reserve_blocked = pool_ref.credit_blocked_stats_in(key_allowed.as_ref());
+    let reserve_note = if reserve_blocked > 0 && healthy_total == 0 {
+        format!(
+            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 账号保持剩余积分 in 调度策略 or top up account credits)"
+        )
+    } else {
+        String::new()
+    };
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{reserve_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
-    // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁
-    let Some((name, rk)) = super::api_keys::key_snapshot_for(&state.data_dir, key_str) else {
+    // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁；
+    // 快照已前置到 reserve_note 归因处（白名单感知），此处复用
+    let Some((name, rk)) = snapshot else {
         return base;
     };
     // 展示名缺失回退固定占位符（审查 Low）：回退原始 API Key 会把密钥原文
