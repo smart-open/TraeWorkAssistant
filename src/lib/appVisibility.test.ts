@@ -17,6 +17,7 @@ describe('getOrderedApps', () => {
       'codearts',
       'doubao',
       'buddy-ai',
+      'dumate',
     ]);
   });
 
@@ -28,6 +29,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'codearts',
       'buddy-ai',
+      'dumate',
     ]);
   });
 
@@ -39,6 +41,7 @@ describe('getOrderedApps', () => {
       'buddy',
       'codearts',
       'buddy-ai',
+      'dumate',
     ]);
   });
 
@@ -50,6 +53,7 @@ describe('getOrderedApps', () => {
       'codearts',
       'doubao',
       'buddy-ai',
+      'dumate',
     ]);
   });
 
@@ -61,6 +65,7 @@ describe('getOrderedApps', () => {
       'qoder',
       'codearts',
       'buddy-ai',
+      'dumate',
     ]);
   });
 });

@@ -1,10 +1,10 @@
 import type { AppKey, Settings } from '../types';
 
 /** 全部合法应用 key */
-export const ALL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'doubao', 'buddy-ai'];
+export const ALL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'codearts', 'doubao', 'buddy-ai', 'dumate'];
 
 /** 参与资源池调度的应用（豆包无池；custom 池恒可见不在此列） */
-export const POOL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'];
+export const POOL_APPS: AppKey[] = ['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'dumate'];
 
 /** 资源池 key → 所属应用（custom 恒可见不在映射内；未知池视为可见） */
 const POOL_TO_APP: Partial<Record<string, AppKey>> = {
@@ -13,6 +13,7 @@ const POOL_TO_APP: Partial<Record<string, AppKey>> = {
   qoder: 'qoder',
   codearts: 'codearts',
   'buddy-ai': 'buddy-ai',
+  dumate: 'dumate',
 };
 
 /** 固定应用归一：非法值/缺失回退 trae，buddy-ai/codearts 不参与固定 */
@@ -76,6 +77,7 @@ const POOL_TEXT: Record<string, string> = {
   qoder: 'Qoder',
   codearts: 'CodeArts',
   'buddy-ai': 'BuddyAI 国际',
+  dumate: 'DuMate',
 };
 
 /** 可见池名拼接（如 "Trae / Buddy"）；四池全隐藏时返回空串，调用方自行回退通用表述 */

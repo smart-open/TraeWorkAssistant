@@ -14,6 +14,7 @@
  * - CodeArts：分组筛选（codearts_group_ids）∩ 标签筛选（codearts_tag_ids）→ 白名单
  *   （codearts_enabled_uids 非空按名单取，空/缺失 = fail-open 全部含凭证账号入池）；
  *   与 Qoder 同口径。
+ * - DuMate：启用且凭证存在的账号入池（与后端 sync_from_dumate 一致）；无积分/倍率。
  * 积分口径：可用积分 = 池内账号积分之和；积分总余额 = 全部账号积分之和；
  * Buddy/Qoder/BuddyAI/CodeArts 侧全部账号无余额数据（credits_balance 全 null）时返回 null
  * （上层展示「未知」）。
@@ -23,6 +24,7 @@ import type {
   ApiPoolFile,
   BuddyAiAccountView,
   CodeartsAccountView,
+  DuMateAccountView,
   CustomModel,
   QoderAccountView,
   TagView,
@@ -78,6 +80,10 @@ export interface PoolMetrics {
   codeartsTotalCredits: number | null;
   /** CodeArts 账号总数 */
   codeartsAccountTotal: number;
+  /** DuMate 池内账号数（启用且凭证存在；与后端 sync_from_dumate 同口径） */
+  dumatePoolCount: number;
+  /** DuMate 账号总数（含凭证缺失与停用） */
+  dumateAccountTotal: number;
   /** 自定义模型池：启用条目数 */
   customEnabledCount: number;
   /** 自定义模型池：总条目数 */
@@ -116,6 +122,7 @@ export function computePoolMetrics(
   buddyAiAccounts: BuddyAiAccountView[] = [],
   tags: TagView[] = [],
   codeartsAccounts: CodeartsAccountView[] = [],
+  dumateAccounts: DuMateAccountView[] = [],
 ): PoolMetrics {
   // Trae 池内口径：enabled_uids ∩ 分组（group_ids）∩ 标签（trae_tag_ids）。
   // 此前仅按 enabled_uids 过滤，被分组/标签拦截的账号被计入池内，使
@@ -214,6 +221,8 @@ export function computePoolMetrics(
       ? codeartsCredAccounts.reduce((s, a) => s + (a.credits_balance ?? 0), 0)
       : null,
     codeartsAccountTotal: codeartsAccounts.length,
+    dumatePoolCount: dumateAccounts.filter((a) => a.enabled && a.has_credential).length,
+    dumateAccountTotal: dumateAccounts.length,
     customEnabledCount: customModels.filter((m) => m.enabled).length,
     customModelTotal: customModels.length,
   };

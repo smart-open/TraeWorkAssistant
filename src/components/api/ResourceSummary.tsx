@@ -23,7 +23,7 @@ import { Badge } from '../ui';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { fmtCredits } from '../../lib/format';
-import { isPoolVisible } from '../../lib/appVisibility';
+import { isAppVisible, isPoolVisible } from '../../lib/appVisibility';
 import { DISPATCH_PRESETS, matchPreset } from './dispatchPresets';
 import { computePoolMetrics } from './poolMetrics';
 import type {
@@ -31,6 +31,7 @@ import type {
   ApiPoolFile,
   BuddyAiAccountView,
   CodeartsAccountView,
+  DuMateAccountView,
   CustomModel,
   DispatchPolicy,
   QoderAccountView,
@@ -677,6 +678,7 @@ export default function ResourceSummary() {
   const [qoderAccounts, setQoderAccounts] = useState<QoderAccountView[]>([]);
   const [buddyAiAccounts, setBuddyAiAccounts] = useState<BuddyAiAccountView[]>([]);
   const [codeartsAccounts, setCodeartsAccounts] = useState<CodeartsAccountView[]>([]);
+  const [dumateAccounts, setDumateAccounts] = useState<DuMateAccountView[]>([]);
   // 共享标签（Buddy/Qoder/BuddyAI/CodeArts 池内口径的标签筛选 ∩ 集合，与后端装配一致）
   const [tags, setTags] = useState<TagView[]>([]);
   const [customModels, setCustomModels] = useState<CustomModel[]>([]);
@@ -718,6 +720,12 @@ export default function ResourceSummary() {
       .catch(() => {
         /* 保留空摘要 */
       });
+    api.dumate
+      .accountsList()
+      .then(setDumateAccounts)
+      .catch(() => {
+        /* 保留空摘要 */
+      });
     api.tags
       .list()
       .then(setTags)
@@ -742,6 +750,7 @@ export default function ResourceSummary() {
     buddyAiAccounts,
     tags,
     codeartsAccounts,
+    dumateAccounts,
   );
   // Buddy 池内策略文案：空 = 加权公平轮转（WB 专属默认，PR #187；改前为跟随 Trae 池）
   const buddyStrategyText = pool?.wb_strategy
@@ -975,6 +984,28 @@ export default function ResourceSummary() {
         <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
           <Layers size={11} className="mr-1 inline" />
           详情（上游开关 / 模型目录 / 账号清单）见 CodeArts「资源调度」页
+        </p>
+      </div>
+      )}
+
+      {/* DuMate 资源池摘要（opt-in 入口隐藏时仅收起卡片，账号与网关源不受影响） */}
+      {isAppVisible(settings, 'dumate') && (
+      <div className="card p-4">
+        <div className="mb-3 flex items-center gap-2">
+          <Server size={16} className="text-sky-500" />
+          <span className="text-sm font-medium text-slate-800 dark:text-zinc-100">DuMate 池</span>
+          <Badge tone={metrics.dumatePoolCount > 0 ? 'green' : 'slate'}>
+            {metrics.dumatePoolCount > 0 ? '有可用账号' : '暂无可用账号'}
+          </Badge>
+        </div>
+        <div className="space-y-1.5">
+          <Row label="池内账号数" value={metrics.dumatePoolCount} />
+          <Row label="账号总数" value={metrics.dumateAccountTotal} />
+          <Row label="消耗口径" value="—（上游未公开倍率）" />
+          <Row label="调度语义" value="有可用账号即源，无独立开关" />
+        </div>
+        <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
+          详情（Cookie 入池 / 模型目录）见 DuMate 应用；不在本卡回显任何凭证。
         </p>
       </div>
       )}

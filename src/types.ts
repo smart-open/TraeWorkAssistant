@@ -42,10 +42,13 @@ export type ViewKey =
   | 'buddyai-checkin'
   | 'buddyai-credits'
   | 'buddyai-api-service'
-  | 'buddyai-settings';
+  | 'buddyai-settings'
+  // DuMate 网页 Cookie 资源：只做账号管理 + 资源目录/调度，不做签到、积分、看板
+  | 'dumate-accounts'
+  | 'dumate-api-service';
 
-/** 侧边栏应用切换（左下角 Tab）：Trae 当前菜单 / Buddy / Qoder（F-80）/ 豆包 / BuddyAI（buddy-ai 国际版） */
-export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'doubao' | 'buddy-ai';
+/** 侧边栏应用切换（左下角 Tab）：Trae / Buddy / Qoder / 豆包 / BuddyAI（国际版）/ DuMate（网页 Cookie 资源） */
+export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'doubao' | 'buddy-ai' | 'dumate';
 
 /** 各应用的默认落地页 */
 export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
@@ -55,6 +58,7 @@ export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
   codearts: 'codearts-overview',
   doubao: 'doubao-overview',
   'buddy-ai': 'buddyai-overview',
+  dumate: 'dumate-accounts',
 };
 
 
@@ -883,6 +887,18 @@ export interface PoolStatus {
   refresh_invalid?: boolean;
 }
 
+export interface DuMateAccountView {
+  id: string;
+  name: string;
+  /** BDUSS 掩码（如 BDUSS=abcd****wxyz），仅展示，不含完整 Cookie */
+  cookie_masked: string;
+  group_id: string;
+  note: string;
+  enabled: boolean;
+  has_credential: boolean;
+  added_at: number;
+}
+
 export interface ApiPoolFile {
   /** Trae 池参与调度开关（默认开）：关闭后 Trae 目录模型不路由 Trae 池 */
   trae_enabled?: boolean;
@@ -1083,7 +1099,7 @@ export interface ApiKeyEntry {
    * 可带 `trae:`/`buddy:` 池前缀（专一锁定其归属池）
    */
   dedicated_account: string;
-  /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" */
+  /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" | "dumate"（锁池、不跨池回退） */
   bind_pool: string;
   /** 共享分组 id 白名单（shg_ 前缀）；空 = 不通过该维度限制。运行时实时展开并入
    * 白名单，与 allowed_tags 同时勾选时取交集（D5） */

@@ -25,6 +25,7 @@ import type {
   DeviceConflictGroup,
   CodeBuddyEnvCheck,
   CodeartsAccountView,
+  DuMateAccountView,
   CodeartsCheckinLine,
   CodeartsCheckinRecord,
   CodeartsCreditsSnapshot,
@@ -859,6 +860,32 @@ export const api = {
     /** 环境重置执行（M4；自动关闭 Qoder CN，单项失败不中断） */
     envReset: (items: string[]) => invoke<QoderResetResult[]>('qoder_env_reset', { items }),
   },
+  // ---- DuMate（网页 Cookie 上游；Rust commands/dumate；字段名严格 snake_case）----
+  dumate: {
+    accountsList: () => invoke<DuMateAccountView[]>('dumate_accounts_list'),
+    /** 只校验 Cookie，不写盘；成功返回空，失败文案由后端脱敏 */
+    validateCookie: (cookie: string) => invoke<void>('dumate_validate_cookie', { cookie }),
+    /** 校验通过后写入独立 vault；前端只在成功时清空输入，不回显明文 */
+    importCookie: (cookie: string, name?: string, groupId?: string | null, note?: string | null) =>
+      invoke<DuMateAccountView>('dumate_account_import_cookie', {
+        cookie,
+        name: name ?? null,
+        group_id: groupId ?? null,
+        note: note ?? null,
+      }),
+    accountUpdate: (
+      id: string,
+      fields: { name?: string | null; groupId?: string | null; note?: string | null; enabled?: boolean },
+    ) =>
+      invoke<DuMateAccountView>('dumate_account_update', {
+        id,
+        name: fields.name ?? null,
+        group_id: fields.groupId ?? null,
+        note: fields.note ?? null,
+        enabled: fields.enabled ?? null,
+      }),
+    accountDelete: (id: string) => invoke<void>('dumate_account_delete', { id }),
+  },
   // ---- CodeArts（华为云码道，国内站；Rust commands/codearts；字段名严格 snake_case）----
   codearts: {
     accountsList: () => invoke<CodeartsAccountView[]>('codearts_accounts_list'),
@@ -973,6 +1000,7 @@ export const api = {
     stop: () => invoke('api_server_stop'),
     status: () => invoke<ApiServiceStatus>('api_server_status'),
     poolList: () => invoke<ApiPoolFile>('pool_list'),
+    dumatePoolStatus: () => invoke<PoolStatus[]>('dumate_pool_status'),
     // T10：池设置扩展调度策略与分组筛选；T5.2/T5.3/T5.5/T5.6③ 扩展 WB 开关组；
     // 任务7：wbStrategy 为 Buddy 池独立策略（空串 = 加权公平轮转，WB 专属默认；PR #187）
     poolSet: (

@@ -187,9 +187,9 @@ Store         store/（SQLite 存储层——全量状态库 aiwork.sqlite：kv 
 - 账号池 app 无关：Trae 账号入池即被同一网关服务（通用积分 208）。
 - **Qoder 池（v3.7.0）**：命中 Qoder 源模型时由 `qoder_route.rs` 执行，上游为 Qoder agent 网关（非 OpenAI 兼容协议，需 COSY 签名 + 请求体加密 + SSE 信封翻译，详见 §5.6 与附录 C）。
 
-### 5.5 多池调度与统一模型目录（v3.3.x 起；v3.7.0 扩四池；v3.8.x custom 转正第五池；现为六池）
+### 5.5 多池调度与统一模型目录（v3.3.x 起；v3.7.0 扩四池；v3.8.x custom 转正第五池；现为七池）
 
-- **资源池**：`trae`（SOLO `llm_utils_chat`，积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai `/v2/chat/completions`）/ `qoder`（`gateway.qoder.com.cn` agent 上游，COSY 签名，见 §5.6）/ `codearts`（华为云码道国内站，AK/SK 长期凭据 + 华为云 APIG `SDK-HMAC-SHA256` 签名，上游 snap 引擎 `snap-access.cn-north-4.myhuaweicloud.com`，**第六资源池**参与统一调度，与其余池同款开关 / 调度参数 / 用量分桶；见 §5.7）/ `custom`（自定义 OpenAI 兼容**上游组**，`custom_models` 表，同名多条 = 上游组；**v3.8.x 起为第五资源池参与统一调度，默认候选序尾部兜底**，纯 custom 模型唯一源直达）。
+- **资源池**：`trae`（SOLO `llm_utils_chat`，积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai `/v2/chat/completions`）/ `qoder`（`gateway.qoder.com.cn` agent 上游，COSY 签名，见 §5.6）/ `codearts`（华为云码道国内站，AK/SK 长期凭据 + 华为云 APIG `SDK-HMAC-SHA256` 签名，上游 snap 引擎 `snap-access.cn-north-4.myhuaweicloud.com`，**第六资源池**参与统一调度，与其余池同款开关 / 调度参数 / 用量分桶；见 §5.7）/ `custom`（自定义 OpenAI 兼容**上游组**，`custom_models` 表，同名多条 = 上游组；**v3.8.x 起为第五资源池参与统一调度，默认候选序尾部兜底**，纯 custom 模型唯一源直达）/ `dumate`（网页 Cookie 第七资源池，无独立开关与名义倍率，见 §5.8）。
 - **池开关（`ApiPoolFile`，`models.rs`；持久化为 kv 键 `api_pool`，非独立文件）**：`trae_enabled`(默认 true) / `wb_enabled`(默认 false) / **`qoder_enabled`(默认 false)** / **`codearts_enabled`(默认 false)**，运行期镜像为 `ApiSharedState` 的 `AtomicBool` 各池开关，`pool_set` 命令保存后热更新（`Ordering::Relaxed` store），无需重启。Qoder 池同构参数组：`qoder_enabled_uids`（`qd-` 前缀白名单，空 = fail-open 全池入池）/ `qoder_group_ids` / `qoder_strategy` / `qoder_hedge_threshold_ms` / `qoder_sticky_enabled` / `qoder_account_concurrency_limit`(默认 1) / `qoder_pool_sticky_ttl_secs`(默认 300) / `qoder_sticky_ttl_secs`(默认 1800)；trae_/wb_/codearts_ 各有同构参数组。
 - **池间策略（`dispatch.rs` → kv 键 `dispatch_policy`）**：`TargetPool { Trae, Buddy, Custom, Qoder, BuddyAi, CodeArts }`；`smart`（默认：复合键 `SmartKey = (池内最早积分到期, 模型倍率小者, 健康账号积分总和多)`，custom 倍率键取组内最小 rate、到期/积分后置，并列回退固定序）/ `priority`（严格按 priority 数组取首个可用池）；默认优先级 `["buddy","trae","qoder","codearts"]`（尾部补全循环追加 custom 兜底位）；`per_model` 模型级覆盖优先于智能重排（值可写 `"custom"` 任意位置）；`fallback` 开关控制多源模型是否跨池回退。`TargetPool::parse` 接受 trae/buddy/qoder/codearts/**custom**（`custom/模型名` 前缀锁池直达；Key 绑定 "custom" 同语义：优先 + 不可用按序回退）。
 - **`resolve_target` 主流程**：② Buddy 模型归一化（含 buddy-ai Intl 目录折入）→ ③ Trae 源解析 → ③⁻ Qoder 源解析（`qoder_upstream::resolve(model, QoderRegion::Cn)`，**v1 调度恒 CN 区执行**）→ ③˙ CodeArts 源解析（snap 引擎模型目录）→ 源集合（buddy + trae + qoder + codearts + custom 上游组五源并行判定）→ 池开关检查（`DispatchError::{TraeDisabled, WbDisabled, QoderDisabled, CodeartsDisabled}`，custom 源存在时不早退）→ Key 绑定池 → 池粘性 `pool_sticky` → 候选序 → `pool_health`（custom 侧查组内任一上游未熔断；Qoder / CodeArts 侧查 `model_cooling_remaining_secs` + `has_selectable_in`）→ 跨池 fallback。
@@ -257,6 +257,13 @@ Store         store/（SQLite 存储层——全量状态库 aiwork.sqlite：kv 
 - **并发上限与调度**：`codearts_account_concurrency_limit` 默认 3（与上游名额一致）；CodeArts 不做 `over_limit` 无条件放行（上游有硬上限，超配只会换来 1041），一律由 `bind_account_cas` 复核，名额满则换号；对冲取号前复核在途计数（TOCTOU 收紧，`hedge_skip reason=hedge_busy`）。模型级冷却在执行路径前置早退，不再逐账号硬打整池。
 - **耗时可观测**：池耗尽收尾在错误消息中附 `tried_accounts=N/账号名…`（区分「单账号上游错误」与「整池轮换耗尽」）；对冲落 `[SCHED] hedge_spawn` / `hedge_skip reason=no_second_account|hedge_busy` 明细；SessionSlot 注销失败落 app.log。
 - **默认值**：`codearts_sticky_enabled` 默认开（同一对话绑同一账号，CodeArts 每轮全量 prefill，不粘性等于每轮缓存全 miss）。
+
+### 5.8 DuMate 网页上游（第七资源池，2026-12）
+
+- **实际链路**：前端 `dumate_accounts_list` / `dumate_account_import_cookie` / `dumate_account_update` / `dumate_account_delete` / `dumate_validate_cookie` → Tauri 命令 → `tasks/dumate_common.rs` 非敏感账号池 + 独立 vault 命名空间 `dumate` → `api_server/dumate_route.rs` 用 Cookie 换 app token → `https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions`；只复用既有 OpenAI / Anthropic / OpenAI Text 三个出口，`/v1/responses` 仍为 WB 专属。
+- **目录**：`tasks/dumate_catalog.rs` 只发布七个已有真机 200 证据的模型（`model-text` / `deepseek-v4-pro` / `deepseek-v41-flash` / `glm-53` / `glm-53-flash` / `kimi-k31` / `qwen38-flash`）；`dm-auto-model/*` 等名称只是上游推理别名，未经独立证据、不进目录也不作为可请求模型；输出 token 下限 65,536，`model-text` 探顶 393,216；推理开关按白名单改写，未知 effort 不擅自折算。`rate` 恒 None，管理界面显示「—」，不推断价格。
+- **调度与状态**：`TargetPool::DuMate` 在既有候选序尾部，有启用且凭证可读的账号即源可用；沿用账号池健康、冷却、会话粘性与跨池回退设施。无独立 `dumate_enabled` 开关、无独立 UsageBucket，调用量落在既有网关日志/桶口径；账号变更会触发运行中网关热重载。
+- **限制**：只做本地凭证管理与 Tauri 命令，不做桌面后端；未实现签到、积分看板、Cookie 明文导出、nodes 模式或自动调度页；真实上游兼容性与额度未做长期真机验证，仅参考 MIT 项目 wearetheone777/dumate2api 自行实现。
 
 ## 6. 附录 A：Trae API 协议参考（抓包实证）
 
@@ -482,3 +489,4 @@ node scripts/package_portable.mjs  # 便携版 zip
 | Ttungx/trae-solo-local-api · Sliverkiss/traework2api | `llm_utils_chat + function=solo_work_lite` 通道双实现交叉验证（原 W-01 可抄实现；W-01 已排除，通道情报仍有留档价值） |
 | wicm84266964/Buddy2api · mtfly/trae-switch | 多通道网关统一接入方向验证；hosts 劫持 + 本地 443 反代（F-73） |
 | jlcodes99/cockpit-tools · dingminhua/dsh-connect-trae | TRAE 多实例思路（F-67）；DSH 桥装即用（F-38 主参照） |
+| wearetheone777/dumate2api（MIT） | DuMate 网页 Cookie → app token 与网关上游链路参考；本项目未复制其凭证、运行数据或配置，且只做桌面 Vault + Tauri 命令接入，不随应用分发其运行后端 |

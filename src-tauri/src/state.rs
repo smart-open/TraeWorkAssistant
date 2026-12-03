@@ -411,7 +411,8 @@ impl AppState {
         {
             let pinned = s.pinned_app.clone();
             s.hidden_apps.retain(|k| {
-                matches!(k.as_str(), "trae" | "buddy" | "qoder" | "doubao") && k != &pinned
+                matches!(k.as_str(), "trae" | "buddy" | "qoder" | "doubao" | "dumate")
+                    && k != &pinned
             });
             s.hidden_apps.sort_unstable();
             s.hidden_apps.dedup();

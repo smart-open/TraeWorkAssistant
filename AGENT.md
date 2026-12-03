@@ -245,9 +245,15 @@ ai-work-assistant/
 - **运维接口（T2.3/F-32）**：`/healthz`（无健康账号 503）；`/v1/models` 合并 WB 目录（owned_by=workbuddy）；`/status`、`/health` 增加 `wb` 段（池画像/模型冷却/粘性会话数/上游健康探针 `probe_ok`+`probe_ts_ms`：-1 未探测/0 不可达/1 在线，§2.2 频控 5min+0-60s 抖动）；请求日志含 TTFB（WB 与 SOLO 流式均覆盖，SOLO 经 `log_request_ttfb` 结构化字段）。
 - **ck_ 子 Key 体系（F-35，批次3）**：对外子 Key（`ck_` 前缀，前端 crypto 随机源生成；旧 `sk-` 兼容）与上游真实凭证分离。`api_keys.json` 条目扩展：`allowed_accounts`（上游 uid 白名单，空=不限）、`schedule_mode`（`expire_first` 临期优先默认 / `dedicated` 专一固定 `dedicated_account`）、`daily_stats`（按日请求统计 cap 90 天）。鉴权中间件把 `ResolvedKey` 快照注入 extensions；wb_route 流式/非流式取号统一走 `pick_excluding_constrained`（专一锁定 > 白名单过滤 > 池策略），粘性绑定不白名单内时忽略粘性。
 
+### 5.2 DuMate 前端契约（2026-12）
+
+- `AppKey` 增加 `dumate`，`ViewKey` 增加 `dumate-accounts` / `dumate-api-service`；侧栏入口默认显示，可像 Trae/Buddy 一样在系统设置「应用显示」取消勾选（走 `hidden_apps`，后端 `is_valid_app_key` 已放行）。DuMate 只有账号管理与资源调度两页，不复制签到 / 积分 / 环境配置五页结构。
+- `lib/tauri.ts` 的 `api.dumate.*` 包五个命令：`accountsList` / `validateCookie` / `importCookie` / `accountUpdate` / `accountDelete`；池状态命令名为 `api.apiServer.dumatePoolStatus`。明文 Cookie 只在提交时出现，组件成功保存后立即清空；列表消费 `DuMateAccountView`，不存在完整 Cookie 字段。
+- 资源页与接口配置内的来源徽章识别 `sources.pool === "dumate"`，`rate` 为 `null` 时写「—」；API Key 可绑定 `dumate`，后端语义为锁定该池且不跨池回退。用量统计没有 DuMate 独立桶，不提供假筛选。
+
 ### 5.3 多池调度与统一模型目录（v3.3.x；2026-10-22 custom 上游组改造）
 
-- **资源池**：`trae`（SOLO `llm_utils_chat`，积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai，按账号 domain 判定）/ `qoder` / `buddy-ai` / `custom`（自定义 OpenAI 兼容上游组 `custom_models.json`，同名多条 = 上游组；v3 起为第五资源池参与统一调度，**默认候选序尾部兜底**，纯 custom 模型唯一源直达）/ `codearts`（华为云码道国内站，AK/SK 入池、上游 `SDK-HMAC-SHA256` 签名，**第六资源池**参与统一调度，与其余池同款开关 / 调度参数 / 用量分桶）/ `dumate`（百度搭子网页 Cookie 上游，**第七资源池**，有可用账号即作为模型源，无独立开关或名义倍率）。协议细节见 tech-framework.md §5.5 与附录 B。
+- **资源池**：`trae`（SOLO `llm_utils_chat`，积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai，按账号 domain 判定）/ `qoder` / `buddy-ai` / `custom`（自定义 OpenAI 兼容上游组 `custom_models.json`，同名多条 = 上游组；v3 起为第五资源池参与统一调度，**默认候选序尾部兜底**，纯 custom 模型唯一源直达）/ `codearts`（华为云码道国内站，AK/SK 入池、上游 `SDK-HMAC-SHA256` 签名，**第六资源池**参与统一调度，与其余池同款开关 / 调度参数 / 用量分桶）/ `dumate`（百度搭子网页 Cookie 上游，**第七资源池**，有可用账号即作为模型源，无独立开关或名义倍率）。上游适配参考 wearetheone777/dumate2api（MIT），未复制其凭证、运行数据或配置。协议细节见 tech-framework.md §5.5 与 §5.8。
 - **池间策略（`dispatch.rs`）**：`smart` 默认——按请求模型对可用源池排序：① 池内最早积分到期优先（无到期数据后置）→ ② 该模型倍率小者优先（0=免费最优；custom 取组内最小 rate）→ ③ 健康账号剩余积分总和多优先（custom 后置）；全并列回退固定序（Buddy 优先现状）。`priority` 为严格按序行为。`per_model` 显式覆盖不做智能重排（用户显式配置优先，值可写 `"custom"` 任意位置）；`fallback=false` 时仅用首选池。默认候选序 = `[buddy, trae, qoder, buddy-ai, codearts, custom, dumate]`（priority 缺省不含 custom / dumate，尾部补全循环追加）。
 - **统一目录（`unified_catalog.rs`）**：`api_unified_models` 与 `GET /v1/models` 共用；Trae 模型元数据四层兜底——L1 人工覆盖（`trae_model_meta.json`，编辑弹框 upsert/clear）→ L2 官网同步 → L3 默认 128K / 倍率参考（含 2026-09-13 审查补充的 5 个官网同步缺失倍率）→ L4 系列/思考档位/图片支持推断。倍率口径冲突时只补缺失条目、不改既有值。同名多条 custom 条目聚合为单行（倍率取组内最小，任一条 enabled 即可命中）。
 - **DuMate 网页上游（`dumate_route.rs` / `tasks/dumate_catalog.rs` / `tasks/dumate_common.rs`）**：Cookie 换 app token，每账号内存缓存、single-flight 刷新、到期前 5min 提前刷新，401/403 清缓存且 chat 最多强刷一次；三个既有出口复用 OpenAI / Anthropic / OpenAI Text 转换，`/v1/responses` 仍仅 WB。只发布七个已有证据的模型名，未知模型显式失败、不改写模型名，目录与源 `rate=None`。`dumate/<模型名>` 前缀锁池；账号行仅存稳定 id、显示名、掩码、分组、备注、启停等非敏感字段，Cookie 只入独立 vault，不提供明文导出。

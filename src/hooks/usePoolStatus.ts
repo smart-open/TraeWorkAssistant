@@ -3,7 +3,7 @@ import { api } from '../lib/tauri';
 import type { PoolStatus } from '../types';
 
 /** 池种类 → 对应 pool_status 命令（issue #178 账号列表限流徽标数据源） */
-export type PoolKind = 'trae' | 'wb' | 'qoder' | 'buddyai' | 'codearts';
+export type PoolKind = 'trae' | 'wb' | 'qoder' | 'buddyai' | 'codearts' | 'dumate';
 
 const FETCHERS: Record<PoolKind, () => Promise<PoolStatus[]>> = {
   trae: () => api.apiServer.poolStatus(),
@@ -11,6 +11,7 @@ const FETCHERS: Record<PoolKind, () => Promise<PoolStatus[]>> = {
   qoder: () => api.apiServer.qoderPoolStatus(),
   buddyai: () => api.apiServer.buddyAiPoolStatus(),
   codearts: () => api.apiServer.codeArtsPoolStatus(),
+  dumate: () => api.apiServer.dumatePoolStatus(),
 };
 
 /**

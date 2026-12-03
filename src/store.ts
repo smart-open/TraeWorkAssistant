@@ -973,8 +973,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 侧边栏应用显示兜底：旧版本配置缺字段/脏值归一，固定应用非法回退 trae 且强制可见；
       // buddy-ai / codearts（opt-in 应用）不参与固定应用、不进隐藏列表（可见性走独立开关，
       // 与后端 state.rs 归一口径一致）
-      const validApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao'];
-      const pinnableApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao'];
+      const validApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao', 'dumate'];
+      const pinnableApps: AppKey[] = ['trae', 'buddy', 'qoder', 'doubao', 'dumate'];
       if (!pinnableApps.includes(settings.pinned_app as AppKey)) settings.pinned_app = 'trae';
       settings.hidden_apps = (settings.hidden_apps ?? []).filter(
         (a): a is AppKey => validApps.includes(a) && a !== settings.pinned_app,

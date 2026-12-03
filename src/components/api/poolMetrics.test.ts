@@ -6,6 +6,7 @@ import type {
   ApiPoolFile,
   BuddyAiAccountView,
   CustomModel,
+  DuMateAccountView,
   QoderAccountView,
   TagView,
   WorkBuddyAccountView,
@@ -34,6 +35,14 @@ const tag = (id: string, uids: string[]) => ({ id, uids }) as TagView;
 const model = (enabled: boolean) => ({ enabled }) as CustomModel;
 
 describe('computePoolMetrics（资源总览多池摘要口径）', () => {
+  it('DuMate 池：只统计启用且凭证存在的账号', () => {
+    const dm = (id: string, enabled: boolean, has_credential: boolean) =>
+      ({ id, enabled, has_credential }) as DuMateAccountView;
+    const m = computePoolMetrics(null, [], [], [], [], [], [], [], [dm('a', true, true), dm('b', false, true), dm('c', true, false)]);
+    expect(m.dumatePoolCount).toBe(1);
+    expect(m.dumateAccountTotal).toBe(3);
+  });
+
   it('Trae 池：池内账号数 = enabled_uids；可用积分只累计池内账号；积分总余额累计全部账号', () => {
     const accounts = [trae('u1', 100), trae('u2', 50), trae('u3', 10)];
     const pool = { enabled_uids: ['u1', 'u2'] } as ApiPoolFile;
@@ -154,6 +163,8 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
       codeartsPoolCredits: null,
       codeartsTotalCredits: null,
       codeartsAccountTotal: 0,
+      dumatePoolCount: 0,
+      dumateAccountTotal: 0,
       customEnabledCount: 0,
       customModelTotal: 0,
     });
