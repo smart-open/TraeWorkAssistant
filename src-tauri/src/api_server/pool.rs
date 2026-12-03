@@ -972,6 +972,44 @@ impl ApiPool {
         }
     }
 
+    /// 从 DuMate 账号同步池：只保存非敏感快照，Cookie/token 均不入池。
+    pub fn sync_from_dumate(&self, accounts: &[crate::tasks::dumate_common::DuMateAccount]) {
+        let mut entries = safe_lock(&self.entries);
+        entries.clear();
+        for a in accounts.iter().filter(|a| a.enabled && a.has_credential) {
+            entries.insert(
+                a.id.clone(),
+                PoolEntry {
+                    uid: a.id.clone(),
+                    name: a.name.clone(),
+                    jwt: String::new(),
+                    credits: None,
+                    credits_expire_at: None,
+                    credits_fetched_at: None,
+                    disabled: false,
+                    err_count: 0,
+                    until: 0,
+                    reason: String::new(),
+                    device_id: String::new(),
+                    machine_id: String::new(),
+                    hard_until: 0,
+                    last_used: 0,
+                    successes: 0,
+                    failures: 0,
+                    cb_trips: 0,
+                    domain: String::new(),
+                    enterprise_id: String::new(),
+                    global_region: false,
+                    refresh_invalid: false,
+                    reqs_since_snapshot: 0,
+                    cost_per_req: 0.0,
+                },
+            );
+        }
+        let mut inflight = safe_lock(&self.inflight);
+        inflight.retain(|uid, _| entries.contains_key(uid));
+    }
+
     /// 指定 uid 取号（T2.4 会话粘性）：账号 healthy 时返回其凭证，否则 None。
     /// `skip_credit_filters`：跳过积分维度过滤（issue #111 免费模型豁免，
     /// 仅 Qoder 免费模型取号路径传 true），见 [`selectable`]
@@ -2926,10 +2964,7 @@ mod tests {
         // 新策略字符串解析 + as_str 往返一致（配置持久化依赖往返稳定）
         assert_eq!(PoolStrategy::parse("fair_rotation"), PoolStrategy::FairRotation);
         assert_eq!(PoolStrategy::parse("fair"), PoolStrategy::FairRotation);
-        assert_eq!(
-            PoolStrategy::FairRotation.as_str(),
-            "fair_rotation"
-        );
+        assert_eq!(PoolStrategy::FairRotation.as_str(), "fair_rotation");
     }
 
     #[test]

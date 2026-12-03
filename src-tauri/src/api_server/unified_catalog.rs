@@ -264,12 +264,7 @@ pub fn unified_models_whitelisted(
     unified_models_whitelisted_ex(data_dir, wb_enabled, trae_ok, buddy_ok, None, None, false, None)
 }
 
-/// 同 [`unified_models_whitelisted`]，`qoder = Some((开关, 池健康))` 时合并
-/// Qoder 目录（p3-3：HTTP /v1/models 端点传入，管理端/测试传 None）；
-/// `buddy_ai = Some((开关, 池健康))` 时合并 buddy-ai 国际静态目录（阶段 2 审查修复：
-/// Intl 专属模型入对外目录，白名单可管理；传 None = 既有调用方/测试零变化）；
-/// `qoder_flash_free`：Qwen3.8-Flash 免费活动覆盖开关（issue #111，与取号/
-/// 排序同口径，旧签名包装传 false 测试零变化）
+/// 既有八参包装保持不合并 DuMate；HTTP 端点使用显式 _with_dumate 包装。
 pub fn unified_models_whitelisted_ex(
     data_dir: &Path,
     wb_enabled: bool,
@@ -291,9 +286,38 @@ pub fn unified_models_whitelisted_ex(
         qoder_flash_free,
         codearts,
     )
-        .into_iter()
-        .filter(|m| whitelist_allows(&wl, &m.id))
-        .collect()
+    .into_iter()
+    .filter(|m| whitelist_allows(&wl, &m.id))
+    .collect()
+}
+
+/// HTTP 目录包装：显式传入 DuMate 池可用性，无 dumate_enabled 开关。
+pub fn unified_models_whitelisted_ex_with_dumate(
+    data_dir: &Path,
+    wb_enabled: bool,
+    trae_ok: bool,
+    buddy_ok: bool,
+    qoder: Option<(bool, bool)>,
+    buddy_ai: Option<(bool, bool)>,
+    qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
+    dumate_ok: bool,
+) -> Vec<UnifiedModel> {
+    let wl = load_whitelist(data_dir);
+    unified_models_ex_with_dumate(
+        data_dir,
+        wb_enabled,
+        trae_ok,
+        buddy_ok,
+        qoder,
+        buddy_ai,
+        qoder_flash_free,
+        codearts,
+        dumate_ok,
+    )
+    .into_iter()
+    .filter(|m| whitelist_allows(&wl, &m.id))
+    .collect()
 }
 
 // ==================== 统一目录聚合（§3.1/§3.3） ====================
@@ -447,6 +471,55 @@ pub fn unified_models_ex(
     qoder_flash_free: bool,
     codearts: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
+    unified_models_ex_impl(
+        data_dir,
+        wb_enabled,
+        trae_ok,
+        buddy_ok,
+        qoder,
+        buddy_ai,
+        qoder_flash_free,
+        codearts,
+        None,
+    )
+}
+
+/// 管理端目录包装：显式传入 DuMate 池可用性，无 dumate_enabled 开关。
+pub fn unified_models_ex_with_dumate(
+    data_dir: &Path,
+    wb_enabled: bool,
+    trae_ok: bool,
+    buddy_ok: bool,
+    qoder: Option<(bool, bool)>,
+    buddy_ai: Option<(bool, bool)>,
+    qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
+    dumate_ok: bool,
+) -> Vec<UnifiedModel> {
+    unified_models_ex_impl(
+        data_dir,
+        wb_enabled,
+        trae_ok,
+        buddy_ok,
+        qoder,
+        buddy_ai,
+        qoder_flash_free,
+        codearts,
+        Some(dumate_ok),
+    )
+}
+
+fn unified_models_ex_impl(
+    data_dir: &Path,
+    wb_enabled: bool,
+    trae_ok: bool,
+    buddy_ok: bool,
+    qoder: Option<(bool, bool)>,
+    buddy_ai: Option<(bool, bool)>,
+    qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
+    dumate_ok: Option<bool>,
+) -> Vec<UnifiedModel> {
     let l1 = load_meta(data_dir);
     // 注（issue #38-4 排查决策）：Trae 侧快照（kv api_models）无条件参与聚合，
     // trae_ok=false 仅置 enabled 徽章、不过滤条目——Trae 池健康是瞬时状态，
@@ -467,6 +540,7 @@ pub fn unified_models_ex(
         TargetPool::Qoder => qoder.map_or(false, |(e, ok)| e && ok),
         // CodeArts：开关 && 池健康（同 Qoder 口径，未提供旗标时不参与聚合）
         TargetPool::CodeArts => codearts.map_or(false, |(e, ok)| e && ok),
+        TargetPool::DuMate => dumate_ok.unwrap_or(false),
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -490,6 +564,8 @@ pub fn unified_models_ex(
     // 声明拖进多源条目
     let mut codearts_ctx: HashMap<String, u64> = HashMap::new();
     let mut codearts_img: HashMap<String, bool> = HashMap::new();
+    let mut dumate_models: HashMap<String, crate::tasks::dumate_catalog::DuMateModel> =
+        HashMap::new();
     // 自定义模型供应商（canonical → 用户填写值；聚合末段优先于系列推断）
     let mut custom_vendor: HashMap<String, String> = HashMap::new();
 
@@ -982,10 +1058,59 @@ pub fn unified_models_ex(
         }
     }
 
-    let mut out: Vec<UnifiedModel> = order
+    // 源7：DuMate（七个证据模型）；只追加非敏感目录声明，rate 恒 None。
+    for m in dumate_ok
         .into_iter()
-        .filter_map(|c| acc.remove(&c))
-        .collect();
+        .flat_map(|_| crate::tasks::dumate_catalog::MODELS)
+    {
+        let dumate_ok = dumate_ok.unwrap_or(false);
+        let canonical = canonical_id(m.id);
+        match acc.get_mut(&canonical) {
+            Some(u) => {
+                u.sources.push(UnifiedSource {
+                    pool: "dumate",
+                    rate: None,
+                    enabled: dumate_ok,
+                    disabled: false,
+                });
+                if !m.efforts.is_empty() {
+                    u.efforts = super::efforts::declared_union(&[
+                        std::mem::take(&mut u.efforts),
+                        m.efforts.iter().map(|s| s.to_string()).collect(),
+                    ]);
+                }
+                dumate_models.insert(canonical, *m);
+            }
+            None => {
+                order.push(canonical.clone());
+                dumate_models.insert(canonical.clone(), *m);
+                acc.insert(
+                    canonical,
+                    UnifiedModel {
+                        id: m.id.to_string(),
+                        display: m.id.to_string(),
+                        vendor: "DuMate".into(),
+                        region: None,
+                        rate: None,
+                        efforts: m.efforts.iter().map(|s| s.to_string()).collect(),
+                        max_mode: false,
+                        context_length: Some(m.context_length),
+                        max_tokens: Some(m.max_tokens),
+                        supports_image: Some(m.supports_image),
+                        sources: vec![UnifiedSource {
+                            pool: "dumate",
+                            rate: None,
+                            enabled: dumate_ok,
+                            disabled: false,
+                        }],
+                        manual: false,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut out: Vec<UnifiedModel> = order.into_iter().filter_map(|c| acc.remove(&c)).collect();
 
     // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：
     // per_model 覆盖优先 → 全局 priority；命中侧未声明时退可用源，最后退首源
@@ -1009,14 +1134,12 @@ pub fn unified_models_ex(
             .find(|s| s.pool == "custom" && s.enabled)
             .map(|s| s.pool)
             .or_else(|| {
-                pools
-                    .iter()
-                    .find_map(|p| {
-                        u.sources
-                            .iter()
-                            .find(|s| s.pool == p.as_str() && s.enabled)
-                            .map(|s| s.pool)
-                    })
+                pools.iter().find_map(|p| {
+                    u.sources
+                        .iter()
+                        .find(|s| s.pool == p.as_str() && s.enabled)
+                        .map(|s| s.pool)
+                })
             })
             .or_else(|| {
                 super::dispatch::POOL_FIXED_ORDER.iter().find_map(|p| {
@@ -1027,19 +1150,24 @@ pub fn unified_models_ex(
                 })
             })
             .or_else(|| u.sources.first().map(|s| s.pool));
-        // rate = 命中侧倍率；未声明退可用源（A2：同 POOL_FIXED_ORDER 口径）→ 首源 → 保持原值
-        u.rate = hit
-            .and_then(|hp| u.sources.iter().find(|s| s.pool == hp).and_then(|s| s.rate))
-            .or_else(|| {
-                super::dispatch::POOL_FIXED_ORDER.iter().find_map(|p| {
-                    u.sources
-                        .iter()
-                        .find(|s| s.pool == p.as_str() && s.enabled)
-                        .and_then(|s| s.rate)
+        // DuMate 没有名义倍率：命中侧或唯一源是 DuMate 时保持 None，不借其他池价格。
+        if hit == Some("dumate") || u.sources.iter().all(|s| s.pool == "dumate") {
+            u.rate = None;
+        } else {
+            // rate = 命中侧倍率；未声明退可用源（A2：同 POOL_FIXED_ORDER 口径）→ 首源 → 保持原值
+            u.rate = hit
+                .and_then(|hp| u.sources.iter().find(|s| s.pool == hp).and_then(|s| s.rate))
+                .or_else(|| {
+                    super::dispatch::POOL_FIXED_ORDER.iter().find_map(|p| {
+                        u.sources
+                            .iter()
+                            .find(|s| s.pool == p.as_str() && s.enabled)
+                            .and_then(|s| s.rate)
+                    })
                 })
-            })
-            .or_else(|| u.sources.first().and_then(|s| s.rate))
-            .or(u.rate);
+                .or_else(|| u.sources.first().and_then(|s| s.rate))
+                .or(u.rate);
+        }
         // context_length 跟随命中侧（issue #38-4）：命中 buddy → WB 目录值；
         // 命中 trae/custom 或未命中 → Trae 四层链值（L1/L2/L3 诚实口径）。
         // WB 池未启用时命中侧不可能是 buddy，残留快照数值不再拖低双源条目
@@ -1070,6 +1198,16 @@ pub fn unified_models_ex(
             }
             if let Some(img) = codearts_img.get(&canonical) {
                 u.supports_image = Some(*img);
+            }
+        }
+        if hit == Some("dumate") {
+            if let Some(m) = dumate_models.get(&canonical) {
+                u.context_length = Some(m.context_length);
+                u.max_tokens = Some(m.max_tokens);
+                u.supports_image = Some(m.supports_image);
+                u.efforts = m.efforts.iter().map(|s| s.to_string()).collect();
+                u.max_mode = false;
+                u.region = None;
             }
         }
         // display：L1 人工 label 绝对最高优先（§3.2，覆盖双源展示名）；
@@ -1375,6 +1513,33 @@ mod tests {
         assert!(
             list3.iter().all(|m| canonical_id(&m.id) != "deepseek-v4.1-flash"),
             "未提供旗标不得合并 buddy-ai 目录"
+        );
+    }
+
+    /// DuMate 条目只带非敏感目录声明，rate 恒 None；池不可用时条目仍在但徽章置灰。
+    #[test]
+    fn t_dumate_source_rate_none_and_enabled_flag() {
+        let f = fixture(&[], &[], None);
+        let list =
+            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, true);
+        let m = find(&list, "glm-53");
+        let s = m
+            .sources
+            .iter()
+            .find(|s| s.pool == "dumate")
+            .expect("DuMate 源应发布");
+        assert_eq!(s.rate, None);
+        assert!(s.enabled);
+        assert_eq!(m.rate, None);
+        let list =
+            unified_models_ex_with_dumate(&f.dir, true, true, true, None, None, false, None, false);
+        let m = find(&list, "glm-53");
+        assert!(
+            !m.sources
+                .iter()
+                .find(|s| s.pool == "dumate")
+                .unwrap()
+                .enabled
         );
     }
 

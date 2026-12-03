@@ -5,7 +5,7 @@
 
 ## 1. 一句话
 
-Windows 桌面端多账号签到 + 登录态切换 + 设备隔离 + API 网关一站式工作台，**深度支持 Trae（Trae CN 单客户端，原 Trae Work / Trae CN IDE 双应用已官方合并）/ WorkBuddy / Qoder 三应用 + 豆包 + CodeArts（华为云码道，国内站）**（账号自动发现、切换/快照按目标应用独立、账号池 app 无关同池调度；Qoder 支持 PAT / OAuth 设备流 / IDE 登录态扫描三通道入池与每日双活动签到；CodeArts 以 AK/SK 手工录入或华为云浏览器 OAuth（PKCE+DPoP，自动续期）入池、每日签到领积分并作为网关一等资源池）。API 网关为 **trae / buddy / qoder / codearts / custom / buddy-ai 六池统一调度**（custom 为自定义上游组：组内负载均衡 + 熔断；默认候选序尾部兜底），每池独立开关。**所有数据仅存在 `%APPDATA%\AIWorkAssistant\`，零外部网络**。
+Windows 桌面端多账号签到 + 登录态切换 + 设备隔离 + API 网关一站式工作台，**深度支持 Trae（Trae CN 单客户端，原 Trae Work / Trae CN IDE 双应用已官方合并）/ WorkBuddy / Qoder 三应用 + 豆包 + CodeArts（华为云码道，国内站）**（账号自动发现、切换/快照按目标应用独立、账号池 app 无关同池调度；Qoder 支持 PAT / OAuth 设备流 / IDE 登录态扫描三通道入池与每日双活动签到；CodeArts 以 AK/SK 手工录入或华为云浏览器 OAuth（PKCE+DPoP，自动续期）入池、每日签到领积分并作为网关一等资源池）。API 网关为 **trae / buddy / qoder / buddy-ai / codearts / custom / dumate 七池统一调度**（custom 为自定义上游组：组内负载均衡 + 熔断；DuMate 为网页 Cookie 上游，不设独立调度开关，有可用账号即作为模型源）。**所有数据仅存在 `%APPDATA%\AIWorkAssistant\`，零外部网络**。
 
 ## 2. Quick Start
 
@@ -74,6 +74,7 @@ ai-work-assistant/
 │       │   ├── sse.rs            # SSE 协议转换（SOLO → OpenAI chunk / Anthropic 事件流）
 │       │   ├── auth.rs           # API Key 鉴权（Bearer + x-api-key 双风格）
 │       │   ├── models_sync.rs    # 模型列表配置化（api_models.json）+ 官网 batch_get_detail_param 同步
+│       │   ├── dumate_route.rs   # DuMate Cookie→token、聊天执行与三协议投影
 │       │   └── api_logger.rs     # API 请求日志
 │       └── commands/             # env / cert / proxy / accounts / checkin / switch / misc / profile / api_server / oauth / trae_apps(本机 Trae 账号发现) / process(三级关闭) / updater / wb_config(wb 手工配置读写)；workbuddy/ 为目录模块（common/accounts/checkin/credits/cli/chatdata/oauth/env_reset，mod.rs pub use 保持命令路径不变）；codearts/ 为目录模块（AK/SK 入池 / 签到 / 积分 / 设置 / 网关池状态与用量统计）
 │       └── tasks/                # 后台业务直调模块（trae_checkin / wb_checkin / wb_common / wb_credits / doubao_session / doubao_quota / doubao_chats / codearts_checkin / codearts_credits / codearts_sign / ui_click）
@@ -220,6 +221,9 @@ ai-work-assistant/
 | CodeArts | `codearts_settings_get()` / `codearts_settings_set(patch)` | kv("codearts_settings")：auto_checkin（启动补签）/ checkin_hhmm / diag_enabled（诊断落盘开关，默认关，仅 codearts-diag CLI 任务读）/ 网关上游开关等（snake_case） |
 | CodeArts | `codearts_pool_status()` | 网关 CodeArts 池运行状态：账号数 / 健康态 / 模型级冷却 / 上游连通性（对齐 buddy/qoder 池状态口径） |
 | CodeArts | `api_codearts_usage_stats(days?)` | 网关用量统计独立 `UsageBucket::CodeArts` 桶按日查询（days 默认 14 clamp 1~90），与其他池分桶入库 |
+| DuMate | `dumate_validate_cookie(cookie)` / `dumate_accounts_list()` | 显式校验网页 Cookie / 返回脱敏账号快照；列表与错误不返回完整 Cookie 或 app token |
+| DuMate | `dumate_account_import_cookie(name?, cookie, group_id?, note?)` / `dumate_account_update(id, name?, group_id?, note?, enabled?)` / `dumate_account_delete(id)` | 校验通过后录入或更新 Cookie（稳定 `dm-` id，明文只入 vault `ns="dumate"`）/ 更新非敏感字段与启停 / 删除账号及 vault 凭证；成员变更联动网关热重载 |
+| DuMate | `dumate_pool_status()` | DuMate 账号池状态快照；沿用既有账号池、冷却与粘性设施，无独立用量分桶 |
 
 ### 5.1 Trae 账号发现与双 uid 体系（F-08，trae_apps.rs；双应用合并适配 2026-10-14）
 
@@ -243,9 +247,10 @@ ai-work-assistant/
 
 ### 5.3 多池调度与统一模型目录（v3.3.x；2026-10-22 custom 上游组改造）
 
-- **资源池**：`trae`（SOLO `llm_utils_chat`，积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai，按账号 domain 判定）/ `qoder` / `buddy-ai` / `custom`（自定义 OpenAI 兼容上游组 `custom_models.json`，同名多条 = 上游组；v3 起为第五资源池参与统一调度，**默认候选序尾部兜底**，纯 custom 模型唯一源直达）/ `codearts`（华为云码道国内站，AK/SK 入池、上游 `SDK-HMAC-SHA256` 签名，**第六资源池**参与统一调度，与其余池同款开关 / 调度参数 / 用量分桶）。协议细节见 tech-framework.md §5.5 与附录 B。
-- **池间策略（`dispatch.rs`）**：`smart` 默认——按请求模型对可用源池排序：① 池内最早积分到期优先（无到期数据后置）→ ② 该模型倍率小者优先（0=免费最优；custom 取组内最小 rate）→ ③ 健康账号剩余积分总和多优先（custom 后置）；全并列回退固定序（Buddy 优先现状）。`priority` 为严格按序行为。`per_model` 显式覆盖不做智能重排（用户显式配置优先，值可写 `"custom"` 任意位置）；`fallback=false` 时仅用首选池。默认候选序 = `[buddy, trae, qoder, codearts, custom]`（priority 缺省不含 custom，尾部补全循环追加）。
+- **资源池**：`trae`（SOLO `llm_utils_chat`，积分 208）/ `buddy`（copilot.tencent.com 或 www.workbuddy.ai，按账号 domain 判定）/ `qoder` / `buddy-ai` / `custom`（自定义 OpenAI 兼容上游组 `custom_models.json`，同名多条 = 上游组；v3 起为第五资源池参与统一调度，**默认候选序尾部兜底**，纯 custom 模型唯一源直达）/ `codearts`（华为云码道国内站，AK/SK 入池、上游 `SDK-HMAC-SHA256` 签名，**第六资源池**参与统一调度，与其余池同款开关 / 调度参数 / 用量分桶）/ `dumate`（百度搭子网页 Cookie 上游，**第七资源池**，有可用账号即作为模型源，无独立开关或名义倍率）。协议细节见 tech-framework.md §5.5 与附录 B。
+- **池间策略（`dispatch.rs`）**：`smart` 默认——按请求模型对可用源池排序：① 池内最早积分到期优先（无到期数据后置）→ ② 该模型倍率小者优先（0=免费最优；custom 取组内最小 rate）→ ③ 健康账号剩余积分总和多优先（custom 后置）；全并列回退固定序（Buddy 优先现状）。`priority` 为严格按序行为。`per_model` 显式覆盖不做智能重排（用户显式配置优先，值可写 `"custom"` 任意位置）；`fallback=false` 时仅用首选池。默认候选序 = `[buddy, trae, qoder, buddy-ai, codearts, custom, dumate]`（priority 缺省不含 custom / dumate，尾部补全循环追加）。
 - **统一目录（`unified_catalog.rs`）**：`api_unified_models` 与 `GET /v1/models` 共用；Trae 模型元数据四层兜底——L1 人工覆盖（`trae_model_meta.json`，编辑弹框 upsert/clear）→ L2 官网同步 → L3 默认 128K / 倍率参考（含 2026-09-13 审查补充的 5 个官网同步缺失倍率）→ L4 系列/思考档位/图片支持推断。倍率口径冲突时只补缺失条目、不改既有值。同名多条 custom 条目聚合为单行（倍率取组内最小，任一条 enabled 即可命中）。
+- **DuMate 网页上游（`dumate_route.rs` / `tasks/dumate_catalog.rs` / `tasks/dumate_common.rs`）**：Cookie 换 app token，每账号内存缓存、single-flight 刷新、到期前 5min 提前刷新，401/403 清缓存且 chat 最多强刷一次；三个既有出口复用 OpenAI / Anthropic / OpenAI Text 转换，`/v1/responses` 仍仅 WB。只发布七个已有证据的模型名，未知模型显式失败、不改写模型名，目录与源 `rate=None`。`dumate/<模型名>` 前缀锁池；账号行仅存稳定 id、显示名、掩码、分组、备注、启停等非敏感字段，Cookie 只入独立 vault，不提供明文导出。
 - **custom 上游组（`custom_route.rs` / `custom_models.rs` / `custom_lb.rs`）**：请求模型名 canonical（trim+lowercase）命中上游组（全部 enabled 条目）；组内 `pick_upstream` 加权轮询选路（粘性优先，TTL 60s；standby 备胎仅在活跃条目全失败/全熔断时启用），所选上游失败且未向客户端产出字节（`!sent_any`）时换组内下一上游重试（≤ min(N,3) 轮），`sent_any` 后就地收尾（SSE 铁律）。专用 agent 连接超时 3s（快速失败）/首字 10s/空闲读 300s；请求体每次 attempt 按所选条目重建（模型名对齐条目 name 原文）。实例级熔断（custom_lb）键 = cm.id：Server 类渐进冷却 30s×2ⁿ 封顶 480s（递增条件 = 既有窗口已过期，防单请求轮换放大），401/403/402 直接 600s 长窗；成功即清、重启清零；半开 = 窗口到期后下一请求自然放行，探测失败由组内轮换立即兜底客户端无感。custom 全熔断 → `NoHealthy(Custom)` → 现有 fallback 按序回退下一池。
 
 ### 5.4 Qoder 约定（F-80）

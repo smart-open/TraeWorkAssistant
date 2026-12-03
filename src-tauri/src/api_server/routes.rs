@@ -418,6 +418,13 @@ pub(crate) fn dispatch_error_response(
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
+            DispatchError::UnknownDuMateModel(model) => (
+                StatusCode::NOT_FOUND,
+                "dumate",
+                model,
+                "model_not_found",
+                "not_found_error",
+            ),
             DispatchError::CodeArtsDisabled => (
                 StatusCode::BAD_REQUEST,
                 "codearts",
@@ -638,6 +645,7 @@ pub(crate) fn no_healthy_detail_with_model(
         TargetPool::BuddyAi => &state.buddy_ai_pool,
         TargetPool::Qoder => &state.qoder_pool,
         TargetPool::CodeArts => &state.codearts_pool,
+        TargetPool::DuMate => &state.dumate_pool,
         // custom 池无账号列表，无 healthier 账号枚举——直接按错误矩阵基准文案返回
         // （v3：组内全熔断 → NoHealthy(Custom) 走此处；前缀锁池即 503 单池语义）
         TargetPool::Custom => return "no healthy account available".to_string(),
@@ -684,6 +692,7 @@ pub(crate) fn no_healthy_detail_with_model(
             TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
             TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
+            TargetPool::DuMate => " hint=DuMate 池内 0 账号：请手工录入并验证可用 Cookie",
             // 防御性注释：Custom 池在本函数入口的 match 已 early-return（见上方
             // 「custom 池无账号列表」分支），此臂不可达；Rust match 穷尽匹配要求
             // 必须保留该臂，勿删
@@ -1007,7 +1016,9 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
     let buddy_ai_ok = buddy_ai_enabled && state.buddy_ai_pool.has_selectable();
     let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let codearts_ok = codearts_enabled && state.codearts_pool.has_selectable();
-    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok {
+    // DuMate 无独立调度开关：有可选账号即源可用。
+    let dumate_ok = state.dumate_pool.has_selectable();
+    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok || dumate_ok {
         (
             StatusCode::OK,
             axum::Json(json!({
@@ -1017,6 +1028,7 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
                 "qoder_available": qoder_ok,
                 "buddy_ai_available": buddy_ai_ok,
                 "codearts_available": codearts_ok,
+                "dumate_available": dumate_ok,
             })),
         )
             .into_response()
@@ -1205,6 +1217,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     // CodeArts 源旗标（阶段2）：条目入表（开关关闭时徽章置灰）
     let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let codearts_ok = state.codearts_pool.has_selectable();
+    let dumate_ok = state.dumate_pool.has_selectable();
     // buddy-ai 源旗标（阶段 2 审查修复）：Intl 静态目录入统一目录（Intl 专属 id
     // 可被发现/加入白名单），徽章 = 开关 && 池健康
     let buddy_ai_enabled = state
@@ -1222,7 +1235,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let source_labels = dispatch::load_policy(&data_dir).model_source_labels;
     let list = tokio::task::spawn_blocking(move || {
         // issue #26：对外目录经全局白名单过滤（管理端 api_unified_models 不过滤）
-        unified_catalog::unified_models_whitelisted_ex(
+        unified_catalog::unified_models_whitelisted_ex_with_dumate(
             &data_dir,
             wb_enabled,
             trae_ok,
@@ -1231,6 +1244,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             Some((buddy_ai_enabled, buddy_ai_ok)),
             qoder_flash_free,
             Some((codearts_enabled, codearts_ok)),
+            dumate_ok,
         )
     })
     .await
@@ -1414,9 +1428,55 @@ pub async fn chat_completions(
             TargetPool::CodeArts => {
                 // CodeArts 上游（阶段2）：AK/SK 签名推理，OpenAI 兼容 SSE
                 if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                    return super::codearts_route::codearts_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAi,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
                 }
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
+                return super::codearts_route::codearts_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAi,
+                    key_str,
+                    guard,
+                )
+                .await;
+            }
+            TargetPool::DuMate => {
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAi,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAi,
+                    key_str,
+                    guard,
+                )
+                .await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Trae 池 effort 通道（默认思考两池对齐）——
@@ -1818,7 +1878,43 @@ pub async fn messages(
                 if stream {
                     return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
                 }
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
+                return super::codearts_route::codearts_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::Anthropic,
+                    key_str,
+                    guard,
+                )
+                .await;
+            }
+            TargetPool::DuMate => {
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::Anthropic,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::Anthropic,
+                    key_str,
+                    guard,
+                )
+                .await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Anthropic thinking 参数视为显式请求
@@ -1983,9 +2079,55 @@ pub async fn completions(
             }
             TargetPool::CodeArts => {
                 if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                    return super::codearts_route::codearts_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAiText,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
                 }
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
+                return super::codearts_route::codearts_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAiText,
+                    key_str,
+                    guard,
+                )
+                .await;
+            }
+            TargetPool::DuMate => {
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAiText,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAiText,
+                    key_str,
+                    guard,
+                )
+                .await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：text completions 无 effort 字段 → 仅默认思考生效
@@ -4245,6 +4387,12 @@ mod tests {
             codearts_sticky: super::super::wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+            dumate_pool: super::super::pool::ApiPool::new(),
+            dumate_identity: None,
+            dumate_tokens: super::super::dumate_route::DuMateTokenCache::default(),
+            dumate_endpoints: std::sync::Mutex::new(
+                super::super::dumate_route::DuMateEndpoints::default(),
+            ),
             trae_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),

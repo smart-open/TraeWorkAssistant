@@ -37,13 +37,14 @@ pub fn default_priority() -> Vec<String> {
 /// 顺序，杜绝两处字面量漂移（unified_catalog 曾按 sources 插入序回退，buddy-ai
 /// 被插在 trae 之前与默认候选序不一致）。默认 priority 下尾部补全结果
 /// [buddy, trae, qoder, buddy-ai, codearts, custom]；custom 保持尾部兜底位。
-pub const POOL_FIXED_ORDER: [TargetPool; 6] = [
+pub const POOL_FIXED_ORDER: [TargetPool; 7] = [
     TargetPool::Buddy,
     TargetPool::Trae,
     TargetPool::Qoder,
     TargetPool::BuddyAi,
     TargetPool::CodeArts,
     TargetPool::Custom,
+    TargetPool::DuMate,
 ];
 
 /// 资源池标识（对外统一 `trae` / `buddy` / `qoder` / `buddy-ai` / `custom`）。
@@ -66,6 +67,8 @@ pub enum TargetPool {
     /// CodeArts 上游（华为云码道，snap-access 推理网关；AK/SK 签名请求，
     /// 目录命中即源；开关默认关，用户在资源调度页显式开启）
     CodeArts,
+    /// DuMate 网页 Cookie 上游：普通资源池，有可用账号即参与调度。
+    DuMate,
 }
 
 impl TargetPool {
@@ -77,6 +80,7 @@ impl TargetPool {
             TargetPool::Custom => "custom",
             TargetPool::Qoder => "qoder",
             TargetPool::CodeArts => "codearts",
+            TargetPool::DuMate => "dumate",
         }
     }
 
@@ -87,6 +91,7 @@ impl TargetPool {
             "buddy-ai" => Some(TargetPool::BuddyAi),
             "qoder" => Some(TargetPool::Qoder),
             "codearts" => Some(TargetPool::CodeArts),
+            "dumate" => Some(TargetPool::DuMate),
             // v3 拍板：custom 转正——前缀锁池（custom/xxx）与 per_model/priority
             // 写入 "custom" 随 parse 打通自然生效
             "custom" => Some(TargetPool::Custom),
@@ -235,6 +240,8 @@ pub enum DispatchError {
     QoderDisabled,
     /// 仅 CodeArts 源模型且 codearts_enabled=false（同 WbDisabled 语义镜像）
     CodeArtsDisabled,
+    /// 显式锁定的 DuMate 目录没有该模型；不得回退或静默改写。
+    UnknownDuMateModel(String),
     /// 仅 Trae 源模型且 trae_enabled=false（同族镜像；Trae 开关默认开，
     /// 关闭属用户显式动作，与"池耗尽 503"区分开）
     TraeDisabled,
@@ -347,6 +354,8 @@ struct ModelSources {
     /// CodeArts 源：CodeArts 目录命中（Some(目录归一化 model_id)）；
     /// upstreamKey 等请求素材由执行路径经 codearts_catalog::resolve 再查
     codearts: Option<String>,
+    /// DuMate 源：只发布七个有实证的名字，未知模型不回退 model-text。
+    dumate: Option<String>,
     /// custom 上游组（P1::find_enabled_all 结果，空 = 无 custom 源；v3 第四源：
     /// 与 buddy/trae/qoder 并列参与源集合判定与 fallback 管线，组内选路/熔断
     /// 由 custom_lb 在执行路径自理，pool_health 仅判「任一上游未熔断」）
@@ -387,6 +396,9 @@ impl ModelSources {
         if self.codearts.is_some() && codearts_enabled {
             n += 1;
         }
+        if self.dumate.is_some() {
+            n += 1;
+        }
         // custom 上游组（v3 第四源）：组非空即独立失败域计数（组内熔断细节由
         // pool_health 判定，此处只算源存在性）
         if !self.custom.is_empty() {
@@ -408,6 +420,7 @@ impl ModelSources {
             TargetPool::Qoder => self.qoder.is_some(),
             TargetPool::CodeArts => self.codearts.is_some(),
             TargetPool::Custom => !self.custom.is_empty(),
+            TargetPool::DuMate => self.dumate.is_some(),
         }
     }
 
@@ -434,6 +447,8 @@ impl ModelSources {
             }
             TargetPool::Qoder => self.qoder.is_some() && qoder_enabled,
             TargetPool::CodeArts => self.codearts.is_some() && codearts_enabled,
+            // DuMate 无独立调度开关：目录命中即源，账号健康由 pool_health 判定。
+            TargetPool::DuMate => self.dumate.is_some(),
             // v3：custom 为真源判定（原恒 false 仅为匹配穷尽）——组非空即可候选，
             // 全熔断由 pool_health 拦截走 fallback
             TargetPool::Custom => !self.custom.is_empty(),
@@ -502,6 +517,8 @@ fn bind_pool_order(b: &str) -> Vec<TargetPool> {
     } else if b == "codearts" {
         // CodeArts 绑定：CodeArts 优先，Buddy/Trae 兜底
         vec![TargetPool::CodeArts, TargetPool::Buddy, TargetPool::Trae]
+    } else if b == "dumate" {
+        vec![TargetPool::DuMate]
     } else {
         vec![TargetPool::Buddy, TargetPool::Trae]
     }
@@ -544,6 +561,11 @@ pub fn resolve_target(
         Some((pool, bare)) => (Some(pool), bare),
         None => (None, model),
     };
+    if forced_pool == Some(TargetPool::DuMate)
+        && crate::tasks::dumate_catalog::find(model).is_none()
+    {
+        return Err(DispatchError::UnknownDuMateModel(model.to_string()));
+    }
     // v3（P4）：⓪ custom 短路已移除——custom 为独立源，与前缀锁定解耦：
     // 源集合照常收集（下方 sources.custom 填充），前缀锁定只影响候选序
     //（custom/xxx = 单池候选直达；同名多源默认按统一调度规则、custom 尾部兜底）。
@@ -693,11 +715,12 @@ pub fn resolve_target(
     // ③⁻ CodeArts 源判定：目录 canonical 命中（upstream_key/model_id 由执行路径
     // 再查 codearts_catalog::resolve；此处只做源存在性与归一化 id 判定）
     let codearts_hit = crate::tasks::codearts_catalog::resolve(model).map(|(_, id)| id);
+    let dumate_hit = crate::tasks::dumate_catalog::find(model).map(|m| m.id.to_string());
     let trae_final = if buddy_hit.is_none() {
         if in_trae(model) {
             // 整名命中：真模型名透传，不做任何后缀剥离
             (model.to_string(), None, false)
-        } else if qoder_hit.is_some() || codearts_hit.is_some() {
+        } else if qoder_hit.is_some() || codearts_hit.is_some() || dumate_hit.is_some() {
             // Qoder / CodeArts 目录命中且整名未命中 Trae 列表：跳过后缀剥离，整名保留
             // （剥离只服务 WB/Trae 侧机制，此处剥离会把其专属模型改写为
             // 基名误路由 Trae）
@@ -741,7 +764,10 @@ pub fn resolve_target(
     // Trae 透传语义收窄：Qoder 目录命中的模型不再默认透传 Trae（透传会让
     // Trae 上游报「模型不存在」；显式在 Trae 列表中的仍按双源处理）
     let trae_hit = !trae_model_disabled
-        && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none())
+        && ((buddy_hit.is_none()
+            && qoder_hit.is_none()
+            && codearts_hit.is_none()
+            && dumate_hit.is_none())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
     let sources = ModelSources {
         buddy: buddy_hit,
@@ -753,6 +779,7 @@ pub fn resolve_target(
         trae_final,
         qoder: qoder_hit,
         codearts: codearts_hit,
+        dumate: dumate_hit,
         // v3 第四源：custom 上游组（P1 find_enabled_all，与 buddy/qoder 判定并列
         // 全量收集后按序筛选同构；命中信息由执行路径重新按 data_dir 读取一致性
         // 由 config_cache 5s TTL 保证，此处仅做源存在性与健康判定）
@@ -789,6 +816,7 @@ pub fn resolve_target(
         )
         && !(sources.qoder.is_some() && qoder_enabled)
         && !(sources.codearts.is_some() && codearts_enabled)
+        && sources.dumate.is_none()
         && sources.custom.is_empty()
     {
         return Err(DispatchError::WbDisabled);
@@ -799,6 +827,7 @@ pub fn resolve_target(
         && sources.buddy.is_none()
         && !qoder_enabled
         && sources.codearts.is_none()
+        && sources.dumate.is_none()
         && sources.custom.is_empty()
     {
         return Err(DispatchError::QoderDisabled);
@@ -809,6 +838,7 @@ pub fn resolve_target(
         && sources.buddy.is_none()
         && sources.qoder.is_none()
         && !codearts_enabled
+        && sources.dumate.is_none()
         && sources.custom.is_empty()
     {
         return Err(DispatchError::CodeArtsDisabled);
@@ -819,6 +849,7 @@ pub fn resolve_target(
         && sources.buddy.is_none()
         && sources.qoder.is_none()
         && sources.codearts.is_none()
+        && sources.dumate.is_none()
         && !trae_enabled
         && sources.custom.is_empty()
     {
@@ -1150,6 +1181,15 @@ pub fn resolve_target(
                                 .unwrap_or(60);
                             DispatchError::PoolCooling(TargetPool::CodeArts, secs)
                         }
+                        (TargetPool::DuMate, FallbackReason::PoolCooling) => {
+                            let secs = state
+                                .dumate_pool
+                                .soft_cooldown_stats()
+                                .1
+                                .map(|t| t.saturating_sub(now_ts()).max(1))
+                                .unwrap_or(60);
+                            DispatchError::PoolCooling(TargetPool::DuMate, secs)
+                        }
                         (p, _) => DispatchError::NoHealthy(p, Some(pool_reasons.join(","))),
                     });
                 }
@@ -1269,6 +1309,7 @@ fn smart_pool_order(
     let buddy_ai_stats = state.buddy_ai_pool.stats();
     let qoder_stats = state.qoder_pool.stats();
     let codearts_stats = state.codearts_pool.stats();
+    let dumate_stats = state.dumate_pool.stats();
     // 倍率数据源：Buddy = wb 目录原始值（0 = 免费）；Trae = 官网同步声明值（None = 未声明）；
     // Qoder = 目录 credits 文本解析（"x0.1 credits" → 0.1）。
     // 各列表均为内存缓存，热路径零磁盘读
@@ -1325,6 +1366,8 @@ fn smart_pool_order(
             TargetPool::BuddyAi => (buddy_ai_stats, buddy_rate),
             TargetPool::Qoder => (qoder_stats, qoder_rate),
             TargetPool::CodeArts => (codearts_stats, codearts_rate),
+            // DuMate 无名义倍率与积分：排序键保持 None，不发明数值。
+            TargetPool::DuMate => (dumate_stats, None),
             // custom：到期 = i64::MAX 后置、倍率 = 组内最小 rate 正常参与、
             // 积分和 = f64::MIN（-total = f64::MAX，第三键后置）
             TargetPool::Custom => ((None, f64::MIN), custom_rate),
@@ -1483,6 +1526,18 @@ fn pool_health(
             }
             Ok(())
         }
+        TargetPool::DuMate => {
+            if state.dumate_pool.has_selectable_in(allowed, false) {
+                Ok(())
+            } else {
+                let (soft_cooling, _) = state.dumate_pool.soft_cooldown_stats();
+                if soft_cooling > 0 {
+                    Err(FallbackReason::PoolCooling)
+                } else {
+                    Err(FallbackReason::NoHealthyAccount)
+                }
+            }
+        }
         // v3：custom 上游组健康判定——任一上游「未熔断且在 Key 白名单内」即可候选
         // （M-2 预检感知白名单，与 custom_lb::pick_upstream 执行侧同口径：白名单
         // 排除组内全部健康条目时判不健康走 fallback，避免执行侧 pick_next 返回
@@ -1532,6 +1587,7 @@ fn final_model_for(pool: TargetPool, sources: &ModelSources, request_model: &str
         // CodeArts：目录归一化 model_id（执行路径据此 resolve 请求素材）
         TargetPool::CodeArts => sources.codearts.clone().unwrap_or_default(),
         TargetPool::Custom => request_model.to_string(),
+        TargetPool::DuMate => sources.dumate.clone().unwrap_or_default(),
     }
 }
 
@@ -1545,6 +1601,7 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
         // CodeArts：思考档位由执行路径按请求体注入（上游兼容 OpenAI reasoning_effort）
         TargetPool::CodeArts => None,
         TargetPool::Custom => None,
+        TargetPool::DuMate => None,
     }
 }
 
@@ -1553,7 +1610,12 @@ fn effort_for(pool: TargetPool, sources: &ModelSources) -> Option<String> {
 fn max_mode_for(pool: TargetPool, sources: &ModelSources) -> bool {
     match pool {
         TargetPool::Trae => sources.trae_final.2,
-        TargetPool::Buddy | TargetPool::BuddyAi | TargetPool::Custom | TargetPool::Qoder | TargetPool::CodeArts => false,
+        TargetPool::Buddy
+        | TargetPool::BuddyAi
+        | TargetPool::Custom
+        | TargetPool::Qoder
+        | TargetPool::CodeArts
+        | TargetPool::DuMate => false,
     }
 }
 
@@ -1583,7 +1645,9 @@ fn take_sticky(state: &Arc<ApiSharedState>, key: &str) -> Option<TargetPool> {
 /// 两条链路独立，此处取 pool 变体是正确取值
 fn pool_sticky_ttl_secs(state: &ApiSharedState, pool: TargetPool) -> u64 {
     let cell = match pool {
-        TargetPool::Trae | TargetPool::Custom => &state.trae_pool_sticky_ttl_secs,
+        TargetPool::Trae | TargetPool::Custom | TargetPool::DuMate => {
+            &state.trae_pool_sticky_ttl_secs
+        }
         TargetPool::Buddy => &state.wb_pool_sticky_ttl_secs,
         TargetPool::BuddyAi => &state.buddy_ai_pool_sticky_ttl_secs,
         TargetPool::Qoder => &state.qoder_pool_sticky_ttl_secs,
@@ -1732,6 +1796,12 @@ mod tests {
             codearts_sticky: super::super::wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: AtomicBool::new(true),
+            dumate_pool: super::super::pool::ApiPool::new(),
+            dumate_identity: None,
+            dumate_tokens: super::super::dumate_route::DuMateTokenCache::default(),
+            dumate_endpoints: std::sync::Mutex::new(
+                super::super::dumate_route::DuMateEndpoints::default(),
+            ),
             listen_host: std::sync::Mutex::new("127.0.0.1".to_string()),
             custom_upstream_sticky: std::sync::Mutex::new(std::collections::HashMap::new()),
             custom_lb_counters: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1909,7 +1979,15 @@ mod tests {
             Some((TargetPool::Buddy, "hy4"))
         );
         // v3 决策 B：custom/ 前缀锁池转正
-        assert_eq!(split_pool_prefix("custom/m1"), Some((TargetPool::Custom, "m1")));
+        assert_eq!(
+            split_pool_prefix("custom/m1"),
+            Some((TargetPool::Custom, "m1"))
+        );
+        assert_eq!(
+            split_pool_prefix("DUMATE/dm-auto-model/text.L0"),
+            Some((TargetPool::DuMate, "dm-auto-model/text.L0")),
+            "DuMate 前缀剥离后必须保留模型名里的斜杠"
+        );
         assert_eq!(split_pool_prefix("openai/gpt-4o"), None);
         assert_eq!(split_pool_prefix("trae/"), None);
         assert_eq!(split_pool_prefix("glm-5.3"), None);
@@ -1928,6 +2006,43 @@ mod tests {
         let r = f.resolve("buddy/glm-5.3").unwrap();
         assert_eq!(r.pool, TargetPool::Buddy);
         assert_eq!(r.model, "glm-5.3");
+    }
+
+    /// DuMate 前缀：目录外模型显式报错，不静默回落 model-text；目录内模型保持裸名，
+    /// 并在裸名多源时按固定序建立后续池链。
+    #[test]
+    fn t90_dumate_prefix_and_fallback_chain() {
+        let f = fixture(&["model-text"], None, Some(&policy_default()));
+        f.seed_healthy(true);
+        assert!(
+            matches!(
+                f.resolve_no_session("dumate/glm-5.3").unwrap_err(),
+                DispatchError::UnknownDuMateModel(m) if m == "glm-5.3"
+            ),
+            "未知 DuMate 模型必须显式失败"
+        );
+        f.state
+            .dumate_pool
+            .sync_from_dumate(&[crate::tasks::dumate_common::DuMateAccount {
+                id: "dm-test".into(),
+                name: "du".into(),
+                cookie_masked: "BDUSS=****".into(),
+                group_id: String::new(),
+                note: String::new(),
+                enabled: true,
+                has_credential: true,
+                added_at: 0,
+            }]);
+        let r = f.resolve_no_session("dumate/model-text").unwrap();
+        assert_eq!(r.pool, TargetPool::DuMate);
+        assert_eq!(r.model, "model-text", "目录 id 不得改写成其他模型");
+        assert!(r.fallback_chain.is_empty(), "前缀锁池不建立跨池链");
+        let r = f.resolve_no_session("model-text").unwrap();
+        assert_eq!(r.pool, TargetPool::Trae);
+        assert!(r
+            .fallback_chain
+            .iter()
+            .any(|c| c.pool == TargetPool::DuMate && c.model == "model-text"));
     }
 
     /// 锁定池无该模型源/池耗尽 → NoHealthy(锁定池)，不回退其他池、不误报 Trae
@@ -2434,6 +2549,7 @@ mod tests {
             qoder: Some("qmodel".into()),
             codearts: None,
             custom: Vec::new(),
+            dumate: None,
         };
         let reason = pool_health(&f.state, TargetPool::Qoder, &sources, true, None)
             .expect_err("积分维度整池排除应判不健康");
@@ -2474,6 +2590,7 @@ mod tests {
             qoder: None,
             codearts: Some("camodel".into()),
             custom: Vec::new(),
+            dumate: None,
         };
         let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
             .expect_err("零积分整池排除应判不健康");
@@ -3438,6 +3555,7 @@ mod tests {
             qoder: None,
             codearts: None,
             custom: Vec::new(),
+            dumate: None,
         };
         let sources = mk_sources("kimi");
 
@@ -3734,6 +3852,7 @@ mod tests {
             qoder: None,
             codearts: Some("deepseek-v4.1-flash".into()),
             custom: Vec::new(),
+            dumate: None,
         };
         // 初始：池健康
         assert!(
@@ -3766,6 +3885,7 @@ mod tests {
             qoder: None,
             codearts: Some("deepseek-v4.1-flash".into()),
             custom: Vec::new(),
+            dumate: None,
         };
         let reason = pool_health(&f.state, TargetPool::CodeArts, &sources, true, None)
             .expect_err("空池应判不健康");

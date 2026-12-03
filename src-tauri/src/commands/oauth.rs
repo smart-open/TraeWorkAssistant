@@ -2445,6 +2445,7 @@ mod oauth_tests {
             buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            dumate_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         };
         (d, state)
     }

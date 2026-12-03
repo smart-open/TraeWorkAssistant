@@ -121,6 +121,23 @@ pub fn continue_stream_on_next_pool(
                 );
                 return true;
             }
+            TargetPool::DuMate => {
+                log_cross_pool(shared, from, cand);
+                super::dumate_route::run_dumate_stream(
+                    shared,
+                    body_vec,
+                    &cand.model,
+                    proto,
+                    key_id,
+                    chat_id,
+                    tx,
+                    start_ts,
+                    guard,
+                    encoded,
+                    rest,
+                );
+                return true;
+            }
             // 第一期暂不支持（Trae 流核心未抽出 / Custom 组内自冗余）：跳过该候选
             TargetPool::Trae | TargetPool::Custom => {}
         }

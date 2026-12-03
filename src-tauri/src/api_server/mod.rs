@@ -9,6 +9,7 @@ pub mod custom_models;
 pub mod custom_route;
 pub mod cross_pool;
 pub mod dispatch;
+pub mod dumate_route;
 pub mod efforts;
 pub mod gateway_settings;
 pub mod models_sync;
@@ -214,6 +215,14 @@ pub struct ApiSharedState {
     pub codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64,
     /// CodeArts 指纹清洗开关（预留，精简版不消费）
     pub codearts_sanitize: std::sync::atomic::AtomicBool,
+    // ── DuMate 上游（网页 Cookie → app token，普通资源池）────────────────────
+    /// DuMate 账号池：只存非敏感账号快照，Cookie 由 identity 回调按需从 vault 读取。
+    pub dumate_pool: ApiPool,
+    pub dumate_identity: Option<Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
+    /// 每账号内存 token 缓存与刷新单飞；不落盘。
+    pub dumate_tokens: dumate_route::DuMateTokenCache,
+    /// 仅测试注入的本地端点；生产固定为 DuMate 官方域名，无用户配置项。
+    pub dumate_endpoints: Mutex<dumate_route::DuMateEndpoints>,
     // ── Buddy 国际版（buddy-ai）独立池（§3.4 隔离清单）─────────────────────
     /// buddy-ai 上游账号池：与 wb 池并列的独立池实例（§3.1 硬约束 1：禁止混居；
     /// 阶段 1 仅注册 + healthz selectable，dispatch 接线在阶段 2）
@@ -306,6 +315,10 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         codearts_sticky: wb_sticky::StickyStore::default(),
         codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+        dumate_pool: pool::ApiPool::new(),
+        dumate_identity: None,
+        dumate_tokens: dumate_route::DuMateTokenCache::default(),
+        dumate_endpoints: Mutex::new(dumate_route::DuMateEndpoints::default()),
         trae_sticky: wb_sticky::StickyStore::default(),
         buddy_ai_pool: pool::ApiPool::new(),
         buddy_ai_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -1218,6 +1231,10 @@ mod inflight_tests {
             codearts_sticky: wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+            dumate_pool: pool::ApiPool::new(),
+            dumate_identity: None,
+            dumate_tokens: dumate_route::DuMateTokenCache::default(),
+            dumate_endpoints: Mutex::new(dumate_route::DuMateEndpoints::default()),
             trae_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),

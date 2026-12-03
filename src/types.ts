@@ -666,7 +666,7 @@ export interface ApiLogEntry {
   path: string;
   /** 网关 API Key 展示名（匿名 = "-"） */
   keyName: string;
-  /** 实际服务池（trae/buddy/buddy-ai/qoder/custom；调度早退行 = "-"） */
+  /** 实际服务池（trae/buddy/buddy-ai/qoder/custom/dumate；调度早退行 = "-"） */
   pool: string;
   model: string;
   /** 实际服务账号名（未取号 = "-"） */
@@ -680,6 +680,8 @@ export interface ApiLogEntry {
   ttfbMs?: number | null;
   /** custom 池阶段标记 */
   stage?: string | null;
+  /** DuMate 上游真实后端模型（响应头 X-Dumate-Gw-Realmodel；其余池为空） */
+  realModel?: string | null;
   /** 失败原因（落行管线既有脱敏口径） */
   error?: string | null;
 }
@@ -733,7 +735,7 @@ export interface ApiServiceStatus {
  *  disabled 为 L1 显式静态禁用（issue #145 渠道内单模型开关，meta.enabled=false），
  *  与运行时 enabled 徽章不同构：disabled 源不参与调度且不对外发布） */
 export interface UnifiedModelSource {
-  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts';
+  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts' | 'dumate';
   rate: number | null;
   enabled: boolean;
   /** L1 显式禁用（issue #145）：true = 该源被管理端单模型开关停用 */

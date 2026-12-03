@@ -192,6 +192,7 @@ pub async fn do_start(
     let qoder_pool = ApiPool::new();
     let buddy_ai_pool = ApiPool::new();
     let codearts_pool = ApiPool::new();
+    let dumate_pool = ApiPool::new();
     // 冷却/禁用标记落 app.log（F-80）：四池注入 (data_dir, 池标签)，
     // note_error 打冷却/禁用时同步写 `account cooldown: pool=…` 便于排查跨池回退链路
     pool.set_log_ctx(&state.data_dir, "trae");
@@ -199,6 +200,7 @@ pub async fn do_start(
     qoder_pool.set_log_ctx(&state.data_dir, "qoder");
     buddy_ai_pool.set_log_ctx(&state.data_dir, "buddy-ai");
     codearts_pool.set_log_ctx(&state.data_dir, "codearts");
+    dumate_pool.set_log_ctx(&state.data_dir, "dumate");
     // 账号保留剩余积分（issue #91）：调度策略统一配置，启动时四池应用
     //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置。
     // M3 审查修复：buddy-ai 池补齐——原先冷启动漏设，调度策略保存前启动的服务
@@ -209,8 +211,16 @@ pub async fn do_start(
     qoder_pool.set_reserve_credits(reserve_credits);
     buddy_ai_pool.set_reserve_credits(reserve_credits);
     codearts_pool.set_reserve_credits(reserve_credits);
-    let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
-        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool);
+    let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count, _dumate_count) =
+        apply_pool_snapshot(
+            state,
+            &pool,
+            &wb_pool,
+            &qoder_pool,
+            &buddy_ai_pool,
+            &codearts_pool,
+            &dumate_pool,
+        );
 
     let healthy_count = pool.diagnose().iter().filter(|d| d.reason.starts_with("healthy")).count();
     fs_utils::app_log(
@@ -247,6 +257,11 @@ pub async fn do_start(
         ),
     );
     wb_pool.set_strategy(wb_strategy);
+
+    fs_utils::app_log(
+        &state.data_dir,
+        &format!("API服务启动-DuMate池: accounts={}", dumate_pool.count()),
+    );
 
     // Qoder 池启动概况（p3-3 + 池内策略）：开关默认 false，未启用时不产生告警噪音；
     // qoder_strategy 空 = 跟随 Trae 池策略（wb_strategy 已改公平轮转专属默认，不在此列）
@@ -510,6 +525,16 @@ pub async fn do_start(
             pool_file.codearts_pool_sticky_ttl_secs,
         ),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+        dumate_pool,
+        dumate_identity: Some({
+            let data_dir = state.data_dir.clone();
+            std::sync::Arc::new(move |id: &str| {
+                crate::tasks::dumate_common::load_cookie(&data_dir, id)
+                    .ok_or_else(|| "DuMate Cookie 缺失或不可读".to_string())
+            })
+        }),
+        dumate_tokens: crate::api_server::dumate_route::DuMateTokenCache::default(),
+        dumate_endpoints: Mutex::new(crate::api_server::dumate_route::DuMateEndpoints::default()),
     });
 
     // per-pool 三参数热应用（F-76②/F-77 拆分版）：账号并发上限 / 池粘性 TTL /
@@ -1116,12 +1141,13 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
                     &rt.shared.qoder_pool,
                     &rt.shared.buddy_ai_pool,
                     &rt.shared.codearts_pool,
+                    &rt.shared.dumate_pool,
                 )),
                 None => Err("网关已停止".to_string()),
             };
             drop(guard);
             match reload_result {
-                Ok((_, wb_n, wb_total, _, _)) => {
+                Ok((_, wb_n, wb_total, _, _, _)) => {
                     fs_utils::app_log(
                         &data_dir,
                         &format!("池一致性巡检: WB 池热重载完成（入池 {wb_n} / 上游 {wb_total} 个账号）"),
@@ -1394,7 +1420,8 @@ fn merge_pool_expire_times(rc: &RemainingCreditsFile) -> std::collections::HashM
 
 /// 池装配公共逻辑（do_start 构建 / 凭据变更热重载共用）：
 /// 读取 vault 账号 + 池配置 + 分组 + 冷却 + 积分 + 设备映射，全量重建三池内条目。
-/// 返回 (trae 池条目数, wb 白名单长度, wb 账号总数, qoder 池条目数, codearts 池条目数) 供调用方记日志。
+/// 返回六池条目摘要供调用方记日志；DuMate 以 vault 实际可读性装配。
+/// 返回 (trae 池条目数, wb 白名单长度, wb 账号总数, qoder 池条目数, codearts 池条目数, dumate 池条目数) 供调用方记日志。
 fn apply_pool_snapshot(
     state: &AppState,
     pool: &ApiPool,
@@ -1402,7 +1429,8 @@ fn apply_pool_snapshot(
     qoder_pool: &ApiPool,
     buddy_ai_pool: &ApiPool,
     codearts_pool: &ApiPool,
-) -> (usize, usize, usize, usize, usize) {
+    dumate_pool: &ApiPool,
+) -> (usize, usize, usize, usize, usize, usize) {
     let accounts = crate::vault::load_accounts(state);
     let pool_file = load_pool_file(&state.data_dir);
     let groups_file: crate::models::GroupsFile =
@@ -1588,10 +1616,12 @@ fn apply_pool_snapshot(
         .iter()
         .filter_map(|a| {
             let id = a.get("id").and_then(Value::as_str)?.to_string();
-            let group_ok = codearts_group_filter
+            let group_ok = codearts_group_filter.as_ref().map_or(true, |f| {
+                f.contains(a.get("group_id").and_then(Value::as_str).unwrap_or(""))
+            });
+            let tag_ok = codearts_tag_filter
                 .as_ref()
-                .map_or(true, |f| f.contains(a.get("group_id").and_then(Value::as_str).unwrap_or("")));
-            let tag_ok = codearts_tag_filter.as_ref().map_or(true, |t| t.contains(&id));
+                .map_or(true, |t| t.contains(&id));
             if !group_ok || !tag_ok {
                 return None;
             }
@@ -1623,7 +1653,17 @@ fn apply_pool_snapshot(
         pool_file.codearts_enabled_uids.clone()
     };
     codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
-    (pool.count(), wb_uids.len(), wb_accounts.len(), qoder_pool.count(), codearts_pool.count())
+    dumate_pool.sync_from_dumate(&crate::tasks::dumate_common::load_usable_accounts(
+        &state.data_dir,
+    ));
+    (
+        pool.count(),
+        wb_uids.len(),
+        wb_accounts.len(),
+        qoder_pool.count(),
+        codearts_pool.count(),
+        dumate_pool.count(),
+    )
 }
 
 /// 网关运行中热重载两池（凭据/成员变更联动）：OAuth 重登、refresh_token 刷新、
@@ -1637,18 +1677,22 @@ pub fn reload_pools_if_running(
 ) {
     let guard = safe_lock(runtime);
     let Some(rt) = guard.as_ref() else { return };
-    let (trae, wb_uids, wb_total, qoder, codearts) = apply_pool_snapshot(
+    let (trae, wb_uids, wb_total, qoder, codearts, dumate) = apply_pool_snapshot(
         state,
         &rt.shared.pool,
         &rt.shared.wb_pool,
         &rt.shared.qoder_pool,
         &rt.shared.buddy_ai_pool,
         &rt.shared.codearts_pool,
+        &rt.shared.dumate_pool,
     );
+    rt.shared
+        .dumate_tokens
+        .prune(&crate::tasks::dumate_common::account_ids(&state.data_dir));
     fs_utils::app_log(
         &state.data_dir,
         &format!(
-            "API服务池热重载(凭据/成员变更联动): trae_pool={trae} wb_whitelist={wb_uids} wb_accounts={wb_total} qoder_pool={qoder} codearts_pool={codearts}"
+            "API服务池热重载(凭据/成员变更联动): trae_pool={trae} wb_whitelist={wb_uids} wb_accounts={wb_total} qoder_pool={qoder} codearts_pool={codearts} dumate_pool={dumate}"
         ),
     );
 }
@@ -2213,6 +2257,16 @@ pub fn codearts_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>)
     }
 }
 
+/// 返回运行中 DuMate 池的实时状态；服务未运行时返回空数组。
+#[tauri::command]
+pub fn dumate_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>) -> Vec<PoolStatus> {
+    let guard = safe_lock(&runtime);
+    match guard.as_ref() {
+        Some(rt) => rt.shared.dumate_pool.status_list(),
+        None => vec![],
+    }
+}
+
 /// 手动同步 CodeArts 模型目录（资源调度页「立即同步」按钮；与 scheduler/CLI 同款）。
 #[tauri::command]
 pub async fn codearts_catalog_sync(state: State<'_, AppState>) -> Result<usize, String> {
@@ -2221,6 +2275,7 @@ pub async fn codearts_catalog_sync(state: State<'_, AppState>) -> Result<usize, 
         jwt_refresh_lock: state.inner().jwt_refresh_lock.clone(),
         qoder_pool_lock: state.inner().qoder_pool_lock.clone(),
         codearts_pool_lock: state.inner().codearts_pool_lock.clone(),
+        dumate_pool_lock: state.inner().dumate_pool_lock.clone(),
         wb_pool_lock: state.inner().wb_pool_lock.clone(),
         buddy_ai_pool_lock: state.inner().buddy_ai_pool_lock.clone(),
         doubao_pool_lock: state.inner().doubao_pool_lock.clone(),
@@ -2570,6 +2625,7 @@ pub async fn qoder_catalog_sync(state: State<'_, AppState>) -> Result<usize, Str
         jwt_refresh_lock: state.inner().jwt_refresh_lock.clone(),
         qoder_pool_lock: state.inner().qoder_pool_lock.clone(),
         codearts_pool_lock: state.inner().codearts_pool_lock.clone(),
+        dumate_pool_lock: state.inner().dumate_pool_lock.clone(),
         wb_pool_lock: state.inner().wb_pool_lock.clone(),
         buddy_ai_pool_lock: state.inner().buddy_ai_pool_lock.clone(),
         doubao_pool_lock: state.inner().doubao_pool_lock.clone(),
@@ -2973,6 +3029,7 @@ pub fn api_unified_models(
         qoder_flash_free,
         codearts_enabled,
         codearts_ok,
+        dumate_ok,
     ) = match safe_lock(&runtime).as_ref() {
         Some(rt) => {
             let s = &rt.shared;
@@ -2992,6 +3049,7 @@ pub fn api_unified_models(
                     .load(std::sync::atomic::Ordering::Relaxed),
                 s.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed),
                 s.codearts_pool.has_selectable(),
+                s.dumate_pool.has_selectable(),
             )
         }
         None => {
@@ -3007,11 +3065,12 @@ pub fn api_unified_models(
                 pf.qoder_flash_free_rate,
                 pf.codearts_enabled,
                 true,
+                crate::tasks::dumate_common::has_usable_accounts(&state.data_dir),
             )
         }
     };
     let data_dir = state.data_dir.clone();
-    let mut list = crate::api_server::unified_catalog::unified_models_ex(
+    let mut list = crate::api_server::unified_catalog::unified_models_ex_with_dumate(
         &data_dir,
         wb_enabled,
         trae_ok,
@@ -3020,6 +3079,7 @@ pub fn api_unified_models(
         Some((buddy_ai_enabled, buddy_ai_ok)),
         qoder_flash_free,
         Some((codearts_enabled, codearts_ok)),
+        dumate_ok,
     );
     if available_only.unwrap_or(false) {
         // issue #145：可用口径须含 L1 静态禁用——disabled 源不承接请求，不能计为可用

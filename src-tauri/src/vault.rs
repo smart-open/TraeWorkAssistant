@@ -67,12 +67,10 @@ fn snapshot_stamp(path: &Path) -> Option<std::time::SystemTime> {
 // 后到者进锁时 mtime 已变 → 重开拿到对方键 → 再写自己的，互不吞键。
 // 锁名 `Global\AIWorkAssistant.vault.save.{data_dir哈希前16}`（新增保护，
 // 无历史命名兼容包袱；scope 单段点分——内核对象命名空间无目录层级）
+#[cfg(windows)]
 struct VaultWriteGuard {
-    #[cfg(windows)]
     handle: windows_sys::Win32::Foundation::HANDLE,
-    /// 仅占类型（零大小），使 windows 版 Self 不实现 Send——ReleaseMutex 须由
-    /// 获得所有权的线程调用，跨线程释放静默失败（对齐 tasks 侧 CrossProcLock）
-    #[cfg(windows)]
+    /// 仅占类型（零大小），使 Self 不实现 Send——ReleaseMutex 须由获得所有权的线程调用。
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
@@ -552,7 +550,17 @@ pub fn ns_set(data_dir: &Path, ns: &str, key: &str, v: &serde_json::Value) -> Re
 
 /// 删除命名空间凭证（失败仅日志，不阻断上层删除流程——残留加密记录无碍安全）
 pub fn ns_remove(data_dir: &Path, ns: &str, key: &str) {
-    let result = with_open_write(data_dir, |sh| {
+    if let Err(e) = ns_remove_checked(data_dir, ns, key) {
+        fs_utils::app_log(
+            data_dir,
+            &format!("vault: 删除 {ns}:{key} 凭证失败（残留加密记录无碍安全）: {e}"),
+        );
+    }
+}
+
+/// 删除命名空间凭证并把失败交给调用方；用于账号删除必须确认 secret 已移除的场景。
+pub fn ns_remove_checked(data_dir: &Path, ns: &str, key: &str) -> Result<(), String> {
+    with_open_write(data_dir, |sh| {
         let client = sh
             .get_client(CLIENT_PATH.to_vec())
             .map_err(|e| format!("获取 vault client 失败: {e}"))?;
@@ -561,10 +569,7 @@ pub fn ns_remove(data_dir: &Path, ns: &str, key: &str) {
             .delete(&ns_vault_key(ns, key))
             .map_err(|e| format!("vault 删除失败: {e}"))?;
         sh.save().map_err(|e| format!("vault 快照落盘失败: {e}"))
-    });
-    if let Err(e) = result {
-        fs_utils::app_log(data_dir, &format!("vault: 删除 {ns}:{key} 凭证失败（残留加密记录无碍安全）: {e}"));
-    }
+    })
 }
 
 // ---------------- 公共 API ----------------

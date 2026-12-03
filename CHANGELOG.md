@@ -1,8 +1,17 @@
+<!-- markdownlint-disable MD024 -->
 # 更新日志
 
 本文件记录 AI Work 助手（ai-work-assistant，原 Trae Work Assistant）的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
 > 条目以「用户可感知的行为变化」为准；实现细节、根因分析与过程记录见 git 提交历史。
+
+---
+
+## [Unreleased]
+
+### 新功能
+
+- **DuMate 后端资源池**：网页 Cookie 经显式校验后入池，凭据只存独立 vault；支持 OpenAI / Anthropic / OpenAI Text 三个既有网关出口的流式与非流式请求，沿用现有账号池调度、冷却、会话粘性与跨池回退。模型目录只发布有证据的七个模型，不设名义倍率或独立调度开关；Cookie 更新、账号启停与删除即时热重载。
 
 ---
 
@@ -19,7 +28,6 @@
 - `cargo test`（1471 通过 / 0 失败 / 21 忽略，含本批回归用例）、`npx tsc --noEmit` 零错误、`npx vitest run`（103 用例）全部通过；`cargo check` 零新增警告。
 
 ---
-
 ## [3.9.8] · 2026-12-02 · CodeArts 凭证续期修复 + 池优先级归因修复
 
 ### 新功能
