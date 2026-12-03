@@ -1214,14 +1214,17 @@ fn models_entry_visible(
     buddy_ai_enabled: bool,
     dumate_enabled: bool,
 ) -> bool {
-    (wb_enabled
-        || buddy_ai_enabled
-        || (dumate_enabled
-            && m.sources.iter().any(|s| s.pool == "dumate" && !s.disabled))
-        || !m.sources.iter().all(|s| {
-            s.pool == "buddy" || s.pool == "buddy-ai" || s.pool == "dumate" || s.disabled
-        }))
-        && !m.sources.iter().all(|s| s.disabled)
+    !m.sources.iter().all(|s| s.disabled)
+        && m.sources.iter().any(|s| {
+            if s.disabled {
+                return false;
+            }
+            match s.pool {
+                "buddy" | "buddy-ai" => wb_enabled || buddy_ai_enabled,
+                "dumate" => dumate_enabled,
+                _ => true,
+            }
+        })
 }
 
 pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoResponse {
@@ -4364,17 +4367,26 @@ mod tests {
         // 纯 Trae 源未禁 + WB 关 → 保留（trae 不受 WB 准入约束）
         let trae_ok = um("m5", vec![src("trae", false)]);
         assert!(models_entry_visible(&trae_ok, false, false, false));
-        // DuMate 开关：纯 DuMate 源在开关关闭时不发布（默认关 = 安全 opt-in），
+        // DuMate 开关：纯 DuMate 源在开关关闭时不发布（无论 WB/BuddyAI 开启与否），
         // 开启后发布；多源条目不受影响（仍可由其他源服务）
         let dumate_only = um("glm-53", vec![src("dumate", false)]);
+        assert!(!models_entry_visible(&dumate_only, true, false, false));
+        assert!(!models_entry_visible(&dumate_only, false, true, false));
+        assert!(!models_entry_visible(&dumate_only, true, true, false));
         assert!(!models_entry_visible(&dumate_only, false, false, false));
         assert!(models_entry_visible(&dumate_only, false, false, true));
+        assert!(models_entry_visible(&dumate_only, true, true, true));
         let dual = um("model-text", vec![src("dumate", false), src("trae", false)]);
         assert!(models_entry_visible(&dual, false, false, false));
         // 开关只放行「确有 DuMate 源」的条目——不得顺带复活 WB 关闭时的 buddy 幽灵条目
         assert!(!models_entry_visible(&buddy_only, false, false, true));
         let buddy_src = um("m6", vec![src("buddy", false), src("dumate", false)]);
+        assert!(!models_entry_visible(&buddy_src, false, false, false));
         assert!(models_entry_visible(&buddy_src, false, false, true));
+        assert!(models_entry_visible(&buddy_src, true, false, false));
+        // 仅 WB 系源不被 dumate 开关复活（无论 dumate 开关如何均保持 false）
+        assert!(!models_entry_visible(&buddy_only, false, false, true));
+        assert!(!models_entry_visible(&buddy_only, false, false, false));
     }
 
     // ==================== P2 修复6：safe_slice 字符边界截断 ====================

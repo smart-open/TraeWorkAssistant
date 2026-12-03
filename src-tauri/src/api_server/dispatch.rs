@@ -2768,6 +2768,12 @@ mod tests {
             f.resolve_no_session("glm-53").unwrap_err(),
             DispatchError::DumateDisabled
         ));
+        // 关闭：多源前缀锁池（dumate/model-text）锁定 DuMate，因开关关闭同样归因为
+        // DumateDisabled（NoHealthy 携带 dumate=switch_off，指向开关关闭而非误导为账号耗尽）
+        assert!(matches!(
+            f.resolve_no_session("dumate/model-text").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::DuMate, Some(ref reasons)) if reasons.contains("dumate=switch_off")
+        ));
         // 关闭：多源裸名不选 DuMate（Trae 源服务，链上也不出现 DuMate）
         let r = f.resolve_no_session("model-text").unwrap();
         assert_eq!(r.pool, TargetPool::Trae);
