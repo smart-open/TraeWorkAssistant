@@ -353,7 +353,7 @@ function DispatchCenterCard({
     'buddy-ai': failed('BuddyAI 国际账号') || failed('资源池') ? unknownHealth('BuddyAI 国际账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.buddyAi, snapshotMetrics.buddyAiEnabled, 'pool'),
     qoder: failed('Qoder 账号') || failed('资源池') ? unknownHealth('Qoder 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.qoder, snapshotMetrics.qoderEnabled, 'pool'),
     codearts: failed('CodeArts 账号') || failed('资源池') ? unknownHealth('CodeArts 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.codearts, snapshotMetrics.codeartsEnabled, 'pool'),
-    custom: failed('自定义模型') ? unknownHealth('自定义模型') : poolNodeHealth(snapshotMetrics.dispatchHealth.trae, snapshotMetrics.customEnabledCount > 0, 'custom'),
+    custom: failed('自定义模型') ? unknownHealth('自定义模型') : poolNodeHealth(snapshotMetrics.dispatchHealth.trae, snapshotMetrics.customEnabledCount > 0, 'custom', snapshotMetrics.customEnabledCount),
     auto: { label: 'auto 智能兜底', detail: '对其余可用池智能兜底：积分先到期优先 → 免费 / 倍率小优先 → 剩余积分多优先。', tone: 'slate' },
   };
   if (healthLoading) {

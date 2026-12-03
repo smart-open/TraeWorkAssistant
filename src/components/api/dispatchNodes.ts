@@ -23,7 +23,7 @@ export const canonicalModelId = (model: string) => model.trim().toLowerCase();
 export function normalizeNodes(values: readonly string[]): DispatchNode[] {
   const result: DispatchNode[] = [];
   for (const value of values) {
-    const node = value.toLowerCase();
+    const node = value.trim().toLowerCase();
     if (VALID_NODES.has(node) && !result.includes(node as DispatchNode)) result.push(node as DispatchNode);
   }
   return result;
@@ -42,7 +42,8 @@ export function globalNodes(policy: DispatchPolicy): DispatchNode[] {
 export function modelNodes(policy: DispatchPolicy, model: string): DispatchNode[] {
   const chain = policy.per_model[canonicalModelId(model)];
   if (chain == null) return globalNodes(policy);
-  return policy.fallback ? chain : chain.slice(0, 1);
+  const nodes = normalizeNodes(chain);
+  return policy.fallback ? nodes : nodes.slice(0, 1);
 }
 
 /** 保存全局链：保留所有隐藏旧字段，并解除旧 fallback=false 的截断。 */

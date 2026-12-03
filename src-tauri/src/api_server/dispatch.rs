@@ -206,13 +206,19 @@ fn load_policy_uncached(data_dir: &Path) -> DispatchPolicy {
     // 防御：保留积分阈值负值归零（0 = 关闭过滤）
     p.reserve_credits = p.reserve_credits.max(0.0);
     // per_model 键统一 canonical_id（与目录归并/元数据覆盖层同语义），
-    // 值过滤非法节点（v4：保留 auto——模型级链内同样可写）
+    // 值规范化（合法池名统一小写、auto 保留、去空白、非法值剔除，与 p.nodes 同口径）
     p.per_model = p
         .per_model
         .drain()
-        .map(|(k, mut v)| {
-            v.retain(|s| TargetPool::parse(s).is_some() || is_auto_node(s));
-            (canonical_id(&k), v)
+        .map(|(k, v)| {
+            let canon_v = parse_chain(&v)
+                .into_iter()
+                .map(|n| match n {
+                    ChainNode::Pool(t) => t.as_str().to_string(),
+                    ChainNode::Auto => "auto".to_string(),
+                })
+                .collect();
+            (canonical_id(&k), canon_v)
         })
         // 空模型级链保留：命中时等价 [auto]，不能被误当作「未配置」回落全局链
         .collect();
@@ -2581,13 +2587,13 @@ mod tests {
         crate::store::db(&dir)
             .kv_set(
                 "dispatch_policy",
-                &json!({"nodes": ["trae", "bogus", "", "AUTO"], "per_model": {"m": ["auto", "wb"], "empty": []}}),
+                &json!({"nodes": ["trae", "bogus", "", "AUTO"], "per_model": {"m": [" AUTO ", "wb", "Trae"], "empty": []}}),
             )
             .unwrap();
         super::super::config_cache::invalidate(&dir, "dispatch_policy");
         let p = load_policy(&dir);
         assert_eq!(p.nodes, Some(vec!["trae".to_string(), "auto".to_string()]));
-        assert_eq!(p.per_model.get("m").map(|v| v.join(",")), Some("auto".to_string()));
+        assert_eq!(p.per_model.get("m").map(|v| v.join(",")), Some("auto,trae".to_string()));
         assert_eq!(p.per_model.get("empty"), Some(&vec![]));
         // 显式空链/缺省保持可区分（语义上均 ≡ [auto]，但存储形态不互写）
         crate::store::db(&dir).kv_set("dispatch_policy", &json!({"nodes": []})).unwrap();

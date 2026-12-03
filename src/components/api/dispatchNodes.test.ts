@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { DispatchPolicy } from '../../types';
+import type { DispatchNode, DispatchPolicy } from '../../types';
 import {
   addNode,
   availableNodes,
@@ -27,8 +27,8 @@ const policy = (patch: Partial<DispatchPolicy> = {}): DispatchPolicy => ({
 });
 
 describe('dispatchNodes（nodes 链纯函数）', () => {
-  it('清洗非法值、转小写并去重', () => {
-    expect(normalizeNodes(['Trae', 'auto', 'bogus', 'trae', 'CUSTOM'])).toEqual(['trae', 'auto', 'custom']);
+  it('清洗非法值、转小写、去除首尾空白并去重', () => {
+    expect(normalizeNodes([' Trae ', 'auto', 'bogus', 'trae', ' CUSTOM '])).toEqual(['trae', 'auto', 'custom']);
   });
 
   it('旧配置映射：smart → [auto]；priority → priority；fallback=false 仅首节点', () => {
@@ -67,11 +67,13 @@ describe('dispatchNodes（nodes 链纯函数）', () => {
     expect(canonicalModelId(' A B ')).toBe('a b');
   });
 
-  it('未绑定模型沿用全局链，显式空模型链仍等同 auto', () => {
+  it('未绑定模型沿用全局链，显式空模型链仍等同 auto，per_model 链规范化与去重', () => {
     const global = policy({ nodes: ['trae', 'auto'] });
     expect(modelNodes(global, 'gpt-unbound')).toEqual(['trae', 'auto']);
     expect(modelNodes({ ...global, per_model: { 'gpt-empty': [] } }, 'gpt-empty')).toEqual([]);
     expect(globalNodes({ ...global, per_model: { 'gpt-empty': [] } })).toEqual(['trae', 'auto']);
+    const rawPerModel = policy({ per_model: { 'gpt-raw': [' Trae ', 'auto', 'trae', 'invalid'] as unknown as DispatchNode[] } });
+    expect(modelNodes(rawPerModel, 'gpt-raw')).toEqual(['trae', 'auto']);
   });
 
   it('移动/添加/删除不修改原数组，越界安全', () => {
