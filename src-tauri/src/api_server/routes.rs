@@ -190,6 +190,16 @@ fn resolve_wb_target(
     // issue #26 白名单感知：降级候选 ∩ 白名单为空则跳过降级（原模型已过端点准入）
     let whitelist = unified_catalog::load_whitelist(&state.data_dir);
     let in_wl = |m: &str| unified_catalog::whitelist_allows(&whitelist, m);
+    // 审查 #19 对齐 dispatch 口径（issue #239 批次审查补齐）：/v1/responses 在
+    // wb 关 + 国际档开时整请求走 buddy-ai 池，双收录模型的降级候选若仅 CN 收录
+    // （如 hy4-preview），发往国际上游模型不存在——国际档开启且路由模型双收录时
+    // 候选须同时被 Intl 目录收录（t38/t38a 同语义：单收录路由模型不误伤，国际档
+    // 关闭时 buddy-ai 池不可用、CN 专属低价候选不得被排除）
+    let buddy_in_both = wb_catalog::find(&intl_catalog, &r.model).is_some();
+    let in_wl_intl = |m: &str| {
+        in_wl(m)
+            && (!intl_on || !buddy_in_both || wb_catalog::find(&intl_catalog, m).is_some())
+    };
     let (downgrade_reason, final_model) = if !intl_only
         && !model_lock
         && state.wb_bg_downgrade.load(std::sync::atomic::Ordering::Relaxed)
@@ -197,7 +207,7 @@ fn resolve_wb_target(
     {
         (
             "bg",
-            wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl)
+            wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl_intl)
                 .unwrap_or(r.model.clone()),
         )
     } else if !intl_only
@@ -208,7 +218,7 @@ fn resolve_wb_target(
     {
         (
             "longctx",
-            wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl)
+            wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl_intl)
                 .unwrap_or(r.model.clone()),
         )
     } else {
@@ -3899,6 +3909,35 @@ mod tests {
         for v in ["0", "false", "yes", "on", ""] {
             assert!(!header_model_lock(&mk(v)), "value `{}` 不应判锁定", v);
         }
+    }
+
+    // ==================== issue #239 批次审查：responses 降级候选 Intl 收录过滤 ====================
+
+    /// 与 dispatch t38/t38a 同口径的 /v1/responses 路径回归锁定：国际档开启 +
+    /// 双收录模型（glm-5.3 ∈ CN∩Intl，内置目录回退）时，resolve_wb_target 的
+    /// 降级候选须限 CN∩Intl 交集——wb 关 + intl 开时该请求整发 buddy-ai 池，
+    /// 仅 CN 收录的 hy4-preview 发往国际上游模型不存在。model_lock=true 时
+    /// 跳过降级刚性透传（fb2e0042 逃生口）
+    #[test]
+    fn resolve_wb_target_bg_downgrade_intl_filter_and_model_lock() {
+        let f = wl_fixture("t239wb");
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
+        let bg = serde_json::json!({"model": "glm-5.3", "max_tokens": 16,
+               "messages": [{"role": "user", "content": "生成标题"}]});
+        let r = resolve_wb_target(&f.state, "glm-5.3", &bg, false).expect("CN 目录命中");
+        assert_eq!(
+            r.0, "hy3",
+            "国际档开启 + 双收录 → 降级候选限 CN∩Intl 交集（hy4-preview 仅 CN 收录被排除）"
+        );
+        // 模型锁逃生口：true → 跳过降级，指定模型刚性透传
+        let r = resolve_wb_target(&f.state, "glm-5.3", &bg, true).expect("CN 目录命中");
+        assert_eq!(r.0, "glm-5.3", "model_lock → 跳过后台任务降级");
     }
 
     // ==================== 空 message 兜底（issue #71） ====================
