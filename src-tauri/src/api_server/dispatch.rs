@@ -277,6 +277,15 @@ pub struct Resolved {
     /// F-81：执行期跨池回退链——调度时点按候选序收集的全部健康池（不含本池，
     /// 本池耗尽时按序移交执行）；policy.fallback 关闭或前缀锁定时恒空
     pub fallback_chain: Vec<PoolCandidate>,
+    /// 降级改写生效标注（issue #239 可观测）：Some("bg"|"longctx") 表示本请求
+    /// 的 Buddy 候选经后台任务降级/长上下文降档改写且胜出池为 Buddy 源
+    /// （Buddy/BuddyAi——双收录模型可落国际池）——客户端请求模型 ≠ 实际服务
+    /// 模型的场景据此可辨（app_log 同步落 served 明细行）。
+    /// None = 未降级（含模型锁生效 / 候选改写后与原模型相同 / 非 Buddy 源胜出）
+    /// 当前消费面 = 调度测试断言（t239）+ app_log served 明细行；Phase 2 预留
+    /// 请求日志/用量看板展示（比照 fallback_from 口径）
+    #[allow(dead_code)]
+    pub degraded: Option<&'static str>,
 }
 
 /// F-81：跨池回退链单项（轻量，仅执行期跨池所需字段；模型名按池归一化完毕）
@@ -512,7 +521,17 @@ pub fn resolve_target(
     model: &str,
     body: &Value,
     key_id: Option<&str>,
+    model_lock: bool,
 ) -> Result<Resolved, DispatchError> {
+    // issue #239 模型锁：请求级逃生口——header `X-Aiwork-Model-Lock: 1`（路由层
+    // 解析后传入）或 body 字段 `aiwork_model_lock: true`（OpenAI 协议客户端直设；
+    // Anthropic 协议转换会丢未知字段，此类客户端走 header）。锁定后跳过后台任务
+    // 降级与长上下文降档，指定模型刚性透传，magpie 等中间路由可按需加锁
+    let model_lock = model_lock
+        || body
+            .get("aiwork_model_lock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     // 端点层 model 仅过滤非空未 trim：入口统一去空白（strip_route_suffix 后缀
     // 匹配 / canonical 比对 / Custom 条目查找均依赖干净形态，错误信息同步受益）
     let model = model.trim();
@@ -570,67 +589,80 @@ pub fn resolve_target(
         None
     };
     let buddy_intl_only = intl_hit.is_some();
+    // T5.6③ 后台任务降级（显式开启才生效）：标题/摘要类短请求 → 目录最低倍率模型
+    // issue #26 白名单感知：降级候选 ∩ 白名单为空则跳过降级（原模型已过端点准入）
+    // Intl 专属请求跳过降级：降级候选出自 CN 目录，替换后的模型 id 发往
+    // buddy-ai 池上游不存在（审查修复）
+    // issue #239 可观测性重构：降级计算从 buddy_hit 的 map 闭包提升至此——
+    // 改写结果（buddy_final_model/downgrade_reason）供 Resolved.degraded 标注与
+    // served 明细 app_log 使用；白名单加载仍以 cn_hit 为前提（非 CN 模型零开销）
+    let (buddy_final_model, mut downgrade_reason) = if cn_hit {
+        let whitelist = super::unified_catalog::load_whitelist(&state.data_dir);
+        let in_wl = |m: &str| super::unified_catalog::whitelist_allows(&whitelist, m);
+        // 审查 #19：双收录模型可能落 buddy-ai 池（Intl 上游）——降级候选出自
+        // CN 目录，若候选 id 不在 Intl 目录，降级后发往 buddy-ai 池上游不存在。
+        // buddy_in_both 时候选取 CN∩Intl 交集；单收录保持 CN 目录候选不变。
+        // Intl 收录过滤以国际档开启为前提（对齐 Intl 折入门控口径）：国际档
+        // 关闭时 buddy-ai 池不可用、请求必落 Buddy CN 池，CN 专属低价候选
+        // （如 hy4-preview 0.00，Intl 目录未收录）不得被排除（t38/t38a 回归锁定）
+        let in_wl_intl = |m: &str| {
+            in_wl(m)
+                && (!buddy_ai_enabled
+                    || !buddy_in_both
+                    || super::wb_catalog::find(&intl_catalog, m).is_some())
+        };
+        if !buddy_intl_only
+            && !model_lock
+            && state
+                .wb_bg_downgrade
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && wb_model_route::is_background_task(body)
+        {
+            (
+                wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl_intl)
+                    .unwrap_or_else(|| r.model.clone()),
+                "bg",
+            )
+        } else if !buddy_intl_only
+            && !model_lock
+            && state
+                .wb_longctx_downgrade
+                .load(std::sync::atomic::Ordering::Relaxed)
+            // F-76④ 长上下文降档：输入粗估超阈值（默认 100k token）→ flash 档模型
+            && wb_model_route::estimate_input_tokens(body)
+                >= wb_model_route::LONGCTX_TOKEN_THRESHOLD
+        {
+            (
+                wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl_intl)
+                    .unwrap_or_else(|| r.model.clone()),
+                "longctx",
+            )
+        } else {
+            (r.model.clone(), "")
+        }
+    } else {
+        (r.model.clone(), "")
+    };
+    // issue #239：候选改写失败回落原模型（如白名单交集为空）时降级未实际发生，
+    // reason 归一化为空——degraded 只标注真实改写
+    if buddy_final_model == r.model {
+        downgrade_reason = "";
+    }
+    // issue #184 修复（可观测性）：降级改写模型名必须落 app_log——
+    // 此前改写零日志，用户请求 A 实际服务 B 完全无感知，无从排查。
+    // 此处为选池前的候选改写（改写候选未必最终中选），日志注明
+    // 「实际生效以选池结果为准」，避免被读作已降级生效
+    if !downgrade_reason.is_empty() && buddy_final_model != r.model {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!(
+                "dispatch downgrade (候选改写，实际生效以选池结果为准): requested={} routed={} -> cn_candidate={} reason={}",
+                model, r.model, buddy_final_model, downgrade_reason
+            ),
+        );
+    }
     let buddy_hit = super::wb_catalog::find(&catalog, &r.model)
-            .map(|_| {
-                // T5.6③ 后台任务降级（显式开启才生效）：标题/摘要类短请求 → 目录最低倍率模型
-                // issue #26 白名单感知：降级候选 ∩ 白名单为空则跳过降级（原模型已过端点准入）
-                // Intl 专属请求跳过降级：降级候选出自 CN 目录，替换后的模型 id 发往
-                // buddy-ai 池上游不存在（审查修复）
-                let whitelist = super::unified_catalog::load_whitelist(&state.data_dir);
-                let in_wl = |m: &str| super::unified_catalog::whitelist_allows(&whitelist, m);
-                // 审查 #19：双收录模型可能落 buddy-ai 池（Intl 上游）——降级候选出自
-                // CN 目录，若候选 id 不在 Intl 目录，降级后发往 buddy-ai 池上游不存在。
-                // buddy_in_both 时候选取 CN∩Intl 交集；单收录保持 CN 目录候选不变。
-                // Intl 收录过滤以国际档开启为前提（对齐 Intl 折入门控口径）：国际档
-                // 关闭时 buddy-ai 池不可用、请求必落 Buddy CN 池，CN 专属低价候选
-                // （如 hy4-preview 0.00，Intl 目录未收录）不得被排除（t38/t38a 回归锁定）
-                let in_wl_intl = |m: &str| {
-                    in_wl(m)
-                        && (!buddy_ai_enabled
-                            || !buddy_in_both
-                            || super::wb_catalog::find(&intl_catalog, m).is_some())
-                };
-                let (final_model, downgrade_reason) =
-                    if !buddy_intl_only
-                    && state
-                    .wb_bg_downgrade
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    && wb_model_route::is_background_task(body)
-                {
-                    (
-                        wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl_intl)
-                            .unwrap_or_else(|| r.model.clone()),
-                        "bg",
-                    )
-                } else if !buddy_intl_only
-                    && state.wb_longctx_downgrade.load(std::sync::atomic::Ordering::Relaxed)
-                    // F-76④ 长上下文降档：输入粗估超阈值（默认 100k token）→ flash 档模型
-                    && wb_model_route::estimate_input_tokens(body)
-                        >= wb_model_route::LONGCTX_TOKEN_THRESHOLD
-                {
-                    (
-                        wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl_intl)
-                            .unwrap_or_else(|| r.model.clone()),
-                        "longctx",
-                    )
-                } else {
-                    (r.model.clone(), "")
-                };
-                // issue #184 修复（可观测性）：降级改写模型名必须落 app_log——
-                // 此前改写零日志，用户请求 A 实际服务 B 完全无感知，无从排查。
-                // 此处为选池前的候选改写（改写候选未必最终中选），日志注明
-                // 「实际生效以选池结果为准」，避免被读作已降级生效
-                if !downgrade_reason.is_empty() && final_model != r.model {
-                    crate::fs_utils::app_log(
-                        &state.data_dir,
-                        &format!(
-                            "dispatch downgrade (候选改写，实际生效以选池结果为准): requested={} routed={} -> cn_candidate={} reason={}",
-                            model, r.model, final_model, downgrade_reason
-                        ),
-                    );
-                }
-                (final_model, r.effort_hint.clone())
-            })
+            .map(|_| (buddy_final_model.clone(), r.effort_hint.clone()))
             .or(intl_hit);
 
     // ③ Trae 源判定：canonical_id 命中 Trae 模型列表；未命中任何目录时保持
@@ -903,13 +935,33 @@ pub fn resolve_target(
                     ));
                 }
                 record_sticky(state, sk, pool);
+                // issue #239 可观测：降级实际生效且粘性命中 Buddy 源时，落逐请求
+                // served 明细行（requested ≠ served 场景直接可辨）
+                let sticky_served = final_model_for(pool, &sources, model);
+                let degraded = if matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
+                    && !downgrade_reason.is_empty()
+                {
+                    Some(downgrade_reason)
+                } else {
+                    None
+                };
+                if degraded.is_some() {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "dispatch downgrade served: requested={} served={} pool={} reason={}",
+                            model, sticky_served, pool.as_str(), downgrade_reason
+                        ),
+                    );
+                }
                 return Ok(Resolved {
                     pool,
-                    model: final_model_for(pool, &sources, model),
+                    model: sticky_served,
                     effort_hint: effort_for(pool, &sources),
                     max_mode_hint: max_mode_for(pool, &sources),
                     fallback_from: None,
                     fallback_chain: sticky_chain,
+                    degraded,
                 });
             }
         }
@@ -1108,6 +1160,25 @@ pub fn resolve_target(
     // F-81：有胜出者 → 链已收齐，组装返回（fallback_from 语义不变：仅记录
     // 胜出前的首个失败池）；无胜出者才走下方耗尽块
     if let Some((pool, win_model, effort_hint, max_mode_hint)) = win {
+        // issue #239 可观测：降级实际生效且胜出池为 Buddy 源（Buddy/BuddyAi，
+        // 双收录模型可落国际池）时，落逐请求 served 明细行——客户端请求模型
+        // ≠ 实际服务模型据此可辨，与候选改写行（选池前）形成两级日志
+        let degraded = if matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
+            && !downgrade_reason.is_empty()
+        {
+            Some(downgrade_reason)
+        } else {
+            None
+        };
+        if degraded.is_some() {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "dispatch downgrade served: requested={} served={} pool={} reason={}",
+                    model, win_model, pool.as_str(), downgrade_reason
+                ),
+            );
+        }
         return Ok(Resolved {
             pool,
             model: win_model,
@@ -1115,6 +1186,7 @@ pub fn resolve_target(
             max_mode_hint,
             fallback_from: fallback_from.map(|(p, _)| p),
             fallback_chain: chain,
+            degraded,
         });
     }
     // 仅零可用源（循环内全部 continue）才走到此处；有可用池但失败的场景均在
@@ -1673,12 +1745,13 @@ mod tests {
                 model,
                 &json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
                 None,
+                false,
             )
         }
 
         /// 无会话键的解析（无 messages → 不粘性）
         fn resolve_no_session(&self, model: &str) -> Result<Resolved, DispatchError> {
-            resolve_target(&self.state, model, &json!({"model": model}), None)
+            resolve_target(&self.state, model, &json!({"model": model}), None, false)
         }
 
         /// 带会话指纹 + Key 的解析（issue #25 资源池绑定用例）
@@ -1688,6 +1761,7 @@ mod tests {
                 model,
                 &json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
                 Some(key_id),
+                false,
             )
         }
 
@@ -2539,6 +2613,7 @@ mod tests {
             "glm-5.3",
             &json!({"model": "glm-5.3", "conversation_id": "sessA", "messages": []}),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(a.pool, TargetPool::Buddy);
@@ -2556,6 +2631,7 @@ mod tests {
             "glm-5.3",
             &json!({"model": "glm-5.3", "conversation_id": "sessB", "messages": []}),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(b.pool, TargetPool::Trae);
@@ -2565,6 +2641,7 @@ mod tests {
             "glm-5.3",
             &json!({"model": "glm-5.3", "conversation_id": "sessA", "messages": []}),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(a2.pool, TargetPool::Buddy);
@@ -2576,7 +2653,7 @@ mod tests {
         let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
         f.seed_healthy(true);
         f.seed_healthy(false);
-        let r1 = resolve_target(&f.state, "glm-5.3", &json!({"model": "glm-5.3"}), None).unwrap();
+        let r1 = resolve_target(&f.state, "glm-5.3", &json!({"model": "glm-5.3"}), None, false).unwrap();
         assert_eq!(r1.pool, TargetPool::Buddy);
         // 粘性表为空
         assert!(f.state.pool_sticky.lock().unwrap().is_empty());
@@ -2808,6 +2885,7 @@ mod tests {
             "glm-5.3",
             &json!({"model": "glm-5.3", "conversation_id": "sess-new", "messages": []}),
             None,
+            false,
         )
         .unwrap();
         assert_eq!(fresh.pool, TargetPool::Buddy);
@@ -3512,18 +3590,18 @@ mod tests {
             &["GLM-5.3-Flash".to_string(), "GLM-5.3".to_string()],
         )
         .unwrap();
-        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
         assert_eq!(r.pool, TargetPool::Buddy);
         assert_eq!(r.model, "glm-5.3-flash", "降级候选 ∩ 白名单 → 白名单内最低倍率");
 
         // 白名单仅含原模型 → 候选集只剩 glm-5.3，不落入被禁模型
         super::super::unified_catalog::save_whitelist(&f.dir, &["GLM-5.3".to_string()]).unwrap();
-        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
         assert_eq!(r.model, "glm-5.3", "降级候选不在白名单 → 跳过降级保持原模型");
 
         // 白名单清空（不限）→ 正常降级到目录最低倍率 hy4-preview
         super::super::unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
-        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
         assert_eq!(r.model, "hy4-preview", "空白名单不限 → 后台任务降级取目录最低倍率");
     }
 
@@ -3544,11 +3622,56 @@ mod tests {
         super::super::unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
         let bg = json!({"model": "glm-5.3", "max_tokens": 16,
                "messages": [{"role": "user", "content": "生成标题"}]});
-        let r = resolve_target(&f.state, "glm-5.3", &bg, None).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg, None, false).unwrap();
         assert_eq!(
             r.model, "hy3",
             "国际档开启 + 双收录 → 降级候选限 CN∩Intl 交集最低价（hy4-preview 非 Intl 收录被排除）"
         );
+    }
+
+    /// issue #239 模型锁逃生口 + degraded 标注回归锁定：
+    /// ① body 字段 `aiwork_model_lock: true` → 跳过后台任务降级，模型刚性透传，
+    ///   degraded = None（header 逃生口由 routes 层解析后传入同一参数，等价）；
+    /// ② 降级实际生效 → degraded = Some("bg") 且模型为改写后的降级候选；
+    /// ③ 降级开启但候选改写回落原模型（白名单交集为空）→ degraded = None
+    ///   （degraded 只标注真实改写，防 None→null 式恒真误判）
+    #[test]
+    fn t239_model_lock_escape_and_degraded_flag() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let bg_body = || {
+            json!({"model": "glm-5.3", "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "生成标题"}]})
+        };
+
+        // ① 模型锁：body 字段为 true → 不降级，模型原样 + degraded = None
+        let locked = json!({"model": "glm-5.3", "max_tokens": 16, "aiwork_model_lock": true,
+                   "messages": [{"role": "user", "content": "生成标题"}]});
+        let r = resolve_target(&f.state, "glm-5.3", &locked, None, false).unwrap();
+        assert_eq!(r.pool, TargetPool::Buddy);
+        assert_eq!(r.model, "glm-5.3", "模型锁生效 → 跳过后台任务降级");
+        assert_eq!(r.degraded, None, "模型锁生效 → degraded = None");
+
+        // header 参数等价（routes 层解析 X-Aiwork-Model-Lock 后传入）：锁 = false
+        // 但调用方传 true，同一逃生口
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, true).unwrap();
+        assert_eq!(r.model, "glm-5.3", "model_lock 参数为 true → 跳过降级");
+        assert_eq!(r.degraded, None);
+
+        // ② 降级实际生效（空白名单 → hy4-preview）→ degraded = Some("bg")
+        super::super::unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
+        assert_eq!(r.model, "hy4-preview", "无锁 + 降级开启 → 改写为最低倍率候选");
+        assert_eq!(r.degraded, Some("bg"), "降级实际生效 → degraded = Some(\"bg\")");
+
+        // ③ 降级开关开启但候选集只剩原模型 → 模型未改写，degraded = None
+        super::super::unified_catalog::save_whitelist(&f.dir, &["GLM-5.3".to_string()]).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
+        assert_eq!(r.model, "glm-5.3", "候选 ∩ 白名单为空 → 回落原模型");
+        assert_eq!(r.degraded, None, "未实际改写 → degraded = None");
     }
 
     // ==================== Qoder 源参与调度（p3-3） ====================

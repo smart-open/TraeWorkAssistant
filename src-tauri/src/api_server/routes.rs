@@ -1285,6 +1285,21 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     Json(json!({ "object": "list", "data": data }))
 }
 
+/// issue #239 模型锁 header 解析：`X-Aiwork-Model-Lock: 1|true`（大小写不敏感）→ true。
+/// 请求级逃生口：锁定后跳过后台任务降级/长上下文降档，指定模型刚性透传。
+/// body 字段 `aiwork_model_lock` 在 dispatch::resolve_target 内解析（Anthropic 协议
+/// 转换会丢弃未知字段，此类客户端只能走 header）。
+fn header_model_lock(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-aiwork-model-lock")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
@@ -1344,7 +1359,7 @@ pub async fn chat_completions(
     // 错误矩阵，替代原 resolve_wb_target 单向判定；默认策略下行为与改造前一致（§9.1）。
     // inflight guard 随执行路径持有至请求结束（流式含整个后台任务）
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::OpenAi, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -1666,6 +1681,7 @@ fn anthropic_model_fallback(state: &ApiSharedState, model: &str) -> Option<Strin
 pub async fn messages(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1743,7 +1759,7 @@ pub async fn messages(
     // 统一调度分流点（§4.1）：resolve_target 决定资源池/回退/错误矩阵；
     // guard 随执行路径持有至请求结束（流式含整个后台任务）
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::Anthropic, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -1828,6 +1844,7 @@ pub async fn messages(
 pub async fn completions(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1910,7 +1927,7 @@ pub async fn completions(
 
     // 统一调度分流点（§4.1）；guard 随执行路径持有至请求结束
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &internal, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &internal, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::OpenAiText, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
