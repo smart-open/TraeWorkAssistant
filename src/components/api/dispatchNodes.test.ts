@@ -1,0 +1,83 @@
+import { describe, expect, it } from 'vitest';
+
+import type { DispatchPolicy } from '../../types';
+import {
+  addNode,
+  availableNodes,
+  canonicalModelId,
+  globalNodes,
+  modelNodes,
+  moveNode,
+  normalizeNodes,
+  removeNode,
+  withGlobalNodes,
+  withModelNodes,
+  withoutModelNodes,
+} from './dispatchNodes';
+
+const policy = (patch: Partial<DispatchPolicy> = {}): DispatchPolicy => ({
+  strategy: 'smart',
+  priority: ['buddy', 'trae', 'qoder', 'codearts', 'buddy-ai', 'custom'],
+  per_model: {},
+  fallback: true,
+  model_source_labels: true,
+  reserve_credits: 50,
+  updated_at: 7,
+  ...patch,
+});
+
+describe('dispatchNodes（nodes 链纯函数）', () => {
+  it('清洗非法值、转小写并去重', () => {
+    expect(normalizeNodes(['Trae', 'auto', 'bogus', 'trae', 'CUSTOM'])).toEqual(['trae', 'auto', 'custom']);
+  });
+
+  it('旧配置映射：smart → [auto]；priority → priority；fallback=false 仅首节点', () => {
+    expect(globalNodes(policy())).toEqual(['auto']);
+    expect(globalNodes(policy({ strategy: 'priority' }))).toEqual(['buddy', 'trae', 'qoder', 'codearts', 'buddy-ai', 'custom']);
+    expect(globalNodes(policy({ nodes: ['qoder', 'auto'], strategy: 'priority' }))).toEqual(['qoder', 'auto']);
+    expect(globalNodes(policy({ nodes: ['qoder', 'auto'], fallback: false }))).toEqual(['qoder']);
+  });
+
+  it('保存全局链保留隐藏字段并解除 fallback=false 截断', () => {
+    const before = policy({ nodes: ['trae'], fallback: false });
+    const next = withGlobalNodes(before, ['qoder', 'trae', 'qoder']);
+    expect(next.nodes).toEqual(['qoder', 'trae']);
+    expect(next.fallback).toBe(true);
+    expect(next.priority).toBe(before.priority);
+    expect(next.strategy).toBe('smart');
+    expect(next.per_model).toBe(before.per_model);
+    expect(next.reserve_credits).toBe(50);
+    expect(next.model_source_labels).toBe(true);
+    expect(before.nodes).toEqual(['trae']);
+  });
+
+  it('模型链 canonical 化、空链保留、删除不影响其它链', () => {
+    const before = policy({ per_model: { 'gpt-4.1': ['trae', 'auto'] } });
+    const added = withModelNodes(before, '  GPT-4.1-Mini ', []);
+    expect(added.per_model['gpt-4.1-mini']).toEqual([]);
+    expect(added.per_model['gpt-4.1']).toEqual(['trae', 'auto']);
+    expect(added.fallback).toBe(true);
+    expect(added.priority).toBe(before.priority);
+    expect(modelNodes(added, 'GPT-4.1-Mini')).toEqual([]);
+    expect(withGlobalNodes(before, [])).toMatchObject({ nodes: [], fallback: true });
+    const removed = withoutModelNodes(added, ' GPT-4.1-Mini');
+    expect(removed.per_model['gpt-4.1-mini']).toBeUndefined();
+    expect(removed.per_model['gpt-4.1']).toEqual(['trae', 'auto']);
+    expect(canonicalModelId(' A B ')).toBe('a b');
+  });
+
+  it('移动/添加/删除不修改原数组，越界安全', () => {
+    const nodes = ['trae', 'auto', 'qoder'] as const;
+    expect(moveNode(nodes, 0, 2)).toEqual(['auto', 'qoder', 'trae']);
+    expect(moveNode(nodes, 2, 0)).toEqual(['qoder', 'trae', 'auto']);
+    expect(moveNode(nodes, 1, 1)).toEqual([...nodes]);
+    expect(moveNode(nodes, -1, 2)).toEqual([...nodes]);
+    expect(moveNode(nodes, 0, 9)).toEqual([...nodes]);
+    expect(nodes).toEqual(['trae', 'auto', 'qoder']);
+    expect(addNode(nodes, 'buddy')).toEqual(['trae', 'auto', 'qoder', 'buddy']);
+    expect(addNode(nodes, 'auto')).toEqual([...nodes]);
+    expect(removeNode(nodes, 1)).toEqual(['trae', 'qoder']);
+    expect(removeNode(nodes, 8)).toEqual([...nodes]);
+    expect(availableNodes(nodes)).toEqual(['buddy', 'buddy-ai', 'codearts', 'custom']);
+  });
+});
