@@ -113,6 +113,11 @@ const RESERVE_STALE_SECS: i64 = 24 * 3600;
 /// 上游余额接口；窗口内仍按预估值过滤调度
 const CREDIT_REFRESH_THROTTLE_SECS: i64 = 120;
 
+/// 按请求数兜底的主动刷新门槛（issue #245）：账号自上次快照起服务满该数即触发
+/// 一次余额刷新（均耗未知或被低估时预估失灵的兜底，顺带校准 cost_per_req）；
+/// 仍受 CREDIT_REFRESH_THROTTLE_SECS 池级节流
+const REFRESH_EVERY_REQS: u32 = 20;
+
 /// 公平轮转：即将到期判定窗口（7 天）与相对权重（2:1）。
 /// 权重只改变份额，不构成硬门槛——无到期时间的账号仍按 1 份持续参与
 const URGENT_WINDOW_SECS: i64 = 7 * 24 * 3600;
@@ -151,6 +156,40 @@ fn fair_weight(e: &PoolEntry, now: i64) -> f64 {
     match e.credits_expire_at {
         Some(exp) if exp > now && exp - now <= URGENT_WINDOW_SECS => EXPIRING_WEIGHT,
         _ => 1.0,
+    }
+}
+
+/// 热重载全量重建时的预估记账续存（issue #245 保留线盲窗修复）：sync_from_*
+/// 重建条目会把 cost_per_req 归零，校准要等下一次快照观察到余额下降才恢复，
+/// 期间预估过滤与主动刷新都不生效。均耗按 uid 原样续存；请求计数只在积分快照
+/// （时间戳与余额）未变时续存——快照已换新则计数基线失效，沿用会把旧请求
+/// 摊进新差分（均耗被低估）。
+/// 四元组：uid → (cost_per_req, reqs_since_snapshot, credits_fetched_at, credits)
+type EstimateCarry = HashMap<String, (f64, u32, Option<i64>, Option<f64>)>;
+
+fn take_estimates(entries: &HashMap<String, PoolEntry>) -> EstimateCarry {
+    entries
+        .iter()
+        .map(|(uid, e)| {
+            let carry = (
+                e.cost_per_req,
+                e.reqs_since_snapshot,
+                e.credits_fetched_at,
+                e.credits,
+            );
+            (uid.clone(), carry)
+        })
+        .collect()
+}
+
+fn restore_estimates(entries: &mut HashMap<String, PoolEntry>, prev: &EstimateCarry) {
+    for (uid, e) in entries.iter_mut() {
+        if let Some(&(cost, reqs, fetched_at, credits)) = prev.get(uid) {
+            e.cost_per_req = cost;
+            if fetched_at.is_some() && fetched_at == e.credits_fetched_at && credits == e.credits {
+                e.reqs_since_snapshot = reqs;
+            }
+        }
     }
 }
 
@@ -329,9 +368,10 @@ impl ApiPool {
     /// 预估值，差不多到保留线时按短频率主动异步实时查询剩余积分）。
     /// 触发条件：任一非 disabled 且快照新鲜的账号满足「预估余额 − 均耗 ≤
     /// reserve」——下一次请求可能跌破保留线（含已被预估过滤暂停者，需尽快
-    /// 核实真实余额拨新恢复）。防御：reserve=0（过滤关闭）/ 未注册钩子 /
-    /// 均耗未知（cost_per_req=0，无从预估）不触发；池级
-    /// CREDIT_REFRESH_THROTTLE_SECS 节流。钩子异步执行，本方法不阻塞取号。
+    /// 核实真实余额拨新恢复）；或自快照起攒满 REFRESH_EVERY_REQS 个请求
+    /// （issue #245 兜底：均耗未知/被低估时预估失灵）。防御：reserve=0（过滤
+    /// 关闭）/ 未注册钩子 / 无请求记账不触发；池级 CREDIT_REFRESH_THROTTLE_SECS
+    /// 节流。钩子异步执行，本方法不阻塞取号。
     /// 在未持有 entries 锁时调用（内部自取锁；取号路径入口统一调用，
     /// 取号失败路径同样覆盖——全池被预估暂停时也能触发刷新自愈）
     pub fn maybe_trigger_credit_refresh(&self) {
@@ -356,7 +396,18 @@ impl ApiPool {
                     return false;
                 }
                 let Some(c) = e.credits else { return false };
-                if e.reqs_since_snapshot == 0 || e.cost_per_req <= 0.0 {
+                if e.reqs_since_snapshot == 0 {
+                    return false;
+                }
+                // 按请求数兜底（issue #245）：均耗未知（0）或被低估时预估永远
+                // 逼近不了阈值，一个快照窗口内可把余额打穿保留线——攒满
+                // REFRESH_EVERY_REQS 个请求就刷新一次，同时拿新差分样本校准均耗。
+                // 仅限健康账号：冷却中/刷新失败的号计数不归零，放行会让整池
+                // 每 120s 空刷
+                if c > reserve && e.reqs_since_snapshot >= REFRESH_EVERY_REQS && e.healthy(now) {
+                    return true;
+                }
+                if e.cost_per_req <= 0.0 {
                     return false;
                 }
                 let est = c - e.reqs_since_snapshot as f64 * e.cost_per_req;
@@ -663,6 +714,9 @@ impl ApiPool {
         device_map: &DeviceMap,
     ) {
         let mut entries = safe_lock(&self.entries);
+        // 预估记账续存（issue #245）：重建前收走 cost_per_req/reqs_since_snapshot，
+        // 重建后按 uid 回填（快照换新只续均耗不续计数）——热重载不再丢校准
+        let prev_estimates = take_estimates(&entries);
         entries.clear();
         let enabled: HashSet<&str> = enabled_uids.iter().map(|s| s.as_str()).collect();
         let group_filter: Option<HashSet<&str>> = if group_ids.is_empty() {
@@ -738,6 +792,7 @@ impl ApiPool {
                 );
             }
         }
+        restore_estimates(&mut entries, &prev_estimates);
         // F-77：清理已不在池内的在途计数条目（在途请求经 Arc 独立释放，不受影响）
         {
             let mut inflight = safe_lock(&self.inflight);
@@ -816,6 +871,9 @@ impl ApiPool {
     /// 携带区域/企业域信息供上游 headers 使用
     pub fn sync_from_wb(&self, accounts: &[WbSyncAccount], enabled: &[String]) {
         let mut entries = safe_lock(&self.entries);
+        // 预估记账续存（issue #245）：retain 保留的非 WB 条目同样续存均耗；
+        // WB 条目全量重建后按 uid 回填（快照换新只续均耗不续计数）
+        let prev_estimates = take_estimates(&entries);
         // 仅替换 WB 形态的条目：以 domain/global_region 任一非空/true 识别。
         // 实际部署中 SOLO 与 WB 不同时入池（api 服务单实例二选一上游），
         // 但这里保持防御性：不清空非 WB 条目。
@@ -854,6 +912,7 @@ impl ApiPool {
                 },
             );
         }
+        restore_estimates(&mut entries, &prev_estimates);
         // F-77：清理已不在池内的在途计数条目（在途请求经 Arc 独立释放，不受影响）
         {
             let mut inflight = safe_lock(&self.inflight);
@@ -868,6 +927,9 @@ impl ApiPool {
     /// effective 凭证补齐）
     pub fn sync_from_qoder(&self, accounts: &[QoderSyncAccount], enabled: &[String]) {
         let mut entries = safe_lock(&self.entries);
+        // 预估记账续存（issue #245）：重建前收走、重建后按 uid 回填
+        //（快照换新只续均耗不续计数）
+        let prev_estimates = take_estimates(&entries);
         entries.clear();
         let enabled_set: HashSet<&str> = enabled.iter().map(|s| s.as_str()).collect();
         for a in accounts {
@@ -903,6 +965,7 @@ impl ApiPool {
                 },
             );
         }
+        restore_estimates(&mut entries, &prev_estimates);
         // F-77：清理已不在池内的在途计数条目（在途请求经 Arc 独立释放，不受影响）
         {
             let mut inflight = safe_lock(&self.inflight);
@@ -915,6 +978,9 @@ impl ApiPool {
     /// 按次解析；enabled 列表即生效入池白名单，空令牌账号（无 AK/SK）跳过。
     pub fn sync_from_codearts(&self, accounts: &[CodeartsSyncAccount], enabled: &[String]) {
         let mut entries = safe_lock(&self.entries);
+        // 预估记账续存（issue #245）：重建前收走、重建后按 uid 回填
+        //（快照换新只续均耗不续计数）
+        let prev_estimates = take_estimates(&entries);
         entries.clear();
         let enabled_set: HashSet<&str> = enabled.iter().map(|s| s.as_str()).collect();
         for a in accounts {
@@ -951,6 +1017,7 @@ impl ApiPool {
                 },
             );
         }
+        restore_estimates(&mut entries, &prev_estimates);
         {
             let mut inflight = safe_lock(&self.inflight);
             inflight.retain(|uid, _| entries.contains_key(uid));
@@ -2806,6 +2873,105 @@ mod tests {
         );
         pool.maybe_trigger_credit_refresh();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "reqs=0 远离阈值不触发");
+    }
+
+    /// issue #245 按请求数兜底：均耗未知（cost=0）时自快照起攒满
+    /// REFRESH_EVERY_REQS 个请求触发一次刷新；未满不触发；余额已 ≤ reserve
+    /// （真实过滤已拦）不触发；冷却中的账号（刷新也不会让它恢复服务）不触发
+    #[test]
+    fn maybe_trigger_credit_refresh_every_n_reqs() {
+        let pool = build_pool(&[("uid_u", 100.0, 0)]);
+        pool.set_reserve_credits(30.0);
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let hits2 = hits.clone();
+        pool.set_credit_refresh_hook(std::sync::Arc::new(move || {
+            hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let set_reqs = |n: u32| {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_u").unwrap();
+            e.cost_per_req = 0.0;
+            e.reqs_since_snapshot = n;
+        };
+        set_reqs(REFRESH_EVERY_REQS - 1);
+        pool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "未满门槛不触发");
+        set_reqs(REFRESH_EVERY_REQS);
+        pool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "满门槛应触发");
+
+        // 冷却中的账号（刷新也不会让它恢复服务）不触发
+        let cool = build_pool(&[("uid_c", 100.0, 0)]);
+        cool.set_reserve_credits(30.0);
+        let hits4 = hits.clone();
+        cool.set_credit_refresh_hook(std::sync::Arc::new(move || {
+            hits4.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        {
+            let mut entries = safe_lock(&cool.entries);
+            let e = entries.get_mut("uid_c").unwrap();
+            e.reqs_since_snapshot = REFRESH_EVERY_REQS;
+            e.until = now_ts() + 600;
+        }
+        cool.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "冷却中不触发");
+
+        // 余额已 ≤ reserve：真实过滤已拦，无需刷新
+        let low = build_pool(&[("uid_l", 20.0, 0)]);
+        low.set_reserve_credits(30.0);
+        let hits3 = hits.clone();
+        low.set_credit_refresh_hook(std::sync::Arc::new(move || {
+            hits3.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        {
+            let mut entries = safe_lock(&low.entries);
+            entries.get_mut("uid_l").unwrap().reqs_since_snapshot = REFRESH_EVERY_REQS;
+        }
+        low.maybe_trigger_credit_refresh();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "余额已 ≤ reserve 不触发");
+    }
+
+    /// issue #245 热重载全量重建续存预估记账：均耗始终保留；同一快照
+    /// （fetched_at 未变）续计数，快照已换新则计数归零
+    #[test]
+    fn sync_rebuild_keeps_estimate_calibration() {
+        let accounts = vec![acct("uid_k", "uid_k")];
+        let enabled = vec!["uid_k".to_string()];
+        let credits: HashMap<String, f64> = [("uid_k".to_string(), 100.0)].into_iter().collect();
+        let rebuild = |pool: &ApiPool, fetched_at: i64| {
+            pool.sync_from_accounts(
+                &accounts,
+                &enabled,
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &credits,
+                Some(fetched_at),
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+        };
+        let pool = ApiPool::new();
+        let t0 = now_ts() - 60;
+        rebuild(&pool, t0);
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_k").unwrap();
+            e.cost_per_req = 2.5;
+            e.reqs_since_snapshot = 7;
+        }
+        rebuild(&pool, t0);
+        {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("uid_k").unwrap();
+            assert_eq!(e.cost_per_req, 2.5);
+            assert_eq!(e.reqs_since_snapshot, 7, "同一快照续计数");
+        }
+        rebuild(&pool, t0 + 30);
+        let entries = safe_lock(&pool.entries);
+        let e = entries.get("uid_k").unwrap();
+        assert_eq!(e.cost_per_req, 2.5);
+        assert_eq!(e.reqs_since_snapshot, 0, "快照换新计数归零");
     }
 
     /// 服务记账：pick_excluding_constrained 成功 → reqs_since_snapshot +1；
