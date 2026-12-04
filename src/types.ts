@@ -762,16 +762,22 @@ export interface UnifiedModel {
   sources: UnifiedModelSource[];
 }
 
-/** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set） */
+/** 调度节点：六个资源池 + 原位智能兜底节点。 */
+export type DispatchNode = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom' | 'auto';
+
+/** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set）。
+ *  strategy / priority / fallback 是旧字段，仅由后端兼容读取；前端只编辑 nodes。 */
 export interface DispatchPolicy {
-  /** smart = 智能调度（默认：到期→倍率/免费→积分多）；priority = 固定优先级 */
+  /** 旧字段：smart = 智能调度；priority = 固定优先级。nodes 存在时由 nodes 决定。 */
   strategy: 'smart' | 'priority';
-  /** 池优先级（priority 模式或 smart 并列时生效；取值 trae/buddy/buddy-ai/qoder） */
+  /** 旧字段：auto 内全并列时的回退序，保存节点链时必须原样保留。 */
   priority: string[];
-  /** 模型级覆盖（键 canonical_id；显式覆盖不做智能重排） */
-  per_model: Record<string, string[]>;
-  /** 双源首选池不可用时按序回退 */
+  /** 模型级节点链（键 canonical_id）；严格按链，不 smart 重排、不补尾。 */
+  per_model: Record<string, DispatchNode[]>;
+  /** 旧字段：false 会把节点链截为首节点。前端保存节点链时置 true。 */
   fallback: boolean;
+  /** 全局节点链；undefined = 旧配置按 strategy/priority 映射，空数组 = [auto]。 */
+  nodes?: DispatchNode[];
   /** /v1/models 为多源同名模型附带池前缀别名条目（trae/xxx 等，issue #90 修复③a）；默认关 */
   model_source_labels: boolean;
   /** 账号保留剩余积分（issue #91）：剩余 ≤ 该值的账号暂停调度（0 = 关闭），默认 50 */

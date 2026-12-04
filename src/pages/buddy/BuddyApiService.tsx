@@ -898,7 +898,7 @@ export default function BuddyApiService() {
             </div>
 
             <p className="mt-3 text-xs text-slate-400 dark:text-zinc-500">
-              保存后即时生效；Trae 池的成员/分组与调度策略在 Trae「资源调度」页或全局 API 管理配置，本页不改动。
+              保存后即时生效；Trae 池成员与分组在 Trae「资源调度」页配置，池间节点链在全局 API 管理「调度策略中心」配置，本页不改动。
             </p>
           </div>
         </div>
