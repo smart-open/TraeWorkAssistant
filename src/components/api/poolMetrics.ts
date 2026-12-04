@@ -336,14 +336,12 @@ export function computePoolMetrics(
         fetchedAt: a.credits_fetched_at ?? null,
         expiresAt: a.credits_expire_at ?? null,
       })), reserveCredits, nowMs),
-      // DuMate 无积分/倍率快照：入池账号（启用且凭证存在）一律按「积分未知」计入，
-      // 不虚构可用性；与后端 sync_from_dumate 同口径。
-      dumate: summarizeHealth(dumateAccounts.filter((a) => a.enabled && a.has_credential).map(() => ({
-        healthy: true,
-        credits: null,
-        fetchedAt: null,
-        expiresAt: null,
-      })), reserveCredits, nowMs),
+      // DuMate 无积分体系：后端 selectable() 对 credits=None 直接放行、不受保留线约束，
+      // 故入池账号（启用且凭证存在，同 sync_from_dumate）即可用，不走积分归类。
+      dumate: (() => {
+        const n = dumateAccounts.filter((a) => a.enabled && a.has_credential).length;
+        return { pooled: n, healthy: n, available: n, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 };
+      })(),
     },
   };
 }

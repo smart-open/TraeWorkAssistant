@@ -41,6 +41,9 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
     const m = computePoolMetrics(null, [], [], [], [], [], [], [], [dm('a', true, true), dm('b', false, true), dm('c', true, false)]);
     expect(m.dumatePoolCount).toBe(1);
     expect(m.dumateAccountTotal).toBe(3);
+    // 无积分体系：保留线 > 0 也不把入池账号归为「积分未知」
+    const r = computePoolMetrics(null, [], [], [], [], [], [], [], [dm('a', true, true)], 1000);
+    expect(r.dispatchHealth.dumate).toMatchObject({ pooled: 1, available: 1, unknown: 0 });
   });
 
   it('Trae 池：池内账号数 = enabled_uids；可用积分只累计池内账号；积分总余额累计全部账号', () => {
