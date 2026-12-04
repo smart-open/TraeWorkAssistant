@@ -83,6 +83,16 @@ pub(super) fn body_too_large_msg() -> String {
     )
 }
 
+/// Responses → DuMate 专用分流判定（最小接入）：dumate/ 前缀或 DuMate 目录命中
+/// 即可能由 DuMate 池服务；命中后仍交由 dispatch 按 Key 约束/开关/策略选池，
+/// 非 DuMate 胜出 / 非 DuMate 源错误时继续既有 WB 管线（WB 行为不变）
+fn is_dumate_responses_candidate(model: &str) -> bool {
+    matches!(
+        dispatch::split_pool_prefix(model),
+        Some((TargetPool::DuMate, _))
+    ) || crate::tasks::dumate_catalog::find(model).is_some()
+}
+
 /// issue #138 P1：首字对冲大 body 门槛——请求体超过该值跳过对冲竞速
 /// （对冲需全量快照 + 按账号整包重建，大包下内存瞬时翻倍，得不偿失）
 pub(super) const HEDGE_SKIP_BODY_BYTES: usize = 256 << 10;
@@ -418,6 +428,20 @@ pub(crate) fn dispatch_error_response(
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
+            DispatchError::UnknownDuMateModel(model) => (
+                StatusCode::NOT_FOUND,
+                "dumate",
+                model,
+                "model_not_found",
+                "not_found_error",
+            ),
+            DispatchError::DumateDisabled => (
+                StatusCode::BAD_REQUEST,
+                "dumate",
+                "该模型属 DuMate 上游，但 DuMate 上游未启用（api_pool.json dumate_enabled）".to_string(),
+                "dumate_upstream_disabled",
+                "invalid_request_error",
+            ),
             DispatchError::CodeArtsDisabled => (
                 StatusCode::BAD_REQUEST,
                 "codearts",
@@ -638,6 +662,7 @@ pub(crate) fn no_healthy_detail_with_model(
         TargetPool::BuddyAi => &state.buddy_ai_pool,
         TargetPool::Qoder => &state.qoder_pool,
         TargetPool::CodeArts => &state.codearts_pool,
+        TargetPool::DuMate => &state.dumate_pool,
         // custom 池无账号列表，无 healthier 账号枚举——直接按错误矩阵基准文案返回
         // （v3：组内全熔断 → NoHealthy(Custom) 走此处；前缀锁池即 503 单池语义）
         TargetPool::Custom => return "no healthy account available".to_string(),
@@ -684,6 +709,7 @@ pub(crate) fn no_healthy_detail_with_model(
             TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
             TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
+            TargetPool::DuMate => " hint=DuMate 池内 0 账号：请手工录入并验证可用 Cookie",
             // 防御性注释：Custom 池在本函数入口的 match 已 early-return（见上方
             // 「custom 池无账号列表」分支），此臂不可达；Rust match 穷尽匹配要求
             // 必须保留该臂，勿删
@@ -1007,7 +1033,10 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
     let buddy_ai_ok = buddy_ai_enabled && state.buddy_ai_pool.has_selectable();
     let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let codearts_ok = codearts_enabled && state.codearts_pool.has_selectable();
-    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok {
+    // DuMate 独立开关（dumate_enabled，默认关）：关闭时即使有可选账号也不计可用。
+    let dumate_enabled = state.dumate_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let dumate_ok = dumate_enabled && state.dumate_pool.has_selectable();
+    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok || dumate_ok {
         (
             StatusCode::OK,
             axum::Json(json!({
@@ -1017,6 +1046,7 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
                 "qoder_available": qoder_ok,
                 "buddy_ai_available": buddy_ai_ok,
                 "codearts_available": codearts_ok,
+                "dumate_available": dumate_ok,
             })),
         )
             .into_response()
@@ -1168,10 +1198,31 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     }))
 }
 
+/// 单源可见性谓词（§3.4 准入与别名发布共用同一门控）：
+/// 显式 L1 disabled 的源不可见；受独立开关控制的池（WB 系、DuMate）在开关关闭时
+/// 不可见（不因健康账号存在而放行，也不因无健康账号误判为关闭）；其余源默认可见。
+fn source_visible(
+    s: &unified_catalog::UnifiedSource,
+    wb_enabled: bool,
+    buddy_ai_enabled: bool,
+    dumate_enabled: bool,
+) -> bool {
+    if s.disabled {
+        return false;
+    }
+    match s.pool {
+        "buddy" | "buddy-ai" => wb_enabled || buddy_ai_enabled,
+        "dumate" => dumate_enabled,
+        _ => true,
+    }
+}
+
 /// 对外 /v1/models 条目可见性（issue #145）：
-/// ① WB 准入口径——wb_enabled=false 时仅 WB 系源（buddy / buddy-ai）的条目不发布，
-///    多源模型保留（仍可由 Trae 源服务 §3.4；buddy-ai 开启时 CN 目录模型经 buddy-ai
-///    池仍可路由，不得在准入目录层被滤掉——与 dispatch available 门控同口径）。
+/// ① 池准入口径——wb_enabled=false 时仅 WB 系源（buddy / buddy-ai）的条目不发布，
+///    dumate_enabled=false 时仅 DuMate 源的条目不发布（两个开关都只放行「本池确有
+///    未禁用源」的条目，不得顺带复活对方的幽灵条目）；多源模型保留（仍可由 Trae
+///    源服务 §3.4；buddy-ai 开启时 CN 目录模型经 buddy-ai 池仍可路由，不得在准入
+///    目录层被滤掉——与 dispatch available 门控同口径）。
 ///    判定将 s.disabled 视同源不存在，防「WB 关 + 仅剩 Trae 源被 L1 禁用」组合
 ///    产生幽灵条目（目录列出但任何请求都 400 wb_upstream_disabled）；
 /// ② issue #145：全部源被 L1 显式禁用的条目不对外发布（管理端 api_unified_models
@@ -1180,13 +1231,12 @@ fn models_entry_visible(
     m: &unified_catalog::UnifiedModel,
     wb_enabled: bool,
     buddy_ai_enabled: bool,
+    dumate_enabled: bool,
 ) -> bool {
-    (wb_enabled
-        || buddy_ai_enabled
-        || !m.sources
+    !m.sources.iter().all(|s| s.disabled)
+        && m.sources
             .iter()
-            .all(|s| s.pool == "buddy" || s.pool == "buddy-ai" || s.disabled))
-        && !m.sources.iter().all(|s| s.disabled)
+            .any(|s| source_visible(s, wb_enabled, buddy_ai_enabled, dumate_enabled))
 }
 
 pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoResponse {
@@ -1205,6 +1255,8 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     // CodeArts 源旗标（阶段2）：条目入表（开关关闭时徽章置灰）
     let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let codearts_ok = state.codearts_pool.has_selectable();
+    let dumate_enabled = state.dumate_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let dumate_ok = dumate_enabled && state.dumate_pool.has_selectable();
     // buddy-ai 源旗标（阶段 2 审查修复）：Intl 静态目录入统一目录（Intl 专属 id
     // 可被发现/加入白名单），徽章 = 开关 && 池健康
     let buddy_ai_enabled = state
@@ -1222,7 +1274,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let source_labels = dispatch::load_policy(&data_dir).model_source_labels;
     let list = tokio::task::spawn_blocking(move || {
         // issue #26：对外目录经全局白名单过滤（管理端 api_unified_models 不过滤）
-        unified_catalog::unified_models_whitelisted_ex(
+        unified_catalog::unified_models_whitelisted_ex_with_dumate(
             &data_dir,
             wb_enabled,
             trae_ok,
@@ -1231,6 +1283,7 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             Some((buddy_ai_enabled, buddy_ai_ok)),
             qoder_flash_free,
             Some((codearts_enabled, codearts_ok)),
+            Some((dumate_enabled, dumate_ok)),
         )
     })
     .await
@@ -1240,8 +1293,9 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     // 不得在准入目录层被滤掉——与 dispatch available 门控同口径）
     // issue #145：全部源被 L1 显式禁用的条目不对外发布（管理端 api_unified_models
     // 不受此限，仍可见以便重新启用）
-    let entry_visible =
-        |m: &unified_catalog::UnifiedModel| models_entry_visible(m, wb_enabled, buddy_ai_enabled);
+    let entry_visible = |m: &unified_catalog::UnifiedModel| {
+        models_entry_visible(m, wb_enabled, buddy_ai_enabled, dumate_enabled)
+    };
     let mut data: Vec<Value> = list
         .iter()
         .filter(|m| entry_visible(m))
@@ -1275,8 +1329,11 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
         // 别名随基础条目可见性派生（issue #145：全禁条目不生成别名）；
         // 被禁单源不发布前缀别名（trae/xxx 指向不可路由源无意义）
         for m in list.iter().filter(|m| entry_visible(m) && m.sources.len() >= 2) {
-            // v3：custom 入别名列表（custom/xxx 前缀锁池直达与其他池同语义）
-            for s in m.sources.iter().filter(|s| !s.disabled) {
+            // v3：custom 入别名列表（custom/xxx 前缀锁池直达与其他池同语义）；
+            // 别名生成共用逐源可见性谓词（避免 WB 关或 DuMate 关时发布不可用别名）
+            for s in m.sources.iter().filter(|s| {
+                source_visible(s, wb_enabled, buddy_ai_enabled, dumate_enabled)
+            }) {
                 data.push(json!({
                     "id": format!("{}/{}", s.pool, m.id),
                     "object": "model",
@@ -1414,9 +1471,56 @@ pub async fn chat_completions(
             TargetPool::CodeArts => {
                 // CodeArts 上游（阶段2）：AK/SK 签名推理，OpenAI 兼容 SSE
                 if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                    return super::codearts_route::codearts_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAi,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
                 }
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
+                return super::codearts_route::codearts_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAi,
+                    key_str,
+                    guard,
+                )
+                .await;
+            }
+            TargetPool::DuMate => {
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAi,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAi,
+                    key_str,
+                    guard,
+                    std::collections::HashSet::new(),
+                )
+                .await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Trae 池 effort 通道（默认思考两池对齐）——
@@ -1514,6 +1618,63 @@ pub async fn responses_api(
     let key_str = key_id.map(|Extension(k)| k.0).unwrap_or_else(|| "anonymous".to_string());
     // inflight guard：随执行路径持有至请求结束（§4.5）
     let guard = state.inflight_guard();
+
+    // DuMate 专用分流（最小）：请求模型命中 DuMate 目录或带 dumate/ 前缀时，
+    // 复用 dispatch 解析（Key 约束/开关/回退链）并由 DuMate 执行层以
+    // Protocol::Responses 回投影；其余模型继续走下方既有 WB 管线，行为不变。
+    if is_dumate_responses_candidate(&model) {
+        let model_lock = header_model_lock(&headers)
+            || peek
+                .get("aiwork_model_lock")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        match dispatch::resolve_target(&state, &model, &chat_body, Some(&key_str), model_lock) {
+            Ok(r) if r.pool == TargetPool::DuMate => {
+                let mut chat_body = chat_body;
+                chat_body["stream"] = json!(stream);
+                let body_vec = serde_json::to_vec(&chat_body).unwrap_or_default();
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::Responses,
+                        key_str,
+                        guard,
+                        encoded_tools,
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::Responses,
+                    key_str,
+                    guard,
+                    encoded_tools,
+                )
+                .await;
+            }
+            // 前缀锁池/唯一源失败（含 DumateDisabled/NoHealthy）：按错误矩阵显式失败
+            Err(e) => {
+                return dispatch_error_response(
+                    &state,
+                    e,
+                    Protocol::Responses,
+                    &model,
+                    stream,
+                    &key_str,
+                    start_ts.elapsed().as_millis() as u64,
+                )
+            }
+            // 目录同名多源且策略命中其他池：不接管，保持既有 WB 管线行为
+            Ok(_) => {}
+        }
+    }
 
     // T5.2/F-61 四段路由解析（Responses 仅支持 WB 上游模型）
     // issue #239 模型锁：header `X-Aiwork-Model-Lock: 1` 或 Responses 原始 body
@@ -1818,7 +1979,44 @@ pub async fn messages(
                 if stream {
                     return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
                 }
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
+                return super::codearts_route::codearts_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::Anthropic,
+                    key_str,
+                    guard,
+                )
+                .await;
+            }
+            TargetPool::DuMate => {
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::Anthropic,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::Anthropic,
+                    key_str,
+                    guard,
+                    std::collections::HashSet::new(),
+                )
+                .await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Anthropic thinking 参数视为显式请求
@@ -1983,9 +2181,56 @@ pub async fn completions(
             }
             TargetPool::CodeArts => {
                 if stream {
-                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                    return super::codearts_route::codearts_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAiText,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
                 }
-                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
+                return super::codearts_route::codearts_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAiText,
+                    key_str,
+                    guard,
+                )
+                .await;
+            }
+            TargetPool::DuMate => {
+                if stream {
+                    return super::dumate_route::dumate_stream_chat(
+                        state_clone,
+                        body_vec,
+                        r.model,
+                        start_ts,
+                        Protocol::OpenAiText,
+                        key_str,
+                        guard,
+                        std::collections::HashSet::new(),
+                        r.fallback_chain,
+                    );
+                }
+                return super::dumate_route::dumate_aggregate_chat(
+                    state_clone,
+                    body_vec,
+                    r.model,
+                    stream,
+                    start_ts,
+                    Protocol::OpenAiText,
+                    key_str,
+                    guard,
+                    std::collections::HashSet::new(),
+                )
+                .await;
             }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：text completions 无 effort 字段 → 仅默认思考生效
@@ -4107,29 +4352,115 @@ mod tests {
         }
     }
 
+    /// Responses → DuMate 专用分流判定：目录命中 / dumate/ 前缀为候选；
+    /// 其余模型不进入分流（WB 管线行为不变）
+    #[test]
+    fn dumate_responses_candidate_recognizes_catalog_and_prefix() {
+        assert!(is_dumate_responses_candidate("model-text"));
+        assert!(is_dumate_responses_candidate("dumate/model-text"));
+        assert!(is_dumate_responses_candidate("dumate/glm-53"));
+        assert!(is_dumate_responses_candidate("glm-53"));
+        assert!(!is_dumate_responses_candidate("glm-5.3"));
+        assert!(!is_dumate_responses_candidate("gpt-5.1"));
+    }
+
     #[test]
     fn models_entry_visible_filters_ghost_and_all_disabled() {
         // 幽灵条目（issue #145 审查修复）：WB 关 + buddy-ai 关 + 多源模型仅剩的
         // Trae 源被 L1 禁用 → buddy 源不可路由、trae 源被禁，条目不得对外发布
         //（旧行为两子句均放行，发布后任何请求都 400 wb_upstream_disabled）
         let ghost = um("m1", vec![src("buddy", false), src("trae", true)]);
-        assert!(!models_entry_visible(&ghost, false, false));
+        assert!(!models_entry_visible(&ghost, false, false, false));
         // 同条目 WB 开启 → buddy 源可路由，正常发布
-        assert!(models_entry_visible(&ghost, true, false));
+        assert!(models_entry_visible(&ghost, true, false, false));
         // 对照：trae 未禁时 WB 关仍保留条目（由 Trae 源服务，§3.4 既有口径）
         let multi = um("m2", vec![src("buddy", false), src("trae", false)]);
-        assert!(models_entry_visible(&multi, false, false));
+        assert!(models_entry_visible(&multi, false, false, false));
         // 唯一 Trae 源被 L1 全禁 → 不发布（无论 WB 开关，全禁条款 ②）
         let trae_only = um("m3", vec![src("trae", true)]);
-        assert!(!models_entry_visible(&trae_only, false, false));
-        assert!(!models_entry_visible(&trae_only, true, false));
+        assert!(!models_entry_visible(&trae_only, false, false, false));
+        assert!(!models_entry_visible(&trae_only, true, false, false));
         // 仅 WB 系源 + WB 关 → 准入口径过滤（既有行为不回退）
         let buddy_only = um("m4", vec![src("buddy", false)]);
-        assert!(!models_entry_visible(&buddy_only, false, false));
-        assert!(models_entry_visible(&buddy_only, true, false));
+        assert!(!models_entry_visible(&buddy_only, false, false, false));
+        assert!(models_entry_visible(&buddy_only, true, false, false));
         // 纯 Trae 源未禁 + WB 关 → 保留（trae 不受 WB 准入约束）
         let trae_ok = um("m5", vec![src("trae", false)]);
-        assert!(models_entry_visible(&trae_ok, false, false));
+        assert!(models_entry_visible(&trae_ok, false, false, false));
+        // DuMate 开关：纯 DuMate 源在开关关闭时不发布（无论 WB/BuddyAI 开启与否），
+        // 开启后发布；多源条目不受影响（仍可由其他源服务）
+        let dumate_only = um("glm-53", vec![src("dumate", false)]);
+        assert!(!models_entry_visible(&dumate_only, true, false, false));
+        assert!(!models_entry_visible(&dumate_only, false, true, false));
+        assert!(!models_entry_visible(&dumate_only, true, true, false));
+        assert!(!models_entry_visible(&dumate_only, false, false, false));
+        assert!(models_entry_visible(&dumate_only, false, false, true));
+        assert!(models_entry_visible(&dumate_only, true, true, true));
+        let dual = um("model-text", vec![src("dumate", false), src("trae", false)]);
+        assert!(models_entry_visible(&dual, false, false, false));
+        // 开关只放行「确有 DuMate 源」的条目——不得顺带复活 WB 关闭时的 buddy 幽灵条目
+        assert!(!models_entry_visible(&buddy_only, false, false, true));
+        let buddy_src = um("m6", vec![src("buddy", false), src("dumate", false)]);
+        assert!(!models_entry_visible(&buddy_src, false, false, false));
+        assert!(models_entry_visible(&buddy_src, false, false, true));
+        assert!(models_entry_visible(&buddy_src, true, false, false));
+        // 仅 WB 系源不被 dumate 开关复活（无论 dumate 开关如何均保持 false）
+        assert!(!models_entry_visible(&buddy_only, false, false, true));
+        assert!(!models_entry_visible(&buddy_only, false, false, false));
+    }
+
+    #[test]
+    fn source_visible_and_alias_generation_match_switch_and_l1() {
+        // 多源模型（Trae + DuMate + Buddy）：
+        // ① L1 disabled 源恒不可见（无论任何上游开关）
+        let s_trae_dis = src("trae", true);
+        assert!(!source_visible(&s_trae_dis, true, true, true));
+
+        // ② DuMate 源受 dumate_enabled 严格控制，与其他开关正交
+        let s_dumate = src("dumate", false);
+        assert!(!source_visible(&s_dumate, false, false, false));
+        assert!(!source_visible(&s_dumate, true, true, false));
+        assert!(source_visible(&s_dumate, false, false, true));
+
+        // ③ WB 系源受 wb_enabled || buddy_ai_enabled 控制
+        let s_buddy = src("buddy", false);
+        assert!(!source_visible(&s_buddy, false, false, true));
+        assert!(source_visible(&s_buddy, true, false, false));
+        assert!(source_visible(&s_buddy, false, true, false));
+
+        // ④ 常规源（trae/custom/qoder/codearts 未被 L1 禁用）默认可见
+        let s_trae = src("trae", false);
+        assert!(source_visible(&s_trae, false, false, false));
+
+        // ⑤ 别名生成过滤逻辑（端到端镜像 models() 内循环）：
+        // 多源模型 model-text (Trae + DuMate) 在 dumate_enabled=false 时只保留 trae 别名，
+        // 不发布 dumate/model-text；dumate_enabled=true 时恢复发布 dumate 别名
+        let m = um("model-text", vec![src("trae", false), src("dumate", false)]);
+        let aliases_closed: Vec<&str> = m
+            .sources
+            .iter()
+            .filter(|s| source_visible(s, false, false, false))
+            .map(|s| s.pool)
+            .collect();
+        assert_eq!(aliases_closed, vec!["trae"]);
+
+        let aliases_open: Vec<&str> = m
+            .sources
+            .iter()
+            .filter(|s| source_visible(s, false, false, true))
+            .map(|s| s.pool)
+            .collect();
+        assert_eq!(aliases_open, vec!["trae", "dumate"]);
+
+        // ⑥ 三源模型 (Trae + Buddy + DuMate)：WB 关且 DuMate 关时仅 trae 别名
+        let tri = um("tri-model", vec![src("trae", false), src("buddy", false), src("dumate", false)]);
+        let tri_aliases: Vec<&str> = tri
+            .sources
+            .iter()
+            .filter(|s| source_visible(s, false, false, false))
+            .map(|s| s.pool)
+            .collect();
+        assert_eq!(tri_aliases, vec!["trae"]);
     }
 
     // ==================== P2 修复6：safe_slice 字符边界截断 ====================
@@ -4245,6 +4576,13 @@ mod tests {
             codearts_sticky: super::super::wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+            dumate_pool: super::super::pool::ApiPool::new(),
+            dumate_enabled: std::sync::atomic::AtomicBool::new(false),
+            dumate_identity: None,
+            dumate_tokens: super::super::dumate_route::DuMateTokenCache::default(),
+            dumate_endpoints: std::sync::Mutex::new(
+                super::super::dumate_route::DuMateEndpoints::default(),
+            ),
             trae_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_sticky: super::super::wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),

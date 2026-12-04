@@ -6,6 +6,7 @@ import type {
   ApiPoolFile,
   BuddyAiAccountView,
   CustomModel,
+  DuMateAccountView,
   QoderAccountView,
   TagView,
   WorkBuddyAccountView,
@@ -34,6 +35,17 @@ const tag = (id: string, uids: string[]) => ({ id, uids }) as TagView;
 const model = (enabled: boolean) => ({ enabled }) as CustomModel;
 
 describe('computePoolMetrics（资源总览多池摘要口径）', () => {
+  it('DuMate 池：只统计启用且凭证存在的账号', () => {
+    const dm = (id: string, enabled: boolean, has_credential: boolean) =>
+      ({ id, enabled, has_credential }) as DuMateAccountView;
+    const m = computePoolMetrics(null, [], [], [], [], [], [], [], [dm('a', true, true), dm('b', false, true), dm('c', true, false)]);
+    expect(m.dumatePoolCount).toBe(1);
+    expect(m.dumateAccountTotal).toBe(3);
+    // 无积分体系：保留线 > 0 也不把入池账号归为「积分未知」
+    const r = computePoolMetrics(null, [], [], [], [], [], [], [], [dm('a', true, true)], 1000);
+    expect(r.dispatchHealth.dumate).toMatchObject({ pooled: 1, available: 1, unknown: 0 });
+  });
+
   it('Trae 池：池内账号数 = enabled_uids；可用积分只累计池内账号；积分总余额累计全部账号', () => {
     const accounts = [trae('u1', 100), trae('u2', 50), trae('u3', 10)];
     const pool = { enabled_uids: ['u1', 'u2'] } as ApiPoolFile;
@@ -154,6 +166,9 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
       codeartsPoolCredits: null,
       codeartsTotalCredits: null,
       codeartsAccountTotal: 0,
+      dumateEnabled: false,
+      dumatePoolCount: 0,
+      dumateAccountTotal: 0,
       customEnabledCount: 0,
       customModelTotal: 0,
       dispatchHealth: {
@@ -162,8 +177,23 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
         buddyAi: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
         qoder: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
         codearts: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+        dumate: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
       },
     });
+  });
+
+  it('DuMate 池：开关默认关（安全 opt-in）；池内计数只算启用且凭证可读账号', () => {
+    const dm = (id: string, enabled: boolean, has_credential: boolean) =>
+      ({ id, name: id, enabled, has_credential }) as DuMateAccountView;
+    const accounts = [dm('a', true, true), dm('b', true, true), dm('c', false, true), dm('d', true, false)];
+    const off = computePoolMetrics({ enabled_uids: [] } as ApiPoolFile, [], [], [], [], [], [], [], accounts);
+    expect(off.dumateEnabled).toBe(false);
+    expect(off.dumatePoolCount).toBe(2);
+    const on = computePoolMetrics(
+      { enabled_uids: [], dumate_enabled: true } as ApiPoolFile,
+      [], [], [], [], [], [], [], accounts,
+    );
+    expect(on.dumateEnabled).toBe(true);
   });
 
   it('节点健康：新鲜快照低于保留阈值归因 credit_reserve；陈旧/缺失快照保持未知', () => {
@@ -173,22 +203,22 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
     const healthWb = (id: string, credits: number | null, fetched: string | null, needsRelogin = false) =>
       ({ id, has_credential: true, credits_balance: credits, credits_fetched_at: fetched, needs_relogin: needsRelogin }) as WorkBuddyAccountView;
     const pool = { enabled_uids: [], wb_enabled: true } as ApiPoolFile;
-    const allLow = computePoolMetrics(pool, [], [healthWb('a', 20, fresh), healthWb('b', 10, fresh)], [], [], [], [], [], 50, now);
+    const allLow = computePoolMetrics(pool, [], [healthWb('a', 20, fresh), healthWb('b', 10, fresh)], [], [], [], [], [], [], 50, now);
     expect(allLow.dispatchHealth.buddy).toMatchObject({ pooled: 2, healthy: 2, available: 0, unknown: 0, creditBlocked: 2, reserveBlocked: 2 });
-    const mixed = computePoolMetrics(pool, [], [healthWb('a', 100, fresh), healthWb('b', 10, fresh)], [], [], [], [], [], 50, now);
+    const mixed = computePoolMetrics(pool, [], [healthWb('a', 100, fresh), healthWb('b', 10, fresh)], [], [], [], [], [], [], 50, now);
     expect(mixed.dispatchHealth.buddy).toMatchObject({ available: 1, creditBlocked: 1, reserveBlocked: 1 });
-    const staleLow = computePoolMetrics(pool, [], [healthWb('a', 10, stale)], [], [], [], [], [], 50, now);
+    const staleLow = computePoolMetrics(pool, [], [healthWb('a', 10, stale)], [], [], [], [], [], [], 50, now);
     expect(staleLow.dispatchHealth.buddy).toMatchObject({ available: 0, unknown: 1, creditBlocked: 0 });
-    const noSnapshot = computePoolMetrics(pool, [], [healthWb('a', null, null)], [], [], [], [], [], 50, now);
+    const noSnapshot = computePoolMetrics(pool, [], [healthWb('a', null, null)], [], [], [], [], [], [], 50, now);
     expect(noSnapshot.dispatchHealth.buddy).toMatchObject({ unknown: 1, available: 0 });
-    const zero = computePoolMetrics(pool, [], [healthWb('a', 0, fresh)], [], [], [], [], [], 50, now);
+    const zero = computePoolMetrics(pool, [], [healthWb('a', 0, fresh)], [], [], [], [], [], [], 50, now);
     expect(zero.dispatchHealth.buddy).toMatchObject({ creditBlocked: 1, reserveBlocked: 0 });
-    const relogin = computePoolMetrics(pool, [], [healthWb('a', 100, fresh, true)], [], [], [], [], [], 50, now);
+    const relogin = computePoolMetrics(pool, [], [healthWb('a', 100, fresh, true)], [], [], [], [], [], [], 50, now);
     expect(relogin.dispatchHealth.buddy).toMatchObject({ healthy: 0, unavailable: 1, available: 0 });
   });
 
   it('节点健康：Trae 无积分采集时间时不把正余额断言为可用', () => {
-    const m = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 100)], [], [], [], [], [], [], 50);
+    const m = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 100)], [], [], [], [], [], [], [], 50);
     expect(m.dispatchHealth.trae).toMatchObject({ pooled: 1, healthy: 1, available: 0, unknown: 1 });
     const zero = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 0)], [], []);
     expect(zero.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 0, creditBlocked: 1 });

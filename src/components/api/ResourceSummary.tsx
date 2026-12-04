@@ -9,7 +9,7 @@ import { Badge } from '../ui';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { fmtCredits } from '../../lib/format';
-import { isPoolVisible } from '../../lib/appVisibility';
+import { isAppVisible, isPoolVisible } from '../../lib/appVisibility';
 import { computePoolMetrics, type PoolMetrics } from './poolMetrics';
 import {
   canonicalModelId,
@@ -26,6 +26,7 @@ import type {
   ApiPoolFile,
   BuddyAiAccountView,
   CodeartsAccountView,
+  DuMateAccountView,
   CustomModel,
   DispatchNode,
   DispatchPolicy,
@@ -269,6 +270,7 @@ function DispatchCenterCard({
   qoderAccounts,
   buddyAiAccounts,
   codeartsAccounts,
+  dumateAccounts,
   customModels,
   tags,
   loadErrors,
@@ -280,6 +282,7 @@ function DispatchCenterCard({
   qoderAccounts: QoderAccountView[];
   buddyAiAccounts: BuddyAiAccountView[];
   codeartsAccounts: CodeartsAccountView[];
+  dumateAccounts: DuMateAccountView[];
   customModels: CustomModel[];
   tags: TagView[];
   loadErrors: string[];
@@ -362,7 +365,7 @@ function DispatchCenterCard({
 
   const snapshotMetrics = computePoolMetrics(
     pool, accounts, wbAccounts, customModels, qoderAccounts, buddyAiAccounts, tags, codeartsAccounts,
-    policy.reserve_credits,
+    dumateAccounts, policy.reserve_credits,
   );
   const failed = (name: string) => loadErrors.some((error) => error.startsWith(name));
   const unknownHealth = (name: string): NodeHealth => ({
@@ -374,11 +377,12 @@ function DispatchCenterCard({
     'buddy-ai': failed('BuddyAI 国际账号') || failed('资源池') ? unknownHealth('BuddyAI 国际账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.buddyAi, snapshotMetrics.buddyAiEnabled, 'pool'),
     qoder: failed('Qoder 账号') || failed('资源池') ? unknownHealth('Qoder 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.qoder, snapshotMetrics.qoderEnabled, 'pool'),
     codearts: failed('CodeArts 账号') || failed('资源池') ? unknownHealth('CodeArts 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.codearts, snapshotMetrics.codeartsEnabled, 'pool'),
+    dumate: failed('DuMate 账号') || failed('资源池') ? unknownHealth('DuMate 账号') : poolNodeHealth(snapshotMetrics.dispatchHealth.dumate, snapshotMetrics.dumateEnabled, 'pool'),
     custom: failed('自定义模型') ? unknownHealth('自定义模型') : poolNodeHealth(snapshotMetrics.dispatchHealth.trae, snapshotMetrics.customEnabledCount > 0, 'custom', snapshotMetrics.customEnabledCount),
     auto: { label: 'auto 智能兜底', detail: '对其余可用池智能兜底：积分先到期优先 → 免费 / 倍率小优先 → 剩余积分多优先。', tone: 'slate' },
   };
   if (healthLoading) {
-    for (const node of ['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'custom'] as const) {
+    for (const node of ['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts', 'dumate', 'custom'] as const) {
       health[node] = { label: '状态加载中', detail: '状态加载中：等待账号与积分快照', tone: 'slate' };
     }
   }
@@ -494,6 +498,8 @@ export default function ResourceSummary() {
   const [qoderAccounts, setQoderAccounts] = useState<QoderAccountView[]>([]);
   const [buddyAiAccounts, setBuddyAiAccounts] = useState<BuddyAiAccountView[]>([]);
   const [codeartsAccounts, setCodeartsAccounts] = useState<CodeartsAccountView[]>([]);
+  const [dumateAccounts, setDumateAccounts] = useState<DuMateAccountView[]>([]);
+  // 共享标签（Buddy/Qoder/BuddyAI/CodeArts 池内口径的标签筛选 ∩ 集合，与后端装配一致）
   const [tags, setTags] = useState<TagView[]>([]);
   const [customModels, setCustomModels] = useState<CustomModel[]>([]);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
@@ -509,6 +515,7 @@ export default function ResourceSummary() {
       ['Qoder 账号', api.qoder.accountsList(), setQoderAccounts as (value: never) => void],
       ['BuddyAI 国际账号', api.buddyai.accountsList(), setBuddyAiAccounts as (value: never) => void],
       ['CodeArts 账号', api.codearts.accountsList(), setCodeartsAccounts as (value: never) => void],
+      ['DuMate 账号', api.dumate.accountsList(), setDumateAccounts as (value: never) => void],
       ['标签', api.tags.list(), setTags as (value: never) => void],
       ['自定义模型', api.apiServer.customModelsList(), setCustomModels as (value: never) => void],
     ];
@@ -526,18 +533,45 @@ export default function ResourceSummary() {
     return () => { active = false; };
   }, [reloadSeq]);
 
-  const metrics = computePoolMetrics(pool, accounts, wbAccounts, customModels, qoderAccounts, buddyAiAccounts, tags, codeartsAccounts);
-  const buddyStrategyText = pool?.wb_strategy ? (STRATEGY_LABELS[pool.wb_strategy] ?? pool.wb_strategy) : '加权公平轮转（默认）';
-  const qoderStrategyText = pool?.qoder_strategy ? (STRATEGY_LABELS[pool.qoder_strategy] ?? pool.qoder_strategy) : pool?.strategy ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）` : '—';
-  const buddyAiStrategyText = pool?.buddy_ai_strategy ? (STRATEGY_LABELS[pool.buddy_ai_strategy] ?? pool.buddy_ai_strategy) : pool?.strategy ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）` : '—';
-  const codeartsStrategyText = pool?.codearts_strategy ? (STRATEGY_LABELS[pool.codearts_strategy] ?? pool.codearts_strategy) : pool?.strategy ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）` : '—';
-  const customEnabled = customModels.filter((m) => m.enabled).length;
-
+  // 六池摘要指标（池内成员与积分口径的纯计算见 poolMetrics.ts，含单测）
+  const metrics = computePoolMetrics(
+    pool,
+    accounts,
+    wbAccounts,
+    customModels,
+    qoderAccounts,
+    buddyAiAccounts,
+    tags,
+    codeartsAccounts,
+    dumateAccounts,
+  );
+  // Buddy 池内策略文案：空 = 加权公平轮转（WB 专属默认，PR #187；改前为跟随 Trae 池）
+  const buddyStrategyText = pool?.wb_strategy
+    ? (STRATEGY_LABELS[pool.wb_strategy] ?? pool.wb_strategy)
+    : '加权公平轮转（默认）';
+  // Qoder 池内策略文案：空 = 跟随 Trae 池（Qoder/BuddyAI 不改默认，维持既有语义）
+  const qoderStrategyText = pool?.qoder_strategy
+    ? (STRATEGY_LABELS[pool.qoder_strategy] ?? pool.qoder_strategy)
+    : pool?.strategy
+      ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）`
+      : '—';
+  // BuddyAI 国际池内策略文案：空 = 跟随 Trae 池（同 Qoder 语义）
+  const buddyAiStrategyText = pool?.buddy_ai_strategy
+    ? (STRATEGY_LABELS[pool.buddy_ai_strategy] ?? pool.buddy_ai_strategy)
+    : pool?.strategy
+      ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）`
+      : '—';
+  // CodeArts 池内策略文案：空 = 跟随 Trae 池（同 Qoder / BuddyAI 语义）
+  const codeartsStrategyText = pool?.codearts_strategy
+    ? (STRATEGY_LABELS[pool.codearts_strategy] ?? pool.codearts_strategy)
+    : pool?.strategy
+      ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）`
+      : '—';
   return (
     <div className="space-y-4">
       <DispatchCenterCard pool={pool} accounts={accounts} wbAccounts={wbAccounts} qoderAccounts={qoderAccounts}
-        buddyAiAccounts={buddyAiAccounts} codeartsAccounts={codeartsAccounts} customModels={customModels}
-        tags={tags} loadErrors={loadErrors} healthLoading={healthLoading} />
+        buddyAiAccounts={buddyAiAccounts} codeartsAccounts={codeartsAccounts} dumateAccounts={dumateAccounts}
+        customModels={customModels} tags={tags} loadErrors={loadErrors} healthLoading={healthLoading} />
       {loadErrors.length > 0 && (
         <div role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">
           <p>节点状态数据不完整，相关池显示未知：{loadErrors.join('；')}</p>
@@ -744,6 +778,32 @@ export default function ResourceSummary() {
         <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
           <Layers size={11} className="mr-1 inline" />
           详情（上游开关 / 模型目录 / 账号清单）见 CodeArts「资源调度」页
+        </p>
+      </div>
+      )}
+
+      {/* DuMate 资源池摘要（opt-in 入口隐藏时仅收起卡片，账号与网关源不受影响） */}
+      {isAppVisible(settings, 'dumate') && (
+      <div className="card p-4">
+        <div className="mb-3 flex items-center gap-2">
+          <Server size={16} className="text-sky-500" />
+          <span className="text-sm font-medium text-slate-800 dark:text-zinc-100">DuMate 池</span>
+          <Badge tone={!metrics.dumateEnabled ? 'amber' : metrics.dumatePoolCount > 0 ? 'green' : 'slate'}>
+            {!metrics.dumateEnabled
+              ? '上游未启用'
+              : metrics.dumatePoolCount > 0
+                ? '有可用账号'
+                : '暂无可用账号'}
+          </Badge>
+        </div>
+        <div className="space-y-1.5">
+          <Row label="池内账号数" value={metrics.dumatePoolCount} />
+          <Row label="账号总数" value={metrics.dumateAccountTotal} />
+          <Row label="消耗口径" value="—（上游未公开倍率）" />
+          <Row label="调度语义" value="默认关闭；开关开启且有可用账号才成源" />
+        </div>
+        <p className="mt-3 border-t border-slate-100 pt-2 text-[11px] text-slate-400 dark:border-zinc-800 dark:text-zinc-500">
+          详情（Cookie 入池 / 模型目录）见 DuMate 应用；不在本卡回显任何凭证。
         </p>
       </div>
       )}

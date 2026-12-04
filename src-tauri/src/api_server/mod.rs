@@ -9,6 +9,7 @@ pub mod custom_models;
 pub mod custom_route;
 pub mod cross_pool;
 pub mod dispatch;
+pub mod dumate_route;
 pub mod efforts;
 pub mod gateway_settings;
 pub mod models_sync;
@@ -214,6 +215,16 @@ pub struct ApiSharedState {
     pub codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64,
     /// CodeArts 指纹清洗开关（预留，精简版不消费）
     pub codearts_sanitize: std::sync::atomic::AtomicBool,
+    // ── DuMate 上游（网页 Cookie → app token，普通资源池）────────────────────
+    /// DuMate 账号池：只存非敏感账号快照，Cookie 由 identity 回调按需从 vault 读取。
+    pub dumate_pool: ApiPool,
+    /// DuMate 上游开关（api_pool.json.dumate_enabled；默认关，资源调度页显式开启）
+    pub dumate_enabled: std::sync::atomic::AtomicBool,
+    pub dumate_identity: Option<Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
+    /// 每账号内存 token 缓存与刷新单飞；不落盘。
+    pub dumate_tokens: dumate_route::DuMateTokenCache,
+    /// 仅测试注入的本地端点；生产固定为 DuMate 官方域名，无用户配置项。
+    pub dumate_endpoints: Mutex<dumate_route::DuMateEndpoints>,
     // ── Buddy 国际版（buddy-ai）独立池（§3.4 隔离清单）─────────────────────
     /// buddy-ai 上游账号池：与 wb 池并列的独立池实例（§3.1 硬约束 1：禁止混居；
     /// 阶段 1 仅注册 + healthz selectable，dispatch 接线在阶段 2）
@@ -306,6 +317,11 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         codearts_sticky: wb_sticky::StickyStore::default(),
         codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
         codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+        dumate_pool: pool::ApiPool::new(),
+        dumate_enabled: std::sync::atomic::AtomicBool::new(false),
+        dumate_identity: None,
+        dumate_tokens: dumate_route::DuMateTokenCache::default(),
+        dumate_endpoints: Mutex::new(dumate_route::DuMateEndpoints::default()),
         trae_sticky: wb_sticky::StickyStore::default(),
         buddy_ai_pool: pool::ApiPool::new(),
         buddy_ai_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -874,6 +890,26 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
         || lower.contains("套餐不支持")
 }
 
+/// 流内错误帧的「模型级拒绝」文案判定（DuMate 等只有 code/msg 的错误帧用）：
+/// 上游以 403/404 + 文案声明模型不存在/不可用时，属模型固有问题而非账号问题，
+/// 调用方须按 fatal 直接透传，不得冷却/停用账号。
+pub fn model_rejection_text(text: &str) -> bool {
+    let m = text.to_lowercase();
+    let model = m.contains("model") || m.contains("模型");
+    model
+        && (m.contains("not supported")
+            || m.contains("unsupported")
+            || m.contains("not found")
+            || m.contains("not exist")
+            || m.contains("not available")
+            || m.contains("does not exist")
+            || m.contains("permission")
+            || m.contains("无权")
+            || m.contains("不存在")
+            || m.contains("不可用")
+            || m.contains("不支持"))
+}
+
 /// 按 HTTP 状态码 + body 判定错误类别
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 4001：模型问题非账号问题，不冷却账号
@@ -1218,6 +1254,11 @@ mod inflight_tests {
             codearts_sticky: wb_sticky::StickyStore::default(),
             codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
+            dumate_pool: pool::ApiPool::new(),
+            dumate_enabled: std::sync::atomic::AtomicBool::new(false),
+            dumate_identity: None,
+            dumate_tokens: dumate_route::DuMateTokenCache::default(),
+            dumate_endpoints: Mutex::new(dumate_route::DuMateEndpoints::default()),
             trae_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_sticky: wb_sticky::StickyStore::default(),
             buddy_ai_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),
@@ -1286,6 +1327,20 @@ mod classify_tests {
         // maintenance 的教训）
         assert!(!is_paid_restricted_error("planned maintenance"));
         assert!(!is_paid_restricted_error("plan limit exceeded"));
+    }
+
+    /// 流内错误帧的模型级拒绝文案：模型问题须可辨识（DuMate 403/404 错误帧
+    /// 无结构化 type，只靠文案），不含模型语义的 403 不得误判
+    #[test]
+    fn t01b_model_rejection_text() {
+        assert!(model_rejection_text("model glm-53 is not supported"));
+        assert!(model_rejection_text("The model does not exist"));
+        assert!(model_rejection_text("模型 不可用"));
+        assert!(model_rejection_text("模型不存在"));
+        assert!(model_rejection_text("no permission to use this model"));
+        assert!(!model_rejection_text("account forbidden"));
+        assert!(!model_rejection_text("rate limit exceeded"));
+        assert!(!model_rejection_text("模型调用频率超限"));
     }
 
     /// classify_error：付费受限在状态码兜底（403/400 → Forbidden/Client）之前

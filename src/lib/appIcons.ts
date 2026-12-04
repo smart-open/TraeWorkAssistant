@@ -1,4 +1,5 @@
 import {
+  Link2,
   Sparkles,
   Bot,
   Boxes,
@@ -114,6 +115,7 @@ export const ICON_CHOICES: { name: string; icon: LucideIcon }[] = [
   { name: 'Globe', icon: Globe },
   // CodeArts（华为云码道）内置默认图标名
   { name: 'Code2', icon: Code2 },
+  { name: 'Link2', icon: Link2 },
 ];
 
 /** 图标名 → 组件映射（O(1) 解析；未知名返回 undefined 由调用方回退默认） */
@@ -136,4 +138,5 @@ export const DEFAULT_APP_ICONS: Record<AppKey, string> = {
   codearts: 'Code2',
   doubao: 'LayoutGrid',
   'buddy-ai': 'Globe',
+  dumate: 'Link2',
 };

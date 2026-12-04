@@ -42,10 +42,13 @@ export type ViewKey =
   | 'buddyai-checkin'
   | 'buddyai-credits'
   | 'buddyai-api-service'
-  | 'buddyai-settings';
+  | 'buddyai-settings'
+  // DuMate 网页 Cookie 资源：只做账号管理 + 资源目录/调度，不做签到、积分、看板
+  | 'dumate-accounts'
+  | 'dumate-api-service';
 
-/** 侧边栏应用切换（左下角 Tab）：Trae 当前菜单 / Buddy / Qoder（F-80）/ 豆包 / BuddyAI（buddy-ai 国际版） */
-export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'doubao' | 'buddy-ai';
+/** 侧边栏应用切换（左下角 Tab）：Trae / Buddy / Qoder / 豆包 / BuddyAI（国际版）/ DuMate（网页 Cookie 资源） */
+export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'doubao' | 'buddy-ai' | 'dumate';
 
 /** 各应用的默认落地页 */
 export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
@@ -55,6 +58,7 @@ export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
   codearts: 'codearts-overview',
   doubao: 'doubao-overview',
   'buddy-ai': 'buddyai-overview',
+  dumate: 'dumate-accounts',
 };
 
 
@@ -666,7 +670,7 @@ export interface ApiLogEntry {
   path: string;
   /** 网关 API Key 展示名（匿名 = "-"） */
   keyName: string;
-  /** 实际服务池（trae/buddy/buddy-ai/qoder/custom；调度早退行 = "-"） */
+  /** 实际服务池（trae/buddy/buddy-ai/qoder/custom/dumate；调度早退行 = "-"） */
   pool: string;
   model: string;
   /** 实际服务账号名（未取号 = "-"） */
@@ -680,6 +684,8 @@ export interface ApiLogEntry {
   ttfbMs?: number | null;
   /** custom 池阶段标记 */
   stage?: string | null;
+  /** DuMate 上游真实后端模型（响应头 X-Dumate-Gw-Realmodel；其余池为空） */
+  realModel?: string | null;
   /** 失败原因（落行管线既有脱敏口径） */
   error?: string | null;
 }
@@ -733,7 +739,7 @@ export interface ApiServiceStatus {
  *  disabled 为 L1 显式静态禁用（issue #145 渠道内单模型开关，meta.enabled=false），
  *  与运行时 enabled 徽章不同构：disabled 源不参与调度且不对外发布） */
 export interface UnifiedModelSource {
-  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts';
+  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts' | 'dumate';
   rate: number | null;
   enabled: boolean;
   /** L1 显式禁用（issue #145）：true = 该源被管理端单模型开关停用 */
@@ -762,8 +768,8 @@ export interface UnifiedModel {
   sources: UnifiedModelSource[];
 }
 
-/** 调度节点：六个资源池 + 原位智能兜底节点。 */
-export type DispatchNode = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom' | 'auto';
+/** 调度节点：七个资源池 + 原位智能兜底节点。 */
+export type DispatchNode = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom' | 'dumate' | 'auto';
 
 /** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set）。
  *  strategy / priority / fallback 是旧字段，仅由后端兼容读取；前端只编辑 nodes。 */
@@ -887,6 +893,18 @@ export interface PoolStatus {
   refresh_invalid?: boolean;
 }
 
+export interface DuMateAccountView {
+  id: string;
+  name: string;
+  /** BDUSS 掩码（如 BDUSS=abcd****wxyz），仅展示，不含完整 Cookie */
+  cookie_masked: string;
+  group_id: string;
+  note: string;
+  enabled: boolean;
+  has_credential: boolean;
+  added_at: number;
+}
+
 export interface ApiPoolFile {
   /** Trae 池参与调度开关（默认开）：关闭后 Trae 目录模型不路由 Trae 池 */
   trae_enabled?: boolean;
@@ -991,6 +1009,8 @@ export interface ApiPoolFile {
   codearts_group_ids?: string[];
   /** CodeArts 池标签筛选；空 = 不限 */
   codearts_tag_ids?: string[];
+  /** DuMate 上游开关（网页 Cookie 池）：开启后 DuMate 目录模型路由到 DuMate 账号池（默认关，显式开启制） */
+  dumate_enabled?: boolean;
 }
 
 /** CC Switch 协同状态（T5.7/F-43） */
@@ -1087,7 +1107,7 @@ export interface ApiKeyEntry {
    * 可带 `trae:`/`buddy:` 池前缀（专一锁定其归属池）
    */
   dedicated_account: string;
-  /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" */
+  /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" | "dumate"（所选池优先，异常按序回退） */
   bind_pool: string;
   /** 共享分组 id 白名单（shg_ 前缀）；空 = 不通过该维度限制。运行时实时展开并入
    * 白名单，与 allowed_tags 同时勾选时取交集（D5） */

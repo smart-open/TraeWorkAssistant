@@ -1,8 +1,19 @@
+<!-- markdownlint-disable MD024 -->
 # 更新日志
 
 本文件记录 AI Work 助手（ai-work-assistant，原 Trae Work Assistant）的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
 > 条目以「用户可感知的行为变化」为准；实现细节、根因分析与过程记录见 git 提交历史。
+
+---
+
+## [Unreleased]
+
+### 新功能
+
+- **DuMate 资源池**：网页 Cookie 经显式校验后入池，凭据只存独立 vault；支持 OpenAI / Anthropic / OpenAI Text 三出口及 Codex Responses（`/v1/responses`）的流式与非流式请求，沿用现有账号池调度、冷却、会话粘性与跨池回退。模型目录只发布有证据的七个模型，不设名义倍率。新增独立池开关 `dumate_enabled`（默认关 = 安全 opt-in，保存即热生效）：关闭后所有协议不再选用本池，账号配置仍保留；开关经 `/v1/models` 目录、健康检查、调度与跨池一致门控。Cookie 更新、账号启停与删除即时热重载。
+- **DuMate 管理界面**：侧栏新增「DuMate」应用入口（可在系统设置 → 应用显示隐藏），只有账号管理与资源调度两页；账号页支持 Cookie 校验 / 保存 / 脱敏状态 / 启停 / 删除确认，成功后清空明文输入；资源页显示七个证据模型、倍率「—」、真实入池账号数与上游开关（可视开关 + 保存，运行中即时生效）。资源总览、接口配置来源徽章与 API Key 池绑定同步识别 DuMate。未实现签到、积分看板、用量分桶或独立桌面后端。
+- **DuMate 并入 v4 调度节点链（PR #247 集成）**：DuMate 成为节点链合法节点（与 CodeArts 同构：后端节点解析/规范化/候选展开，前端节点列表、添加菜单与节点健康卡），随 `dumate_enabled` 开关门控——关闭时显式节点按「开关关闭」归因，不参与选池；资源总览池摘要与节点健康同步展示 DuMate 池。
 
 ---
 
@@ -27,7 +38,6 @@
 - `cargo test`（1487 通过 / 0 失败 / 21 忽略）、`npx tsc --noEmit` 零错误、`npx vitest run`（100 用例）全部通过；`cargo check` 零新增警告。
 
 ---
-
 ## [3.9.8] · 2026-12-02 · CodeArts 凭证续期修复 + 池优先级归因修复
 
 ### 新功能

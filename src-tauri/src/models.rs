@@ -489,7 +489,10 @@ pub struct Settings {
 /// 的写入侧（settings_set C4 校验）与读取侧（state.rs 归一）共用，杜绝多处
 /// 硬编码漂移——新增应用时仅需改此处与前端 APP_TABS
 pub fn is_valid_app_key(k: &str) -> bool {
-    matches!(k, "trae" | "buddy" | "qoder" | "doubao" | "codearts" | "buddy-ai")
+    matches!(
+        k,
+        "trae" | "buddy" | "qoder" | "doubao" | "codearts" | "buddy-ai" | "dumate"
+    )
 }
 
 fn default_api_port() -> u16 {
@@ -1064,6 +1067,11 @@ pub struct ApiPoolFile {
     /// CodeArts 显式会话粘性 TTL 秒（默认 1800；预留）
     #[serde(default = "default_sticky_ttl_secs")]
     pub codearts_sticky_ttl_secs: u64,
+    // ── DuMate（网页 Cookie）独立池开关 ────────────────────────────────────
+    /// DuMate 上游开关（默认关，资源调度页显式开启）：关闭后所有协议不得选用
+    /// DuMate 池（账号配置保留），与其余池 Disabled 语义同族
+    #[serde(default)]
+    pub dumate_enabled: bool,
 }
 
 fn default_hedge_threshold_ms() -> u64 {
@@ -1182,6 +1190,7 @@ impl Default for ApiPoolFile {
             codearts_account_concurrency_limit: default_codearts_concurrency_limit(),
             codearts_pool_sticky_ttl_secs: default_pool_sticky_ttl_secs(),
             codearts_sticky_ttl_secs: default_sticky_ttl_secs(),
+            dumate_enabled: false,
         }
     }
 }

@@ -41,6 +41,8 @@ import BuddyAiCheckin from './pages/buddyai/BuddyAiCheckin';
 import BuddyAiCredits from './pages/buddyai/BuddyAiCredits';
 import BuddyAiApiService from './pages/buddyai/BuddyAiApiService';
 import BuddyAiSettings from './pages/buddyai/BuddyAiSettings';
+import DuMateAccounts from './pages/dumate/DuMateAccounts';
+import DuMateApiService from './pages/dumate/DuMateApiService';
 import ApiManagerModal from './components/api/ApiManagerModal';
 import TraeWorkMigrationGuide from './components/TraeWorkMigrationGuide';
 
@@ -120,6 +122,10 @@ function renderView(view: string) {
       return <BuddyAiApiService />;
     case 'buddyai-settings':
       return <BuddyAiSettings />;
+    case 'dumate-accounts':
+      return <DuMateAccounts />;
+    case 'dumate-api-service':
+      return <DuMateApiService />;
     default:
       return <Dashboard />;
   }

@@ -23,6 +23,7 @@ const POOL_LABELS: Record<string, string> = {
   'buddy-ai': 'BuddyAI 国际',
   qoder: 'Qoder',
   codearts: 'CodeArts',
+  dumate: 'DuMate',
   custom: '自定义',
 };
 
@@ -252,7 +253,7 @@ export default function GatewayHelpModal({ open, onClose }: { open: boolean; onC
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">多源同名模型（Trae/Buddy/BuddyAI 国际/Qoder/CodeArts/自定义）：</span>
-                按「调度策略中心」的节点链从左到右取首个健康池，后续节点作为跨池移交顺序；`auto` 在原位对其余未入链的可用池按 积分先到期 → 免费/低倍率 → 积分多 智能兜底。空链等同 `[auto]`。仅单源可用时直接路由该池。
+                按「调度策略中心」的节点链从左到右取首个健康池，后续节点作为跨池移交顺序；`auto` 在原位对其余未入链的可用池按 积分先到期 → 免费/低倍率 → 积分多 智能兜底，DuMate 随其上游开关门控。空链等同 `[auto]`。仅单源可用时直接路由该池。
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">模型节点链（per_model）：</span>

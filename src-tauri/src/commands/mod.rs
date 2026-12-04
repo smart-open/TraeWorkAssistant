@@ -6,6 +6,7 @@ pub mod checkin;
 pub mod codearts;
 pub mod custom;
 pub mod doubao;
+pub mod dumate;
 pub mod env;
 pub mod misc;
 pub mod oauth;

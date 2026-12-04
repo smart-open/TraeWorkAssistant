@@ -29,7 +29,7 @@ const policy = (patch: Partial<DispatchPolicy> = {}): DispatchPolicy => ({
 
 describe('dispatchNodes（nodes 链纯函数）', () => {
   it('清洗非法值、转小写、去除首尾空白并去重', () => {
-    expect(normalizeNodes([' Trae ', 'auto', 'bogus', 'trae', ' CUSTOM '])).toEqual(['trae', 'auto', 'custom']);
+    expect(normalizeNodes([' Trae ', 'auto', 'bogus', 'trae', ' CUSTOM ', ' DUMATE '])).toEqual(['trae', 'auto', 'custom', 'dumate']);
   });
 
   it('旧配置映射：smart → [auto]；priority → priority；fallback=false 仅首节点', () => {
@@ -89,7 +89,16 @@ describe('dispatchNodes（nodes 链纯函数）', () => {
     expect(addNode(nodes, 'auto')).toEqual([...nodes]);
     expect(removeNode(nodes, 1)).toEqual(['trae', 'qoder']);
     expect(removeNode(nodes, 8)).toEqual([...nodes]);
-    expect(availableNodes(nodes)).toEqual(['buddy', 'buddy-ai', 'codearts', 'custom']);
+    expect(availableNodes(nodes)).toEqual(['buddy', 'buddy-ai', 'codearts', 'custom', 'dumate']);
+  });
+
+  it('DuMate 节点：可入链、可保存、不重复添加', () => {
+    const before = policy({ nodes: ['trae', 'auto'] });
+    const added = withGlobalNodes(before, ['trae', 'dumate', 'auto']);
+    expect(added.nodes).toEqual(['trae', 'dumate', 'auto']);
+    expect(addNode(['trae', 'auto'] as DispatchNode[], 'dumate')).toEqual(['trae', 'auto', 'dumate']);
+    expect(addNode(['dumate', 'trae'] as DispatchNode[], 'dumate')).toEqual(['dumate', 'trae']);
+    expect(modelNodes(withModelNodes(before, 'm', ['dumate', 'auto']), 'm')).toEqual(['dumate', 'auto']);
   });
 
   it('dropNode 上半插前、下半插后，与拖拽指示线一致', () => {
@@ -97,6 +106,7 @@ describe('dispatchNodes（nodes 链纯函数）', () => {
     expect(dropNode(chain, 'qoder', 'trae', false)).toEqual(['qoder', 'trae', 'buddy', 'auto']);
     expect(dropNode(chain, 'qoder', 'trae', true)).toEqual(['trae', 'qoder', 'buddy', 'auto']);
     expect(dropNode(chain, 'trae', 'auto', true)).toEqual(['buddy', 'qoder', 'auto', 'trae']);
+    expect(dropNode([...chain, 'dumate' as DispatchNode], 'dumate', 'trae', false)).toEqual(['dumate', 'trae', 'buddy', 'qoder', 'auto']);
     expect(dropNode(chain, 'trae', 'buddy', false)).toEqual(chain);
     expect(dropNode(chain, 'trae', 'trae', true)).toEqual(chain);
   });

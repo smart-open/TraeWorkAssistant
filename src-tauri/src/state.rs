@@ -140,6 +140,8 @@ pub struct AppState {
     /// CodeArts（华为云码道）账号池读-改-写互斥：AK/SK 入池/改名/移除/
     /// 签到回写等路径并发时整池覆盖会丢更新，统一持锁执行
     pub codearts_pool_lock: Arc<Mutex<()>>,
+    /// DuMate 账号池读-改-写互斥：手工 Cookie 导入/更新/删除串行化。
+    pub dumate_pool_lock: Arc<Mutex<()>>,
     /// WorkBuddy 账号池读-改-写互斥：全部「load_pool→内存改→save_pool」写点
     /// （命令线程/后台刷新线程/调度器三方并发）持锁执行，防旧副本整文档覆盖
     /// 丢账号（lost-update）；长窗口网络调用（回填/续期）在锁外完成后短临界区写回
@@ -196,6 +198,7 @@ impl AppState {
             jwt_refresh_lock: Arc::new(Mutex::new(())),
             qoder_pool_lock: Arc::new(Mutex::new(())),
             codearts_pool_lock: Arc::new(Mutex::new(())),
+            dumate_pool_lock: Arc::new(Mutex::new(())),
             wb_pool_lock: Arc::new(Mutex::new(())),
             buddy_ai_pool_lock: Arc::new(Mutex::new(())),
             doubao_pool_lock: Arc::new(Mutex::new(())),
@@ -408,7 +411,8 @@ impl AppState {
         {
             let pinned = s.pinned_app.clone();
             s.hidden_apps.retain(|k| {
-                matches!(k.as_str(), "trae" | "buddy" | "qoder" | "doubao") && k != &pinned
+                matches!(k.as_str(), "trae" | "buddy" | "qoder" | "doubao" | "dumate")
+                    && k != &pinned
             });
             s.hidden_apps.sort_unstable();
             s.hidden_apps.dedup();
@@ -482,6 +486,7 @@ mod tests {
             jwt_refresh_lock: Arc::new(Mutex::new(())),
             qoder_pool_lock: Arc::new(Mutex::new(())),
             codearts_pool_lock: Arc::new(Mutex::new(())),
+            dumate_pool_lock: Arc::new(Mutex::new(())),
             wb_pool_lock: Arc::new(Mutex::new(())),
             buddy_ai_pool_lock: Arc::new(Mutex::new(())),
             doubao_pool_lock: Arc::new(Mutex::new(())),

@@ -1,8 +1,9 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod commands;
+mod api_server;
 mod checkin_results;
+mod commands;
 mod device_proxy;
 mod doubao_checkin_results;
 mod events;
@@ -17,7 +18,6 @@ mod store;
 mod switcher;
 mod tasks;
 mod vault;
-mod api_server;
 mod workbuddy_atrest;
 mod workbuddy_cli;
 
@@ -454,6 +454,7 @@ fn main() {
             commands::api_server::wb_pool_status,
             commands::api_server::qoder_pool_status,
             commands::api_server::codearts_pool_status,
+            commands::api_server::dumate_pool_status,
             commands::api_server::buddy_ai_pool_status,
             commands::api_server::qoder_catalog_sync,
             commands::api_server::codearts_catalog_sync,
@@ -499,6 +500,11 @@ fn main() {
             commands::api_server::pseudo_ttft_fallback_get,
             commands::api_server::pseudo_ttft_fallback_set,
             commands::api_server::api_unified_models,
+            commands::dumate::dumate_accounts_list,
+            commands::dumate::dumate_account_import_cookie,
+            commands::dumate::dumate_account_update,
+            commands::dumate::dumate_account_delete,
+            commands::dumate::dumate_validate_cookie,
             commands::api_server::dispatch_policy_get,
             commands::api_server::dispatch_policy_set,
             commands::api_server::model_whitelist_get,

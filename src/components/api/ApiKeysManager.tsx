@@ -13,10 +13,10 @@ import { copyText } from '../../lib/clipboard';
 import { useAppStore } from '../../store';
 import { maskApiKey, fmtTokens } from '../../lib/format';
 import { isPoolVisible } from '../../lib/appVisibility';
-import type { ApiKeyEntry, GroupView, PoolStatus, TagView, UsageDayView } from '../../types';
+import type { ApiKeyEntry, DuMateAccountView, GroupView, PoolStatus, TagView, UsageDayView } from '../../types';
 
 /** issue #30 混合白名单：候选账号平台标记 */
-type CandidatePool = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts';
+type CandidatePool = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'dumate';
 /** 调度配置候选：上游账号 + 所属池标记 */
 interface PoolCandidate extends PoolStatus {
   pool: CandidatePool;
@@ -29,6 +29,7 @@ const POOL_TAG: Record<CandidatePool, { label: string; tone: 'blue' | 'green' | 
   'buddy-ai': { label: 'BuddyAI', tone: 'cyan' },
   qoder: { label: 'Qoder', tone: 'violet' },
   codearts: { label: 'CodeArts', tone: 'cyan' },
+  dumate: { label: 'DuMate', tone: 'blue' },
 };
 /** 绑定池 → 展示文案（空串由调用方处理为跨池文案） */
 const bindPoolLabel = (p: string) =>
@@ -44,7 +45,9 @@ const bindPoolLabel = (p: string) =>
             ? 'CodeArts 池'
             : p === 'custom'
               ? '自定义上游池'
-              : 'Trae/Buddy/Qoder/BuddyAI/CodeArts/自定义';
+              : p === 'dumate'
+                ? 'DuMate 池'
+                : 'Trae/Buddy/Qoder/BuddyAI/CodeArts/自定义/DuMate';
 
 export default function ApiKeysManager({
   onSubModalChange,
@@ -95,6 +98,7 @@ export default function ApiKeysManager({
   const [buddyAiPoolStatus, setBuddyAiPoolStatus] = useState<PoolStatus[]>([]);
   const [qoderPoolStatus, setQoderPoolStatus] = useState<PoolStatus[]>([]);
   const [codeArtsPoolStatus, setCodeArtsPoolStatus] = useState<PoolStatus[]>([]);
+  const [dumateAccounts, setDumateAccounts] = useState<DuMateAccountView[]>([]);
   // 今日按 Key 的 token 用量（「今日已用」列展示；四桶分账记账，跨桶合并后按 Key 聚合）
   const [usage, setUsage] = useState<UsageDayView[][]>([]);
   // Qoder 上游开关（对齐方案 §5.3 警告徽标数据源，已交付归档）：
@@ -226,7 +230,7 @@ export default function ApiKeysManager({
     // issue #30：bind="" 旧数据裸 uid 显示时归一为 buddy: 前缀（与候选编码对齐，
     // UI 勾选状态与实际限定一致）；原值存入 editOrigRef，保存时未改动则写回原值
     const norm = (v: string) =>
-      !k.bind_pool && v && !/^(trae|buddy|buddy-ai|qoder|codearts|custom):/i.test(v) ? `buddy:${v}` : v;
+      !k.bind_pool && v && !/^(trae|buddy|buddy-ai|qoder|codearts|custom|dumate):/i.test(v) ? `buddy:${v}` : v;
     editOrigRef.current = { allowed: k.allowed_accounts, dedicated: k.dedicated_account || '' };
     setEditAllowed(new Set(k.allowed_accounts.map(norm)));
     setEditMode(k.schedule_mode || 'expire_first');
@@ -276,13 +280,19 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留上次候选 */
       });
+    api.dumate
+      .accountsList()
+      .then(setDumateAccounts)
+      .catch(() => {
+        /* 保留上次候选 */
+      });
   };
 
   const confirmKeyEdit = () => {
     if (!editKey) return;
     // issue #30：归一化比较——用户未改动白名单/专一（仅打开弹框触发的前缀归一）
     // 时写回原值，旧裸 uid 保持旧语义（trae 不限）；改动过才落前缀编码（升级语义）
-    const stripTag = (v: string) => v.replace(/^(trae|buddy|buddy-ai|qoder|codearts):/i, '');
+    const stripTag = (v: string) => v.replace(/^(trae|buddy|buddy-ai|qoder|codearts|custom|dumate):/i, '');
     const normSig = (arr: string[]) =>
       arr
         .map(stripTag)
@@ -440,6 +450,12 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留空列表 */
       });
+    api.dumate
+      .accountsList()
+      .then(setDumateAccounts)
+      .catch(() => {
+        /* 保留空列表 */
+      });
     // 今日 token 用量（读落盘数据，仅取当日条目）：六桶并拉——key_tokens 按池分账
     // （Trae/Buddy/BuddyAI 国际/Qoder/CodeArts/Custom 各自的 DayStats），只读 Trae 桶会漏记
     // 非 Trae 流量的 Key 用量
@@ -501,6 +517,19 @@ export default function ApiKeysManager({
     if (editBindPool === 'buddy-ai') return tag('buddy-ai', buddyAiPoolStatus);
     if (editBindPool === 'qoder') return tag('qoder', qoderPoolStatus);
     if (editBindPool === 'codearts') return tag('codearts', codeArtsPoolStatus);
+    if (editBindPool === 'dumate')
+      return dumateAccounts.map((a) => ({
+        uid: a.id,
+        name: a.name,
+        credits: null,
+        credits_expire_at: null,
+        cooling: false,
+        cooldown_until: null,
+        cooldown_reason: null,
+        disabled: !a.enabled || !a.has_credential,
+        err_count: 0,
+        pool: 'dumate' as const,
+      }));
     return [
       ...tag('trae', poolStatus),
       ...tag('buddy', buddyPoolStatus),
@@ -508,7 +537,7 @@ export default function ApiKeysManager({
       ...tag('qoder', qoderPoolStatus),
       ...tag('codearts', codeArtsPoolStatus),
     ];
-  }, [editBindPool, poolStatus, buddyPoolStatus, buddyAiPoolStatus, qoderPoolStatus, codeArtsPoolStatus]);
+  }, [editBindPool, poolStatus, buddyPoolStatus, buddyAiPoolStatus, qoderPoolStatus, codeArtsPoolStatus, dumateAccounts]);
 
   // issue #30 编码：跟随全局调度时白名单/专一值携带池前缀（trae:/buddy:），
   // 后端按前缀分池作用域；绑定池时存裸 uid（与旧格式一致）
@@ -519,7 +548,7 @@ export default function ApiKeysManager({
 
   // 可见池名串（限定上游提示文案用；全部隐藏时兜底占位）
   const visiblePoolsText =
-    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'] as CandidatePool[])
+    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'dumate'] as CandidatePool[])
       .filter((p) => isPoolVisible(settings, p))
       .map((p) => POOL_TAG[p].label)
       .join(' + ') || '无可见池';
@@ -599,6 +628,7 @@ export default function ApiKeysManager({
               { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退' },
               { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退' },
               { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退' },
+              { key: 'dumate', label: 'DuMate', title: '优先走 DuMate 已验证模型，异常可回退' },
               // 应用显隐联动：新增 Key 不提供隐藏应用的池选项
             ].filter((p) => p.key === '' || isPoolVisible(settings, p.key)).map((p) => (
               <button
@@ -864,6 +894,7 @@ export default function ApiKeysManager({
                 { key: 'qoder', label: 'Qoder 池', desc: '优先走 Qoder，异常可回退' },
                 { key: 'codearts', label: 'CodeArts 池', desc: '优先走 CodeArts，异常可回退' },
                 { key: 'custom', label: '自定义上游池', desc: '优先走自定义上游组，异常可回退' },
+                { key: 'dumate', label: 'DuMate 池', desc: '优先走 DuMate 已验证模型，异常可回退' },
                 // 应用显隐联动：保留全量按钮（存量 bind_pool 指向隐藏池时需有选中态），
                 // 隐藏池加「已隐藏」徽标——隐藏不停功能、不删数据
               ].map((p) => (

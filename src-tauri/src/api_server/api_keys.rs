@@ -236,6 +236,7 @@ pub fn parse_bind_pool(s: &str) -> Option<&'static str> {
         "qoder" => Some("qoder"),
         "codearts" => Some("codearts"),
         "custom" => Some("custom"),
+        "dumate" => Some("dumate"),
         _ => None,
     }
 }

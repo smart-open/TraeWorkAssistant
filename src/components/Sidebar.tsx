@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  Link2,
   LayoutDashboard,
   Users,
   PlayCircle,
@@ -88,6 +89,12 @@ const BUDDYAI_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
   { key: 'buddyai-settings', label: '环境配置', icon: Settings },
 ];
 
+/** DuMate 只有账号管理与资源目录两个入口：没有签到/积分/客户端环境配置，不复制五页结构。 */
+const DUMATE_NAV: { key: ViewKey; label: string; icon: typeof Users }[] = [
+  { key: 'dumate-accounts', label: '账号管理', icon: Users },
+  { key: 'dumate-api-service', label: '资源调度', icon: Server },
+];
+
 /** 应用切换 Tab：trae = 当前菜单；buddy = 批次1接入；qoder = F-80 接入；doubao = 接入中；
  *  buddy-ai = 国际版独立池（默认隐藏，系统设置-应用显示 opt-in） */
 export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disabled?: boolean; title?: string }[] = [
@@ -97,6 +104,7 @@ export const APP_TABS: { key: AppKey; label: string; icon: typeof Users; disable
   { key: 'codearts', label: 'CodeArts', icon: Code2, title: '华为云码道（国内站）' },
   { key: 'doubao', label: '豆包', icon: LayoutGrid },
   { key: 'buddy-ai', label: 'BuddyAI', icon: Globe, title: 'Buddy 国际版（buddy-ai 独立池）' },
+  { key: 'dumate', label: 'DuMate', icon: Link2, title: 'DuMate 网页 Cookie 资源（账号 + 网关模型源）' },
 ];
 
 /** 全部合法应用 key（settings 脏值兜底用） */
@@ -155,6 +163,8 @@ export default function Sidebar({
       ? CODEARTS_NAV
       : activeApp === 'buddy-ai'
       ? BUDDYAI_NAV
+      : activeApp === 'dumate'
+      ? DUMATE_NAV
       : NAV;
 
   // 主题轮询：每次点击切换到下一个主题并持久化

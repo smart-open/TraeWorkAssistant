@@ -157,7 +157,22 @@ impl ApiLogger {
         acct_name: &str,
         error: Option<&str>,
     ) {
-        self.log_request_inner(pool, method, path, model, stream, status, uid, duration_ms, None, key_name, acct_name, error, None)
+        self.log_request_inner(
+            pool,
+            method,
+            path,
+            model,
+            stream,
+            status,
+            uid,
+            duration_ms,
+            None,
+            key_name,
+            acct_name,
+            error,
+            None,
+            None,
+        )
     }
 
     /// 记录一条 API 请求日志（流式请求带 TTFB 首字耗时字段）
@@ -178,7 +193,57 @@ impl ApiLogger {
         acct_name: &str,
         error: Option<&str>,
     ) {
-        self.log_request_inner(pool, method, path, model, stream, status, uid, duration_ms, ttfb_ms, key_name, acct_name, error, None)
+        self.log_request_inner(
+            pool,
+            method,
+            path,
+            model,
+            stream,
+            status,
+            uid,
+            duration_ms,
+            ttfb_ms,
+            key_name,
+            acct_name,
+            error,
+            None,
+            None,
+        )
+    }
+
+    /// 记录 DuMate 请求日志：真实后端模型（响应头）与用户请求模型分开，不混入上游原文。
+    #[allow(clippy::too_many_arguments)]
+    pub fn log_request_dumate(
+        &self,
+        pool: &str,
+        method: &str,
+        path: &str,
+        model: &str,
+        stream: bool,
+        status: u16,
+        uid: &str,
+        duration_ms: u64,
+        key_name: &str,
+        acct_name: &str,
+        real_model: Option<&str>,
+        error: Option<&str>,
+    ) {
+        self.log_request_inner(
+            pool,
+            method,
+            path,
+            model,
+            stream,
+            status,
+            uid,
+            duration_ms,
+            None,
+            key_name,
+            acct_name,
+            error,
+            None,
+            real_model,
+        )
     }
 
     /// 记录一条 API 请求日志（附请求阶段字段，issue #149 P1，custom 池用）：
@@ -199,7 +264,22 @@ impl ApiLogger {
         stage: Option<&str>,
         error: Option<&str>,
     ) {
-        self.log_request_inner(pool, method, path, model, stream, status, uid, duration_ms, None, key_name, acct_name, error, stage)
+        self.log_request_inner(
+            pool,
+            method,
+            path,
+            model,
+            stream,
+            status,
+            uid,
+            duration_ms,
+            None,
+            key_name,
+            acct_name,
+            error,
+            stage,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -218,6 +298,7 @@ impl ApiLogger {
         acct_name: &str,
         error: Option<&str>,
         stage: Option<&str>,
+        real_model: Option<&str>,
     ) {
         let (h, m, s) = Self::local_hms();
 
@@ -242,11 +323,18 @@ impl ApiLogger {
         let key_disp = if key_name.is_empty() { "-".to_string() } else { sanitize_log_value(key_name) };
         let acct_disp = if acct_name.is_empty() { "-".to_string() } else { sanitize_log_value(acct_name) };
         let model = sanitize_log_value(model);
+        let real_model_part = match real_model.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(m) => format!(
+                " real_model={}",
+                sanitize_log_value(&m.chars().take(128).collect::<String>())
+            ),
+            None => String::new(),
+        };
 
         let line = format!(
-            "[{:02}:{:02}:{:02}] {} {} key={} pool={} model={} acct={} uid={} stream={} status={} {}ms{}{}{}\n",
+            "[{:02}:{:02}:{:02}] {} {} key={} pool={} model={} acct={} uid={} stream={} status={} {}ms{}{}{}{}\n",
             h, m, s,
-            method, path, key_disp, pool, model, acct_disp, uid_short, stream, status, duration_ms, ttfb_part, stage_part, err_part,
+            method, path, key_disp, pool, model, acct_disp, uid_short, stream, status, duration_ms, ttfb_part, stage_part, real_model_part, err_part,
         );
 
         self.enqueue(line);
@@ -578,6 +666,8 @@ pub struct ApiLogEntry {
     pub stage: Option<String>,
     /// 失败原因（既有管线脱敏口径，原样透出）
     pub error: Option<String>,
+    /// DuMate 上游真实后端模型（响应头 X-Dumate-Gw-Realmodel；其余池为空）
+    pub real_model: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -596,9 +686,20 @@ const PARSE_TOKENS: [&str; 8] = [
 
 /// 全量解析/行级锚（B-7/M-3 清洗依据）：PARSE_TOKENS 的 8 个空格前缀字段锚
 /// + ttfb/stage 2 个空格前缀字段锚 + [DEBUG]/[SCHED] 2 个行级块锚（无前缀空格）
-const LOG_PARSE_TOKENS: [&str; 12] = [
-    " key=", " pool=", " model=", " acct=", " uid=", " stream=", " status=", " error=",
-    " ttfb=", " stage=", "[DEBUG]", "[SCHED]",
+const LOG_PARSE_TOKENS: [&str; 13] = [
+    " key=",
+    " pool=",
+    " model=",
+    " acct=",
+    " uid=",
+    " stream=",
+    " status=",
+    " error=",
+    " ttfb=",
+    " stage=",
+    " real_model=",
+    "[DEBUG]",
+    "[SCHED]",
 ];
 
 /// 清洗用户可控值（key 名/账号名/模型名/错误消息/uid/日志正文）中与解析锚冲突的
@@ -714,6 +815,11 @@ pub fn parse_log_line(line: &str, date: &str) -> Option<ApiLogEntry> {
         .nth(1)
         .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
         .filter(|s| !s.is_empty());
+    let real_model = tail_raw
+        .split(" real_model=")
+        .nth(1)
+        .map(|s| s.split_whitespace().next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty());
 
     Some(ApiLogEntry {
         date: date.to_string(),
@@ -731,6 +837,7 @@ pub fn parse_log_line(line: &str, date: &str) -> Option<ApiLogEntry> {
         ttfb_ms,
         stage,
         error,
+        real_model,
     })
 }
 
