@@ -259,11 +259,25 @@ pub fn parse_dosage_body(root: &Value) -> DosageInfo {
             .get("CycleEndTime")
             .and_then(Value::as_str)
             .and_then(parse_expire_str);
-        // 已知状态（0=有效/3=宽限）才参与「最近到期」汇总：未知 Status（上游新增
-        // 作废/异常/冻结包）fail-open 保留明细与诊断，但其到期不入池——否则未知包
-        // 的 CycleEndTime 会把账号到期误导为未来某刻
+        // 包剩余量（P9 明文字段口径，下方「最近到期」汇总与明细共用）。
+        // Option 语义：字段缺失 = 上游形状未知 ≠ 已耗尽，汇总侧 fail-open 放行
+        // （不能因一次字段改名就把整池到期判成 None）
+        let remain_opt = dig_f64(a, "CapacityRemainPrecise").or_else(|| dig_f64(a, "CapacityRemain"));
+        let remain = remain_opt.unwrap_or(0.0);
+        // 「最近到期」汇总的三重门槛，缺一不可：
+        // ①已知状态（0=有效/3=宽限）——未知 Status（上游新增作废/异常/冻结包）
+        //   fail-open 保留明细与诊断，但其到期不入池，否则未知包的 CycleEndTime
+        //   会把账号到期误导为未来某刻；
+        // ②未到期（e > now）；
+        // ③仍有剩余（remain > 0；字段缺失 fail-open 放行）——已用尽的历史包到期
+        //   时刻早于今日，若参与取 min 会把账号到期钉成过去时刻，`selectable` 的
+        //   到期过滤据此把账号无条件排除（无新鲜度豁免），整池恒 503
+        //   no_healthy_account 且永不自愈（下次同步重算出同一个已耗尽包的过去
+        //   时刻）。与国内池 workbuddy::credits::earliest_pack_expire 的
+        //   `rem > 0.0` 口径对齐。
+        let has_remain = remain_opt.map_or(true, |r| r > 0.0);
         if let Some(e) = cycle_end {
-            if (status == 0 || status == 3) && e > now {
+            if (status == 0 || status == 3) && e > now && has_remain {
                 expire_candidates.push(e);
             }
         }
@@ -278,7 +292,7 @@ pub fn parse_dosage_body(root: &Value) -> DosageInfo {
             });
         if let Some(t) = expired_num {
             let secs = if t > 1e12 { t / 1000.0 } else { t };
-            if (status == 0 || status == 3) && secs > now as f64 {
+            if (status == 0 || status == 3) && secs > now as f64 && has_remain {
                 expire_candidates.push(secs as i64);
             }
         }
@@ -293,7 +307,7 @@ pub fn parse_dosage_body(root: &Value) -> DosageInfo {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            remain: pkg_f64(a, "CapacityRemainPrecise", "CapacityRemain"),
+            remain,
             size: pkg_f64(a, "CycleCapacitySizePrecise", "CycleCapacitySize"),
             expire_secs: cycle_end,
         });
@@ -1508,6 +1522,73 @@ mod tests {
         ]});
         let info = parse_dosage_body(&core);
         assert_eq!(info.expire_secs, Some(4_102_444_800), "毫秒字符串归一为秒");
+    }
+
+    /// 已用尽包（remain=0）不得参与「最近到期」汇总：真实形态的下发里
+    /// 每个历史 Bonus Pack 都会保留 remain=0 条目，其到期时刻早于今日——
+    /// 若参与取 min 会把账号到期钉成过去时刻，`selectable` 到期过滤随即把
+    /// 账号无条件排除（无新鲜度豁免），整池恒 503 no_healthy_account 且下次
+    /// 同步重算出同一个过去时刻，永不自愈。此处同时验证「明细保留该包、
+    /// 汇总只取有余额包」两点。
+    #[test]
+    fn drained_packs_excluded_from_earliest_expire() {
+        let core = json!({
+            "TotalDosage": 500,
+            "Accounts": [
+                // 已耗尽，到期在过去（历史包常态）
+                { "PackageName": "Drained", "CapacityRemain": 0, "CycleEndTime": "2020-01-01 00:00:00" },
+                { "PackageName": "Drained2", "CapacityRemainPrecise": "0", "CycleEndTime": "2020-06-01 00:00:00" },
+                // 仍有余额的两个包，取较早者
+                { "PackageName": "Live", "CapacityRemainPrecise": "10.5", "CycleEndTime": "2035-03-01 00:00:00" },
+                { "PackageName": "LiveLater", "CapacityRemain": 30, "CycleEndTime": "2035-09-01 00:00:00" },
+            ],
+        });
+        let info = parse_dosage_body(&core);
+        assert_eq!(info.packages.len(), 4, "明细不得丢弃已耗尽包（看板展示用）");
+        let live = info
+            .packages
+            .iter()
+            .find(|p| p.name == "Live")
+            .expect("有余额包在明细中");
+        assert_eq!(
+            info.expire_secs,
+            live.expire_secs,
+            "最近到期只取有余额包，已耗尽包的过去时刻不得入汇总"
+        );
+        assert!(
+            info.expire_secs.expect("汇总必须有值") > chrono::Utc::now().timestamp(),
+            "汇总到期必须落在未来——过去时刻会让账号被整池排除"
+        );
+    }
+
+    /// 剩余量字段缺失时 fail-open 放行（上游形状未知 ≠ 已耗尽）：
+    /// 不能因字段改名就把到期汇总判成 None，否则 expire_first 排序与看板到期
+    /// 列同时失真
+    #[test]
+    fn missing_remain_field_fails_open_for_expire() {
+        let core = json!({ "TotalDosage": 5, "Accounts": [
+            { "PackageName": "Legacy", "CycleEndTime": "2035-05-01 00:00:00" },
+        ]});
+        let info = parse_dosage_body(&core);
+        assert!(
+            info.expire_secs.is_some(),
+            "无剩余量字段时按 fail-open 计入到期（不得当作已耗尽丢弃）"
+        );
+    }
+
+    /// ExpiredTime 分支同样受「已耗尽不入汇总」约束
+    #[test]
+    fn drained_pack_expired_time_not_in_summary() {
+        let core = json!({ "TotalDosage": 1, "Accounts": [
+            { "PackageName": "Drained", "CapacityRemain": 0, "ExpiredTime": "1893456000" },
+            { "PackageName": "Live", "CapacityRemain": 5, "ExpiredTime": "4102444800" },
+        ]});
+        let info = parse_dosage_body(&core);
+        assert_eq!(
+            info.expire_secs,
+            Some(4_102_444_800),
+            "ExpiredTime 分支的已耗尽包同样不入汇总，只取有余额包"
+        );
     }
 
     /// 骨架：长字符串截断为长度标记（防日志膨胀），数组取前 2 个元素

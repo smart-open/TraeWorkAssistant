@@ -631,10 +631,13 @@ impl ApiPool {
         })
     }
 
-    /// Qoder 池启动保鲜判定（issue #102）：是否存在会被 selectable 持续排除的
-    /// 钉死快照——零/负余额（零积分过滤无新鲜度门槛，充值后不拨新不恢复）或
-    /// 积分已到期（续期后同理）。与 has_stale_credits 的 reserve 新鲜度口径互补：
-    /// 后者 reserve=0 时短路 false，覆盖不到本判定的两种场景。
+    /// 启动保鲜判定：是否存在会被 selectable 持续排除的钉死快照——零/负余额
+    /// （零积分过滤无新鲜度门槛，充值后不拨新不恢复）或积分已到期（续期后同理）。
+    /// 与 has_stale_credits 的 reserve 新鲜度口径互补：后者只看快照时间新鲜度，
+    /// 对「新鲜但已过期」恒 false，覆盖不到本判定的两种场景。
+    /// Qoder 池（issue #102）与 buddy-ai 国际池共用：后者旧到期值若为过去时刻，
+    /// 账号被 selectable 到期过滤无条件排除，仅靠 reserve 新鲜度判定不会触发
+    /// 刷新，脏值永久卡死整池。
     /// disabled（needs_relogin）账号不参与判定——刷新注定 401 永久失败，
     /// 计入只会让每次启动都触发注定失败的全池刷新（噪音 + 无谓网络请求）
     pub fn has_zero_or_expired_credits(&self) -> bool {
