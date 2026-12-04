@@ -582,7 +582,11 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
             let st = st.clone();
             std::thread::spawn(move || {
                 if let Err(e) =
-                    crate::commands::workbuddy::wb_credits_snapshot_task(&st, None)
+                    crate::commands::workbuddy::wb_credits_snapshot_task(
+                        &st,
+                        // 运行池三键拨新：传 None 时只落库，运行池余额停在上次 2h 调度快照，reserve 被超用
+                        gateway_shared().as_ref(),
+                    )
                 {
                     fs_utils::app_log(
                         &st.data_dir,
