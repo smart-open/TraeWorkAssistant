@@ -6,6 +6,17 @@
 
 ---
 
+## [1.7.1] · 2026-12-04 · 修复保留积分失效两处（PR #243/#246，issue #242/#245）
+
+### 修复与加强
+- **WB 池主动积分刷新回写运行池（#242/#243）**：取号路径的 WB 积分刷新 hook 调 `wb_credits_snapshot_task` 时运行池句柄传了 `None`（移植遗漏），新余额只落库、网关运行池拿不到，调度一直按最长 2 小时前的快照加预估判断，单次长流式请求耗分多时账号会被打穿保留线。现与调度器路径一致传 `gateway_shared()`，运行池实时三键拨新。
+- **快照之间保留线预估失灵（#245/#246）**：`cost_per_req` 为 0（新账号无消耗历史）或被低估时，预估过滤与主动刷新整段 fail-open，Trae 等池账号可在一个快照窗口（2 小时）内被用到 0；热重载全量重建（`sync_from_accounts/wb/qoder/codearts` 四处）还会把已校准的均耗清零，每次凭证变更后都要再等一个快照窗口。修复：①健康账号（未禁用、不在冷却中）自上次快照起服务满 20 个请求（`REFRESH_EVERY_REQS`）、余额仍高于保留线时触发一次主动刷新兜底——刷新顺带提供新差分样本校准均耗，仍受 120 秒池级节流约束，冷却账号排除在外防整池周期性空刷；②热重载重建条目时按 uid 续存 `cost_per_req`，积分快照未换新（时间戳与余额均未变）时一并续存 `reqs_since_snapshot`，快照已换新则计数归零避免旧请求摊进新差分。
+
+### 验证
+- `cargo test -p aiwork-core --lib`（1132 通过 / 0 失败 / 15 忽略，含新增 `maybe_trigger_credit_refresh_every_n_reqs`、`sync_rebuild_keeps_estimate_calibration` 两用例）/ `cargo check` 零警告。
+
+---
+
 ## [1.7.0] · 2026-12-01 · 语义移植 main 937ab9b => 98d6c44f（CodeArts 第六资源池 + 3.9.6/3.9.7）
 
 > 跳过桌面/OS 专属项：豆包全链路、桌面 schtasks 双轨定时任务与 startup_auto_checkin（docker 统一走应用内 scheduler，新增 CodeArts 五任务）、portable 打包修复（Windows CI）、Tauri 壳命令注册与自动开浏览器（CodeArts OAuth 改「打开授权页 URL + 手动粘贴授权码」两步流，CSRF/ticket 校验保留）。

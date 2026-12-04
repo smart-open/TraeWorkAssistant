@@ -26,7 +26,7 @@
 
 ```bash
 # 1. 拉取镜像（版本号随发布更新，也可用 latest / docker_main / sha-xxxxxxx）
-docker pull ghcr.io/smart-open/traeworkassistant:1.7.0
+docker pull ghcr.io/smart-open/traeworkassistant:1.7.1
 
 # 2. 启动（数据持久化在 ./data；TZ 默认 Asia/Shanghai 已内置镜像）
 #    注意：docker run 的 -v 源路径必须为绝对路径（Linux/macOS 用 $PWD，Windows PowerShell 用 ${PWD}）
@@ -35,7 +35,7 @@ docker run -d --name aiwork-server \
   -p 8080:8080 \
   -v "$PWD/data:/app/data" \
   --restart unless-stopped \
-  ghcr.io/smart-open/traeworkassistant:1.7.0
+  ghcr.io/smart-open/traeworkassistant:1.7.1
 
 # 3. 等待 healthy 后获取管理令牌（未注入 AIWORK_ADMIN_TOKEN 时自动生成）
 docker exec aiwork-server cat /app/data/conf/admin_token
@@ -43,7 +43,7 @@ docker exec aiwork-server cat /app/data/conf/admin_token
 # 4. 浏览器访问 http://<服务器IP>:8080 ，粘贴令牌登录
 ```
 
-**镜像 Tag 说明**：`1.7.0` 版本号（随每次发布更新）· `latest`（main 分支最新）· `docker_main`（开发线最新）· `sha-xxxxxxx`（提交快照，用于锁定版本回溯）。仅构建 `linux/amd64` 架构。
+**镜像 Tag 说明**：`1.7.1` 版本号（随每次发布更新）· `latest`（main 分支最新）· `docker_main`（开发线最新）· `sha-xxxxxxx`（提交快照，用于锁定版本回溯）。仅构建 `linux/amd64` 架构。
 
 **支持的环境变量**（均可通过 `docker run -e` 或 compose `environment` 注入）：
 
