@@ -1294,8 +1294,9 @@ export const api = {
     // 顶层参数用 camelCase（availableOnly），嵌套结构体字段保持 snake_case
     unifiedModels: (availableOnly?: boolean) =>
       invoke<UnifiedModel[]>('api_unified_models', { availableOnly: availableOnly ?? null }),
-    // 池间调度策略（dispatch_policy.json：strategy/priority/per_model/fallback）
+    // 池间调度节点链（dispatch_policy.json：nodes + per_model；strategy/priority/fallback 仅兼容保留）
     dispatchPolicyGet: () => invoke<DispatchPolicy>('dispatch_policy_get'),
+    // 整对象替换（非 patch）：前端保存 nodes/per_model 时必须带回 priority 等隐藏旧字段；
     // 返回规范化后的生效值（前端展示以返回值为准）；落盘即时生效无需重启网关
     dispatchPolicySet: (policy: DispatchPolicy) =>
       invoke<DispatchPolicy>('dispatch_policy_set', { policy }),

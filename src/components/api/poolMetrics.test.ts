@@ -168,6 +168,14 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
       dumateAccountTotal: 0,
       customEnabledCount: 0,
       customModelTotal: 0,
+      dispatchHealth: {
+        trae: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+        buddy: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+        buddyAi: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+        qoder: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+        codearts: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+        dumate: { pooled: 0, healthy: 0, available: 0, unknown: 0, creditBlocked: 0, reserveBlocked: 0, unavailable: 0 },
+      },
     });
   });
 
@@ -183,6 +191,34 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
       [], [], [], [], [], [], [], accounts,
     );
     expect(on.dumateEnabled).toBe(true);
+  });
+
+  it('节点健康：新鲜快照低于保留阈值归因 credit_reserve；陈旧/缺失快照保持未知', () => {
+    const now = Date.parse('2026-12-03T00:00:00Z');
+    const fresh = '2026-12-02T23:00:00Z';
+    const stale = '2026-12-01T00:00:00Z';
+    const healthWb = (id: string, credits: number | null, fetched: string | null, needsRelogin = false) =>
+      ({ id, has_credential: true, credits_balance: credits, credits_fetched_at: fetched, needs_relogin: needsRelogin }) as WorkBuddyAccountView;
+    const pool = { enabled_uids: [], wb_enabled: true } as ApiPoolFile;
+    const allLow = computePoolMetrics(pool, [], [healthWb('a', 20, fresh), healthWb('b', 10, fresh)], [], [], [], [], [], [], 50, now);
+    expect(allLow.dispatchHealth.buddy).toMatchObject({ pooled: 2, healthy: 2, available: 0, unknown: 0, creditBlocked: 2, reserveBlocked: 2 });
+    const mixed = computePoolMetrics(pool, [], [healthWb('a', 100, fresh), healthWb('b', 10, fresh)], [], [], [], [], [], [], 50, now);
+    expect(mixed.dispatchHealth.buddy).toMatchObject({ available: 1, creditBlocked: 1, reserveBlocked: 1 });
+    const staleLow = computePoolMetrics(pool, [], [healthWb('a', 10, stale)], [], [], [], [], [], [], 50, now);
+    expect(staleLow.dispatchHealth.buddy).toMatchObject({ available: 0, unknown: 1, creditBlocked: 0 });
+    const noSnapshot = computePoolMetrics(pool, [], [healthWb('a', null, null)], [], [], [], [], [], [], 50, now);
+    expect(noSnapshot.dispatchHealth.buddy).toMatchObject({ unknown: 1, available: 0 });
+    const zero = computePoolMetrics(pool, [], [healthWb('a', 0, fresh)], [], [], [], [], [], [], 50, now);
+    expect(zero.dispatchHealth.buddy).toMatchObject({ creditBlocked: 1, reserveBlocked: 0 });
+    const relogin = computePoolMetrics(pool, [], [healthWb('a', 100, fresh, true)], [], [], [], [], [], [], 50, now);
+    expect(relogin.dispatchHealth.buddy).toMatchObject({ healthy: 0, unavailable: 1, available: 0 });
+  });
+
+  it('节点健康：Trae 无积分采集时间时不把正余额断言为可用', () => {
+    const m = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 100)], [], [], [], [], [], [], [], 50);
+    expect(m.dispatchHealth.trae).toMatchObject({ pooled: 1, healthy: 1, available: 0, unknown: 1 });
+    const zero = computePoolMetrics({ enabled_uids: ['u1'] }, [trae('u1', 0)], [], []);
+    expect(zero.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 0, creditBlocked: 1 });
   });
 
   it('Qoder 池：fail-open = 全部含凭证账号入池（无独立白名单），无凭证账号永不入池', () => {

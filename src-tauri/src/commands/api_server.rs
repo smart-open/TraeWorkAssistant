@@ -3145,7 +3145,7 @@ pub fn dispatch_policy_set(
     policy: crate::api_server::dispatch::DispatchPolicy,
 ) -> Result<crate::api_server::dispatch::DispatchPolicy, String> {
     crate::api_server::dispatch::save_policy(&state.data_dir, &policy)?;
-    // 账号保留剩余积分（issue #91）热应用：保存后四池即时生效
+    // 账号保留剩余积分（issue #91）热应用：保存后五池即时生效
     //（配置锁外，与 pool_set 热应用同模式；负值由 set_reserve_credits 防御归零）
     if let Some(rt) = safe_lock(&runtime).as_ref() {
         rt.shared.pool.set_reserve_credits(policy.reserve_credits);
@@ -3155,6 +3155,9 @@ pub fn dispatch_policy_set(
             .set_reserve_credits(policy.reserve_credits);
         rt.shared
             .buddy_ai_pool
+            .set_reserve_credits(policy.reserve_credits);
+        rt.shared
+            .codearts_pool
             .set_reserve_credits(policy.reserve_credits);
     }
     Ok(crate::api_server::dispatch::load_policy(&state.data_dir))

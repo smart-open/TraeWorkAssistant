@@ -1115,34 +1115,23 @@ fn unified_models_ex_impl(
 
     let mut out: Vec<UnifiedModel> = order.into_iter().filter_map(|c| acc.remove(&c)).collect();
 
-    // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：
-    // per_model 覆盖优先 → 全局 priority；命中侧未声明时退可用源，最后退首源
+    // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：显式链/per_model
+    // 与 dispatch 同序，auto 按目录层可用的并列序展开（无池快照，不声称复算 smart）；
+    // 命中侧未声明时退可用源，最后退首源。
     let policy = super::dispatch::load_policy(data_dir);
     for u in &mut out {
         let canonical = canonical_id(&u.id);
-        let pools: Vec<TargetPool> = policy
-            .per_model
-            .get(&canonical)
-            .unwrap_or(&policy.priority)
+        let pools = super::dispatch::catalog_chain_order(&policy, &canonical);
+        // 命中池：生效链首个 enabled 源 → 任一 enabled 源（A2：按
+        // POOL_FIXED_ORDER，与 dispatch 候选序尾部补全同源——此前按 sources 插入序，
+        // buddy-ai 被插在 trae 之前导致回退顺序与默认候选序不一致）→ 首源
+        let hit = pools
             .iter()
-            .filter_map(|s| TargetPool::parse(s))
-            .collect();
-        // 命中池：自定义来源命中即直达（dispatch ⓪ 短路）→ 显示层同步命中 custom；
-        // 否则优先级序首个 enabled 源 → 任一 enabled 源（A2：按 POOL_FIXED_ORDER，
-        // 与 dispatch 候选序尾部补全同源——此前按 sources 插入序，buddy-ai 被插在
-        // trae 之前导致回退顺序与默认候选序不一致）→ 首源
-        let hit = u
-            .sources
-            .iter()
-            .find(|s| s.pool == "custom" && s.enabled)
-            .map(|s| s.pool)
-            .or_else(|| {
-                pools.iter().find_map(|p| {
-                    u.sources
-                        .iter()
-                        .find(|s| s.pool == p.as_str() && s.enabled)
-                        .map(|s| s.pool)
-                })
+            .find_map(|p| {
+                u.sources
+                    .iter()
+                    .find(|s| s.pool == p.as_str() && s.enabled)
+                    .map(|s| s.pool)
             })
             .or_else(|| {
                 super::dispatch::POOL_FIXED_ORDER.iter().find_map(|p| {
@@ -1704,6 +1693,54 @@ mod tests {
         assert_eq!(find(&list, "new-official-model").id, "new-official-model", "同步新增条目可见");
         // meta 文件未被同步重写触碰（文件隔离）
         assert!(load_meta(&f.dir).contains_key("glm-5.3"));
+    }
+
+    /// v4：统一目录命中侧跟随 nodes 链（显式链优先于 custom 同名源与旧 priority）
+    #[test]
+    fn tv4_catalog_source_follows_nodes_chain() {
+        let f = fixture(&[("Kimi-K2.7-Code", None)], &["kimi-k2.7-code"], None);
+        // 显式 nodes 链 → 顶层展示取链首命中的启用源。
+        crate::store::db(&f.dir)
+            .kv_set(
+                "dispatch_policy",
+                &json!({"nodes": ["trae"], "priority": ["buddy"], "fallback": true}),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "dispatch_policy");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").display, "Kimi-K2.7-Code");
+
+        // custom 同名源不得绕过显式链抢占展示命中侧（dispatch 已无 custom ⓪ 短路）。
+        crate::store::docs::custom_models_save(
+            &crate::store::db(&f.dir),
+            &crate::api_server::custom_models::CustomModelsFile {
+                models: vec![crate::api_server::custom_models::CustomModel {
+                    id: "cm-nodes0001".into(),
+                    name: "kimi-k2.7-code".into(),
+                    base_url: "https://x".into(),
+                    enabled: true,
+                    rate: 0.0,
+                    ..Default::default()
+                }],
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "custom_models");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").rate, Some(0.83));
+
+        // per_model 严格覆盖 nodes：模型级链优先。
+        crate::store::db(&f.dir)
+            .kv_set(
+                "dispatch_policy",
+                &json!({"nodes": ["trae"], "priority": ["buddy"], "fallback": true,
+                        "per_model": {"kimi-k2.7-code": ["buddy"]}}),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "dispatch_policy");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").display, "KIMI-K2.7-CODE");
     }
 
     /// 双源顶层 display / supports_image 跟随调度策略命中侧（修复：不再无条件取 WB 值）
