@@ -715,7 +715,10 @@ pub async fn do_start(
     //   buddy-ai 国际池（reserve 失效修复 2026-11-22）：此前遗漏（仅三池检查），
     //     快照陈旧/缺余额时 reserve fail-open 直至 23:45 定时同步（mode=off 则
     //     永不）——buddy_ai_credits_sync_impl 持 runtime 句柄时经
-    //     update_credits_snapshot 三键拨新，与调度器 credits 类任务同款调用
+    //     update_credits_snapshot 三键拨新，与调度器 credits 类任务同款调用。
+    //     到期判定补 has_zero_or_expired_credits（与 Qoder 池同款）：已到期快照
+    //     会被 selectable 无条件排除（无新鲜度豁免），仅查 reserve 新鲜度覆盖不到
+    //     ——陈旧判定对「新鲜但已过期」恒 false，旧脏到期值会永久卡死整池
     //   CodeArts 池（运行期保鲜补全）：此前遗漏（仅四池检查），快照陈旧时
     //     reserve fail-open——run_snapshot_task 持 runtime 句柄时按 ok 行经
     //     update_credits_snapshot 三键拨新（与 Qoder 池口径一致）
@@ -731,7 +734,8 @@ pub async fn do_start(
             let trae_stale = shared.pool.has_stale_credits();
             let wb_stale = shared.wb_pool.has_stale_credits();
             let qoder_stale = shared.qoder_pool.has_zero_or_expired_credits();
-            let buddy_stale = shared.buddy_ai_pool.has_stale_credits();
+            let buddy_stale = shared.buddy_ai_pool.has_stale_credits()
+                || shared.buddy_ai_pool.has_zero_or_expired_credits();
             let codearts_stale = shared.codearts_pool.has_stale_credits();
             if !trae_stale && !wb_stale && !qoder_stale && !buddy_stale && !codearts_stale {
                 return;
