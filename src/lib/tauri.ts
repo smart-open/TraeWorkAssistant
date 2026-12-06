@@ -1335,9 +1335,9 @@ export const api = {
     sanitizeSwitchSet: (pool: 'wb' | 'qoder', enabled: boolean) =>
       invoke<void>('sanitize_switch_set', { pool, enabled }),
     // ---- 池级伪流式开关 / 重试预算 / keep-alive 间隔（issue #213：持久化保存，重启保留）----
-    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立配置；持久化值作启动默认
+    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立配置；trae = Trae 池（issue #241）
     pseudoStreamSwitchesGet: () => invoke<PseudoStreamSwitches>('pseudo_stream_switches_get'),
-    pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai', enabled: boolean) =>
+    pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai' | 'trae', enabled: boolean) =>
       invoke<void>('pseudo_stream_switch_set', { pool, enabled }),
     // 池级换号重试预算：0 = 旧行为（重试机会 = 池内账号数）；持久化保存，重启保留
     retryBudgetsGet: () => invoke<RetryBudgets>('retry_budgets_get'),

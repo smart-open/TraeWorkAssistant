@@ -62,6 +62,9 @@ export default function ApiService() {
   const [traeStickyTtlSecs, setTraeStickyTtlSecs] = useState(1800);
   // Trae 池竞速对冲阈值毫秒（0 = 关闭；缺省对齐后端 serde default 8s）
   const [traeHedgeThresholdMs, setTraeHedgeThresholdMs] = useState(8_000);
+  // Trae 池伪流式开关（issue #241）：持久化保存（api_pool），重启保留；
+  // null = 读取失败（开关置灰按默认关展示），点「刷新」可恢复
+  const [traePseudoEnabled, setTraePseudoEnabled] = useState<boolean | null>(null);
   // 池文件（api_pool.json）：资源开关与调度参数面板的共用热参数只读透传取值源
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
@@ -268,6 +271,11 @@ export default function ApiService() {
       setTraePoolStickyTtlSecs(pool.trae_pool_sticky_ttl_secs ?? 300);
       setTraeStickyTtlSecs(pool.trae_sticky_ttl_secs ?? 1800);
       setTraeHedgeThresholdMs(pool.trae_hedge_threshold_ms ?? 8_000);
+      // 伪流式开关回显（issue #241）：失败置 null（置灰按默认关展示）
+      api.apiServer
+        .pseudoStreamSwitchesGet()
+        .then((sw) => setTraePseudoEnabled(sw.trae))
+        .catch(() => setTraePseudoEnabled(null));
     } catch {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
       if (manual) toast('error', '加载账号池失败，请重试');
@@ -343,6 +351,20 @@ export default function ApiService() {
       else next.add(uid);
       return next;
     });
+  };
+
+  // ---- Trae 池伪流式开关（issue #241）：乐观更新 + 失败回滚，即时生效且持久化 ----
+  const toggleTraePseudo = async (enabled: boolean) => {
+    const prev = traePseudoEnabled;
+    setTraePseudoEnabled(enabled);
+    try {
+      await api.apiServer.pseudoStreamSwitchSet('trae', enabled);
+      toast('success', `已${enabled ? '开启' : '关闭'}Trae 池伪流式（即时生效，重启保留）`);
+    } catch (err) {
+      // 条件回滚（对齐 Buddy 页范式）：快速连点+失败时陈旧 prev 不覆盖新状态
+      setTraePseudoEnabled((cur) => (cur === enabled ? prev : cur));
+      toast('error', `切换伪流式开关失败：${String(err)}`);
+    }
   };
 
   const savePool = async () => {
@@ -977,6 +999,30 @@ export default function ApiService() {
                           className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums text-slate-700 focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
                         />
                         <span className="text-[11px] text-slate-400">ms</span>
+                      </span>
+                    </div>
+                    {/* Trae 池伪流式（issue #241）：开启后客户端流式请求内部走 Trae
+                        聚合管线，成功后合成 SSE 下发——流内 4054/断流/空完成全部可
+                        无损换号重试，不再把上游错误透传给会话 */}
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="min-w-0">
+                        <span className="block text-xs text-slate-700 dark:text-zinc-200">
+                          伪流式（断流自愈）
+                        </span>
+                        <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                          {traePseudoEnabled === null
+                            ? '配置读取失败：已按默认（关闭）展示并置灰'
+                            : '流式请求内部改走聚合管线，上游断流/瞬态报错可无损换号重试；状态已持久化，即时生效'}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                          checked={traePseudoEnabled ?? false}
+                          disabled={traePseudoEnabled === null}
+                          onChange={(e) => void toggleTraePseudo(e.target.checked)}
+                        />
                       </span>
                     </div>
                   </div>

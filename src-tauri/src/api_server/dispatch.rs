@@ -1843,6 +1843,7 @@ mod tests {
             buddy_ai_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             wb_pseudo_stream: AtomicBool::new(false),
             buddy_ai_pseudo_stream: AtomicBool::new(false),
+            trae_pseudo_stream: AtomicBool::new(false),
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),

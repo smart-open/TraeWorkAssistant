@@ -1389,10 +1389,11 @@ export interface SanitizeSwitches {
 }
 
 // 池级伪流式开关视图（issue #213 S7）：仅内存热切换、重启复位默认关
-// wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度
+// wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度；trae = Trae 池（issue #241）
 export interface PseudoStreamSwitches {
   wb: boolean;
   buddy_ai: boolean;
+  trae: boolean;
 }
 
 // 池级换号重试预算视图（issue #213 阶段2）：0 = 旧行为（重试机会 = 池内账号数）
