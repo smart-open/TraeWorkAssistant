@@ -106,7 +106,7 @@ ai-work-assistant/
 | 账号 | `accounts_list` → `AccountView[]` | 聚合 JWT / 分组 / 设备 / 积分 / 今日 |
 | 账号 | `account_add_manual(name, jwt, groupId?)` | 解析 JWT → userId 入库 |
 | 账号 | `account_delete(userId, deleteProfile)` | 同时清分组与 `device_map` 设备指纹条目（移植 docker_main PR #101，持 `DEVICE_MAP_LOCK`）及 per-uid synthetic 设备身份 kv `oauth_synthetic_device:{uid}`（issue #110）；`deleteProfile=true` 删 profiles/<uid> |
-| 账号 | `account_update(...)` / `accounts_export_raw()` / `accounts_import(...)` | 编辑账号 / 原始 JSON 导出 / 导入 |
+| 账号 | `account_update(...)` / `accounts_export_raw(ids?)` / `accounts_import(...)` | 编辑账号 / 原始 JSON 导出（`ids` 可选：只导出指定 userId，不传保持整池）/ 导入 |
 | 账号 | `account_get_jwt(userId)` | 按需获取完整 JWT——列表接口 `AccountView.jwt` 已掩码下发（前4+****+后4），完整值仅供「查看/复制 JWT」弹窗按需拉取 |
 | 积分 | `fetch_remaining_credits` / `fetch_credit_detail` / `refresh_remaining_credits` | 剩余积分查询 / 明细 / 刷新 |
 | 积分 | `credits_daily_list` / `credits_history` / `invite_link()` | 每日快照 / 历史记录 / 邀请链接 |
@@ -182,7 +182,7 @@ ai-work-assistant/
 | WorkBuddy | `workbuddy_settings_get / workbuddy_settings_set(patch)` | data/workbuddy_settings.json：auto_checkin（启动补签）/ keepalive_days / lazy_refresh_hours / growth_* 开关 |
 | WorkBuddy | `workbuddy_cli_status / _bridge_set(userId) / _rotate_run / _rotate_logs(limit?)` | CLI 切号桥（F-06/F-59，批次3）：桥接状态（含 environment_override 警告）/ 写 `~/.codebuddy/settings.json` env 直桥 / 手动触发五重防护轮换 / 轮换日志（cap 50）；后台轮换线程 `start_cli_rotate_thread()` 按 settings.cli_* 配置独立运行（`workbuddy_cli.rs` 决策纯函数 `decide_target` 13 单测） |
 | WorkBuddy | `workbuddy_chatdata_backup/restore/info(userId, app?)` / `_copy(source,target,app?)` | 会话三件套（F-44/F-45，批次3）：正文 projects/ + workbuddy.db + edge-sync-mapping-v2.db → `data/<app>_chats/<uid>/`（restore 前 .bak 单代保护 + 完整性校验回滚）；copy = jsonl 逐行 sessionId 换新 UUID（pseudo_uuid_v4 纯函数）+ sessions 整行克隆 + edge 映射 convmsg 替换（`.pre-copy.bak` 预备份）。**F-74**：`app` = `"WorkBuddy"`（默认）/ `"CodeBuddy"`——数据目录 `~/.workbuddy` / `~/.codebuddy` 与备份根 `data/workbuddy_chats` / `data/codebuddy_chats` 双域隔离；空/未知回落 WorkBuddy（旧行为） |
-| WorkBuddy | `workbuddy_accounts_export(includeCredentials?) / _import(payload)` | 账号库导入导出（F-46 扩展，批次3）：kind 标记 `aiwork-workbuddy-pool`、按 id 去重、含凭证导出时回写 token store；凭证是否随行由用户勾选 |
+| WorkBuddy | `workbuddy_accounts_export(includeCredentials?, ids?) / _import(payload)` | 账号库导入导出（F-46 扩展，批次3）：kind 标记 `aiwork-workbuddy-pool`、按 id 去重、含凭证导出时回写 token store；凭证是否随行由用户勾选；`ids` 可选，传入时只导出指定账号（前端「导出所选」） |
 | WorkBuddy | `workbuddy_oauth_login()` | OAuth 扫码登录（F-50，批次3）：`POST /v2/plugin/auth/state?platform=CLI` → 系统浏览器打开 authUrl → 轮询 `GET /v2/plugin/auth/token?state=`（≤300s/3s）→ `GET /v2/plugin/login/account?state=` 取 uid/nickname → 自动入池 + 凭证回写 token store；每流程独立 cookie jar（Set-Cookie 手工捕获，零新依赖）；事件 wb-oauth-progress / wb-oauth-done |
 | WorkBuddy | `workbuddy_env_reset_items()` / `_env_reset(items, keycloakLogout)` | 环境重置（F-14，批次3）：16 项认证残留清理清单（对齐 oss-research 17 物理位置，勾选预览 + 存在性标注）+ Keycloak SSO 注销（JWT iss → 浏览器 logout，先于清理执行）；执行前自动关闭 WorkBuddy，单项失败不中断 |
 | WorkBuddy | `workbuddy_usage_official(userId?, fresh?)` | 官方请求用量（F-25，批次3）：`POST <domain>/billing/meter/get-user-request-usage` 近 31 天分页（pageSize 3000，≤20 页，requestId 去重）→ 今日/近7天/本月 + 逐日按模型聚合；缓存 10min（data/workbuddy_usage_official_cache.json）；上游 prompt/input 字段一律不复制（脱敏红线） |
@@ -208,7 +208,7 @@ ai-work-assistant/
 | Qoder | `qoder_credits_fetch(userId?, fresh?)` | Rust 直调 `tasks/qoder_credits.rs`：usage 三通道取数（R-7 主结构 userQuota/addOnQuota + 宽容兜底全 None 显式失败）+ R-11 逐包明细端点 `GET {WEB_BASE}/api/v2/me/usages/big_model_credits`（官网域 qoder.cn 优先、openapi 兜底；total_quota.quota_detail → packages[]，source: plan 订阅配额 / bonus 个人资源包）；sash usage 原生 `dedicated_resource_packages[]` 同步解析为逐包（source: dedicated 专属/组织资源包，Work 客户端解析器同款字段、status 枚举前缀 QUOTA_DETAIL_STATUS_* 归一，已用完/非激活过滤、expires_at 缺失回退订阅周期）；字段级覆盖、全失败回退聚合口径并记 app.log warn + 30 分钟负缓存防噪音（双端点实测恒 401/503：qoder.cn 需 Web 会话鉴权、openapi 主机无路由；TTL 内静默跳过、TTL 过自动复探自愈）；缓存 10min（仅全部成功落缓存）；401 自愈刷新一次；成功回写池余额；全量且全部成功才落每日快照（含当日消耗差分） |
 | Qoder | `qoder_credits_history_list()` | 积分每日快照时序读取（qoder_credits_history 表 365 天，同日覆盖） |
 | Qoder | `qoder_groups_list / create / update / remove` | 分组管理（kv("qoder_groups")，结构与 Trae/Buddy 一致；create 重名校验；删除时组内账号回落未分组） |
-| Qoder | `qoder_accounts_export(includeCredentials?) / _import(payload)` | 账号库导入导出（kind 标记 `aiwork-qoder-pool`；凭证是否随行由用户勾选，含凭证导出前端强确认；分组定义随载荷导出，导入按 id 幂等合并 + 幽灵 group_id 回落未分组） |
+| Qoder | `qoder_accounts_export(includeCredentials?, ids?) / _import(payload)` | 账号库导入导出（kind 标记 `aiwork-qoder-pool`；凭证是否随行由用户勾选，含凭证导出前端强确认；分组定义随载荷导出，导入按 id 幂等合并 + 幽灵 group_id 回落未分组；`ids` 可选，传入时只导出指定账号） |
 | Qoder | `qoder_env_reset_items()` / `qoder_env_reset(items)` | Qoder 环境残留清理清单 + 程序化清理（执行前关闭 Qoder IDE 与 Work 客户端——本体进程同名 "Qoder CN.exe" 一并覆盖；9 项含 QoderWork 客户端 `%APPDATA%\com.qodercn.app.stable` 的 Local State + Network\Cookies；单项失败不中断） |
 | CodeArts | `codearts_account_import_ak_sk(name?, ak, sk)` | 华为云码道（国内站）AK/SK 手工入池：以 AK/SK 为长期凭据，按 ak/sk 稳定派生账号 id；敏感字段入 vault，库内占位；入池即联动网关池热重载 |
 | CodeArts | `codearts_oauth_login()` / `codearts_oauth_cancel()` | 华为云浏览器 OAuth（PKCE S256 + ES256 DPoP）：本地回环 127.0.0.1:17389 收 code → STS `/v1/oauth2/tokens` 换临时 AK/SK+security_token+refresh_token；系统浏览器打开授权页（ShellExecuteW，不抢占窗口）；事件 `codearts-oauth-progress` / `codearts-oauth-done`；凭据入 vault，按稳定 user_id 派生 `ca-o-` id，到期前 30min 静默续期 |

@@ -252,7 +252,8 @@ export const api = {
     // issue #126：续期前置判活——JWT 服务端仍存活时 Err(出路指引)，判死/fail-open 时 Ok
     renewPreflight: (userId: string) =>
       invoke<void>('renew_jwt_preflight', { userId }),
-    exportRaw: () => invoke<Record<string, unknown>>('accounts_export_raw'),
+    /** ids 省略=全部；传入数组=仅导出指定 userId（空数组导出空账号列表） */
+    exportRaw: (ids?: string[]) => invoke<Record<string, unknown>>('accounts_export_raw', { ids: ids ?? null }),
     importAccounts: (content: string, only?: number[]) =>
       invoke<ImportReport>('accounts_import', { content, only }),
     // F-46：导入前预览（解析账号/分组、标记已存在，不写盘）
@@ -567,10 +568,11 @@ export const api = {
         { days: days ?? null },
       ),
     /** 账号池导出（includeCredentials=true 时须提供 password：凭证以 AIWQENC1 信封加密写入导出文件，不回传明文） */
-    accountsExport: (includeCredentials?: boolean, password?: string) =>
+    accountsExport: (includeCredentials?: boolean, password?: string, ids?: string[]) =>
       invoke<Record<string, unknown>>('buddy_ai_accounts_export', {
         includeCredentials: includeCredentials ?? null,
         password: password ?? null,
+        ids: ids ?? null,
       }),
     /** 账号池导入（accounts_export 回导；加密信封文件须传 password 解密，明文旧文件 password 传 null 兼容） */
     accountsImport: (poolJson: Record<string, unknown>, password?: string | null) =>
@@ -714,8 +716,11 @@ export const api = {
         { sourceUserId, targetUserId, app: app ?? 'WorkBuddy' },
       ),
     // 账号库导入导出扩展（F-46，批次3）
-    accountsExport: (includeCredentials?: boolean) =>
-      invoke<Record<string, unknown>>('workbuddy_accounts_export', { includeCredentials: includeCredentials ?? null }),
+    accountsExport: (includeCredentials?: boolean, ids?: string[]) =>
+      invoke<Record<string, unknown>>('workbuddy_accounts_export', {
+        includeCredentials: includeCredentials ?? null,
+        ids: ids ?? null,
+      }),
     accountsImport: (payload: Record<string, unknown>) =>
       invoke<WbPoolImportResult>('workbuddy_accounts_import', { payload }),
     // OAuth 扫码 + 环境重置（F-50/F-14，批次3）
@@ -843,10 +848,11 @@ export const api = {
      * 账号池导出（M4；includeCredentials=true 必须提供 password——凭证经 AES-256-GCM
      * 加密为 AIWQENC1 信封后才写入导出文件，后端对无密码含凭证导出直接拒绝）
      */
-    accountsExport: (includeCredentials?: boolean, password?: string) =>
+    accountsExport: (includeCredentials?: boolean, password?: string, ids?: string[]) =>
       invoke<QoderPoolExport>('qoder_accounts_export', {
         includeCredentials: includeCredentials ?? null,
         password: password ?? null,
+        ids: ids ?? null,
       }),
     /**
      * 账号池导入（M4；kind 强校验 + uid 幂等原位更新 + device_profile 仅本地为空才补入）。
@@ -880,8 +886,9 @@ export const api = {
         groupId: groupId === undefined ? null : groupId || '',
       }),
     accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
-    /** 导出全部账号（含 vault 明文 AK/SK；调用前必须二次确认） */
-    accountsExport: () => invoke<Record<string, unknown>>('codearts_accounts_export'),
+    /** 导出账号（ids 省略=全部；含 vault 明文 AK/SK，调用前必须二次确认） */
+    accountsExport: (ids?: string[]) =>
+      invoke<Record<string, unknown>>('codearts_accounts_export', { ids: ids ?? null }),
     /** 导入预览（解析文件、标记已存在、列出将新增分组，不写盘） */
     importPreview: (content: string) =>
       invoke<CodeartsImportPreview>('codearts_accounts_import_preview', { content }),

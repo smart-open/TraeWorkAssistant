@@ -24,11 +24,14 @@ import {
 } from 'lucide-react';
 import PageHeader from '../components/PageHeader';
 import SwitchProgressPanel from '../components/SwitchProgressPanel';
+import AccountSelectionBar from '../components/AccountSelectionBar';
+import BatchDeleteConfirmModal from '../components/BatchDeleteConfirmModal';
 import { Badge, EmptyState, Modal } from '../components/ui';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store';
 import { api } from '../lib/tauri';
 import { withMinDelay } from '../lib/delay';
+import { runBatch } from '../lib/batch';
 import { copyText } from '../lib/clipboard';
 import type { AccountView, DiscoveredAccount, ImportPreview, TagView } from '../types';
 import { AddAccountModal } from './accounts/AddAccountModal';
@@ -127,6 +130,11 @@ export default function Accounts() {
   const [rowOpUid, setRowOpUid] = useState<string | null>(null);
   // 导出凭证确认（审查 P0-2；禁 window.confirm，红线）：Trae 导出恒含明文 JWT / refreshToken
   const [exportConfirming, setExportConfirming] = useState(false);
+  // 分选操作：null 表示全部账号，非空表示仅导出勾选账号
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   // 切换/保存 90s 看门狗（对齐 BuddyAccounts）：switch-done / save-login-done 事件异常缺失
   // （桥挂死/事件丢失/后台线程 panic）时 switchingTo/savingLogin 会永久非空——全部切换/保存/
   // 续期/重置按钮被禁用，用户感知为「点击切换账号无反应」。90s 后解除
@@ -205,6 +213,37 @@ export default function Accounts() {
     return accounts.filter((a) => a.group_id === filter);
   }, [accounts, filter]);
 
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => selectedIds.has(a.user_id)),
+    [accounts, selectedIds],
+  );
+  const allVisibleSelected =
+    filtered.length > 0 && filtered.every((a) => selectedIds.has(a.user_id));
+
+  const changeFilter = (next: string) => {
+    setFilter(next);
+    setSelectedIds(new Set());
+  };
+
+  const toggleSelection = (uid: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      return next;
+    });
+  };
+
+  const selectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      filtered.forEach((a) => next.add(a.user_id));
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelectedIds(new Set());
+
   // 共享标签加载/维护（P1 需求③）
   const refreshTags = async () => {
     try {
@@ -251,6 +290,33 @@ export default function Accounts() {
     }
   };
 
+  const confirmBatchDelete = async () => {
+    if (batchBusy || selectedAccounts.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const outcome = await runBatch(selectedAccounts, (a) => a.user_id, async (a) => {
+        await api.accounts.delete(a.user_id, true);
+      });
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        outcome.succeeded.forEach((uid) => next.delete(uid));
+        return next;
+      });
+      void refreshAccounts();
+      setBatchDeleteOpen(false);
+      if (outcome.failed.length === 0) {
+        toast('success', `已删除 ${outcome.succeeded.length} 个账号`);
+      } else {
+        toast(
+          'warn',
+          `已删除 ${outcome.succeeded.length} 个账号，${outcome.failed.length} 个失败；失败项仍保持选中可重试`,
+        );
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const confirmDeleteSlot = async () => {
     if (!deleteSlot || deleteBusy) return;
     setDeleteBusy(true);
@@ -287,22 +353,35 @@ export default function Accounts() {
       return;
     }
     // 凭证导出强确认（审查 P0-2；禁 window.confirm，红线）：导出文件恒含明文 JWT / refreshToken
+    setExportIds(null);
+    setExportConfirming(true);
+  };
+
+  const exportSelectedAccounts = () => {
+    if (selectedAccounts.length === 0) {
+      toast('warn', '请先勾选要导出的账号');
+      return;
+    }
+    setExportIds(selectedAccounts.map((a) => a.user_id));
     setExportConfirming(true);
   };
 
   const doExportAccounts = async () => {
     setExportConfirming(false);
+    const ids = exportIds;
+    const count = ids?.length ?? accounts.length;
     try {
-      const payload = await api.accounts.exportRaw();
+      const payload = await api.accounts.exportRaw(ids ?? undefined);
       const content = JSON.stringify(payload, null, 2);
       const fileStamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
       const filePath = await save({
-        defaultPath: `trae-accounts-${fileStamp}.json`,
+        defaultPath: `trae-accounts${ids ? '-selected' : ''}-${fileStamp}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!filePath) return;
       await api.misc.writeTextFile(filePath, content);
-      toast('success', `已导出 ${accounts.length} 个账号到 ${filePath}`);
+      toast('success', `已导出 ${count} 个账号到 ${filePath}`);
+      if (ids) clearSelection();
     } catch (err) {
       toast('error', `导出失败：${String(err)}`);
     }
@@ -451,13 +530,13 @@ export default function Accounts() {
 
       <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
         <button
-          onClick={() => setFilter('all')}
+          onClick={() => changeFilter('all')}
           className={`chip border ${filter === 'all' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
         >
           全部 ({accounts.length})
         </button>
         <button
-          onClick={() => setFilter('ungrouped')}
+          onClick={() => changeFilter('ungrouped')}
           className={`chip border ${filter === 'ungrouped' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
         >
           未分组 ({accounts.filter((a) => !a.group_id).length})
@@ -465,7 +544,7 @@ export default function Accounts() {
         {groups.map((g) => (
           <button
             key={g.id}
-            onClick={() => setFilter(g.id)}
+            onClick={() => changeFilter(g.id)}
             className={`chip border ${filter === g.id ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
             style={{ borderColor: filter === g.id ? g.color : undefined }}
           >
@@ -475,7 +554,17 @@ export default function Accounts() {
         ))}
       </div>
 
-      <div className="card overflow-hidden">
+      <AccountSelectionBar
+        selectedCount={selectedIds.size}
+        visibleCount={filtered.length}
+        busy={batchBusy}
+        onSelectAll={selectAllVisible}
+        onClear={clearSelection}
+        onExport={() => exportSelectedAccounts()}
+        onDelete={() => setBatchDeleteOpen(true)}
+      />
+
+      <div className="card overflow-hidden" role="region" aria-label="Trae 账号列表" tabIndex={0}>
         {filtered.length === 0 ? (
           <div className="p-6">
             <EmptyState
@@ -488,23 +577,41 @@ export default function Accounts() {
           <table className="w-full text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-4 py-2 text-left">账号</th>
-                <th className="px-4 py-2 text-left">分组</th>
-                <th className="px-4 py-2 text-left">标签</th>
-                <th className="px-4 py-2 text-left">JWT</th>
-                <th className="px-4 py-2 text-left">设备 ID</th>
-                <th className="px-4 py-2 text-left">今日</th>
-                <th className="px-4 py-2 text-left">冷却</th>
-                <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-left">积分过期</th>
-                <th className="px-4 py-2 text-right">今日新增积分</th>
-                <th className="px-4 py-2 text-right">操作</th>
+                <th scope="col" className="px-4 py-2 text-left">
+                  <input
+                    type="checkbox"
+                    aria-label="选择当前列表中的全部账号"
+                    checked={allVisibleSelected}
+                    onChange={() => (allVisibleSelected ? clearSelection() : selectAllVisible())}
+                    className="h-4 w-4 cursor-pointer"
+                  />
+                </th>
+                <th scope="col" className="px-4 py-2 text-left">账号</th>
+                <th scope="col" className="px-4 py-2 text-left">分组</th>
+                <th scope="col" className="px-4 py-2 text-left">标签</th>
+                <th scope="col" className="px-4 py-2 text-left">JWT</th>
+                <th scope="col" className="px-4 py-2 text-left">设备 ID</th>
+                <th scope="col" className="px-4 py-2 text-left">今日</th>
+                <th scope="col" className="px-4 py-2 text-left">冷却</th>
+                <th scope="col" className="px-4 py-2 text-right">可用积分</th>
+                <th scope="col" className="px-4 py-2 text-left">积分过期</th>
+                <th scope="col" className="px-4 py-2 text-right">今日新增积分</th>
+                <th scope="col" className="px-4 py-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((a) => {
                 return (
                   <tr key={a.user_id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
+                    <td className="px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择账号 ${a.name}`}
+                        checked={selectedIds.has(a.user_id)}
+                        onChange={() => toggleSelection(a.user_id)}
+                        className="h-4 w-4 cursor-pointer"
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5">
                         <span className="font-medium">{a.name}</span>
@@ -845,6 +952,13 @@ export default function Accounts() {
         onClose={() => setDeleteSlot(null)}
         onConfirm={() => void confirmDeleteSlot()}
       />
+      <BatchDeleteConfirmModal
+        open={batchDeleteOpen}
+        names={selectedAccounts.map((a) => a.name || a.user_id)}
+        busy={batchBusy}
+        onClose={() => setBatchDeleteOpen(false)}
+        onConfirm={() => void confirmBatchDelete()}
+      />
       {/* 导出凭证确认弹框（审查 P0-2；禁 window.confirm，红线） */}
       <Modal
         open={exportConfirming}
@@ -863,7 +977,7 @@ export default function Accounts() {
         }
       >
         <div className="space-y-3 text-sm">
-          <div>即将导出 {accounts.length} 个账号，文件包含明文 JWT / refreshToken 凭证（等同密码）。</div>
+          <div>即将导出 {exportIds?.length ?? accounts.length} 个账号，文件包含明文 JWT / refreshToken 凭证（等同密码）。</div>
           <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             <ShieldAlert size={14} className="mt-0.5 shrink-0" />
             <span>仅应在可信环境用于账号迁移，导出后请妥善保管，切勿通过不可信渠道传输。</span>
