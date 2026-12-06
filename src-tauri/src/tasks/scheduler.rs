@@ -161,6 +161,20 @@ const RETRY_COOLDOWN_MS: i64 = 30 * 60_000;
 /// 重任务（快照/用量同步）背靠背连跑会形成分钟级 CPU 爆发（实测 103s），任务间
 /// 睡眠错开峰值，给系统留出处理其他负载的余量。
 const TICK_STAGGER_SECS: u64 = 30;
+/// 夜间重任务窗口（23:30–23:55）的错峰间隔：该窗口集中了 7 个重任务（WB 积分/
+/// CodeArts/Qoder/Trae/buddy-ai/Trae 明细/CodeArts 用量），单任务实测 30–40s，
+/// 默认 30s 错峰不足以把它们真正拉开，多个任务仍会重叠在单连接 SQLite 上。
+/// 120s 让相邻任务基本串行完成（含大键读写），避开与前端 3s 轮询命令的争用。
+const NIGHT_STAGGER_SECS: u64 = 120;
+
+/// 按当前 HH:MM 选择错峰间隔（夜间重任务窗口用更大值）
+fn stagger_secs(now_hm: &str) -> u64 {
+    if now_hm >= "23:30" && now_hm < "23:55" {
+        NIGHT_STAGGER_SECS
+    } else {
+        TICK_STAGGER_SECS
+    }
+}
 /// hourly 模式节流：距上次成功执行 ≥1h 才再跑（失败走退避冷却，不受此门限制）
 const HOURLY_INTERVAL_MS: i64 = 60 * 60_000;
 /// qoder-refresh 档位：每 6 小时兜底刷新一次凭证（设计 v1.3 §M4；
@@ -375,8 +389,12 @@ fn tick(app: &AppHandle, st: &AppState) {
         // 任务单 tick 连跑，实测 103s CPU 爆发），先隔一个间隔再跑下一个。睡眠只
         // 发生在后台调度线程自身；触发判定用的 now_hm 取自 tick 起点，「已过 HH:MM」
         // 语义不受影响，仅执行时刻顺延。
+        // 夜间重任务窗口加大错峰：23:30–23:55 是全天唯一把 7 个重任务（WB 积分/
+        // CodeArts/Qoder/Trae/buddy-ai/Trae 明细/CodeArts 用量）叠在 20 分钟内的
+        // 时段，单任务实测 30–40s，默认 30s 错峰不够——多个任务仍会重叠在单连接
+        // SQLite 上，与前端 3s 轮询命令争用。此窗口内改用 NIGHT_STAGGER_SECS。
         if ran_this_tick > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(TICK_STAGGER_SECS));
+            std::thread::sleep(std::time::Duration::from_secs(stagger_secs(&now_hm)));
         }
         ran_this_tick += 1;
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1474,6 +1492,19 @@ mod tests {
         let st = temp_state("wgoff");
         seed_growth_settings(&st, false, "09:00");
         assert!(!enabled(&st, "wb-growth"));
+    }
+
+    /// 夜间重任务窗口错峰（卡死修复）：23:30–23:55 用 NIGHT_STAGGER_SECS，
+    /// 其余时段用 TICK_STAGGER_SECS。边界取左闭右开（23:55 起恢复正常间隔）。
+    #[test]
+    fn stagger_secs_night_window() {
+        assert_eq!(stagger_secs("23:29"), TICK_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:30"), NIGHT_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:45"), NIGHT_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:54"), NIGHT_STAGGER_SECS);
+        assert_eq!(stagger_secs("23:55"), TICK_STAGGER_SECS);
+        assert_eq!(stagger_secs("00:05"), TICK_STAGGER_SECS);
+        assert_eq!(stagger_secs("09:00"), TICK_STAGGER_SECS);
     }
 
     /// Qoder 会话流水定时合并：默认开 + 每 6 小时（compact 档，hhmm 不参与判定）；

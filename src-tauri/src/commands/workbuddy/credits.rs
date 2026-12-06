@@ -710,6 +710,21 @@ fn sessions_kv_lock() -> &'static std::sync::Mutex<()> {
 /// `full_refresh`（G6）：仅全量路径更新全局 `fetched_at`——单账号刷新也覆盖会让
 /// 「上次全量刷新时间」显示为最近一次单账号刷新时刻，失真
 fn save_account_session_rows(state: &AppState, acct_id: &str, name: &str, rows: &[WbSessionRow], full_refresh: bool) {
+    save_account_session_rows_batch(state, &[(acct_id.to_string(), name.to_string(), rows.to_vec())], full_refresh);
+}
+
+/// 批量版（单次读-改-写）：全账号聚合原本逐账号调用单条版，导致「读 4.7MB 整键 →
+/// 改一个桶 → 写回 4.7MB」重复 N 次（实测单次往返 ≈97ms，6 账号 ≈390ms，且全程
+/// 持单连接锁）——午夜重任务窗口与前端轮询命令争用，是卡死的主要持锁来源。
+/// 此处改为一次读出、循环合并全部账号桶、一次写回：往返次数从 N 降为 1。
+fn save_account_session_rows_batch(
+    state: &AppState,
+    entries: &[(String, String, Vec<WbSessionRow>)],
+    full_refresh: bool,
+) {
+    if entries.is_empty() {
+        return;
+    }
     const KEY: &str = "workbuddy_usage_sessions_cache";
     let _guard = sessions_kv_lock().lock().unwrap_or_else(|e| e.into_inner());
     let db = crate::store::db(&state.data_dir);
@@ -723,7 +738,11 @@ fn save_account_session_rows(state: &AppState, acct_id: &str, name: &str, rows: 
     if full_refresh {
         cache["fetched_at"] = serde_json::json!(chrono::Utc::now().timestamp_millis());
     }
-    cache["accounts"][acct_id] = serde_json::json!({ "name": name, "rows": rows });
+    // 一次合并全部账号桶（原逐账号版每次只写一个桶，导致 N 次整键往返）
+    for (acct_id, name, rows) in entries {
+        cache["accounts"][acct_id.as_str()] =
+            serde_json::json!({ "name": name, "rows": rows });
+    }
     let _ = db.kv_set(KEY, &cache);
 }
 
@@ -1113,19 +1132,23 @@ pub(crate) fn workbuddy_usage_official_all_impl(
     let mut model_totals: std::collections::HashMap<String, (u64, f64)> = std::collections::HashMap::new();
     let mut ok = 0usize;
     let mut req_total = 0u64;
+    // 行级明细先收集，循环结束后一次批量落盘（issue #82 Buddy 会话明细 Tab；
+    // 31 天窗口全量替换该账号桶）。原实现每账号一次 save_account_session_rows，
+    // 即「读 4.7MB 整键 → 改一桶 → 写回 4.7MB」重复 N 次（实测单次往返 ≈97ms，
+    // 6 账号 ≈390ms 全程持单连接锁），是午夜重任务窗口的主要持锁来源
+    let mut session_batch: Vec<(String, String, Vec<WbSessionRow>)> = Vec::new();
     for (id, token, domain) in &list {
         let Ok((p, session_rows)) = usage_official_fetch(id, token, domain) else {
             continue;
         };
         ok += 1;
-        // 行级明细落盘（issue #82 Buddy 会话明细 Tab；31 天窗口全量替换该账号桶）
         let acct_name = pool
             .accounts
             .iter()
             .find(|a| &a.id == id)
             .map(|a| a.nickname.clone())
             .unwrap_or_default();
-        save_account_session_rows(state, id, &acct_name, &session_rows, true);
+        session_batch.push((id.clone(), acct_name, session_rows));
         req_total += p.get("request_count_total").and_then(Value::as_u64).unwrap_or(0);
         for row in p.get("daily").and_then(Value::as_array).into_iter().flatten() {
             let Some(date) = row.get("date").and_then(Value::as_str) else { continue };
@@ -1143,6 +1166,8 @@ pub(crate) fn workbuddy_usage_official_all_impl(
     if ok == 0 {
         return fail("全部账号官方用量拉取失败（凭证可能已失效，请续期后重试）");
     }
+    // 批量落盘行级明细（单次读-改-写，见 save_account_session_rows_batch 注释）
+    save_account_session_rows_batch(state, &session_batch, true);
 
     let mut models_out: Vec<serde_json::Value> = model_totals
         .into_iter()
