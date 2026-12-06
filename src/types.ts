@@ -1388,7 +1388,7 @@ export interface SanitizeSwitches {
   qoder: boolean;
 }
 
-// 池级伪流式开关视图（issue #213 S7）：仅内存热切换、重启复位默认关
+// 池级伪流式开关视图（issue #213 S7 起持久化保存，重启保留；trae = issue #241）
 // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度；trae = Trae 池（issue #241）
 export interface PseudoStreamSwitches {
   wb: boolean;
