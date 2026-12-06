@@ -1,0 +1,51 @@
+import { Modal } from './ui';
+
+/** 批量删除二次确认：显示实际选中条目，失败项不会在确认后被静默吞掉。 */
+export default function BatchDeleteConfirmModal({
+  open,
+  names,
+  busy = false,
+  onClose,
+  onConfirm,
+}: {
+  open: boolean;
+  names: string[];
+  busy?: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Modal
+      open={open}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      title="批量删除账号"
+      widthClass="max-w-md"
+      bodyClass="max-h-[50vh] overflow-y-auto"
+      footer={
+        <>
+          <button type="button" className="btn-outline" onClick={onClose} disabled={busy}>取消</button>
+          <button
+            type="button"
+            className="btn-primary !bg-rose-600 hover:!bg-rose-500 disabled:cursor-not-allowed disabled:opacity-60"
+            onClick={onConfirm}
+            disabled={busy}
+          >
+            {busy ? '删除中…' : `确认删除 ${names.length} 个`}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-2 text-sm">
+        <p>即将删除已选择的 {names.length} 个账号，操作不可撤销。</p>
+        <ul className="space-y-1 text-xs text-slate-500 dark:text-slate-400">
+          {names.slice(0, 20).map((name, index) => (
+            <li key={`${name}-${index}`} className="truncate">· {name}</li>
+          ))}
+          {names.length > 20 && <li>……以及另外 {names.length - 20} 个账号</li>}
+        </ul>
+      </div>
+    </Modal>
+  );
+}

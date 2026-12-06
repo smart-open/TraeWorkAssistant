@@ -2064,8 +2064,14 @@ pub fn buddy_ai_accounts_export(
     include_credentials: Option<bool>,
     // 审查修复（第5项）：含凭证导出的加密口令（前端可传 null；无凭证导出忽略）
     password: Option<String>,
+    ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
-    let pool = load_buddy_pool(&state);
+    let mut pool = load_buddy_pool(&state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    if let Some(ref wanted) = selected {
+        pool.accounts.retain(|a| wanted.contains(&a.id));
+    }
+    let selected_ids: std::collections::HashSet<String> = pool.accounts.iter().map(|a| a.id.clone()).collect();
     let mut v = serde_json::to_value(&pool).map_err(|e| format!("序列化失败: {e}"))?;
     v["export_kind"] = json!("buddy-ai-pool");
     v["exported_at"] = json!(chrono::Utc::now().to_rfc3339());
@@ -2075,6 +2081,7 @@ pub fn buddy_ai_accounts_export(
         // 审查修复（第5项）：导出前剥离 machine_id/machine_token——token store
         // 正常不落设备指纹，历史版本/旁路写入存在时防泄漏（对齐 Qoder 侧 §5.10）
         if let Some(map) = tokens.as_object_mut() {
+            map.retain(|id, _| selected_ids.contains(id));
             for rec in map.values_mut() {
                 if let Some(obj) = rec.as_object_mut() {
                     obj.remove("machine_id");

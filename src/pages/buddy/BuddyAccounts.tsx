@@ -29,6 +29,8 @@ import { useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import PageHeader from '../../components/PageHeader';
 import SwitchProgressPanel from '../../components/SwitchProgressPanel';
+import AccountSelectionBar from '../../components/AccountSelectionBar';
+import BatchDeleteConfirmModal from '../../components/BatchDeleteConfirmModal';
 import { Badge, EmptyState, Modal, Spinner } from '../../components/ui';
 import { BuddyHelpModal } from './HelpModal';
 import { GroupSelect } from '../accounts/GroupSelect';
@@ -43,6 +45,7 @@ import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
 import { copyText } from '../../lib/clipboard';
+import { runBatch } from '../../lib/batch';
 import type {
   BuddyChatApp,
   GroupView,
@@ -133,6 +136,11 @@ export default function BuddyAccounts() {
   const [exportWithCreds, setExportWithCreds] = useState(false);
   // 含凭证导出的二次确认弹框（审查 P0-2；禁 window.confirm，红线）
   const [credExportConfirm, setCredExportConfirm] = useState(false);
+  // 多选 / 分选批量导出 / 批量删除（按账号 id 选择，与 uid 区分）
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const importFileRef = useRef<HTMLInputElement>(null);
   const [editFor, setEditFor] = useState<WorkBuddyAccountView | null>(null);
   const [editName, setEditName] = useState('');
@@ -261,6 +269,36 @@ export default function BuddyAccounts() {
     if (filter === 'ungrouped') return accounts.filter((a) => !a.group_id);
     return accounts.filter((a) => a.group_id === filter);
   }, [accounts, filter]);
+
+  // 多选状态以账号 id 为准；切换分组/筛选时清空，避免跨列表误操作。
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => selectedIds.has(a.id)),
+    [accounts, selectedIds],
+  );
+  const allVisibleSelected = filtered.length > 0 && filtered.every((a) => selectedIds.has(a.id));
+  const clearSelection = () => setSelectedIds(new Set());
+  const toggleSelection = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const selectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      filtered.forEach((a) => next.add(a.id));
+      return next;
+    });
+  };
+  const changeFilter = (next: string) => {
+    setFilter(next);
+    setSelectedIds(new Set());
+  };
+  const openBatchDelete = () => {
+    if (selectedAccounts.length > 0) setBatchDeleteOpen(true);
+  };
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -635,6 +673,41 @@ export default function BuddyAccounts() {
     setDeleteFor(a);
   };
 
+  const confirmBatchDelete = async () => {
+    if (batchBusy || selectedAccounts.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const result = await runBatch(
+        selectedAccounts,
+        (a) => a.id,
+        async (a) => {
+          await api.workbuddy.accountRemove(a.id, false);
+        },
+      );
+      // 只移除成功项；失败项保留选中，便于直接重试。
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        result.succeeded.forEach((id) => next.delete(id));
+        return next;
+      });
+      try {
+        await refresh();
+      } catch (err) {
+        pushToast('error', `账号已处理，但刷新列表失败：${String(err)}`);
+      }
+      setBatchDeleteOpen(false);
+      if (result.failed.length > 0) {
+        pushToast('warn', `批量删除完成：成功 ${result.succeeded.length} 个，失败 ${result.failed.length} 个；失败项仍保持选中`);
+      } else {
+        pushToast('info', `已删除 ${result.succeeded.length} 个账号`);
+      }
+    } catch (err) {
+      pushToast('error', `批量删除失败：${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const confirmDelete = async () => {
     if (!deleteFor) return;
     setDeleteBusy(true);
@@ -673,6 +746,13 @@ export default function BuddyAccounts() {
   };
 
   const exportPool = () => {
+    setExportIds(null);
+    setExportOpen(true);
+  };
+
+  const exportSelectedAccounts = () => {
+    if (selectedAccounts.length === 0) return;
+    setExportIds(selectedAccounts.map((a) => a.id));
     setExportOpen(true);
   };
 
@@ -687,14 +767,17 @@ export default function BuddyAccounts() {
   };
 
   const doExport = async () => {
+    const ids = exportIds;
+    const requestedCount = ids?.length ?? accounts.length;
     setCredExportConfirm(false);
     setExportBusy(true);
     try {
-      const data = await withMinDelay(api.workbuddy.accountsExport(exportWithCreds), 1000);
+      const data = await withMinDelay(api.workbuddy.accountsExport(exportWithCreds, ids ?? undefined), 1000);
+      const exportedCount = Array.isArray(data.accounts) ? data.accounts.length : requestedCount;
       // 原生另存为对话框：用户可选保存位置，defaultPath 给出默认文件名
       //（对齐 Accounts.tsx 导出；不再走 WebView 伪下载——落盘位置不可控且不弹对话框）
       const filePath = await save({
-        defaultPath: `workbuddy_accounts_${new Date().toISOString().slice(0, 10)}.json`,
+        defaultPath: `workbuddy_accounts_${ids ? 'selected_' : ''}${new Date().toISOString().slice(0, 10)}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!filePath) return;
@@ -702,10 +785,11 @@ export default function BuddyAccounts() {
       pushToast(
         'success',
         exportWithCreds
-          ? `账号池已导出（含凭证，文件等同密码请妥善保管）：${filePath}`
-          : `账号元数据已导出（凭证不导出）：${filePath}`,
+          ? `已导出 ${exportedCount} 个账号（含凭证，文件等同密码请妥善保管）：${filePath}`
+          : `已导出 ${exportedCount} 个账号元数据（凭证不导出）：${filePath}`,
       );
       setExportOpen(false);
+      if (ids) setSelectedIds(new Set());
     } catch (err) {
       pushToast('error', `导出失败：${String(err)}`);
     } finally {
@@ -891,13 +975,13 @@ export default function BuddyAccounts() {
       {accounts.length > 0 && (
         <div className="mb-3 mt-5 flex flex-wrap items-center gap-2 text-sm">
           <button
-            onClick={() => setFilter('all')}
+            onClick={() => changeFilter('all')}
             className={`chip border ${filter === 'all' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
           >
             全部 ({accounts.length})
           </button>
           <button
-            onClick={() => setFilter('ungrouped')}
+            onClick={() => changeFilter('ungrouped')}
             className={`chip border ${filter === 'ungrouped' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
           >
             未分组 ({accounts.filter((a) => !a.group_id).length})
@@ -905,7 +989,7 @@ export default function BuddyAccounts() {
           {wbGroups.map((g) => (
             <button
               key={g.id}
-              onClick={() => setFilter(g.id)}
+              onClick={() => changeFilter(g.id)}
               className={`chip border ${filter === g.id ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
               style={{ borderColor: filter === g.id ? g.color : undefined }}
             >
@@ -915,6 +999,16 @@ export default function BuddyAccounts() {
           ))}
         </div>
       )}
+
+      <AccountSelectionBar
+        selectedCount={selectedAccounts.length}
+        visibleCount={filtered.length}
+        busy={batchBusy}
+        onSelectAll={selectAllVisible}
+        onClear={clearSelection}
+        onExport={exportSelectedAccounts}
+        onDelete={openBatchDelete}
+      />
 
       {/* 账号列表（对齐 Trae 账号管理表格） */}
       {accounts.length === 0 ? (
@@ -926,20 +1020,29 @@ export default function BuddyAccounts() {
           />
         </div>
       ) : (
-        <div className="mt-5 card overflow-x-auto">
+        <div className="mt-5 card overflow-x-auto" role="region" aria-label="Buddy 账号列表" tabIndex={0}>
           <table className="w-full min-w-[980px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-4 py-2 text-left">账号</th>
-                <th className="px-4 py-2 text-left">分组</th>
-                <th className="px-4 py-2 text-left">标签</th>
-                <th className="px-4 py-2 text-left">会员套餐</th>
-                <th className="px-4 py-2 text-left">积分包</th>
-                <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-left">token 到期</th>
-                <th className="px-4 py-2 text-left">签到状态</th>
-                <th className="px-4 py-2 text-left">状态</th>
-                <th className="px-4 py-2 text-right">操作</th>
+                <th scope="col" className="px-4 py-2 text-left">
+                  <input
+                    type="checkbox"
+                    aria-label="选择当前列表中的全部账号"
+                    checked={allVisibleSelected}
+                    onChange={() => (allVisibleSelected ? clearSelection() : selectAllVisible())}
+                    className="h-4 w-4 cursor-pointer"
+                  />
+                </th>
+                <th scope="col" className="px-4 py-2 text-left">账号</th>
+                <th scope="col" className="px-4 py-2 text-left">分组</th>
+                <th scope="col" className="px-4 py-2 text-left">标签</th>
+                <th scope="col" className="px-4 py-2 text-left">会员套餐</th>
+                <th scope="col" className="px-4 py-2 text-left">积分包</th>
+                <th scope="col" className="px-4 py-2 text-right">可用积分</th>
+                <th scope="col" className="px-4 py-2 text-left">token 到期</th>
+                <th scope="col" className="px-4 py-2 text-left">签到状态</th>
+                <th scope="col" className="px-4 py-2 text-left">状态</th>
+                <th scope="col" className="px-4 py-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -957,6 +1060,15 @@ export default function BuddyAccounts() {
                 const rowOpKind = rowOp && rowOp.id === a.id ? rowOp.kind : null;
                 return (
                   <tr key={a.id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
+                    <td className="px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择账号 ${a.nickname || a.id}`}
+                        checked={selectedIds.has(a.id)}
+                        onChange={() => toggleSelection(a.id)}
+                        className="h-4 w-4 cursor-pointer"
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5">
                         <span className="font-medium">{a.nickname || a.id}</span>
@@ -1336,6 +1448,16 @@ export default function BuddyAccounts() {
         </div>
       </Modal>
 
+      <BatchDeleteConfirmModal
+        open={batchDeleteOpen}
+        names={selectedAccounts.map((a) => a.nickname || a.id)}
+        busy={batchBusy}
+        onClose={() => {
+          if (!batchBusy) setBatchDeleteOpen(false);
+        }}
+        onConfirm={() => void confirmBatchDelete()}
+      />
+
       {/* 会话备份弹框（域选择内联，F-44/F-74） */}
       <Modal
         open={backupFor != null}
@@ -1492,7 +1614,9 @@ export default function BuddyAccounts() {
         }
       >
         <div className="space-y-3 text-sm">
-          <div>导出账号池为 JSON 文件，可用于备份或迁移到其他设备。</div>
+          <div>
+            将{exportIds ? '导出所选' : '导出全部'} {exportIds?.length ?? accounts.length} 个账号为 JSON 文件，可用于备份或迁移到其他设备。
+          </div>
           <label className="flex items-start gap-2">
             <input
               type="checkbox"
@@ -1536,7 +1660,7 @@ export default function BuddyAccounts() {
           <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             <ShieldAlert size={14} className="mt-0.5 shrink-0" />
             <span>
-              导出文件将包含账号的明文凭证（refreshToken / accessToken），文件等同密码。
+              导出文件将包含所选 {exportIds?.length ?? accounts.length} 个账号的明文凭证（refreshToken / accessToken），文件等同密码。
               仅应在可信环境用于账号迁移，导出后请妥善保管，切勿通过不可信渠道传输。
             </span>
           </div>

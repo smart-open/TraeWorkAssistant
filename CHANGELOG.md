@@ -6,6 +6,26 @@
 
 ---
 
+## [Unreleased] · 账号列表多选批量导出与批量删除
+
+### 新功能
+
+- **多选账号**：Trae、Buddy、Qoder、CodeArts、BuddyAI 五个账号页新增行勾选框与表头全选框；勾选范围跟随当前筛选结果，切换筛选自动清空勾选，避免误删。键盘与读屏可用（`role="region"` + `tabIndex`、`th scope="col"`、勾选框 `aria-label`）。
+- **批量导出所选**：导出范围从「全部账号」扩展为「全部 / 所选」。选中后导出只包含勾选账号，文件名追加 `-selected` 标记，确认弹框与结果提示均显示实际条数；未选中时行为与原先一致。
+- **批量删除所选**：新增批量删除入口，二次确认弹框列出待删账号（超过 20 条折叠显示），确认后串行执行。单条失败不阻断其余账号，失败项保留在列表中并汇总错误提示，可修正后直接重试。
+
+### 变更
+
+- 五个导出命令（`accounts_export_raw`、`workbuddy_accounts_export`、`buddy_ai_accounts_export`、`qoder_accounts_export`、`codearts_accounts_export`）新增可选 `ids` 参数：传入时只导出对应账号，不传保持原有整池导出行为，前后端可独立升级。
+- 账号表格容器补充 `role="region"` 与 `tabIndex`，表头补充 `scope="col"`，勾选框补充 `aria-label`，便于键盘与读屏操作。
+
+### 验证
+
+- `npx tsc --noEmit` 零错误；`npx vitest run` 10 files / 105 tests 通过（新增 `batch.test.ts` 覆盖串行执行、失败聚合、空列表）；`cargo check` 零新增警告。
+- 实机走通「导出所选」链路：导出文件名带 `selected` 标记，导出条数与勾选条数一致，未勾选时回落到原有整池导出。
+
+---
+
 ## [3.9.9] · 2026-12-03 · 调度节点链 + 保留线预估失灵修复（PR #247 + 上游 #245/#246 移植 + #240）
 
 ### 新功能

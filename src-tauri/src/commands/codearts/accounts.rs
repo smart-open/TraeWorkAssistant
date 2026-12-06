@@ -229,11 +229,16 @@ struct ExportEntry {
 /// 这是本模块唯一回明文的命令：不含明文则备份无法迁移（OAuth 账号每次登录换新
 /// AK/SK，无法靠「重新授权」恢复同一条池记录）。前端必须先经二次确认才调用。
 #[tauri::command]
-pub fn codearts_accounts_export(state: State<AppState>) -> Result<serde_json::Value, String> {
+pub fn codearts_accounts_export(
+    state: State<AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     let accounts = load_pool(&state);
     let defs = crate::commands::shared_groups::defs_load(&state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
     let entries: Vec<ExportEntry> = accounts
         .iter()
+        .filter(|a| selected.as_ref().map_or(true, |set| set.contains(&a.id)))
         .map(|a| {
             // 生效凭证：vault 优先，legacy DB 明文兜底；不可用则留空（导入侧标记需重登）
             let c = codearts_common::effective_creds(&state.data_dir, &a.id).unwrap_or_default();
