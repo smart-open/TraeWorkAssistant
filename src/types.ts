@@ -766,16 +766,22 @@ export interface UnifiedModel {
   sources: UnifiedModelSource[];
 }
 
-/** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set） */
+/** 调度节点：六个资源池 + 原位智能兜底节点。 */
+export type DispatchNode = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom' | 'auto';
+
+/** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set）。
+ *  strategy / priority / fallback 是旧字段，仅由后端兼容读取；前端只编辑 nodes。 */
 export interface DispatchPolicy {
-  /** smart = 智能调度（默认：到期→倍率/免费→积分多）；priority = 固定优先级 */
+  /** 旧字段：smart = 智能调度；priority = 固定优先级。nodes 存在时由 nodes 决定。 */
   strategy: 'smart' | 'priority';
-  /** 池优先级（priority 模式或 smart 并列时生效；取值 trae/buddy/buddy-ai/qoder） */
+  /** 旧字段：auto 内全并列时的回退序，保存节点链时必须原样保留。 */
   priority: string[];
-  /** 模型级覆盖（键 canonical_id；显式覆盖不做智能重排） */
-  per_model: Record<string, string[]>;
-  /** 双源首选池不可用时按序回退 */
+  /** 模型级节点链（键 canonical_id）；严格按链，不 smart 重排、不补尾。 */
+  per_model: Record<string, DispatchNode[]>;
+  /** 旧字段：false 会把节点链截为首节点。前端保存节点链时置 true。 */
   fallback: boolean;
+  /** 全局节点链；undefined = 旧配置按 strategy/priority 映射，空数组 = [auto]。 */
+  nodes?: DispatchNode[];
   /** /v1/models 为多源同名模型附带池前缀别名条目（trae/xxx 等，issue #90 修复③a）；默认关 */
   model_source_labels: boolean;
   /** 账号保留剩余积分（issue #91）：剩余 ≤ 该值的账号暂停调度（0 = 关闭），默认 50 */
@@ -1390,11 +1396,12 @@ export interface SanitizeSwitches {
   qoder: boolean;
 }
 
-// 池级伪流式开关视图（issue #213 S7）：仅内存热切换、重启复位默认关
-// wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度
+// 池级伪流式开关视图（issue #213 S7 起持久化保存，重启保留；trae = issue #241）
+// wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度；trae = Trae 池（issue #241）
 export interface PseudoStreamSwitches {
   wb: boolean;
   buddy_ai: boolean;
+  trae: boolean;
 }
 
 // 池级换号重试预算视图（issue #213 阶段2）：0 = 旧行为（重试机会 = 池内账号数）
@@ -2277,8 +2284,10 @@ export interface CodeartsSettings {
   auto_checkin?: boolean;
   /** 签到时刻 HH:MM（老后端缺省 10:15） */
   checkin_hhmm?: string;
-  /** Token 定时续期开关（默认开）：codearts-refresh 每 6 小时惰性兜底刷新临期凭证 */
+  /** Token 定时续期开关（默认开）：codearts-refresh 按配置间隔惰性兜底刷新临期凭证 */
   token_renew_enabled?: boolean;
+  /** Token 续期调度间隔（小时，1..=6，默认 1；老后端缺省经 serde default 回填） */
+  token_renew_interval_hours?: number;
   /** 官方用量数据同步模式（默认 daily）：off/hourly/every_hours/daily */
   usage_sync_mode?: string;
   /** 官方用量同步 daily 模式触发时刻 HH:MM（默认 23:50） */

@@ -155,16 +155,25 @@ pub fn accounts_list(state: State<AppState>) -> Vec<AccountView> {
     build_account_views(&state)
 }
 
-/// 导出所有账号原始数据，字段名对齐参考 JSON（camelCase），供前端一键导出使用。
+/// 导出账号原始数据，字段名对齐参考 JSON（camelCase），供前端一键导出使用。
+/// `ids=None` 导出全部；`ids=Some(...)` 仅导出指定 user_id（空数组导出空账号列表）。
 #[tauri::command]
-pub fn accounts_export_raw(state: State<AppState>) -> Result<serde_json::Value, String> {
+pub fn accounts_export_raw(
+    state: State<AppState>,
+    ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     let accounts = crate::vault::load_accounts(&state);
     let groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
     let device_map: DeviceMap = crate::store::docs::device_map_load(&crate::store::db(&state.data_dir));
     let views = build_account_views(&state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    let include_account = |uid: &str| -> bool {
+        selected.as_ref().map_or(true, |set| set.contains(uid))
+    };
 
     let merged: Vec<serde_json::Value> = views
         .iter()
+        .filter(|v| include_account(&v.user_id))
         .map(|v| {
             let raw = accounts
                 .accounts
@@ -221,7 +230,7 @@ pub fn accounts_export_raw(state: State<AppState>) -> Result<serde_json::Value, 
         .iter()
         .filter(|a| {
             let uid = a.user_id.as_deref().unwrap_or("");
-            !view_uids.contains(uid)
+            include_account(uid) && !view_uids.contains(uid)
         })
         .map(|a| {
             serde_json::json!({

@@ -959,10 +959,16 @@ pub(crate) fn wb_upstream_accounts(state: &AppState) -> Vec<crate::api_server::p
 
 /// 导出账号池（F-46 扩展）：元数据必含；include_credentials=true 时附工具侧凭证副本
 ///（迁移场景用；导出文件等同密码，由调用方提示）。与 Trae accounts_export_raw 同语义。
+/// `ids=None` 导出全部；`ids=Some(...)` 仅导出指定账号 id。
 #[tauri::command(async)]
-pub fn workbuddy_accounts_export(state: State<AppState>, include_credentials: Option<bool>) -> Result<serde_json::Value, String> {
+pub fn workbuddy_accounts_export(
+    state: State<AppState>,
+    include_credentials: Option<bool>,
+    ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     let pool = load_pool(&state);
     let include_cred = include_credentials.unwrap_or(false);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
     let store: serde_json::Value = if include_cred {
         crate::tasks::wb_common::load_token_store(&state)
     } else {
@@ -973,6 +979,7 @@ pub fn workbuddy_accounts_export(state: State<AppState>, include_credentials: Op
     let accounts: Vec<serde_json::Value> = pool
         .accounts
         .iter()
+        .filter(|a| selected.as_ref().map_or(true, |set| set.contains(&a.id)))
         .map(|a| {
             let mut v = serde_json::json!({
                 "id": a.id,

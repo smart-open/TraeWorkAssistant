@@ -597,8 +597,7 @@ export default function QoderApiService() {
             )}
 
             <p className="mt-3 text-xs text-slate-400 dark:text-zinc-500">
-              保存后即时生效；Trae 池的成员/分组与调度策略在 Trae「资源调度」页配置，Buddy 池配置在
-              Buddy「资源调度」页，本页不改动。
+              保存后即时生效；Trae / Buddy 池成员与分组在各自「资源调度」页配置，池间节点链在全局 API 管理「调度策略中心」配置，本页不改动。
             </p>
 
             {/* 资源开关与调度参数（与账号池选择同面板分节，共用右上角「保存」；Buddy 同构） */}
@@ -632,8 +631,7 @@ export default function QoderApiService() {
               </div>
               <p className="px-1.5 text-[11px] text-slate-400 dark:text-zinc-500">
                 上方勾选与分组筛选决定 Qoder 池取号范围（清空勾选 = 全部含凭证账号自动入池）；
-                池间调度序为 Buddy → Trae → Qoder（Qoder 尾部接管），池内策略在全局 API
-                管理「调度策略中心」配置。
+                池间顺序由全局 API 管理「调度策略中心」的节点链决定，可为单个模型固定节点链；池内取号策略沿用已有配置。
               </p>
               {/* per-pool 调度参数（Qoder 池专属，与 Trae/Buddy 互不共享）：保存即热生效 */}
               <div className="flex items-center justify-between gap-3 px-1.5 pt-1">

@@ -260,7 +260,7 @@ async fn do_start_inner(
     fs_utils::app_log(
         &state.data_dir,
         &format!(
-            "API服务启动-WB上游池: enabled={} accounts={} healthy={} strategy={} whitelist={} (total_accounts={}) pseudo_stream={}/{} budget={}/{} keepalive={}s ttft_fallback={}s",
+            "API服务启动-WB上游池: enabled={} accounts={} healthy={} strategy={} whitelist={} (total_accounts={}) pseudo_stream={}/{}/{} budget={}/{} keepalive={}s ttft_fallback={}s",
             pool_file.wb_enabled,
             wb_pool.count(),
             wb_healthy,
@@ -269,6 +269,7 @@ async fn do_start_inner(
             wb_accounts_total,
             pool_file.wb_pseudo_stream,
             pool_file.buddy_ai_pseudo_stream,
+            pool_file.trae_pseudo_stream,
             pool_file.wb_retry_budget,
             pool_file.buddy_ai_retry_budget,
             pool_file.pseudo_keepalive_secs,
@@ -409,6 +410,7 @@ async fn do_start_inner(
         // issue #213：伪流式开关/换号重试预算/keep-alive 间隔（api_pool.json，serde default 兼容旧文件）
         wb_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.wb_pseudo_stream),
         buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.buddy_ai_pseudo_stream),
+        trae_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.trae_pseudo_stream),
         wb_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.wb_retry_budget),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.buddy_ai_retry_budget),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(pool_file.pseudo_keepalive_secs),
@@ -742,7 +744,10 @@ async fn do_start_inner(
     //   buddy-ai 国际池（reserve 失效修复 2026-11-22）：此前遗漏（仅三池检查），
     //     快照陈旧/缺余额时 reserve fail-open 直至 23:45 定时同步（mode=off 则
     //     永不）——buddy_ai_credits_sync_impl 持 runtime 句柄时经
-    //     update_credits_snapshot 三键拨新，与调度器 credits 类任务同款调用
+    //     update_credits_snapshot 三键拨新，与调度器 credits 类任务同款调用。
+    //     到期判定补 has_zero_or_expired_credits（与 Qoder 池同款）：已到期快照
+    //     会被 selectable 无条件排除（无新鲜度豁免），仅查 reserve 新鲜度覆盖不到
+    //     ——陈旧判定对「新鲜但已过期」恒 false，旧脏到期值会永久卡死整池
     //   CodeArts 池（运行期保鲜补全）：此前遗漏（仅四池检查），快照陈旧时
     //     reserve fail-open——run_snapshot_task 持 runtime 句柄时按 ok 行经
     //     update_credits_snapshot 三键拨新（与 Qoder 池口径一致）
@@ -758,7 +763,8 @@ async fn do_start_inner(
             let trae_stale = shared.pool.has_stale_credits();
             let wb_stale = shared.wb_pool.has_stale_credits();
             let qoder_stale = shared.qoder_pool.has_zero_or_expired_credits();
-            let buddy_stale = shared.buddy_ai_pool.has_stale_credits();
+            let buddy_stale = shared.buddy_ai_pool.has_stale_credits()
+                || shared.buddy_ai_pool.has_zero_or_expired_credits();
             let codearts_stale = shared.codearts_pool.has_stale_credits();
             if !trae_stale && !wb_stale && !qoder_stale && !buddy_stale && !codearts_stale {
                 return;
@@ -1650,6 +1656,7 @@ fn merge_pool_set(
         // 字段（配置页接线在后续阶段），原样保留防往返丢失
         wb_pseudo_stream: existing.wb_pseudo_stream,
         buddy_ai_pseudo_stream: existing.buddy_ai_pseudo_stream,
+        trae_pseudo_stream: existing.trae_pseudo_stream,
         pseudo_keepalive_secs: existing.pseudo_keepalive_secs,
         wb_retry_budget: existing.wb_retry_budget,
         buddy_ai_retry_budget: existing.buddy_ai_retry_budget,
@@ -2173,12 +2180,17 @@ pub fn pseudo_stream_switches_get(
                 .shared
                 .buddy_ai_pseudo_stream
                 .load(std::sync::atomic::Ordering::Relaxed),
+            "trae": rt
+                .shared
+                .trae_pseudo_stream
+                .load(std::sync::atomic::Ordering::Relaxed),
         })),
         None => {
             let pf = load_pool_file(&state.data_dir);
             Ok(serde_json::json!({
                 "wb": pf.wb_pseudo_stream,
                 "buddy_ai": pf.buddy_ai_pseudo_stream,
+                "trae": pf.trae_pseudo_stream,
             }))
         }
     }
@@ -2201,19 +2213,33 @@ pub fn pseudo_stream_switch_set(
                 let flag = match pool.as_str() {
                     "wb" => &rt.shared.wb_pseudo_stream,
                     "buddy_ai" => &rt.shared.buddy_ai_pseudo_stream,
+                    "trae" => &rt.shared.trae_pseudo_stream,
                     other => return Err(format!("未知伪流式开关池: {other}")),
                 };
                 flag.store(enabled, std::sync::atomic::Ordering::Relaxed);
-                (if pool == "wb" { "wb" } else { "buddy-ai" }, rt.shared.data_dir.clone())
+                (
+                    match pool.as_str() {
+                        "wb" => "wb",
+                        "buddy_ai" => "buddy-ai",
+                        "trae" => "trae",
+                        _ => unreachable!("上方 match 已拒绝未知池"),
+                    },
+                    rt.shared.data_dir.clone(),
+                )
             }
             None => {
                 // 服务未运行也要校验 pool（审查修复）：未知池此前会静默假成功
                 //（不写任何字段却返回 Ok + 落「已切换」日志失真）
-                if pool != "wb" && pool != "buddy_ai" {
+                if pool != "wb" && pool != "buddy_ai" && pool != "trae" {
                     return Err(format!("未知伪流式开关池: {pool}"));
                 }
                 (
-                    if pool == "wb" { "wb" } else { "buddy-ai" },
+                    match pool.as_str() {
+                        "wb" => "wb",
+                        "buddy_ai" => "buddy-ai",
+                        "trae" => "trae",
+                        _ => unreachable!("上方已校验"),
+                    },
                     state.data_dir.clone(),
                 )
             }
@@ -2223,6 +2249,7 @@ pub fn pseudo_stream_switch_set(
     persist_pseudo_pool_fields(&data_dir, move |pf| match pool_key.as_str() {
         "wb" => pf.wb_pseudo_stream = enabled,
         "buddy_ai" => pf.buddy_ai_pseudo_stream = enabled,
+        "trae" => pf.trae_pseudo_stream = enabled,
         _ => {}
     })?;
     crate::fs_utils::app_log(
@@ -2900,7 +2927,7 @@ pub fn dispatch_policy_set(
     policy: crate::api_server::dispatch::DispatchPolicy,
 ) -> Result<crate::api_server::dispatch::DispatchPolicy, String> {
     crate::api_server::dispatch::save_policy(&state.data_dir, &policy)?;
-    // 账号保留剩余积分（issue #91）热应用：保存后四池即时生效
+    // 账号保留剩余积分（issue #91）热应用：保存后五池即时生效
     //（配置锁外，与 pool_set 热应用同模式；负值由 set_reserve_credits 防御归零）
     if let Some(rt) = safe_lock(&runtime).as_ref() {
         rt.shared.pool.set_reserve_credits(policy.reserve_credits);
@@ -2910,6 +2937,9 @@ pub fn dispatch_policy_set(
             .set_reserve_credits(policy.reserve_credits);
         rt.shared
             .buddy_ai_pool
+            .set_reserve_credits(policy.reserve_credits);
+        rt.shared
+            .codearts_pool
             .set_reserve_credits(policy.reserve_credits);
     }
     Ok(crate::api_server::dispatch::load_policy(&state.data_dir))
@@ -3336,6 +3366,7 @@ mod pool_merge_tests {
             buddy_ai_strategy: "credit_first".into(),
             wb_pseudo_stream: true,
             buddy_ai_pseudo_stream: true,
+            trae_pseudo_stream: true,
             pseudo_keepalive_secs: 7,
             wb_retry_budget: 3,
             buddy_ai_retry_budget: 4,
@@ -3403,6 +3434,7 @@ mod pool_merge_tests {
         // issue #213：伪流式/重试预算/keep-alive 未传 → 原样保留（merge 不消费）
         assert!(m.wb_pseudo_stream);
         assert!(m.buddy_ai_pseudo_stream);
+        assert!(m.trae_pseudo_stream);
         assert_eq!(m.pseudo_keepalive_secs, 7);
         assert_eq!(m.wb_retry_budget, 3);
         assert_eq!(m.buddy_ai_retry_budget, 4);

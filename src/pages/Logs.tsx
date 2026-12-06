@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
-import { RefreshCw, Search, Trash2, Copy, ChevronLeft, ChevronRight, Eye, Eraser, Bug, FileText, X, List, ScrollText } from 'lucide-react';
+import { RefreshCw, Search, Trash2, Copy, ChevronLeft, ChevronRight, Eye, Eraser, Bug, FileText, X, List, ScrollText, FolderOpen } from 'lucide-react';
 import PageHeader from '../components/PageHeader';
 import { EmptyState, Modal } from '../components/ui';
 import { useAppStore } from '../store';
@@ -105,6 +105,16 @@ function SystemLogsTab() {
     }
   };
 
+  // 打开数据目录下的 logs 目录（issue #237：排障取证不必手找 data 文件夹）
+  const openLogDir = async () => {
+    try {
+      await api.misc.openLogDir();
+      toast('success', '已打开日志目录');
+    } catch (e) {
+      toast('error', `打开日志目录失败：${String(e)}`);
+    }
+  };
+
   return (
     <div className="grid min-h-0 flex-1 gap-3 grid-cols-[1fr_2fr]">
       {/* 实时代理输出 */}
@@ -144,6 +154,13 @@ function SystemLogsTab() {
           />
           <button onClick={copyLogs} disabled={logs.length === 0} className="btn-ghost !p-1.5" title="复制日志">
             <Copy size={14} />
+          </button>
+          <button
+            onClick={() => void openLogDir()}
+            className="btn-ghost !p-1.5"
+            title="打开日志目录（app.log 等文件所在）"
+          >
+            <FolderOpen size={14} />
           </button>
           <button
             onClick={() => setClearConfirm(true)}

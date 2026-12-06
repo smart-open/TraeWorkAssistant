@@ -32,7 +32,10 @@ import {
 import PageHeader from '../../components/PageHeader';
 import SwitchProgressPanel from '../../components/SwitchProgressPanel';
 import { Badge, EmptyState, Modal } from '../../components/ui';
+import AccountSelectionBar from '../../components/AccountSelectionBar';
+import BatchDeleteConfirmModal from '../../components/BatchDeleteConfirmModal';
 import { api, type ProfileDoneEvent } from '../../lib/tauri';
+import { runBatch } from '../../lib/batch';
 import { GroupSelect } from '../accounts/GroupSelect';
 import { GroupsModal, computePoolBadges } from '../accounts/GroupsModal';
 import { TagChips } from '../accounts/TagSelect';
@@ -209,6 +212,11 @@ export default function QoderAccounts() {
   const [exportPwd, setExportPwd] = useState('');
   const [exportPwd2, setExportPwd2] = useState('');
   const [exportBusy, setExportBusy] = useState(false);
+  // 多选：分选批量导出 / 批量删除（选中账号 id 集合；切分组/筛选时清空）
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   // 导入账号池弹框：文件 + 可选解密密码（仅加密导出文件需要；旧明文文件免密兼容）
   const [importPoolOpen, setImportPoolOpen] = useState(false);
   const [importPoolFile, setImportPoolFile] = useState<File | null>(null);
@@ -359,6 +367,34 @@ export default function QoderAccounts() {
       : filter === 'ungrouped'
         ? accounts.filter((a) => !a.group_id)
         : accounts.filter((a) => a.group_id === filter);
+
+  // 多选派生：可见账号集合即当前 filtered；选中账号只从可见集合取，避免跨分组 id 残留
+  const selectedAccounts = filtered.filter((a) => selectedIds.has(a.id));
+  const allVisibleSelected = filtered.length > 0 && selectedAccounts.length === filtered.length;
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      filtered.forEach((a) => next.add(a.id));
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelectedIds(new Set());
+
+  // 切分组/筛选时清空选中，防止导出/删除作用到当前不可见的账号
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [filter]);
 
   useEffect(() => {
     void refresh();
@@ -669,6 +705,43 @@ export default function QoderAccounts() {
     }
   };
 
+  // 批量删除：顺序执行（避免共享 vault 写冲突），单条失败不中断；成功项移出选中，
+  // 失败项保留选中供重试；无论成败都只刷新一次列表，避免逐条刷新闪烁。
+  const confirmBatchDelete = async () => {
+    if (selectedAccounts.length === 0) {
+      setBatchDeleteOpen(false);
+      return;
+    }
+    setBatchBusy(true);
+    try {
+      const { succeeded, failed } = await runBatch(
+        selectedAccounts,
+        (a) => a.id,
+        async (a) => {
+          await api.qoder.accountRemove(a.id);
+        },
+      );
+      const okIds = new Set(succeeded);
+      setSelectedIds((prev) => new Set([...prev].filter((id) => !okIds.has(id))));
+      void refresh();
+      setBatchDeleteOpen(false);
+      if (failed.length === 0) {
+        pushToast('success', `已批量删除 ${succeeded.length} 个账号`);
+      } else {
+        const nameById = new Map(selectedAccounts.map((a) => [a.id, a.nickname || a.id]));
+        const detail = failed.slice(0, 5).map((f) => `${nameById.get(f.id) || f.id}：${f.error}`).join('；');
+        pushToast(
+          'warn',
+          `批量删除 ${succeeded.length} 成功 / ${failed.length} 失败；失败项仍保留在选中列表，可重试。${detail}${failed.length > 5 ? '…' : ''}`,
+        );
+      }
+    } catch (err) {
+      pushToast('error', `批量删除失败：${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const copyText = async (text: string, label: string) => {
     if (!text) {
       pushToast('warn', `${label}为空，暂无可复制内容`);
@@ -686,6 +759,16 @@ export default function QoderAccounts() {
   // 含凭证时先弹独立确认弹框（审查 P0-2；禁 window.confirm，红线），
   // 弹框内强制设置导出密码（审查 P1-1：凭证加密导出，明文凭证不再落盘）
   const exportPwdReady = exportPwd.trim().length > 0 && exportPwd === exportPwd2;
+  // 导出全部：保留原按钮语义，清空分选 ids 后走同一确认流程
+  const exportAccounts = () => {
+    setExportIds(null);
+    setExportOpen(true);
+  };
+  // 导出所选：由多选操作条触发，记录当前选中账号 id 后复用同一确认流程
+  const exportSelected = () => {
+    setExportIds(selectedAccounts.map((a) => a.id));
+    setExportOpen(true);
+  };
   const confirmExport = () => {
     if (exportWithCreds) {
       setCredExportConfirm(true);
@@ -700,16 +783,22 @@ export default function QoderAccounts() {
       pushToast('warn', '请先设置导出密码（两次输入需一致）');
       return;
     }
+    const ids = exportIds;
+    const exportCount = ids?.length ?? accounts.length;
     setCredExportConfirm(false);
     setExportBusy(true);
     try {
-      const data = await api.qoder.accountsExport(exportWithCreds, exportWithCreds ? exportPwd || undefined : undefined);
+      const data = await api.qoder.accountsExport(
+        exportWithCreds,
+        exportWithCreds ? exportPwd || undefined : undefined,
+        ids ?? undefined,
+      );
       // 本地日期命名（对齐 QoderCheckin/Dashboard：toISOString 为 UTC，跨日会错一天）
       const now = new Date();
       const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       // 原生另存为对话框：用户可选保存位置（对齐 Accounts.tsx 导出，替代 WebView 伪下载）
       const filePath = await save({
-        defaultPath: `qoder_accounts_${localDate}.json`,
+        defaultPath: `qoder_accounts_${ids ? 'selected_' : ''}${localDate}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!filePath) {
@@ -722,13 +811,13 @@ export default function QoderAccounts() {
       await api.misc.writeTextFile(filePath, JSON.stringify(data, null, 2));
       pushToast(
         'success',
-        exportWithCreds
-          ? `账号池已导出（含凭证，已用导出密码加密；导入时需输入同一密码）：${filePath}`
-          : `账号元数据已导出（凭证不导出）：${filePath}`,
+        `${ids ? '选中账号' : '账号池'}已导出 ${exportCount} 个（${exportWithCreds ? '含凭证，已用导出密码加密；导入时需输入同一密码' : '凭证不导出'}）：${filePath}`,
       );
       setExportOpen(false);
       setExportPwd('');
       setExportPwd2('');
+      // 选中导出成功后清空选择，避免后续操作误用陈旧选中集
+      if (ids) setSelectedIds(new Set());
     } catch (err) {
       pushToast('error', `导出失败：${String(err)}`);
     } finally {
@@ -865,8 +954,8 @@ export default function QoderAccounts() {
             <button
               className="btn-outline"
               disabled={accounts.length === 0 || exportBusy}
-              onClick={() => setExportOpen(true)}
-              title="导出账号池为 JSON（可选是否附带凭证副本）"
+              onClick={exportAccounts}
+              title="导出全部账号为 JSON（可选是否附带凭证副本）"
             >
               <Download size={15} /> 导出账号
             </button>
@@ -957,6 +1046,17 @@ export default function QoderAccounts() {
         </div>
       )}
 
+      {/* 多选操作条：仅在有选中账号时显示，分选导出 / 批量删除 */}
+      <AccountSelectionBar
+        selectedCount={selectedAccounts.length}
+        visibleCount={filtered.length}
+        busy={batchBusy || busy}
+        onSelectAll={selectAllVisible}
+        onClear={clearSelection}
+        onExport={exportSelected}
+        onDelete={() => setBatchDeleteOpen(true)}
+      />
+
       {/* 账号池列表（对齐 BuddyAccounts：无账号 EmptyState，有账号全宽卡片表格） */}
       {accounts.length === 0 ? (
         <div className="mt-5">
@@ -973,29 +1073,46 @@ export default function QoderAccounts() {
           )}
         </div>
       ) : (
-      <div className="mt-5 card overflow-x-auto">
+      <div className="mt-5 card overflow-x-auto" role="region" aria-label="Qoder 账号列表" tabIndex={0}>
         <table className="w-full min-w-[980px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
                 <tr>
-                  <th className="px-4 py-2 text-left">账号</th>
-                  <th className="px-4 py-2 text-left">分组</th>
-                  <th className="px-4 py-2 text-left">标签</th>
-                  <th className="px-4 py-2 text-left">套餐</th>
-                  <th className="px-4 py-2 text-left">凭证来源</th>
-                  <th className="px-4 py-2 text-left">Token 状态</th>
-                  <th className="px-4 py-2 text-left">设备指纹</th>
-                  <th className="px-4 py-2 text-right">积分余额</th>
-                  <th className="px-4 py-2 text-right">操作</th>
+                  <th scope="col" className="px-4 py-2 text-left">
+                    <input
+                      type="checkbox"
+                      aria-label="选择当前列表中的全部账号"
+                      checked={allVisibleSelected}
+                      disabled={filtered.length === 0 || busy}
+                      onChange={() => (allVisibleSelected ? clearSelection() : selectAllVisible())}
+                    />
+                  </th>
+                  <th scope="col" className="px-4 py-2 text-left">账号</th>
+                  <th scope="col" className="px-4 py-2 text-left">分组</th>
+                  <th scope="col" className="px-4 py-2 text-left">标签</th>
+                  <th scope="col" className="px-4 py-2 text-left">套餐</th>
+                  <th scope="col" className="px-4 py-2 text-left">凭证来源</th>
+                  <th scope="col" className="px-4 py-2 text-left">Token 状态</th>
+                  <th scope="col" className="px-4 py-2 text-left">设备指纹</th>
+                  <th scope="col" className="px-4 py-2 text-right">积分余额</th>
+                  <th scope="col" className="px-4 py-2 text-right">操作</th>
                 </tr>
               </thead>
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={9} className="px-3 py-4 text-center text-xs text-slate-400">加载中…</td>
+                  <td colSpan={10} className="px-3 py-4 text-center text-xs text-slate-400">加载中…</td>
                 </tr>
               ) : (
                 filtered.map((a) => (
                   <tr key={a.id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
+                    <td className="px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择账号 ${a.nickname || a.uid || a.id}`}
+                        checked={selectedIds.has(a.id)}
+                        onChange={() => toggleSelect(a.id)}
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-medium">{a.nickname || a.id}</span>
@@ -1440,6 +1557,15 @@ export default function QoderAccounts() {
         </div>
       </Modal>
 
+      {/* 批量删除确认弹框（禁 window.confirm）：显示实际选中账号名，失败项不清空选中 */}
+      <BatchDeleteConfirmModal
+        open={batchDeleteOpen}
+        names={selectedAccounts.map((a) => a.nickname || a.id)}
+        busy={batchBusy}
+        onClose={() => setBatchDeleteOpen(false)}
+        onConfirm={() => void confirmBatchDelete()}
+      />
+
       {/* PAT 导入弹框 */}
       <Modal
         open={showImport}
@@ -1564,7 +1690,7 @@ export default function QoderAccounts() {
         onClose={() => {
           if (!exportBusy) setExportOpen(false);
         }}
-        title="导出 Qoder 账号池"
+        title={`导出 Qoder 账号池（${exportIds ? `所选 ${exportIds.length} 个` : `全部 ${accounts.length} 个`}）`}
         footer={
           <>
             <button className="btn-outline" disabled={exportBusy} onClick={() => setExportOpen(false)}>
@@ -1608,7 +1734,7 @@ export default function QoderAccounts() {
       <Modal
         open={credExportConfirm}
         onClose={() => closeCredExport()}
-        title="设置导出密码（加密凭证）"
+        title={`设置导出密码（加密凭证 · ${exportIds?.length ?? accounts.length} 个账号）`}
         footer={
           <>
             <button className="btn-outline" disabled={exportBusy} onClick={() => closeCredExport()}>
@@ -1629,9 +1755,9 @@ export default function QoderAccounts() {
           <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             <ShieldAlert size={14} className="mt-0.5 shrink-0" />
             <span>
-              导出文件将包含账号凭证（accessToken / refreshToken / PAT，等同密码），将以
-              AES-256-GCM 加密后写入：不设置密码无法导出。请牢记密码并妥善保管文件，
-              密码丢失将无法导入，且切勿通过不可信渠道传输。
+              本次将导出 {exportIds?.length ?? accounts.length} 个账号，文件将包含其账号凭证
+              （accessToken / refreshToken / PAT，等同密码），将以 AES-256-GCM 加密后写入：
+              不设置密码无法导出。请牢记密码并妥善保管文件，密码丢失将无法导入，且切勿通过不可信渠道传输。
             </span>
           </div>
           <label className="block text-sm">

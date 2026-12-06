@@ -1001,24 +1001,16 @@ pub fn unified_models_ex(
         .filter_map(|c| acc.remove(&c))
         .collect();
 
-    // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：
-    // per_model 覆盖优先 → 全局 priority；命中侧未声明时退可用源，最后退首源
+    // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：显式链/per_model
+    // 与 dispatch 同序，auto 按目录层可用的并列序展开（无池快照，不声称复算 smart）；
+    // 命中侧未声明时退可用源，最后退首源。
     let policy = super::dispatch::load_policy(data_dir);
     for u in &mut out {
         let canonical = canonical_id(&u.id);
-        let pools: Vec<TargetPool> = policy
-            .per_model
-            .get(&canonical)
-            .unwrap_or(&policy.priority)
-            .iter()
-            .filter_map(|s| TargetPool::parse(s))
-            .collect();
-        // 命中池：审查修复（M-5）——v3 起 custom 为统一调度尾部兜底源（⓪ 短路
-        // 已移除），不再无条件优先，按 per_model/priority 序首个 enabled 源选定，
-        // 与 dispatch Priority 口径一致（Smart 动态重排属运行期行为，显示层取静态序）；
-        // 无显式序命中 → 按 dispatch 固定候选序（A2 审查修复：POOL_FIXED_ORDER，
-        // 旧实现按 sources 插入序 trae 先于 buddy/qoder，与调度侧尾部补全序漂移）
-        // → 首源
+        let pools = super::dispatch::catalog_chain_order(&policy, &canonical);
+        // 命中池：生效链首个 enabled 源 → 任一 enabled 源（A2：按
+        // POOL_FIXED_ORDER，与 dispatch 候选序尾部补全同源——此前按 sources 插入序，
+        // buddy-ai 被插在 trae 之前导致回退顺序与默认候选序不一致）→ 首源
         let hit = pools
             .iter()
             .find_map(|p| {
@@ -1557,6 +1549,54 @@ mod tests {
         assert_eq!(find(&list, "new-official-model").id, "new-official-model", "同步新增条目可见");
         // meta 文件未被同步重写触碰（文件隔离）
         assert!(load_meta(&f.dir).contains_key("glm-5.3"));
+    }
+
+    /// v4：统一目录命中侧跟随 nodes 链（显式链优先于 custom 同名源与旧 priority）
+    #[test]
+    fn tv4_catalog_source_follows_nodes_chain() {
+        let f = fixture(&[("Kimi-K2.7-Code", None)], &["kimi-k2.7-code"], None);
+        // 显式 nodes 链 → 顶层展示取链首命中的启用源。
+        crate::store::db(&f.dir)
+            .kv_set(
+                "dispatch_policy",
+                &json!({"nodes": ["trae"], "priority": ["buddy"], "fallback": true}),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "dispatch_policy");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").display, "Kimi-K2.7-Code");
+
+        // custom 同名源不得绕过显式链抢占展示命中侧（dispatch 已无 custom ⓪ 短路）。
+        crate::store::docs::custom_models_save(
+            &crate::store::db(&f.dir),
+            &crate::api_server::custom_models::CustomModelsFile {
+                models: vec![crate::api_server::custom_models::CustomModel {
+                    id: "cm-nodes0001".into(),
+                    name: "kimi-k2.7-code".into(),
+                    base_url: "https://x".into(),
+                    enabled: true,
+                    rate: 0.0,
+                    ..Default::default()
+                }],
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "custom_models");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").rate, Some(0.83));
+
+        // per_model 严格覆盖 nodes：模型级链优先。
+        crate::store::db(&f.dir)
+            .kv_set(
+                "dispatch_policy",
+                &json!({"nodes": ["trae"], "priority": ["buddy"], "fallback": true,
+                        "per_model": {"kimi-k2.7-code": ["buddy"]}}),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "dispatch_policy");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").display, "KIMI-K2.7-CODE");
     }
 
     /// 双源顶层 display / supports_image 跟随调度策略命中侧（修复：不再无条件取 WB 值）

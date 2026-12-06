@@ -625,7 +625,7 @@ export default function CodeArtsApiService() {
                 )}
                 <p className="text-xs text-slate-400 dark:text-zinc-500">
                   分组筛选作用于网关取号范围，保存后即时生效；不选分组 = 全部参与。
-                  调度策略（池间 / 池内）请在全局 API 管理「资源总览 → 调度策略中心」配置。
+                  池间节点链请在全局 API 管理「资源总览 → 调度策略中心」配置；池内取号策略沿用已有配置。
                 </p>
                 {/* 标签筛选：与分组合取交集；标签在「账号管理 → 标签管理」维护 */}
                 {(tagDefs.length > 0 || poolTags.size > 0) && (
@@ -887,7 +887,7 @@ export default function CodeArtsApiService() {
                 </div>
                 <p className="mt-3 text-xs text-slate-400 dark:text-zinc-500">
                   上方勾选与分组筛选决定 CodeArts 池取号范围（保存后即时生效）；
-                  池间 / 池内调度策略在全局 API 管理「调度策略中心」配置。
+                  池间节点链在全局 API 管理「调度策略中心」配置；池内取号策略沿用已有配置。
                 </p>
           </div>
         </div>

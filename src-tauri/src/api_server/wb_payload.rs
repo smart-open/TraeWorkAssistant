@@ -1289,6 +1289,21 @@ pub fn fingerprint_sample(body: &[u8]) -> String {
     out
 }
 
+/// 探针二分第二步工具集快照（issue #240）：从（清洗后）请求体提取 tools 数组
+/// 原样克隆，供「极简 system + 原工具集」归因探针复现工具集通道指纹——第一步
+/// 极简请求通过后，若携带原工具集的探针被拦而极简句表放行，则漏网指纹在
+/// tools 工具名/描述通道（system 句表清洗覆盖不到），指引走「工具别名」布防。
+/// 无 tools / 空 tools / 解析失败一律 None（第二步跳过，不影响第一步结论）。
+/// 取清洗后形态（converted）：探针要复现的是**实际发往上游**的工具集
+pub fn extract_tools_for_probe(body: &[u8]) -> Option<Value> {
+    let v = serde_json::from_slice::<Value>(body).ok()?;
+    let tools = v.get("tools")?.as_array()?;
+    if tools.is_empty() {
+        return None;
+    }
+    Some(Value::Array(tools.clone()))
+}
+
 /// 首条系统提示消息文本提取（string 与 text blocks 两种形态；无 → 空串）。
 /// fingerprint_sample 与 residual_fingerprint_note 共用。
 ///
@@ -2834,6 +2849,30 @@ mod tests {
         );
         assert!(!out2.contains("Claude agent"), "{out2}");
         assert!(out2.starts_with("You are a coding agent"), "{out2}");
+    }
+
+    /// 探针二分第二步工具集快照（issue #240）：带 tools 原样克隆、无 tools /
+    /// 空 tools / body 解析失败一律 None（第二步跳过）
+    #[test]
+    fn extract_tools_for_probe_snapshots_tools_array() {
+        // 无 tools
+        let b = serde_json::to_vec(&json!({"messages": [], "model": "m"})).unwrap();
+        assert!(extract_tools_for_probe(&b).is_none());
+        // 空 tools（第二步跳过，不白发探针）
+        let b = serde_json::to_vec(&json!({"tools": []})).unwrap();
+        assert!(extract_tools_for_probe(&b).is_none());
+        // 带 tools：原样快照（function 形态 + Responses 原生工具形态并存）
+        let b = serde_json::to_vec(&json!({"tools": [
+            {"type": "function", "function": {"name": "read_file", "description": "d"}},
+            {"type": "web_search"}
+        ]}))
+        .unwrap();
+        let tools = extract_tools_for_probe(&b).expect("tools");
+        assert_eq!(tools.as_array().unwrap().len(), 2);
+        assert_eq!(tools[0]["function"]["name"].as_str(), Some("read_file"));
+        assert_eq!(tools[1]["type"].as_str(), Some("web_search"));
+        // body 解析失败
+        assert!(extract_tools_for_probe(b"not-json").is_none());
     }
 
     /// 默认表全部改写句零残指纹 + 幂等（issue #122 方案 C3 口径回归锁定）：

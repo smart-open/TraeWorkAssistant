@@ -66,11 +66,17 @@ pub struct CodeartsSettings {
     pub auto_checkin: bool,
     #[serde(default = "default_checkin_hhmm")]
     pub checkin_hhmm: String,
-    /// Token 定时续期开关（默认开）：调度器 codearts-refresh 每 6 小时惰性兜底
+    /// Token 定时续期开关（默认开）：调度器 codearts-refresh 按配置间隔惰性兜底
     /// 刷新临期 OAuth 凭证（lazy 7h 窗口；真正是否刷新由到期时间判定，轮换次数不增加）。
     /// 关闭后仅签到/同步等任务内部各自的刷新链路仍生效
     #[serde(default = "default_true")]
     pub token_renew_enabled: bool,
+    /// Token 续期调度间隔（小时，1..=6，默认 1；issue #236）：STS 临时凭据有效期
+    /// 仅约 2h，旧默认 6h 长于凭据寿命——新导入临期账号在无请求触发用时刷新时
+    /// 可能在下一次调度前先过期。间隔必须 ≤6h（lazy 窗口 7h > 间隔上限才保证必命中），
+    /// 非法值在调度器侧 clamp 回 1..=6（0/负值→1，>6→6）
+    #[serde(default = "default_renew_interval_hours")]
+    pub token_renew_interval_hours: i64,
     /// 官方用量数据同步模式（对齐各平台积分同步五模式，默认 daily）：
     /// off/hourly/every_hours/daily——同步官网每日用量明细
     ///（SyncUserDailyIndicators：Token/缓存/会话等官方源数据，积分看板官方源 tab 数据源）
@@ -98,12 +104,19 @@ fn default_usage_sync_hhmm() -> String {
     "23:50".into()
 }
 
+/// Token 续期调度间隔默认 1h：STS 有效期约 2h，1h 间隔保证任一临期账号在
+/// 过期前至少被两个调度 tick 覆盖（间隔 > 寿命/2 时单次失败就要等下轮）
+fn default_renew_interval_hours() -> i64 {
+    1
+}
+
 impl Default for CodeartsSettings {
     fn default() -> Self {
         Self {
             auto_checkin: true,
             checkin_hhmm: default_checkin_hhmm(),
             token_renew_enabled: true,
+            token_renew_interval_hours: default_renew_interval_hours(),
             usage_sync_mode: default_usage_sync_mode(),
             usage_sync_hhmm: default_usage_sync_hhmm(),
             diag_enabled: false,

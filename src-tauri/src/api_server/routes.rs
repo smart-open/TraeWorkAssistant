@@ -133,6 +133,9 @@ impl Drop for DoneSignal {
 enum AggregateFail {
     NoHealthy(String),
     Upstream(u16, String),
+    /// F-81 跨池移交已成功（仅 Sse 出口）：剩余流生命周期已移交接收池，
+    /// 调用方无需任何收尾（错误帧/HTTP 错误均不再发）
+    Transferred,
 }
 
 // ==================== Handlers ====================
@@ -165,10 +168,14 @@ enum WbOrigin {
 
 /// T5.2/F-61 四段模型路由解析（别名→规则→系列通配→后缀）+ T5.6③ 后台任务降级。
 /// 返回 (最终模型, 路由级 effort 注入提示, 来源域)；全未命中目录 → None（走 SOLO 上游）。
+/// `model_lock`：issue #239 请求级逃生口（header/body 均在 responses_api 调用点
+/// 解析后传入；responses_to_chat 投影会丢未知字段，锁判定不得依赖 chat_body）。
+/// 锁定后跳过两个降档分支，指定模型刚性透传。
 fn resolve_wb_target(
     state: &ApiSharedState,
     model: &str,
     body: &Value,
+    model_lock: bool,
 ) -> Option<(String, Option<String>, WbOrigin)> {
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
@@ -203,23 +210,40 @@ fn resolve_wb_target(
     // issue #26 白名单感知：降级候选 ∩ 白名单为空则跳过降级（原模型已过端点准入）
     let whitelist = unified_catalog::load_whitelist(&state.data_dir);
     let in_wl = |m: &str| unified_catalog::whitelist_allows(&whitelist, m);
+    // 审查 #19 对齐 dispatch 口径（issue #239 批次审查补齐）：/v1/responses 在
+    // wb 关 + 国际档开时整请求走 buddy-ai 池，双收录模型的降级候选若仅 CN 收录
+    // （如 hy4-preview），发往国际上游模型不存在——国际档开启且路由模型双收录时
+    // 候选须同时被 Intl 目录收录（t38/t38a 同语义：单收录路由模型不误伤，国际档
+    // 关闭时 buddy-ai 池不可用、CN 专属低价候选不得被排除）
+    // buddy_in_both 与 found_intl 同口径双查（审查修复 Low-1）：原始 model 命中
+    // Intl 而归一化后 r.model 未命中的窄窗口下，单查会把 origin=Both 的路由模型
+    // 误判为「非双收录」，in_wl_intl 退化回 in_wl——降级候选可为仅 CN 收录 id，
+    // wb 关 + 国际档开时发往 buddy-ai 池上游不存在（#239 批次同源缺口）
+    let buddy_in_both = wb_catalog::find(&intl_catalog, &r.model).is_some()
+        || wb_catalog::find(&intl_catalog, model).is_some();
+    let in_wl_intl = |m: &str| {
+        in_wl(m)
+            && (!intl_on || !buddy_in_both || wb_catalog::find(&intl_catalog, m).is_some())
+    };
     let (downgrade_reason, final_model) = if !intl_only
+        && !model_lock
         && state.wb_bg_downgrade.load(std::sync::atomic::Ordering::Relaxed)
         && wb_model_route::is_background_task(body)
     {
         (
             "bg",
-            wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl)
+            wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl_intl)
                 .unwrap_or(r.model.clone()),
         )
     } else if !intl_only
+        && !model_lock
         && state.wb_longctx_downgrade.load(std::sync::atomic::Ordering::Relaxed)
         && wb_model_route::estimate_input_tokens(body)
             >= wb_model_route::LONGCTX_TOKEN_THRESHOLD
     {
         (
             "longctx",
-            wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl)
+            wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl_intl)
                 .unwrap_or(r.model.clone()),
         )
     } else {
@@ -717,16 +741,41 @@ pub(crate) fn no_healthy_detail_with_model(
     } else {
         ""
     };
-    // issue #159：模型上下文可用时归因「前置候选池因模型级冷却被整体跳过」
+    // issue #159：模型上下文可用时归因「前置候选池因模型级冷却被整体跳过」。
+    // 排序注意：此读（冷却表内存读）必须发生在下方 Key 快照 SQLite 读**之前**——
+    // no_healthy_detail 上游是渐进退避冷却（秒级窗口），db() 注册表锁内可能
+    // 撞上并行新建库的慢 Store::open，SQLite 读先做会把内存读挤出冷却窗口
+    // （t39b 并行失败实证：note→read 被拖到 15.7s）
     let skip_note = model
         .map(|m| skipped_pool_note(state, pool, m, order))
         .unwrap_or_default();
+    // issue #237：保留积分整池排除归因——账号级状态健康但剩余积分 ≤
+    // 「账号保持剩余积分」阈值（或零积分/积分过期）被调度预检整体排除时，
+    // healthy=0 的表象会误导用户去查冷却/禁用/Key 约束；显式给出排障入口。
+    // 白名单感知（审查 Low）：与调度预检 key_allowed_for 同口径（绑定池或
+    // 混合白名单 Key 才生效），否则白名单受限场景下计数含白名单外账号而虚大
+    let snapshot = super::api_keys::key_snapshot_for(&state.data_dir, key_str);
+    let key_allowed = snapshot.as_ref().and_then(|(_, rk)| {
+        if rk.bind_pool().is_none() && !rk.is_mixed_whitelist() {
+            return None;
+        }
+        rk.pool_constraints(pool.as_str()).and_then(|c| c.allowed.clone())
+    });
+    let reserve_blocked = pool_ref.credit_blocked_stats_in(key_allowed.as_ref());
+    let reserve_note = if reserve_blocked > 0 && healthy_total == 0 {
+        format!(
+            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 账号保持剩余积分 in 调度策略 or top up account credits)"
+        )
+    } else {
+        String::new()
+    };
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{reserve_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
-    // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁
-    let Some((name, rk)) = super::api_keys::key_snapshot_for(&state.data_dir, key_str) else {
+    // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁；
+    // 快照已前置到 reserve_note 归因处（白名单感知），此处复用
+    let Some((name, rk)) = snapshot else {
         return base;
     };
     // 展示名缺失回退固定占位符（审查 Low）：回退原始 API Key 会把密钥原文
@@ -1324,6 +1373,21 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     Json(json!({ "object": "list", "data": data }))
 }
 
+/// issue #239 模型锁 header 解析：`X-Aiwork-Model-Lock: 1|true`（大小写不敏感）→ true。
+/// 请求级逃生口：锁定后跳过后台任务降级/长上下文降档，指定模型刚性透传。
+/// body 字段 `aiwork_model_lock` 按端点原始请求体另行解析（resolve_target 内读
+/// peek；responses_api 调用点读 peek）——中间层会剥未知字段的客户端用 header 最稳妥。
+fn header_model_lock(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-aiwork-model-lock")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
 pub async fn chat_completions(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
@@ -1383,7 +1447,7 @@ pub async fn chat_completions(
     // 错误矩阵，替代原 resolve_wb_target 单向判定；默认策略下行为与改造前一致（§9.1）。
     // inflight guard 随执行路径持有至请求结束（流式含整个后台任务）
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::OpenAi, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -1438,6 +1502,11 @@ pub async fn chat_completions(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
+                // issue #241 伪流式分流：开关开时走 Trae 聚合内核合成 SSE
+                //（流内 4054/断流/空完成全部可无损换号重试）
+                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain);
+                }
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain)
                 } else {
@@ -1468,6 +1537,7 @@ pub async fn chat_completions(
 pub async fn responses_api(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1522,7 +1592,15 @@ pub async fn responses_api(
     let guard = state.inflight_guard();
 
     // T5.2/F-61 四段路由解析（Responses 仅支持 WB 上游模型）
-    let (resolved_model, route_hint, origin) = match resolve_wb_target(&state, &model, &chat_body) {
+    // issue #239 模型锁：header `X-Aiwork-Model-Lock: 1` 或 Responses 原始 body
+    // 顶层字段 `aiwork_model_lock: true`（chat_body 投影会丢未知字段，锁判定
+    // 必须读 peek 原始体），跳过后台任务降级/长上下文降档
+    let model_lock = header_model_lock(&headers)
+        || peek
+            .get("aiwork_model_lock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let (resolved_model, route_hint, origin) = match resolve_wb_target(&state, &model, &chat_body, model_lock) {
         Some(t) => t,
         None => {
             return openai_error(
@@ -1726,6 +1804,7 @@ fn anthropic_model_fallback(state: &ApiSharedState, model: &str) -> Option<Strin
 pub async fn messages(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1803,7 +1882,7 @@ pub async fn messages(
     // 统一调度分流点（§4.1）：resolve_target 决定资源池/回退/错误矩阵；
     // guard 随执行路径持有至请求结束（流式含整个后台任务）
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::Anthropic, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -1861,6 +1940,10 @@ pub async fn messages(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
+                // issue #241 伪流式分流（口径同 /v1/chat/completions Trae 分支）
+                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain);
+                }
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain)
                 } else {
@@ -1888,6 +1971,7 @@ pub async fn messages(
 pub async fn completions(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1970,7 +2054,7 @@ pub async fn completions(
 
     // 统一调度分流点（§4.1）；guard 随执行路径持有至请求结束
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &internal, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &internal, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::OpenAiText, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -2012,6 +2096,10 @@ pub async fn completions(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
+                // issue #241 伪流式分流（口径同 /v1/chat/completions Trae 分支）
+                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain);
+                }
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain)
                 } else {
@@ -2944,7 +3032,73 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
 
 async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard) -> Response {
     // P2 修复：聚合含分级重试（RetrySame 退避 std::thread::sleep 最长 60s×N），
-    // 长阻塞占主池会饿死鉴权等短任务，迁入 stream_runtime 专用阻塞池。
+    // 长阻塞占主池会饿死鉴权等短任务，迁入 stream_runtime 专用阻塞池
+    let result = run_trae_aggregate_inner(state, body_vec, model, stream, start_ts, proto, key_id, guard, Vec::new(), TraeAggregateSink::Json).await;
+
+    match result {
+        Ok(resp) => Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(resp.to_string()))
+            .unwrap_or_else(|_| {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from("internal server error"))
+                    .unwrap()
+            }),
+        Err(AggregateFail::NoHealthy(msg)) => match proto {
+            Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
+                openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", &msg)
+            }
+            Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", &msg),
+        },
+        // 聚合路径恒空链，不可达；对齐 trait 完备性兜底为 503
+        Err(AggregateFail::Transferred) => match proto {
+            Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
+                openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", "cross-pool transfer state leak")
+            }
+            Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", "cross-pool transfer state leak"),
+        },
+        Err(AggregateFail::Upstream(status, msg)) => {
+            // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
+            //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
+            let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            match proto {
+                Protocol::Anthropic => anthropic_error(sc, "api_error", &msg),
+                _ => openai_error(sc, "upstream_error", &msg),
+            }
+        }
+    }
+}
+
+/// Trae 聚合内核出口（issue #241）：Json = 现状聚合行为；Sse = 伪流式壳使用
+pub(crate) enum TraeAggregateSink {
+    /// 现状聚合：成功 completion 由薄壳投影 JSON 响应
+    Json,
+    /// 伪流式（issue #241）：成功 completion 就地合成 SSE 帧序列下发；
+    /// 轮换耗尽 / Fatal 均内核内错误帧收尾（防 HTTP 200 后静默断流）
+    Sse {
+        tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    },
+}
+
+/// Trae 聚合内核（issue #241 抽出）：aggregate_chat 闭包主体参数化——
+/// Json 出口行为与抽出前一致；Sse 出口供 trae_pseudo_stream_chat 复用同一
+/// 取号/重试/换号/粘性/指纹清洗管线（流内 4054/断流/空完成全部可无损换号重试）
+#[allow(clippy::too_many_arguments)]
+async fn run_trae_aggregate_inner(
+    state: Arc<ApiSharedState>,
+    body_vec: Vec<u8>,
+    model: String,
+    stream: bool,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    // S3：聚合路径恒空链（现状，wb_aggregate_chat 同口径）；S5 伪流式入口传
+    // 调度链 r.fallback_chain——耗尽时 Trae 作为移交发起方跨池移交
+    fallback: Vec<super::dispatch::PoolCandidate>,
+    sink: TraeAggregateSink,
+) -> Result<serde_json::Value, AggregateFail> {
     // Key 绑定 trae 的约束在闭包外解析（clone 进闭包，锁外取号）
     let (trae_allowed, trae_dedicated) = trae_pool_constraints(&state, &key_id);
     let result = super::stream_runtime().spawn_blocking(move || {
@@ -3154,7 +3308,19 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                 if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
                                     state.logger.log_debug(&picked.uid, &converted, Some(r.to_string().as_bytes()), 200, None);
                                 }
-                                return Ok(r);
+                                // 出口分流（issue #241）：Json 带出 completion 由薄壳
+                                // 投影；Sse 就地合成下发（chat_id 已带前缀，对齐
+                                // wb_route::synthesize_sse 口径）
+                                return match sink {
+                                    TraeAggregateSink::Json => Ok(r),
+                                    TraeAggregateSink::Sse { tx } => {
+                                        super::wb_route::synthesize_sse(
+                                            &tx, proto, &r, &chat_id, &model,
+                                            &std::collections::HashSet::new(),
+                                        );
+                                        Ok(json!({}))
+                                    }
+                                };
                             }
                             (None, Some((code, msg))) => {
                                 // 传输层掐断预检（issue #158 报错A，P2-1 聚合侧补齐，
@@ -3227,6 +3393,16 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                     // 复现同类错误，轮换只会打满整池后报 503（issue 实测
                                     // 双账号被连打）。终止轮换，按 400 透传上游错误
                                     //（不记 note_error，账号健康度不受影响）
+                                    // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧
+                                    // 收尾防静默断流（口径同 wb_route Sse Fatal）
+                                    if let TraeAggregateSink::Sse { tx } = &sink {
+                                        let fatal_msg = format!(
+                                            "upstream code={} msg={}",
+                                            code,
+                                            safe_slice(&msg, 300)
+                                        );
+                                        send_trae_pseudo_error_frame(&tx, proto, 400, &fatal_msg);
+                                    }
                                     return Err(AggregateFail::Upstream(
                                         400,
                                         format!("upstream code={} msg={}", code, safe_slice(&msg, 300)),
@@ -3378,6 +3554,11 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                 if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
                                     state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&msg));
                                 }
+                                // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧收尾
+                                // 防静默断流（口径同 wb_route Sse Fatal）
+                                if let TraeAggregateSink::Sse { tx } = &sink {
+                                    send_trae_pseudo_error_frame(&tx, proto, i64::from(status), &msg);
+                                }
                                 return Err(AggregateFail::Upstream(status, msg));
                             }
                         }
@@ -3397,8 +3578,37 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
         // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导（指纹拦截）才标记，
         // TTL 内同池新请求直接激进起步，不再从零试探烧账号
         super::wb_payload::mark_channel_fp_block("trae", exhaust_tag == "CHANNEL_FINGERPRINT_BLOCK");
+        // 503 请求行前移到移交块之前（M-2 口径与 wb/qoder 三池同构：移交成功同样
+        // 留行 = 本池尝试记录）
         let diag = state.pool.diagnose();
-        // 用量记账（所有账号不可用）
+        state.logger.log_request(
+            "trae", "POST", proto.log_path(), &model, stream,
+            503, "none", duration_ms, &key_name, "",
+            Some(&exhaust_msg),
+        );
+        // F-81 跨池移交（Trae 作为发起方：trae → buddy/qoder/codearts；wb_pseudo_stream
+        // 同构先例）。A-1：usage none 行后置——移交成功由接收池落终态用量（含真实账号），
+        // 本池不再补 "none" 行，避免同一请求两条用量行（双记账）
+        if !fallback.is_empty() {
+            if let TraeAggregateSink::Sse { tx } = &sink {
+                if !tx.is_closed() {
+                    let chat_id = match proto {
+                        Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
+                        Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
+                        Protocol::Anthropic => format!("msg_{}", now_ts()),
+                        Protocol::Responses => format!("resp_{}", now_ts()),
+                    };
+                    let ok = super::cross_pool::continue_stream_on_next_pool(
+                        &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, tx,
+                        guard, &std::collections::HashSet::new(), start_ts,
+                    );
+                    if ok {
+                        return Err(AggregateFail::Transferred);
+                    }
+                }
+            }
+        }
+        // 用量记账（所有账号不可用，且移交未成功）
         state.record_usage(false, &model, "none", &key_id, false, stream, duration_ms, 0, 0);
         let diag_summary: Vec<String> = diag
             .iter()
@@ -3410,11 +3620,6 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                 format!("{}({}:{},cr={}{}{}{})", d.name, d.uid.get(..8).unwrap_or(&d.uid), d.reason, credits_str, cd_str, exp_str, dis_str)
             })
             .collect();
-        state.logger.log_request(
-            "trae", "POST", proto.log_path(), &model, stream,
-            503, "none", duration_ms, &key_name, "",
-            Some(&exhaust_msg),
-        );
         // 写入诊断日志
         {
             // issue #99 ① + #125 增强：影子风控收尾采样入内存环形缓冲（kind=empty），
@@ -3425,40 +3630,170 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                 tried.len(), attempts, empty_hits, cut_hits, diag_summary.join(", "), sample_note,
             ));
         }
+        // Sse 出口（伪流式）：耗尽收尾错误帧防客户端静默断流（口径同
+        // wb_route::send_pseudo_exhaust_frame / 既有 stream_chat 耗尽收尾）
+        if let TraeAggregateSink::Sse { tx } = &sink {
+            match proto {
+                Protocol::OpenAi | Protocol::OpenAiText => {
+                    let err_body = json!({
+                        "error": {"message": exhaust_msg, "type": "api_error", "code": "no_healthy_account"}
+                    });
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {err_body}\n\n"))));
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+                }
+                Protocol::Anthropic => {
+                    let err = json!({
+                        "type": "error",
+                        "error": {"type": "api_error", "message": exhaust_msg},
+                    });
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                        "event: error\ndata: {err}\n\n"
+                    ))));
+                }
+                Protocol::Responses => {
+                    let body = json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": format!("resp_{}", now_ts()),
+                            "object": "response",
+                            "status": "failed",
+                            "output": [],
+                            "error": {"code": "no_healthy_account", "message": exhaust_msg},
+                        },
+                    });
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                        "event: response.failed\ndata: {body}\n\n"
+                    ))));
+                }
+            }
+        }
         Err(AggregateFail::NoHealthy(exhaust_msg))
     })
     .await;
-
+    // 外层 unwrap JoinError（panic 展开兜底为 500 Upstream），内层透传内核结果
     match result {
-        Ok(Ok(resp)) => Response::builder()
-            .header("content-type", "application/json")
-            .body(Body::from(resp.to_string()))
-            .unwrap_or_else(|_| {
-                Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from("internal server error"))
-                    .unwrap()
-            }),
-        Ok(Err(AggregateFail::NoHealthy(msg))) => match proto {
-            Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
-                openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", &msg)
-            }
-            Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", &msg),
-        },
-        Ok(Err(AggregateFail::Upstream(status, msg))) => {
-            // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
-            let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            match proto {
-                Protocol::Anthropic => anthropic_error(sc, "api_error", &msg),
-                _ => openai_error(sc, "upstream_error", &msg),
-            }
-        }
-        Err(e) => openai_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            &format!("task join error: {}", e),
-        ),
+        Ok(inner) => inner,
+        Err(join_err) => Err(AggregateFail::Upstream(
+            500,
+            format!("task join error: {}", join_err),
+        )),
     }
+}
+
+/// 伪流式 Fatal 错误帧（issue #241）：按客户端协议发错误帧收尾，防 HTTP 200
+/// 后静默断流。帧形态对齐 send_stream_error / send_pseudo_exhaust_frame
+fn send_trae_pseudo_error_frame(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    proto: Protocol,
+    code: i64,
+    msg: &str,
+) {
+    match proto {
+        Protocol::OpenAi | Protocol::OpenAiText => {
+            let body = json!({
+                "error": {"message": msg, "type": "api_error", "code": code}
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {body}\n\n"))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+        }
+        Protocol::Anthropic => {
+            let err = json!({
+                "type": "error",
+                "error": {"type": "api_error", "message": msg},
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: error\ndata: {err}\n\n"
+            ))));
+        }
+        Protocol::Responses => {
+            let body = json!({
+                "type": "response.failed",
+                "response": {
+                    "id": format!("resp_{}", now_ts()),
+                    "object": "response",
+                    "status": "failed",
+                    "output": [],
+                    "error": {"code": code.to_string(), "message": msg},
+                },
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: response.failed\ndata: {body}\n\n"
+            ))));
+        }
+    }
+}
+
+/// Trae 池伪流式（issue #241）：客户端 stream:true 时内部走 Trae 聚合内核，
+/// 成功后按 proto 合成 SSE 下发——流内 4054/断流/空完成全部可无损换号重试
+///（原流式路径流中报错只能透传给客户端）。keep-alive 注释帧间隔复用全局
+/// pseudo_keepalive_secs（issue #213 同款，防中间层空闲超时断连）
+pub(crate) fn trae_pseudo_stream_chat(
+    state: Arc<ApiSharedState>,
+    body_vec: Vec<u8>,
+    model: String,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    fallback: Vec<super::dispatch::PoolCandidate>,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+    // keep-alive ticker：wb_pseudo_stream 同款 watch + DoneSignal 范式；
+    // done_tx 随下方后台任务存续（keepalive=0 时无 ticker、也无 DoneSignal，
+    // 流由 SSE 帧发完自然终结）
+    let keepalive_secs = state
+        .pseudo_keepalive_secs
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let done_tx = if keepalive_secs > 0 {
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(keepalive_secs));
+            tick.tick().await; // 首个 tick 立即返回，跳过
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if tx2.send(Ok(bytes::Bytes::from(": keep-alive\n\n"))).await.is_err() {
+                            break;
+                        }
+                    }
+                    // 主任务已结束：ticker 退出，放行流终结
+                    _ = done_rx.changed() => break,
+                }
+            }
+        });
+        Some(done_tx)
+    } else {
+        None
+    };
+
+    // 聚合含分级重试退避，迁入 stream_runtime 专用阻塞池（对齐 wb_pseudo_stream）。
+    // DoneSignal 随后台 async 任务存续（主任务结束 Drop → ticker 退出放行流终结），
+    // 不得创建在同步函数体（构造完 Response 返回即 drop，keep-alive 会立即失效）
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        let _done = done_tx.map(DoneSignal);
+        let _ = run_trae_aggregate_inner(
+            state2, body_vec, model, true, start_ts, proto, key_id, guard, fallback,
+            TraeAggregateSink::Sse { tx },
+        )
+        .await;
+        // 成功（SSE 已合成）/ 失败（错误帧已内核内收尾）均无需额外处理
+    });
+
+    let stream = ReceiverStream::new(rx);
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("internal server error"))
+                .unwrap()
+        })
 }
 
 // ==================== F-76③ 慢请求竞速对冲（Trae 池，wb_route/qoder_route 同构） ====================
@@ -3969,6 +4304,58 @@ fn safe_slice(s: &str, n: usize) -> &str {
 mod tests {
     use super::*;
 
+    // ==================== 模型锁 header 解析（issue #239） ====================
+
+    #[test]
+    fn header_model_lock_accepts_1_and_true_case_insensitive() {
+        let mk = |v: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(
+                "x-aiwork-model-lock",
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+            h
+        };
+        // 1 / true / 大小写混合 / 带空白均锁定
+        for v in ["1", "true", "TRUE", "True", " 1 ", " true "] {
+            assert!(header_model_lock(&mk(v)), "value `{}` 应判锁定", v);
+        }
+        // 缺失 / 非 1|true 值 / 非 UTF-8 值不锁定
+        assert!(!header_model_lock(&axum::http::HeaderMap::new()));
+        for v in ["0", "false", "yes", "on", ""] {
+            assert!(!header_model_lock(&mk(v)), "value `{}` 不应判锁定", v);
+        }
+    }
+
+    // ==================== issue #239 批次审查：responses 降级候选 Intl 收录过滤 ====================
+
+    /// 与 dispatch t38/t38a 同口径的 /v1/responses 路径回归锁定：国际档开启 +
+    /// 双收录模型（glm-5.3 ∈ CN∩Intl，内置目录回退）时，resolve_wb_target 的
+    /// 降级候选须限 CN∩Intl 交集——wb 关 + intl 开时该请求整发 buddy-ai 池，
+    /// 仅 CN 收录的 hy4-preview 发往国际上游模型不存在。model_lock=true 时
+    /// 跳过降级刚性透传（fb2e0042 逃生口）
+    #[test]
+    fn resolve_wb_target_bg_downgrade_intl_filter_and_model_lock() {
+        let f = wl_fixture("t239wb");
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
+        let bg = serde_json::json!({"model": "glm-5.3", "max_tokens": 16,
+               "messages": [{"role": "user", "content": "生成标题"}]});
+        let r = resolve_wb_target(&f.state, "glm-5.3", &bg, false).expect("CN 目录命中");
+        assert_eq!(
+            r.0, "hy3",
+            "国际档开启 + 双收录 → 降级候选限 CN∩Intl 交集（hy4-preview 仅 CN 收录被排除）"
+        );
+        // 模型锁逃生口：true → 跳过降级，指定模型刚性透传
+        let r = resolve_wb_target(&f.state, "glm-5.3", &bg, true).expect("CN 目录命中");
+        assert_eq!(r.0, "glm-5.3", "model_lock → 跳过后台任务降级");
+    }
+
     // ==================== 审查 P2-5：首字节前流内错误 → 换号 ====================
 
     #[test]
@@ -4310,6 +4697,7 @@ mod tests {
             buddy_ai_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
             wb_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
             buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
+            trae_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),

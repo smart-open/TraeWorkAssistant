@@ -9,6 +9,12 @@
 //! Trae 作为移交目标（wb→trae / qoder→trae）待 Trae 流核心抽出后接入
 //! （见 backlog F-81 第一期范围说明），Custom 池组内已有多上游冗余不参与移交。
 //!
+//! PR1（feat/auto-pool-transfer）复评结论：Trae 流核心（routes::stream_chat 的
+//! 逐请求线程管线：取号轮换 / 11128 指纹清洗 / 竞速对冲 / 分级重试与预算均内联
+//! 在 ~700 行单函数内）未参数化为可复用的「run_trae_stream(cand, rest)」入口，
+//! 抽出属大重构（PR1 范围禁止）——故维持既有行为：Trae/Custom 目标跳过并继续
+//! 后续候选；Trae 作为**发起方**（trae → buddy/qoder/codearts）不受影响。
+//!
 //! 审查 A-5/H-1：`encoded` 工具名集合（Responses 协议 wb 侧 namespace 编码名）
 //! 随执行链全链透传（wb_stream_chat/run_wb_stream → continue_stream_on_next_pool
 //! → Qoder 分支 → run_qoder_stream → try_cross_pool → 回 wb 分支）。集合由 wb
@@ -153,7 +159,8 @@ pub fn continue_stream_on_next_pool(
                 );
                 return true;
             }
-            // 第一期暂不支持（Trae 流核心未抽出 / Custom 组内自冗余）：跳过该候选
+            // 第一期暂不支持（Trae 流核心为 solo 线程管线，抽出属大重构——PR1
+            // 复评结论见模块头注释；Custom 组内自冗余）：跳过该候选、继续后续候选
             TargetPool::Trae | TargetPool::Custom => {}
         }
     }

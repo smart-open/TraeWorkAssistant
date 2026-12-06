@@ -167,6 +167,9 @@ const RETRY_COOLDOWN_MS: i64 = 30 * 60_000;
 const TICK_STAGGER_SECS: u64 = 30;
 /// hourly 模式节流：距上次成功执行 ≥1h 才再跑（失败走退避冷却，不受此门限制）
 const HOURLY_INTERVAL_MS: i64 = 60 * 60_000;
+/// CodeArts 凭证续期（codearts-refresh）间隔上限（issue #236）：1..=6h，默认 1h
+/// ——STS 有效期约 2h，间隔必须 ≤6h（lazy 窗口 7h > 间隔才保证任一 tick 必命中）
+const REFRESH_INTERVAL_HOURS: i64 = 6;
 /// qoder-refresh 档位（默认 6 小时）说明：客户端 token 惰性窗 7h，间隔 ≤7h 即可
 /// 确保过期令牌在窗口内被续上；真实缺省值在 models.rs serde default
 /// （settings.qoder_token_renew_interval_hours，环境配置页可改 1~24h）
@@ -311,8 +314,19 @@ fn sched_plan(st: &AppState, t: &SchedTask) -> SchedPlan {
             "every_days" => SchedPlan::EveryDays(credits_sync_days(st, t.key)),
             _ => SchedPlan::Daily(effective_hhmm(st, t)),
         },
-        // Qoder 凭证兜底刷新：每 N 小时（间隔 settings.qoder_token_renew_interval_hours
-        // 可配，环境配置页；state 加载已 clamp 1~24，此处 max(1) 兜底防越界值直达）
+        // Qoder 凭证兜底刷新（mac 保留可配）：每 N 小时（间隔
+        // settings.qoder_token_renew_interval_hours 可配，环境配置页；
+        // state 加载已 clamp 1~24，此处 max(1) 兜底防越界值直达）。
+        // CodeArts 凭证续期走独立分支（issue #236 可配 1..=6h，STS 寿命约束）
+        "refresh" if t.key == "codearts-refresh" => {
+            // CodeArts 续期间隔可配（issue #236）：codearts_settings.token_renew_interval_hours
+            // （1..=6，默认 1h——STS 有效期约 2h，6h 间隔长于凭据寿命）。间隔必须 ≤6h
+            // （lazy 窗口 7h > 间隔才保证任一 tick 必命中）；非法值 clamp 回 1..=6
+            let hours = crate::commands::codearts::load_settings(st)
+                .token_renew_interval_hours
+                .clamp(1, REFRESH_INTERVAL_HOURS);
+            SchedPlan::EveryHours(hours)
+        }
         "refresh" => {
             let hours = (st.settings().qoder_token_renew_interval_hours.max(1)) as i64;
             SchedPlan::EveryHours(hours)
@@ -1891,7 +1905,8 @@ mod tests {
     fn codearts_refresh_plan() {
         let st = temp_state("ca_refresh");
         let t = || TASKS.iter().find(|t| t.key == "codearts-refresh").unwrap();
-        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        // 默认间隔 1h（issue #236：STS 有效期约 2h，1h 保证过期前必被 tick 覆盖）
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(1)));
         assert!(enabled(&st, "codearts-refresh"));
         crate::store::db(&st.data_dir)
             .kv_set("codearts_settings", &json!({ "token_renew_enabled": false }))
@@ -1900,8 +1915,36 @@ mod tests {
         assert!(matches!(sched_plan(&st, t()), SchedPlan::Skip));
     }
 
-    /// 豆包额度巡检空池跳过（issue #147）：`skipped_empty_pool` 豁免口径（审查 #15
-    /// 对齐，不 mark_run 保留当日补打窗口），不返 Err
+    /// CodeArts 续期调度间隔可配（issue #236）：codearts_settings.token_renew_interval_hours
+    /// 默认 1h（STS 有效期约 2h）；非法值 clamp 回 1..=6，且只影响 codearts-refresh，
+    /// 不波及同 kind 的 qoder-refresh（mac 侧可配 1..=24h，不受 codearts_settings 影响）
+    #[test]
+    fn codearts_refresh_interval_configurable() {
+        let st = temp_state("ca_refresh_iv");
+        let t = || TASKS.iter().find(|t| t.key == "codearts-refresh").unwrap();
+        let qoder = || TASKS.iter().find(|t| t.key == "qoder-refresh").unwrap();
+        let set = |v: Value| {
+            crate::store::db(&st.data_dir).kv_set("codearts_settings", &v).unwrap();
+        };
+        // 默认 1 小时
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(1)));
+        // 合法值生效（6 = 旧行为上限）
+        set(json!({ "token_renew_interval_hours": 6 }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        // 越界 clamp（0 → 1；99 → 6）
+        set(json!({ "token_renew_interval_hours": 0 }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(1)));
+        set(json!({ "token_renew_interval_hours": 99 }));
+        assert!(matches!(sched_plan(&st, t()), SchedPlan::EveryHours(6)));
+        // 隔离性：qoder-refresh 不受 codearts_settings 影响——mac 侧走
+        // app_settings.qoder_token_renew_interval_hours（默认 6h）
+        crate::store::db(&st.data_dir)
+            .kv_set("app_settings", &json!({ "qoder_token_renew_enabled": true }))
+            .unwrap();
+        assert!(matches!(sched_plan(&st, qoder()), SchedPlan::EveryHours(6)));
+    }
+
+    /// 豆包额度巡检空池跳过（issue #147）：`{"ok":true,"skipped":...}` 惯例，不返 Err
     #[test]
     fn doubao_quota_empty_pool_skips() {
         let st = temp_state("doubao_qsk");

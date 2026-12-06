@@ -1017,6 +1017,11 @@ pub struct ApiPoolFile {
     /// buddy-ai 档伪流式开关（issue #213 同构，独立配置与 CN 档分开灰度）
     #[serde(default)]
     pub buddy_ai_pseudo_stream: bool,
+    /// Trae 池伪流式开关（issue #241）：客户端 stream:true 时内部走 Trae 聚合
+    /// 管线，成功后合成 SSE 下发——流内 4054/断流/空完成全部可无损换号重试；
+    /// 默认 false（旧行为）
+    #[serde(default)]
+    pub trae_pseudo_stream: bool,
     /// 伪流式等待期 keep-alive 间隔秒（issue #213）：聚合期间周期性向客户端
     /// 下发 SSE 注释帧防中间层空闲超时断连；0 = 关闭
     #[serde(default = "default_pseudo_keepalive_secs")]
@@ -1179,6 +1184,7 @@ impl Default for ApiPoolFile {
             buddy_ai_strategy: String::new(),
             wb_pseudo_stream: false,
             buddy_ai_pseudo_stream: false,
+            trae_pseudo_stream: false,
             pseudo_keepalive_secs: default_pseudo_keepalive_secs(),
             wb_retry_budget: 0,
             buddy_ai_retry_budget: 0,

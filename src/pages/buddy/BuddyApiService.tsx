@@ -46,12 +46,12 @@ const WB_FLAG_FIELDS: { key: 'wbEnabled' | 'wbDefaultThinking' | 'wbToolExec' | 
   {
     key: 'wbBgDowngrade',
     label: '后台任务降级',
-    desc: '标题/摘要类短请求（≤128 token 且 ≤512 字符）路由到最低倍率模型',
+    desc: '标题/摘要类短请求（≤128 token 且 ≤512 字符）改写为最低倍率模型（消耗免费档/低倍率额度；请求模型 ≠ 实际服务模型，可加请求头 X-Aiwork-Model-Lock: 1 或 body 字段 aiwork_model_lock: true 按请求跳过降级）',
   },
   {
     key: 'wbLongctxDowngrade',
     label: '长上下文降档',
-    desc: '输入粗估 ≥100k token 的请求自动换 flash 档低倍率模型',
+    desc: '输入粗估 ≥100k token 的请求自动换 flash 档低倍率模型（同样支持 X-Aiwork-Model-Lock 逃生口；改写均落 app_log 可查）',
   },
 ];
 
@@ -911,7 +911,7 @@ export default function BuddyApiService() {
             </div>
 
             <p className="mt-3 text-xs text-slate-400 dark:text-zinc-500">
-              保存后即时生效；Trae 池的成员/分组与调度策略在 Trae「资源调度」页或全局 API 管理配置，本页不改动。
+              保存后即时生效；Trae 池成员与分组在 Trae「资源调度」页配置，池间节点链在全局 API 管理「调度策略中心」配置，本页不改动。
             </p>
           </div>
         </div>

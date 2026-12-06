@@ -111,7 +111,9 @@ fn template_map_get_at(data_dir: &std::path::Path, tier: Option<&str>) -> Result
 
 /// 结构校验：对齐 wb_route::load_templates 的读取形状（TemplateMapFile）——
 /// templates 为 [{from,to?}] 数组（from 必填字符串；to 可空：字符串/空串=剥离/
-/// null 或缺省=停用），updated_at 可空
+/// null 或缺省=停用），updated_at 可空。语义校验：to 拒绝与 from 相同（issue
+/// #240 空规则：命中后原样透传且同名覆盖会让内置真实改写失效；to=null/空串
+/// 停用/剥离语义合法不受影响）
 fn template_map_set_at(
     data_dir: &std::path::Path,
     tier: Option<&str>,
@@ -121,8 +123,21 @@ fn template_map_set_at(
     if !map.is_object() {
         return Err("审核模板映射必须是 JSON 对象（含 templates 数组）".into());
     }
-    serde_json::from_value::<TemplateMapFile>(map.clone())
+    let file: TemplateMapFile = serde_json::from_value(map.clone())
         .map_err(|e| format!("审核模板映射格式不正确（templates[].from 必填，to 可为字符串/空串/null）: {e}"))?;
+    // 空规则防护（issue #240 落库层兜底，与前端「指纹清洗」tab 保存校验同口径）：
+    // to 与 from 相同的规则命中后原样透传（清洗零效果），且合并语义下同名覆盖会
+    // 让内置真实改写静默失效。to=null（停用）/空串（剥离）语义合法，不受影响
+    for r in &file.templates {
+        if let Some(to) = &r.to {
+            if to.trim() == r.from.trim() {
+                return Err(format!(
+                    "审核模板规则 to 与 from 相同（空规则：指纹原样透传且覆盖内置改写）: {}",
+                    r.from
+                ));
+            }
+        }
+    }
     crate::store::db(data_dir).kv_set(key, map)
 }
 
@@ -168,11 +183,12 @@ fn tool_alias_map_get_at(data_dir: &std::path::Path) -> Result<Value, String> {
 
 /// 结构校验：对齐 wb_route::load_tool_alias_rules 的读取形状（ToolAliasFile）——
 /// rules 为 [{from,to?}] 数组（from 必填字符串；to 为 null/缺省=停用），updated_at
-/// 可空。语义收紧三处：from 非空且唯一（重复项在合并语义中靠后覆盖，UI 编辑态
+/// 可空。语义收紧四处：from 非空且唯一（重复项在合并语义中靠后覆盖，UI 编辑态
 /// 不应产生，落库层兜底拒绝）；from 拒绝裸「*」（空前缀通配会改写全部工具名，
 /// 读取侧虽静默忽略，落库层直接拒绝以免用户误存全量改写残规则）；to 拒绝空串
 /// （工具名不可为空，读取侧虽将空串统一解释为停用，落库层直接拒绝以免用户
-/// 误存「改名成空」的残规则）
+/// 误存「改名成空」的残规则）；to 拒绝与 from 相同（issue #240 空规则：改名
+/// 零效果且同名覆盖会让内置真实别名失效）
 fn tool_alias_map_set_at(data_dir: &std::path::Path, map: &Value) -> Result<(), String> {
     if !map.is_object() {
         return Err("工具别名表必须是 JSON 对象（含 rules 数组）".into());
@@ -227,6 +243,15 @@ fn tool_alias_map_set_at(data_dir: &std::path::Path, map: &Value) -> Result<(), 
                     return Err(format!(
                         "工具别名规则 to 不支持「*」（别名是逐字名，不支持通配）: {} → {}",
                         from, t
+                    ));
+                }
+                // 空规则防护（issue #240 落库层兜底，与前端「工具别名」tab 保存校验
+                // 同口径）：别名与原名相同的规则改名零效果，且合并语义下同名覆盖会让
+                // 内置真实别名静默失效
+                if t == from.as_str() {
+                    return Err(format!(
+                        "工具别名规则 to 与 from 相同（空规则：改名零效果且覆盖内置别名）: {}",
+                        from
                     ));
                 }
                 Some(Value::String(t.to_string()))
@@ -442,6 +467,30 @@ mod tests {
         assert_eq!(got["rules"][0]["from"], json!("a*"));
         assert_eq!(got["rules"][0]["to"], json!("b"));
         assert_eq!(got["updated_at"], json!(9));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空规则防护（issue #240 落库层兜底）：to 与 from 相同（含仅空白差异形态）
+    /// 的规则两表均拒绝落库；合法形态（正常改写 / 模板剥离空串 / 停用 null）
+    /// 不受影响。前端保存校验可被绕过（手编调用方），落库层兜底拒绝
+    #[test]
+    fn empty_rule_to_equals_from_rejected_at_kv_layer() {
+        let dir = tmp_dir("empty_rule");
+        // 指纹清洗（审核模板映射）：同名拒绝，含「 to 仅空白差异 」形态
+        assert!(template_map_set_at(&dir, None, &json!({"templates": [{"from": "a", "to": "a"}]})).is_err());
+        assert!(template_map_set_at(&dir, None, &json!({"templates": [{"from": "a", "to": " a "}]})).is_err());
+        // 拒绝后不得落库
+        assert!(crate::store::db(&dir).kv_get_raw("wb_template_map").is_none());
+        // 合法：正常改写 / 剥离空串 / 停用 null
+        assert!(template_map_set_at(&dir, None, &json!({"templates": [{"from": "a", "to": "b"}]})).is_ok());
+        assert!(template_map_set_at(&dir, None, &json!({"templates": [{"from": "a", "to": ""}]})).is_ok());
+        assert!(template_map_set_at(&dir, None, &json!({"templates": [{"from": "a", "to": null}]})).is_ok());
+        // 工具别名：同名拒绝（含空白差异），停用 null / 正常改写合法
+        assert!(tool_alias_map_set_at(&dir, &json!({"rules": [{"from": "t", "to": "t"}]})).is_err());
+        assert!(tool_alias_map_set_at(&dir, &json!({"rules": [{"from": "t", "to": " t"}]})).is_err());
+        assert!(crate::store::db(&dir).kv_get_raw("tool_alias_map").is_none());
+        assert!(tool_alias_map_set_at(&dir, &json!({"rules": [{"from": "t", "to": "u"}]})).is_ok());
+        assert!(crate::store::db(&dir).kv_get_raw("tool_alias_map").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

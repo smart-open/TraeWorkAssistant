@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CalendarCheck,
@@ -11,6 +11,7 @@ import {
   Pencil,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Tag,
   Tags,
   Trash2,
@@ -20,8 +21,11 @@ import {
 } from 'lucide-react';
 import { open, save } from '@tauri-apps/plugin-dialog';
 import PageHeader from '../../components/PageHeader';
+import AccountSelectionBar from '../../components/AccountSelectionBar';
+import BatchDeleteConfirmModal from '../../components/BatchDeleteConfirmModal';
 import { Badge, EmptyState, Modal } from '../../components/ui';
 import { api } from '../../lib/tauri';
+import { runBatch } from '../../lib/batch';
 import { cn } from '../../lib/cn';
 import { GroupSelect } from '../accounts/GroupSelect';
 import { GroupsModal, computePoolBadges } from '../accounts/GroupsModal';
@@ -113,6 +117,70 @@ export default function CodeArtsAccounts() {
   const [tagEditing, setTagEditing] = useState<CodeartsAccountView | null>(null);
   // 今日签到状态映射（user_id → 优先级最高记录），表格列渲染用
   const [todayStatus, setTodayStatus] = useState<Map<string, CodeartsCheckinRecord>>(new Map());
+  // 分选操作：null 表示全部账号，非空表示仅导出勾选账号
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
+  // 手动凭证续期运行态（issue #236）
+  const [renewing, setRenewing] = useState(false);
+
+  // 按分组筛选后的账号（'all' / 'ungrouped' / 具体 group_id）
+  const filtered = accounts.filter((a) =>
+    filter === 'all' ? true : filter === 'ungrouped' ? !a.group_id : a.group_id === filter,
+  );
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => selectedIds.has(a.id)),
+    [accounts, selectedIds],
+  );
+  const allVisibleSelected =
+    filtered.length > 0 && filtered.every((a) => selectedIds.has(a.id));
+
+  // 切筛选/分组时清空选中，避免对不可见账号执行批量操作
+  const changeFilter = (next: string) => {
+    setFilter(next);
+    setSelectedIds(new Set());
+  };
+
+  const toggleSelection = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      filtered.forEach((a) => next.add(a.id));
+      return next;
+    });
+  };
+
+  const clearSelection = () => setSelectedIds(new Set());
+
+  // 手动触发一轮全池凭证续期（issue #236）：调度 6h 空窗期内临期账号可手动补续
+  const renewCredentials = async () => {
+    setRenewing(true);
+    try {
+      const out = await api.codearts.credentialsRefresh();
+      if (out.skipped) {
+        pushToast('info', `续期未执行：${out.skipped}`);
+      } else {
+        pushToast(
+          'success',
+          `凭据续期完成：${out.refreshed ?? 0} 个账号已续期${out.needs_relogin ? `，${out.needs_relogin} 个需重新登录` : ''}`,
+        );
+        void refresh();
+      }
+    } catch (err) {
+      pushToast('error', `凭据续期失败：${String(err)}`);
+    } finally {
+      setRenewing(false);
+    }
+  };
 
   const refreshTags = useCallback(async () => {
     try {
@@ -325,6 +393,34 @@ export default function CodeArtsAccounts() {
     }
   };
 
+  // 批量删除：单项失败不阻断其余；成功项从选中集合移除，失败项保留可重试
+  const confirmBatchDelete = async () => {
+    if (batchBusy || selectedAccounts.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const outcome = await runBatch(selectedAccounts, (a) => a.id, async (a) => {
+        await api.codearts.accountRemove(a.id);
+      });
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        outcome.succeeded.forEach((id) => next.delete(id));
+        return next;
+      });
+      void refresh();
+      setBatchDeleteOpen(false);
+      if (outcome.failed.length === 0) {
+        pushToast('success', `已删除 ${outcome.succeeded.length} 个账号`);
+      } else {
+        pushToast(
+          'warn',
+          `已删除 ${outcome.succeeded.length} 个账号，${outcome.failed.length} 个失败；失败项仍保持选中可重试`,
+        );
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   // ── 导出 / 导入 ──────────────────────────────────────────────────────────
 
   const exportAccounts = () => {
@@ -333,14 +429,26 @@ export default function CodeArtsAccounts() {
       return;
     }
     // 导出文件恒含明文 AK/SK，先强确认（禁 window.confirm）
+    setExportIds(null);
+    setExportConfirming(true);
+  };
+
+  const exportSelectedAccounts = () => {
+    if (selectedAccounts.length === 0) {
+      pushToast('warn', '请先勾选要导出的账号');
+      return;
+    }
+    setExportIds(selectedAccounts.map((a) => a.id));
     setExportConfirming(true);
   };
 
   const doExportAccounts = async () => {
     setExportConfirming(false);
+    const ids = exportIds;
+    const count = ids?.length ?? accounts.length;
     setExporting(true);
     try {
-      const payload = await api.codearts.accountsExport();
+      const payload = await api.codearts.accountsExport(ids ?? undefined);
       const content = JSON.stringify(payload, null, 2);
       // 本地时间戳（toISOString 是 UTC，北京时间晚上导出文件名会「早一天」）：
       // YYYYMMDD-HHmmss 本地时区格式化
@@ -348,12 +456,13 @@ export default function CodeArtsAccounts() {
       const p2 = (n: number) => String(n).padStart(2, '0');
       const fileStamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}-${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
       const filePath = await save({
-        defaultPath: `codearts-accounts-${fileStamp}.json`,
+        defaultPath: `codearts-accounts${ids ? '-selected' : ''}-${fileStamp}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!filePath) return;
       await api.misc.writeTextFile(filePath, content);
-      pushToast('success', `已导出 ${accounts.length} 个账号到 ${filePath}`);
+      pushToast('success', `已导出 ${count} 个账号到 ${filePath}`);
+      if (ids) clearSelection();
     } catch (err) {
       pushToast('error', `导出失败：${String(err)}`);
     } finally {
@@ -437,11 +546,6 @@ export default function CodeArtsAccounts() {
     }
   };
 
-  // 按分组筛选后的账号（'all' / 'ungrouped' / 具体 group_id）
-  const filtered = accounts.filter((a) =>
-    filter === 'all' ? true : filter === 'ungrouped' ? !a.group_id : a.group_id === filter,
-  );
-
   return (
     <div className="animate-fade-in">
       <PageHeader
@@ -463,6 +567,14 @@ export default function CodeArtsAccounts() {
             </button>
             <button className="btn-outline" onClick={() => void startOAuth()} disabled={oauthRunning}>
               <KeyRound size={15} /> OAuth 登录
+            </button>
+            <button
+              className="btn-outline"
+              onClick={() => void renewCredentials()}
+              disabled={renewing}
+              title="立即执行一轮 OAuth 凭据续期（临期账号提前换新；调度间隔之外的按需兜底）"
+            >
+              {renewing ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />} 刷新凭据
             </button>
             {/* 录入 AK/SK 与其他操作按钮统一 outline 风格（primary 仅保留弹框主操作） */}
             <button className="btn-outline" onClick={() => setShowImport(true)}>
@@ -530,13 +642,13 @@ export default function CodeArtsAccounts() {
           {/* 分组筛选（对齐 Trae 账号管理：全部 / 未分组 / 各分组） */}
           <div className="mb-3 mt-5 flex flex-wrap items-center gap-2 text-sm">
             <button
-              onClick={() => setFilter('all')}
+              onClick={() => changeFilter('all')}
               className={`chip border ${filter === 'all' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
             >
               全部 ({accounts.length})
             </button>
             <button
-              onClick={() => setFilter('ungrouped')}
+              onClick={() => changeFilter('ungrouped')}
               className={`chip border ${filter === 'ungrouped' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
             >
               未分组 ({accounts.filter((a) => !a.group_id).length})
@@ -544,7 +656,7 @@ export default function CodeArtsAccounts() {
             {groups.map((g) => (
               <button
                 key={g.id}
-                onClick={() => setFilter(g.id)}
+                onClick={() => changeFilter(g.id)}
                 className={`chip border ${filter === g.id ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
                 style={{ borderColor: filter === g.id ? g.color : undefined }}
               >
@@ -554,7 +666,22 @@ export default function CodeArtsAccounts() {
             ))}
           </div>
 
-          <div className="card overflow-x-auto">
+          <AccountSelectionBar
+            selectedCount={selectedIds.size}
+            visibleCount={filtered.length}
+            busy={batchBusy}
+            onSelectAll={selectAllVisible}
+            onClear={clearSelection}
+            onExport={() => exportSelectedAccounts()}
+            onDelete={() => setBatchDeleteOpen(true)}
+          />
+
+          <div
+            className="card overflow-x-auto"
+            role="region"
+            aria-label="CodeArts 账号列表"
+            tabIndex={0}
+          >
             {filtered.length === 0 ? (
               <div className="p-6">
                 <EmptyState
@@ -567,19 +694,37 @@ export default function CodeArtsAccounts() {
           <table className="w-full min-w-[900px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-4 py-2 text-left">账号</th>
-                <th className="px-4 py-2 text-left">AK</th>
-                <th className="px-4 py-2 text-left">分组</th>
-                <th className="px-4 py-2 text-left">标签</th>
-                <th className="px-4 py-2 text-left">凭证</th>
-                <th className="px-4 py-2 text-left">今日签到状态</th>
-                <th className="px-4 py-2 text-right">积分余额</th>
-                <th className="px-4 py-2 text-right">操作</th>
+                <th scope="col" className="px-4 py-2 text-left">
+                  <input
+                    type="checkbox"
+                    aria-label="选择当前列表中的全部账号"
+                    checked={allVisibleSelected}
+                    onChange={() => (allVisibleSelected ? clearSelection() : selectAllVisible())}
+                    className="h-4 w-4 cursor-pointer"
+                  />
+                </th>
+                <th scope="col" className="px-4 py-2 text-left">账号</th>
+                <th scope="col" className="px-4 py-2 text-left">AK</th>
+                <th scope="col" className="px-4 py-2 text-left">分组</th>
+                <th scope="col" className="px-4 py-2 text-left">标签</th>
+                <th scope="col" className="px-4 py-2 text-left">凭证</th>
+                <th scope="col" className="px-4 py-2 text-left">今日签到状态</th>
+                <th scope="col" className="px-4 py-2 text-right">积分余额</th>
+                <th scope="col" className="px-4 py-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((a) => (
                 <tr key={a.id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
+                  <td className="px-4 py-3">
+                    <input
+                      type="checkbox"
+                      aria-label={`选择账号 ${a.name || a.id}`}
+                      checked={selectedIds.has(a.id)}
+                      onChange={() => toggleSelection(a.id)}
+                      className="h-4 w-4 cursor-pointer"
+                    />
+                  </td>
                   <td className="px-4 py-3">
                     <div className="font-medium">{a.name || a.id}</div>
                     <div className="text-xs text-slate-400">{[a.id, a.note].filter(Boolean).join(' · ')}</div>
@@ -832,6 +977,15 @@ export default function CodeArtsAccounts() {
         </p>
       </Modal>
 
+      {/* 批量删除确认弹框（禁 window.confirm） */}
+      <BatchDeleteConfirmModal
+        open={batchDeleteOpen}
+        names={selectedAccounts.map((a) => a.name || a.id)}
+        busy={batchBusy}
+        onClose={() => setBatchDeleteOpen(false)}
+        onConfirm={() => void confirmBatchDelete()}
+      />
+
       {/* 导出明文凭据确认弹框（禁 window.confirm） */}
       <Modal
         open={exportConfirming}
@@ -851,7 +1005,7 @@ export default function CodeArtsAccounts() {
       >
         <div className="space-y-3 text-sm">
           <div>
-            即将导出 {accounts.length} 个账号，文件包含明文 AK/SK 与 OAuth 续期材料（等同密码）。
+            即将导出 {exportIds?.length ?? accounts.length} 个账号，文件包含明文 AK/SK 与 OAuth 续期材料（等同密码）。
           </div>
           <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
             <ShieldAlert size={14} className="mt-0.5 shrink-0" />
