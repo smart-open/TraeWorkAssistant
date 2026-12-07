@@ -227,6 +227,10 @@ pub struct Settings {
     /// 审查修复 2026-11-18 #3：读取侧 clamp 1..=600，误配极大值不会拖死整轮签到）
     #[serde(default)]
     pub doubao_probe_keepalive_wait_secs: Option<u64>,
+    /// Trae 每日签到调度开关（issue #255，默认开）：调度器 trae-checkin 与
+    /// CLI 计划任务（--task-run checkin）共用；state::settings 对零值统一回填默认开
+    #[serde(default = "default_true")]
+    pub trae_checkin_enabled: bool,
     /// Trae 每日签到调度触发时刻 HH:MM（默认 09:00，环境配置页可改；
     /// Windows 计划任务注册时间复用该值）
     #[serde(default = "default_trae_checkin_hhmm")]

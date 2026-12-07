@@ -9,7 +9,7 @@ import type { QoderEnvCheck, QoderSettings } from '../../types';
 
 /**
  * qoder-settings 环境配置（F-80 §5.8，布局对齐 BuddySettings）：
- * 左列 通用配置（应用环境路径 + 签到行为）；右列 任务配置（每日自动签到 + Token 定时续期 + 积分数据同步）。
+ * 左列 通用配置（应用环境路径）；右列 任务配置（每日自动签到（自动签到总开关在盒右上角 + 随机签到开关，2026-12-08 均自左列「签到行为」移入） + Token 定时续期 + 积分数据同步）。
  * 顶部「重新检测」+ 右上角「保存配置」统一提交（路径 / 时刻 / 开关一处生效）；
  * Windows 计划任务注册、路径自动检测为独立即时动作。
  * 合规提示（条款风险固定展示，不可跳过）。
@@ -274,9 +274,9 @@ export default function QoderSettings() {
         </span>
       </div>
 
-      {/* 双列布局（对齐 BuddySettings：左列 通用配置（应用环境+签到行为），右列 任务配置） */}
+      {/* 双列布局（对齐 BuddySettings：左列 通用配置（应用环境），右列 任务配置） */}
       <div className="grid items-start gap-4 lg:grid-cols-2">
-        {/* 左列：通用配置（应用环境 + 签到行为） */}
+        {/* 左列：通用配置（应用环境；签到两开关已移入右列「每日自动签到」盒） */}
         <div className="space-y-4">
           <div className="card p-4">
             <div className="mb-3 flex items-center gap-2">
@@ -325,59 +325,7 @@ export default function QoderSettings() {
                 <p className="mt-1.5 text-slate-400">Work 本体拉起与已安装检测使用 · 留空 = 自动检测 · 随右上角「保存配置」生效</p>
               </div>
             </div>
-            {/* 签到行为（并入通用配置卡内部分节） */}
-            <div className="my-4 border-t border-slate-100 dark:border-zinc-800" />
-            <h3 className="mb-2 font-medium">签到行为</h3>
-            <div className="grid gap-3">
-              {/* 审查修复：label 不得嵌套——外层 label 包内层 label 时点击内层会
-                  连带触发外层 checkbox（HTML 激活行为冒泡），随机签到会误切自动签到 */}
-              <div
-                className={`flex items-start gap-2 rounded-lg border p-3 ${
-                  settingsErr
-                    ? 'border-amber-200 bg-amber-50/50 opacity-70 dark:border-amber-500/30 dark:bg-amber-500/5'
-                    : 'border-slate-100 dark:border-zinc-800'
-                }`}
-              >
-                <label className="flex cursor-pointer items-start gap-2">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    disabled={settingsErr}
-                    checked={qoderSettings?.auto_checkin ?? true}
-                    onChange={(e) =>
-                      setQoderSettings((s) => (s ? { ...s, auto_checkin: e.target.checked } : s))
-                    }
-                  />
-                  <span className="text-sm">
-                    自动签到（默认开）
-                    <span className="block text-xs text-slate-400">
-                      启动补签 + 应用内调度器 qoder-checkin 启用判定；多账号并发签到，
-                      每账号绑定一份稳定设备指纹（账号页可查看），不同账号以不同设备身份请求，互不影响
-                    </span>
-                    {settingsErr && (
-                      <span className="mt-1 block text-xs text-amber-600 dark:text-amber-400">
-                        qoder-settings 加载失败，当前显示为默认值且不可修改；请点右上角「重新检测」重试
-                      </span>
-                    )}
-                  </span>
-                </label>
-                <label className="mt-0.5 inline-flex cursor-pointer items-center gap-1.5 text-xs">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    disabled={settingsErr}
-                    checked={qoderSettings?.checkin_random ?? false}
-                    onChange={(e) =>
-                      setQoderSettings((s) => (s ? { ...s, checkin_random: e.target.checked } : s))
-                    }
-                  />
-                  随机签到
-                  <span className="text-slate-400">
-                    （开启后每天为每个账号规划随机签到时刻——白天为主、账号 ≥5 固定 1 个晚间，固定时刻不生效）
-                  </span>
-                </label>
-              </div>
-            </div>
+            {/* 签到行为（自动签到总开关已移入右列「任务配置-每日自动签到」盒右上角；随机签到开关同盒） */}
             {/* 网关上游开关已收口至 Qoder「资源调度」页（本页不再重复配置） */}
           </div>
         </div>
@@ -414,13 +362,35 @@ export default function QoderSettings() {
 
           <div className="my-4 border-t border-slate-100 dark:border-zinc-800" />
 
-          {/* 每日自动签到（对齐 Buddy「Windows 计划任务」盒子样式） */}
+          {/* 每日自动签到（对齐 Buddy「Windows 计划任务」盒子样式；自动签到总开关置于盒右上角，
+              随机签到开关在盒内——2026-12-08 两开关均自左列「签到行为」移入） */}
           <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">
-            <h3 className="mb-2 font-medium">每日自动签到</h3>
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="font-medium">每日自动签到</h3>
+              {/* 自动签到总开关：启动补签 + 应用内调度器 qoder-checkin 启用判定（随右上角「保存配置」生效） */}
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  disabled={settingsErr}
+                  checked={qoderSettings?.auto_checkin ?? true}
+                  onChange={(e) =>
+                    setQoderSettings((s) => (s ? { ...s, auto_checkin: e.target.checked } : s))
+                  }
+                />
+                自动签到（默认开）
+              </label>
+            </div>
             <div className="mb-2 text-xs text-slate-400">
               应用内调度器到点自动执行（默认 10:15，同时覆盖「0 点签到」与「10:00 登录奖励」双活动），
               应用启动时自动补跑当日已过时刻；下方 Windows 计划任务作为兜底，应用未启动时直接运行。
+              「自动签到」关闭后启动补签与应用内调度均不再执行；多账号并发签到，每账号绑定一份稳定
+              设备指纹（账号页可查看），不同账号以不同设备身份请求，互不影响。
             </div>
+            {settingsErr && (
+              <div className="mb-2 text-xs text-amber-600 dark:text-amber-400">
+                qoder-settings 加载失败，开关当前显示为默认值且不可修改；请点右上角「重新检测」重试
+              </div>
+            )}
             <div className="mb-2 flex flex-wrap items-center gap-2">
               <span className="text-xs font-medium text-slate-500">账号间隔</span>
               <input
@@ -437,6 +407,26 @@ export default function QoderSettings() {
               />
               <span className="text-xs text-slate-400">
                 秒（多账号串行签到的间隔，默认 3 秒防频控，0 = 关闭）
+              </span>
+            </div>
+            {/* 随机签到开关（2026-12-08 自左列「签到行为」移入本盒，对齐其余五页口径；
+                开启时下方固定时刻输入禁用并明示） */}
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  disabled={settingsErr}
+                  checked={qoderSettings?.checkin_random ?? false}
+                  onChange={(e) =>
+                    setQoderSettings((s) => (s ? { ...s, checkin_random: e.target.checked } : s))
+                  }
+                />
+                随机签到
+              </label>
+              <span className="text-xs text-slate-400">
+                {qoderSettings?.checkin_random === true
+                  ? '开启：每天为每个账号规划随机签到时刻（白天为主、账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                  : '关闭：每天按右侧固定时刻自动签到，当天已过时刻下次启动应用自动补跑'}
               </span>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">

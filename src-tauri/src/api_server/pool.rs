@@ -1475,6 +1475,14 @@ impl ApiPool {
             .unwrap_or_default()
     }
 
+    /// 按 uid 取回查凭证（issue #251：get_session_usage 账单挂上游真实 session，
+    /// 必须用服务该 session 的账号）；不在池中返回 None（调用方按失败计数留痕）
+    pub fn creds_of(&self, uid: &str) -> Option<(String, String, String)> {
+        safe_lock(&self.entries)
+            .get(uid)
+            .map(|e| (e.jwt.clone(), e.device_id.clone(), e.machine_id.clone()))
+    }
+
     /// F-78 批次 3：refresh_token 判定失效 → 运行时禁用（前端 refresh_jwt 失败联动；
     /// 持久化标记由 record_refresh_failure 写 accounts 文件，重启后经 sync_from_accounts 同步）
     pub fn note_refresh_invalid(&self, uid: &str) {

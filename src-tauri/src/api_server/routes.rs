@@ -2445,11 +2445,15 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                         // 后续记账/日志/粘性绑定均以生效账号 win_uid 为准
                         guard = settle_trae_hedge(&state, &mut win, guard, &picked.uid);
                         let TraeRaceWin { lines: win_lines, uid: win_uid, upstream_hdr, .. } = win;
+                        // issue #251：metadata session_id 行级嗅探旁路——不改 sse
+                        // 解析管线，共享句柄在转换完成后取值供回查触发判据使用
+                        let (sniffed_lines, session_sniff) =
+                            super::trae_reconcile::SniffingLines::new(win_lines);
                         // 首行打点包装：首次成功读到上游行即记录 ttfb（0 哨兵防重复
                         // 覆盖；叠加首字超时包装，语义为「请求发起 → 首行到达」）
                         let lines = {
                             let ttfb_flag = ttfb_us.clone();
-                            win_lines.map(move |l| {
+                            sniffed_lines.map(move |l| {
                                 let _ = ttfb_flag.compare_exchange(
                                     0,
                                     ttfb_start.elapsed().as_micros() as u64,
@@ -2511,10 +2515,28 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             let (pt, ct) = up_usage.as_ref().map(extract_tokens).unwrap_or((0, 0));
                             // M4 审查修复：缓存读 tokens 旁路入账（宽口径别名提取；
                             // 上游未下发得 0 不入账，与 credits「不得伪造」口径一致）
+                            let sse_cached =
+                                up_usage.as_ref().map(super::wb_sse::cached_tokens_of).unwrap_or(0);
                             state.record_usage_cached(
                                 super::usage::UsageBucket::Trae,
-                                up_usage.as_ref().map(super::wb_sse::cached_tokens_of).unwrap_or(0),
+                                sse_cached,
                             );
+                            // issue #251 请求级缓存回查（判据 1 三条同判：本轮成功 +
+                            // prompt_tokens > 0 + SSE 未给出非零命中 + 有 session_id）：
+                            // 异步旁路调 get_session_usage 按 session 差值对账，
+                            // 结果入 reconciled_cached_tokens 独立维度（不阻塞主链路）
+                            if error_info.is_none() && pt > 0 && sse_cached == 0 {
+                                if let Some(sid) =
+                                    super::trae_reconcile::take_session_id(&session_sniff)
+                                {
+                                    super::trae_reconcile::spawn_reconcile(
+                                        state.clone(),
+                                        win_uid.clone(),
+                                        sid,
+                                        pt,
+                                    );
+                                }
+                            }
                             state.record_usage_ttfb(
                                 false, &model, &win_uid, &key_id, error_info.is_none(), true,
                                 duration_ms, pt, ct, ttfb_ms,
@@ -3133,6 +3155,10 @@ async fn run_trae_aggregate_inner(
             loop {
                 match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
                     Ok((reader, primary_hdr)) => {
+                        // issue #251：metadata session_id 嗅探旁路——字节原样透传，
+                        // 聚合器无感；转换完成后取值供回查触发判据使用
+                        let (mut sniff_reader, _session_sniff) =
+                            super::trae_reconcile::SniffingReader::new(reader);
                         let chat_id = match proto {
                             Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
                             Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
@@ -3140,13 +3166,13 @@ async fn run_trae_aggregate_inner(
                             Protocol::Responses => format!("resp_{}", now_ts()),
                         };
                         let (resp, error_info) = match proto {
-                            Protocol::OpenAi => sse::aggregate(reader, &chat_id, tool_alias.as_ref()),
-                            Protocol::OpenAiText => sse::aggregate_text(reader, &chat_id, &model),
+                            Protocol::OpenAi => sse::aggregate(&mut sniff_reader, &chat_id, tool_alias.as_ref()),
+                            Protocol::OpenAiText => sse::aggregate_text(&mut sniff_reader, &chat_id, &model),
                             Protocol::Anthropic => {
-                                sse::aggregate_anthropic(reader, &chat_id, &model, tool_alias.as_ref())
+                                sse::aggregate_anthropic(&mut sniff_reader, &chat_id, &model, tool_alias.as_ref())
                             }
                             // Responses 仅走 WB 上游；solo 管线兜底按 OpenAI 聚合
-                            Protocol::Responses => sse::aggregate(reader, &chat_id, tool_alias.as_ref()),
+                            Protocol::Responses => sse::aggregate(&mut sniff_reader, &chat_id, tool_alias.as_ref()),
                         };
                         let duration_ms = start_ts.elapsed().as_millis() as u64;
                         match (resp, error_info) {
@@ -3173,10 +3199,24 @@ async fn run_trae_aggregate_inner(
                                 // 用量记账（成功：token 数从聚合响应 usage 提取）
                                 let (pt, ct) = r.get("usage").map(extract_tokens).unwrap_or((0, 0));
                                 // M4 审查修复：缓存读 tokens 旁路入账（未下发得 0 不入账）
+                                let sse_cached =
+                                    r.get("usage").map(super::wb_sse::cached_tokens_of).unwrap_or(0);
                                 state.record_usage_cached(
                                     super::usage::UsageBucket::Trae,
-                                    r.get("usage").map(super::wb_sse::cached_tokens_of).unwrap_or(0),
+                                    sse_cached,
                                 );
+                                // issue #251 请求级缓存回查（判据 1 三条同判，与流式
+                                // 路径同口径）：异步旁路差值对账，独立维度不混算
+                                if pt > 0 && sse_cached == 0 {
+                                    if let Some(sid) = sniff_reader.take_session_id() {
+                                        super::trae_reconcile::spawn_reconcile(
+                                            state.clone(),
+                                            picked.uid.clone(),
+                                            sid,
+                                            pt,
+                                        );
+                                    }
+                                }
                                 state.record_usage(
                                     false, &model, &picked.uid, &key_id, true, stream,
                                     duration_ms, pt, ct,

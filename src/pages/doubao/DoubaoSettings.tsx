@@ -107,14 +107,14 @@ export default function DoubaoSettings() {
     }
   };
 
-  // 应用内调度器 doubao-checkin 开关（默认开）
+  // 应用内调度器 doubao-checkin 开关（默认开；issue #255 起同步停用 CLI 计划任务触发）
   const toggleCheckinEnabled = async (v: boolean) => {
     setCheckinEnabled(v);
     try {
       await saveSettings({ doubao_checkin_enabled: v });
       pushToast(
         'success',
-        v ? '已开启：应用内调度恢复每日自动签到' : '已关闭：应用内调度不再执行每日自动签到（不影响已注册的 Windows 计划任务）',
+        v ? '已开启：应用内调度恢复每日自动签到' : '已关闭：应用内调度不再执行每日自动签到（已注册的 Windows 计划任务到点将自动跳过）',
       );
     } catch (err) {
       setCheckinEnabled(!v);

@@ -461,6 +461,8 @@ export interface Settings {
   qoder_sessions_compact_days: string;
   /** Qoder 会话流水合并触发时刻 HH:MM（保留兼容字段；调度已改每 6 小时档，不参与判定） */
   qoder_sessions_compact_hhmm: string;
+  /** Trae 每日签到调度开关（issue #255，默认开，环境配置页可关；调度器与 CLI 计划任务共用） */
+  trae_checkin_enabled: boolean;
   /** Trae 每日签到调度触发时刻 HH:MM（默认 09:00，环境配置页可改；Windows 计划任务注册时间复用该值） */
   trae_checkin_hhmm: string;
   /** Trae 每日签到随机时刻开关（默认关 = 固定时刻调度；开启后每天为每账号规划随机时刻，白天为主、账号 ≥5 固定 1 个晚间） */
@@ -1040,6 +1042,10 @@ export interface UsageDayView {
   completion_tokens: number;
   /** 缓存读 tokens 累计（M4 审查修复；上游未下发时为 0） */
   cached_tokens: number;
+  /** 缓存回查 tokens 累计（issue #251：get_session_usage 账单 session 差值对账，独立维度不与 cached_tokens 混算；仅 Trae 池非零） */
+  reconciled_cached_tokens?: number;
+  /** 缓存回查 input tokens 累计（issue #251：与上者同一账单快照的差值对，回查口径命中率 = Δcache/Δinput 的同源分母） */
+  reconciled_input_tokens?: number;
   /** 网关测量的累计消耗积分（issue #82 T2：仅 Qoder 桶非零；上游未下发 usage 的请求不计入） */
   credits: number;
   /** 上游计费原值（original_credits，峰谷折扣前），用于对账 */

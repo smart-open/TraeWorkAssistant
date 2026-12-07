@@ -592,6 +592,8 @@ fn enabled(st: &AppState, key: &str) -> bool {
         "doubao-quota" => st.settings().doubao_quota_enabled,
         // 豆包每日签到：环境配置页可关（默认开）
         "doubao-checkin" => st.settings().doubao_checkin_enabled,
+        // Trae 每日签到：环境配置页可关（issue #255，默认开；CLI 计划任务同款判定）
+        "trae-checkin" => st.settings().trae_checkin_enabled,
         // 看板数据同步（积分/Token/消耗明细）：mode=off 即关闭（其余模式均视为启用；
         // buddy-ai 旧 enabled 布尔已由 state 归一化派生进 mode）
         "wb-credits-snapshot" | "trae-credits-snapshot" | "trae-usage-sync" | "qoder-credits-snapshot"
@@ -1803,6 +1805,24 @@ mod tests {
         assert!(!enabled(&st, "doubao-quota"));
         assert!(matches!(sched_plan(&st, keep()), SchedPlan::Skip));
         assert!(matches!(sched_plan(&st, quota()), SchedPlan::Skip));
+    }
+
+    /// Trae 签到开关（issue #255）：无 kv 回填链路默认开；显式关闭后 enabled=false
+    /// 且计划 Skip（CLI 计划任务 run_cli_task 同源判定，本用例守住调度器侧）
+    #[test]
+    fn trae_checkin_enabled_default_on_and_disabled_skips() {
+        let st = temp_state("trae_sw");
+        assert!(enabled(&st, "trae-checkin"), "Trae 签到调度默认启用");
+        let task = || TASKS.iter().find(|t| t.key == "trae-checkin").unwrap();
+        assert!(matches!(sched_plan(&st, task()), SchedPlan::Daily(_)));
+        crate::store::db(&st.data_dir)
+            .kv_set("app_settings", &json!({ "trae_checkin_enabled": false }))
+            .unwrap();
+        assert!(!enabled(&st, "trae-checkin"));
+        assert!(matches!(sched_plan(&st, task()), SchedPlan::Skip));
+        // 用户显式关闭后 hhmm 保持非空（"09:00"），零值回填不会重新打开开关
+        let s = st.settings();
+        assert!(!s.trae_checkin_enabled && s.trae_checkin_hhmm == "09:00");
     }
 
     /// 豆包保活前置检查（issue #147）：空账号池 → 返回跳过原因，不触发六级 exe 发现

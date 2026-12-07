@@ -202,6 +202,28 @@ pub fn doubao_keepalive_skip_reason(state: &AppState) -> Option<String> {
     None
 }
 
+/// issue #255：应用内「自动签到」开关关闭时，CLI 计划任务（schtasks 直调）
+/// 同步幂等空转——与调度器 enabled() 同源判定，关开关后已注册的系统级计划任务
+/// 到点只落一条 skipped JSON（退出码 0），不发任何签到/状态查询请求。
+/// 跳过落 app_log：schtasks stdout 无捕获（审查补），日志是用户确认
+/// 「关开关真的不签了」的唯一痕迹；每平台每日至多触发频次一条，量可忽略
+fn cli_checkin_disabled(state: &AppState, task: &str) -> serde_json::Value {
+    crate::fs_utils::app_log(
+        &state.data_dir,
+        &format!("计划任务 {task} 跳过：未开启自动签到"),
+    );
+    cli_checkin_disabled_payload()
+}
+
+/// 纯 payload 构造（cli_checkin_disabled 的可测内核，无 IO）
+fn cli_checkin_disabled_payload() -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "skipped": "未开启自动签到，本轮跳过",
+        "skipped_disabled": true
+    })
+}
+
 /// CLI 任务分发：执行后返回进程退出码。
 /// stdout 末行 JSON（对齐原 python 脚本输出约定，便于排查与双轨对照）；
 /// 成功输出任务结果，失败输出 {"ok":false,"error":...}。
@@ -228,6 +250,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         // run_batch 内部轮次锁（"doubao"/"checkin-round"）与按日落库锁
         //（"doubao_checkin"/"record_day_at"），不同名互斥体互不阻塞、无自锁死
         "doubao-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !state.settings().doubao_checkin_enabled {
+                let v = cli_checkin_disabled(state, "doubao-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集——此前全量
             // 执行会在 GUI 关闭时段按固定时刻整池连签，静默击穿随机化。花名册空
             // fail-open 保持全量（轮次自身 skipped_empty_pool 豁免）
@@ -280,6 +308,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         // 的 tokio 轮次锁对它无效，必须靠跨进程命名互斥体；GUI 正在跑（UI/调度器/
         // 启动补签/托盘）时幂等跳过，避免双进程并发落盘踩踏
         "wb-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::workbuddy::wb_auto_checkin_enabled(state) {
+                let v = cli_checkin_disabled(state, "wb-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
             // scheduler wb-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
             let mut opts = wb_checkin::CheckinOpts::daily();
@@ -341,6 +375,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         }
         // Qoder 每日签到（F-80；schtasks 直调 + 应用内调度器共用；10:15 单次覆盖双活动）
         "qoder-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::qoder::load_settings(state).auto_checkin {
+                let v = cli_checkin_disabled(state, "qoder-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
             // scheduler qoder-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
             let mut opts = qoder_checkin::QoderCheckinOpts::daily();
@@ -410,6 +450,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         "qoder-catalog-sync" => qoder_catalog::run_task(state),
         // CodeArts 每日签到（schtasks 直调 + 应用内调度器共用）
         "codearts-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::codearts::load_settings(state).auto_checkin {
+                let v = cli_checkin_disabled(state, "codearts-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
             // scheduler codearts-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
             let mut opts = codearts_checkin::CodeartsCheckinOpts::daily();
@@ -477,6 +523,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         // 已逐行打印失败明细）。不设 permanent 剔除：buddy-ai 凭证 401 可经续期/
         // 401 自愈轮换新值重试成功（T7 归一语义），CLI 无冷却重试链、次日调度覆盖
         "buddy-ai-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::workbuddy::buddy_ai_checkin_enabled(state) {
+                let v = cli_checkin_disabled(state, "buddy-ai-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
             // scheduler buddy-ai-checkin 分支）。花名册与轮次内部一致：仅凭证账号；
             // 花名册空 fail-open 保持全量（轮次自身 skipped_empty_pool 豁免）
@@ -554,6 +606,12 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         // "trae-checkin" 为调度器任务键别名（此前仅旧名 "checkin" 可达，--task-run trae-checkin
         // 落入未知任务报错退出，与调度器键名不一致）
         "checkin" | "trae-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !state.settings().trae_checkin_enabled {
+                let v = cli_checkin_disabled(state, "trae-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             let accounts = crate::vault::load_accounts(state);
             let retry = state.settings().retry.max(0) as u32;
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
@@ -745,6 +803,22 @@ mod tests {
         assert_eq!(
             sanitize_proxy_url_for_log("user:pass@10.0.0.1"),
             "10.0.0.1"
+        );
+    }
+
+    /// issue #255：CLI 计划任务关开关跳过负载——ok=true（schtasks 退出码 0 不误报
+    /// 计划任务失败）+ skipped_disabled 显式标记（区分 busy/随机/空池跳过，排查可见）
+    #[test]
+    fn cli_checkin_disabled_payload_shape() {
+        let v = super::cli_checkin_disabled_payload();
+        assert_eq!(v.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            v.get("skipped_disabled").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            v.get("skipped").and_then(serde_json::Value::as_str),
+            Some("未开启自动签到，本轮跳过")
         );
     }
 }

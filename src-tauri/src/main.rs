@@ -971,8 +971,11 @@ fn main() {
 
             // 启动静默签到（T11）：延迟 60s 后对未签到账号自动执行一轮签到，
             // 复用托盘签到链路（含防重入锁，与手动/托盘签到天然互斥）；
-            // skip_checked_in=true 保证幂等，重复开机不会重复签
-            if settings.silent_checkin {
+            // skip_checked_in=true 保证幂等，重复开机不会重复签。
+            // issue #255：trae_checkin_enabled 为 Trae 自动签到总开关（对齐 WB
+            // auto_checkin 同管调度+启动补签先例）——总开关关闭时启动静默签到
+            // 一并停用（silent_checkin 为启动路径子开关）
+            if settings.silent_checkin && settings.trae_checkin_enabled {
                 let app2 = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(60));

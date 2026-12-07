@@ -255,7 +255,8 @@ function defaultSettings(): Settings {
     api_default_model: 'deepseek-v4-flash',
     // F-74：切换时自动迁移会话——默认关（旧行为保持"只切登录态，不写会话"）
     buddy_switch_migrate_chats: false,
-    // Trae 每日签到调度时刻（环境配置页可改，默认 09:00；schtasks 注册时间复用该值）
+    // Trae 每日签到调度（环境配置页可改，默认开；schtasks 注册时间复用 hhmm 值）
+    trae_checkin_enabled: true,
     trae_checkin_hhmm: '09:00',
     trae_checkin_random: false,
     // 签到多账号间隔秒（默认 3s，防上游频控；0=关闭；Trae/Buddy/Qoder 各自环境配置页可改，Buddy 签到与成长共用）
