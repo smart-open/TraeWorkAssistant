@@ -152,23 +152,43 @@ for (const [srcRel, destRaw] of Object.entries(resources)) {
 // （「AI Work 助手」→「??」导致打开失败；本机 ACP 936 无此问题，具有迷惑性）。
 // 规避：tar 的输出路径与目录参数全部 ASCII（临时 zip 名 + "."，目录内容由
 // libarchive 宽字符遍历保证 zip 内 UTF-8 名正确），打包完用 node rename 回中文名。
-const TAR =
-  process.platform === 'win32' && existsSync('C:/Windows/System32/tar.exe')
-    ? 'C:/Windows/System32/tar.exe'
-    : 'tar';
-console.log('tar 使用:', TAR, existsSync(TAR) ? '(存在)' : '(走 PATH)');
+const TAR_CANDIDATES =
+  process.platform === 'win32'
+    ? ['C:/Windows/System32/tar.exe', 'tar']
+    : ['tar'];
 const tmpZip = join(OUT_DIR, '_portable_tmp.zip');
-rmSync(tmpZip, { force: true });
 console.log('正在打包:', zipPath);
-const r = spawnSync(TAR, ['-a', '-cf', tmpZip, '.'], {
-  cwd: tmpRoot,
-  stdio: 'inherit',
-});
-rmSync(tmpRoot, { recursive: true, force: true });
-if (r.error) die(`ERROR: tar 启动失败: ${r.error.message}`);
-if (r.status !== 0) {
+
+// CI 镜像的 System32 bsdtar 偶发 Access Violation（status=3221225477 / 0xC0000005）：
+// 同一 argv 在本机正常、在 runner 崩溃，属二进制自身缺陷。逐个候选尝试，
+// 任一成功即用——System32 失败时回退 PATH 的 bsdtar（Git for Windows 自带，
+// 同样支持 -a 生成 zip），避免整个产物线因打包步骤失败而拿不到安装包。
+let packed = false;
+const failures = [];
+for (const candidate of TAR_CANDIDATES) {
+  if (candidate.includes('/') && !existsSync(candidate)) continue;
   rmSync(tmpZip, { force: true });
-  die(`ERROR: tar 打包 zip 失败 (status=${r.status}, signal=${r.signal})`);
+  console.log('tar 尝试:', candidate);
+  const r = spawnSync(candidate, ['-a', '-cf', tmpZip, '.'], {
+    cwd: tmpRoot,
+    stdio: 'inherit',
+  });
+  if (r.error) {
+    failures.push(`${candidate}: 启动失败 ${r.error.message}`);
+    continue;
+  }
+  if (r.status === 0 && existsSync(tmpZip)) {
+    console.log('tar 成功:', candidate);
+    packed = true;
+    break;
+  }
+  failures.push(`${candidate}: status=${r.status} signal=${r.signal}`);
+}
+
+rmSync(tmpRoot, { recursive: true, force: true });
+if (!packed) {
+  rmSync(tmpZip, { force: true });
+  die(`ERROR: tar 打包 zip 失败，全部候选均失败：\n  ${failures.join('\n  ')}`);
 }
 renameSync(tmpZip, zipPath);
 const size = statSync(zipPath).size;
