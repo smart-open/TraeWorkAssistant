@@ -187,7 +187,9 @@ export default function FingerprintSanitizePanel() {
     }, 3000);
   };
 
-  /** 保存前置校验：from 必填且全局唯一（from 是改写锚点，重复会导致不可预期次序） */
+  /** 保存前置校验：from 必填且全局唯一（from 是改写锚点，重复会导致不可预期次序）；
+   * 空规则防护（issue #240）：to===from 的规则命中后原样透传（清洗零效果），
+   * 且合并语义下同名覆盖会让内置真实改写失效——静默废掉该指纹的内置清洗 */
   const validate = (): string | null => {
     const seen = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
@@ -195,6 +197,9 @@ export default function FingerprintSanitizePanel() {
       if (!from) return `第 ${i + 1} 条规则的「原文指纹」不能为空`;
       if (seen.has(from)) return `「原文指纹」重复：${from.slice(0, 40)}…`;
       seen.add(from);
+      const to = rows[i].rule.to;
+      if (to !== null && to.trim() === from)
+        return `第 ${i + 1} 条规则的「改写为」与「原文指纹」相同（空规则：指纹原样透传且覆盖内置改写）——如需停用请勾选「停用」，否则请填写中性改写`;
     }
     return null;
   };

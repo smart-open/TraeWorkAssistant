@@ -57,6 +57,8 @@ export default function BuddyAiAccounts() {
   const [loading, setLoading] = useState(true);
   const [rowOp, setRowOp] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  // 导出范围：null = 全部账号；非 null = 仅导出指定 id（来自当前 selected）
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   // OAuth 弹框
@@ -255,6 +257,9 @@ export default function BuddyAiAccounts() {
     }
   };
 
+  // 导出范围计数：明文导出取载荷 accounts，加密信封无 accounts 时回退本次请求范围
+  const exportCount = exportIds ? exportIds.length : (accounts?.length ?? 0);
+
   // 导出账号池（P8 对齐国内 F-46：默认脱敏）。
   // 审查修复（第二轮）：含凭证导出改为**口令加密信封**——原实现导出明文
   // access_token/refresh_token（文件等同密码），与 Qoder 侧「含凭证必须设密码」口径不一致；
@@ -271,22 +276,28 @@ export default function BuddyAiAccounts() {
       const payload = await api.buddyai.accountsExport(
         exportWithCreds,
         exportWithCreds ? exportPwd || undefined : undefined,
+        exportIds ?? undefined,
       );
-      // FL-5：导出计数取自导出载荷（页面快照可能已过期；加密信封无 accounts 字段时回落 0）
-      const exportedCount = Array.isArray(payload.accounts) ? payload.accounts.length : 0;
+      // FL-5：导出计数取自导出载荷（页面快照可能已过期）；加密信封顶层无 accounts，回退本次导出范围
+      const exportedCount = Array.isArray(payload.accounts) ? payload.accounts.length : exportCount;
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `buddy-ai-accounts-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = exportIds
+        ? `buddy-ai-accounts-selected-${new Date().toISOString().slice(0, 10)}.json`
+        : `buddy-ai-accounts-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
-      URL.revokeObjectURL(url);
+      // 延迟回收 blob URL：click() 后立即 revoke 可能中断部分浏览器对 blob 的异步读取
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
       pushToast(
         'success',
         exportWithCreds
-          ? `已导出 ${exportedCount} 个账号（含凭证，已用导出密码加密；导入时需输入同一密码）`
-          : `已导出 ${exportedCount} 个账号（不含凭证）`,
+          ? `${exportIds ? '选中账号' : '账号池'}已导出 ${exportedCount} 个（含凭证，已用导出密码加密；导入时需输入同一密码）`
+          : `${exportIds ? '选中账号' : '账号池'}已导出 ${exportedCount} 个（不含凭证）`,
       );
+      if (exportIds) setSelected(new Set());
+      setExportIds(null);
       setExportOpen(false);
       setExportPwd('');
       setExportPwd2('');
@@ -418,7 +429,10 @@ export default function BuddyAiAccounts() {
     () => filteredAccounts.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
     [filteredAccounts, page],
   );
-  useEffect(() => setPage(1), [chipFilter]);
+  useEffect(() => {
+    setPage(1);
+    setSelected(new Set());
+  }, [chipFilter]);
   useEffect(() => {
     if (page > totalPages) setPage(totalPages);
   }, [page, totalPages]);
@@ -449,11 +463,18 @@ export default function BuddyAiAccounts() {
             </button>
             <button
               className="btn-outline"
-              onClick={() => setExportOpen(true)}
+              onClick={() => {
+                // 导出全部：显式清空所选范围，沿用同一导出确认弹框
+                setExportIds(null);
+                // 审查修复（第5项）：每次打开导出弹框重置密码输入，避免残留上次的密码
+                setExportPwd('');
+                setExportPwd2('');
+                setExportOpen(true);
+              }}
               disabled={!accounts || accounts.length === 0}
-              title="导出账号池为 JSON（可选是否附带凭证副本）"
+              title="导出全部账号为 JSON（可选是否附带凭证副本）"
             >
-              <Download size={15} /> 导出账号
+              <Download size={15} /> 导出全部
             </button>
             <button
               className="btn-outline"
@@ -479,6 +500,21 @@ export default function BuddyAiAccounts() {
             <button className="btn-outline" onClick={() => setTagsOpen(true)} title="共享标签管理（三池通用）">
               <Tags size={15} /> 标签管理
             </button>
+            {selected.size > 0 && (
+              <button
+                className="btn-outline inline-flex items-center gap-1.5"
+                onClick={() => {
+                  // 导出所选：把当前勾选固化为导出范围，沿用同一导出确认弹框；selected 保持不变
+                  setExportIds([...selected]);
+                  setExportPwd('');
+                  setExportPwd2('');
+                  setExportOpen(true);
+                }}
+                title="仅导出当前勾选的账号"
+              >
+                <Download size={15} /> 导出所选（{selected.size}）
+              </button>
+            )}
             {selected.size > 0 && (
               <button
                 className="btn-outline inline-flex items-center gap-1.5 text-red-500"
@@ -532,7 +568,7 @@ export default function BuddyAiAccounts() {
       </div>
 
       {/* 账号列表（对齐国内：card 直排表格，内边距由单元格承担） */}
-      <div className="card overflow-x-auto">
+      <div className="card overflow-x-auto" role="region" aria-label="BuddyAI 账号列表" tabIndex={0}>
         {loading && accounts === null ? (
           <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-400">
             <Loader2 size={16} className="animate-spin" /> 加载中…
@@ -551,9 +587,10 @@ export default function BuddyAiAccounts() {
           <table className="w-full min-w-[1080px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-4 py-2 text-left">
+                <th scope="col" className="px-4 py-2 text-left">
                   <input
                     type="checkbox"
+                    aria-label="选择当前列表中的全部账号"
                     checked={allSelected}
                     onChange={(e) =>
                       setSelected(
@@ -564,15 +601,15 @@ export default function BuddyAiAccounts() {
                     }
                   />
                 </th>
-                <th className="px-4 py-2 text-left">账号</th>
-                <th className="px-4 py-2 text-left">分组</th>
-                <th className="px-4 py-2 text-left">标签</th>
-                <th className="px-4 py-2 text-left">积分包</th>
-                <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-left">token 到期</th>
-                <th className="px-4 py-2 text-left">签到状态</th>
-                <th className="px-4 py-2 text-left">状态</th>
-                <th className="px-4 py-2 text-right">操作</th>
+                <th scope="col" className="px-4 py-2 text-left">账号</th>
+                <th scope="col" className="px-4 py-2 text-left">分组</th>
+                <th scope="col" className="px-4 py-2 text-left">标签</th>
+                <th scope="col" className="px-4 py-2 text-left">积分包</th>
+                <th scope="col" className="px-4 py-2 text-right">可用积分</th>
+                <th scope="col" className="px-4 py-2 text-left">token 到期</th>
+                <th scope="col" className="px-4 py-2 text-left">签到状态</th>
+                <th scope="col" className="px-4 py-2 text-left">状态</th>
+                <th scope="col" className="px-4 py-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -587,7 +624,12 @@ export default function BuddyAiAccounts() {
                 return (
                 <tr key={a.id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
                   <td className="px-4 py-3">
-                    <input type="checkbox" checked={selected.has(a.id)} onChange={() => toggleSelect(a.id)} />
+                    <input
+                      type="checkbox"
+                      aria-label={`选择账号 ${a.nickname || a.id}`}
+                      checked={selected.has(a.id)}
+                      onChange={() => toggleSelect(a.id)}
+                    />
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1">
@@ -797,9 +839,16 @@ export default function BuddyAiAccounts() {
       </Modal>
 
       {/* 导出弹框（P8：默认脱敏；凭证副本强确认） */}
-      <Modal open={exportOpen} onClose={() => !exportBusy && setExportOpen(false)} title="导出 BuddyAI 账号池" widthClass="max-w-sm">
+      <Modal
+        open={exportOpen}
+        onClose={() => !exportBusy && setExportOpen(false)}
+        title={exportIds ? `导出所选 BuddyAI 账号（${exportCount}）` : `导出全部 BuddyAI 账号（${exportCount}）`}
+        widthClass="max-w-sm"
+      >
         <div className="space-y-3 text-sm">
-          <div>导出账号池为 JSON 文件，可用于备份或迁移到其他设备的 BuddyAI 应用。</div>
+          <div>
+            {exportIds ? '导出所选' : '导出全部'} {exportCount} 个账号为 JSON 文件，可用于备份或迁移到其他设备的 BuddyAI 应用。
+          </div>
           <label className="flex items-start gap-2">
             <input
               type="checkbox"
@@ -816,7 +865,7 @@ export default function BuddyAiAccounts() {
             <div className="space-y-2">
               {/* 审查修复（第二轮）：凭证以口令加密信封导出，不再是明文副本 */}
               <div className="rounded-md bg-amber-50 px-3 py-2 text-[11px] leading-4 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">
-                勾选后凭证以 AES-256-GCM 加密写入文件（导入需同一密码）。请设置导出密码并妥善保管——密码丢失无法导入。
+                本次导出 {exportCount} 个账号。勾选后凭证以 AES-256-GCM 加密写入文件（导入需同一密码）。请设置导出密码并妥善保管——密码丢失无法导入。
               </div>
               <input
                 type="password"

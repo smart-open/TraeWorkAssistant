@@ -109,7 +109,10 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
     match name {
         // ==================== accounts（账号/分组/积分） ====================
         "accounts_list" => to_json(accounts::accounts_list(state)),
-        "accounts_export_raw" => accounts::accounts_export_raw(state),
+        "accounts_export_raw" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
+            accounts::accounts_export_raw(state, ids).and_then(to_json)
+        }
         "accounts_import" => {
             let content = arg(&args, "content")?;
             let only = opt_arg(&args, "only")?;
@@ -705,7 +708,8 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         }
         "workbuddy_accounts_export" => {
             let include_credentials = opt_arg(&args, "include_credentials")?;
-            workbuddy::workbuddy_accounts_export(state, include_credentials).and_then(to_json)
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
+            workbuddy::workbuddy_accounts_export(state, include_credentials, ids).and_then(to_json)
         }
         "workbuddy_accounts_import" => {
             let payload = arg(&args, "payload")?;
@@ -809,10 +813,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             workbuddy::buddy_ai_credits_history(state, days).and_then(to_json)
         }
         "buddy_ai_accounts_export" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
             // 审查修复第二轮：含凭证导出走口令加密信封（对齐 qoder_accounts_export）
             let include_credentials = opt_arg(&args, "include_credentials")?;
             let password = opt_arg(&args, "password")?;
-            workbuddy::buddy_ai_accounts_export(state, include_credentials, password).and_then(to_json)
+            workbuddy::buddy_ai_accounts_export(state, include_credentials, password, ids).and_then(to_json)
         }
         "buddy_ai_accounts_import" => {
             let pool_json = arg(&args, "pool_json")?;
@@ -934,9 +939,11 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         }
         "qoder_oauth_cancel" => qoder::qoder_oauth_cancel().and_then(to_json),
         "qoder_accounts_export" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
             let include_credentials = opt_arg(&args, "include_credentials")?;
             let password = opt_arg(&args, "password")?;
-            qoder::qoder_accounts_export(state, include_credentials, password).and_then(to_json)
+            block_on_async(qoder::qoder_accounts_export(state, include_credentials, password, ids))
+                .and_then(to_json)
         }
         "qoder_accounts_import" => {
             let payload = arg(&args, "payload")?;
@@ -1022,7 +1029,13 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let id = arg(&args, "id")?;
             codearts::codearts_account_remove(state, id).and_then(to_json)
         }
-        "codearts_accounts_export" => codearts::codearts_accounts_export(state).and_then(to_json),
+        "codearts_accounts_export" => {
+            let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
+            codearts::codearts_accounts_export(state, ids).and_then(to_json)
+        }
+        "codearts_credentials_refresh" => {
+            block_on_async(codearts::codearts_credentials_refresh(state)).and_then(to_json)
+        }
         "codearts_accounts_import_preview" => {
             let content = arg(&args, "content")?;
             codearts::codearts_accounts_import_preview(state, content).and_then(to_json)

@@ -453,6 +453,10 @@ pub fn save_token(
         // 非敏感存在标记：DB 的 ak/sk 恒占位，commands 层判断 has_credential
         // 不能靠 ak 非空，应读此字段（或查 vault）；值不含任何密钥片段。
         rm.insert("credential_source".into(), json!("vault"));
+        // 非敏感到期时间（issue #236）：续期链路（ensure_fresh_creds_with_lead →
+        // save_token）是唯一恒写点，DB 占位行带上 expires_at 后账号列表命令
+        // 无需读 vault 即可展示续期后的最新到期时间（旧值只存在池表，永不更新）
+        rm.insert("expires_at".into(), json!(creds.expires_at));
         rm.insert("updated_at".into(), json!(crate::fs_utils::now_iso()));
     }
     tokens_obj.insert(id.to_string(), rec);

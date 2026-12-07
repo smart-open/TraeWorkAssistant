@@ -1,7 +1,10 @@
 /**
  * 资源总览（ResourceSummary）多池摘要指标的纯计算，抽出以便单测。
  * 池内成员口径（与后端 apply_pool_snapshot 装配语义一致）：
- * - Trae：enabled_uids（按 AccountView.user_id 匹配）；
+ * - Trae：enabled_uids（按 AccountView.user_id 匹配）∩ 分组筛选（group_ids）
+ *   ∩ 标签筛选（trae_tag_ids）——对齐后端 apply_pool_snapshot 装配语义
+ *   （先按 trae_tag_ids 过滤再 sync_from_accounts 做 enabled_uids ∩ group_ids
+ *   交集；分组筛选激活时未分组账号不入池）；
  * - Buddy：分组筛选（wb_group_ids）∩ 标签筛选（wb_tag_ids）→ 白名单
  *   （wb_enabled_uids 非空按名单取，空/缺失 = fail-open 全部含凭证账号入池）；
  * - Qoder：分组筛选（qoder_group_ids）∩ 标签筛选（qoder_tag_ids）→ 白名单
@@ -25,6 +28,24 @@ import type {
   TagView,
   WorkBuddyAccountView,
 } from '../../types';
+
+/** 单个池的账号快照健康；只表达本地已加载快照，不是实时调度探测。 */
+export interface PoolHealthSnapshot {
+  /** 池内账号数（含凭证/白名单/分组/标签过滤后） */
+  pooled: number;
+  /** 账号状态健康数（不含禁用/需重登/冷却） */
+  healthy: number;
+  /** 当前快照下可调度账号数（积分规则可判定且通过） */
+  available: number;
+  /** 积分快照缺失或已陈旧，无法判定可用性的健康账号数 */
+  unknown: number;
+  /** 积分维度被排除的健康账号数（零积分 / 过期 / 新鲜快照低于保留阈值） */
+  creditBlocked: number;
+  /** 其中明确由新鲜快照 credit_reserve 排除的账号数 */
+  reserveBlocked: number;
+  /** 账号级状态不可用数（禁用 / 需重登 / 冷却） */
+  unavailable: number;
+}
 
 export interface PoolMetrics {
   /** Trae 池内账号数（enabled_uids ∩ 分组 ∩ 标签，对齐后端装配语义） */
@@ -79,6 +100,61 @@ export interface PoolMetrics {
   customEnabledCount: number;
   /** 自定义模型池：总条目数 */
   customModelTotal: number;
+  /** 各内置池账号快照健康（节点状态展示；不新增后端 API） */
+  dispatchHealth: {
+    trae: PoolHealthSnapshot;
+    buddy: PoolHealthSnapshot;
+    buddyAi: PoolHealthSnapshot;
+    qoder: PoolHealthSnapshot;
+    codearts: PoolHealthSnapshot;
+  };
+}
+
+interface HealthAccount {
+  healthy: boolean;
+  credits: number | null;
+  fetchedAt: string | null;
+  expiresAt: number | null;
+}
+
+/** 与后端 RESERVE_STALE_SECS 对齐：超过 24h 的积分快照不再用于 credit_reserve 归因。 */
+const RESERVE_STALE_MS = 24 * 3600 * 1000;
+
+/** 账号快照健康归类；只做本地可判定部分，实时冷却/模型冷却由后端负责。 */
+function summarizeHealth(accounts: HealthAccount[], reserve: number, nowMs: number): PoolHealthSnapshot {
+  let healthy = 0;
+  let available = 0;
+  let unknown = 0;
+  let zero = 0;
+  let expired = 0;
+  let reserveBlocked = 0;
+  let unavailable = 0;
+  for (const account of accounts) {
+    if (!account.healthy) { unavailable += 1; continue; }
+    healthy += 1;
+    if (account.expiresAt != null && account.expiresAt > 0 && account.expiresAt * 1000 < nowMs) {
+      expired += 1;
+      continue;
+    }
+    if (account.credits == null) { unknown += 1; continue; }
+    if (account.credits <= 0) { zero += 1; continue; }
+    const fetched = account.fetchedAt ? Date.parse(account.fetchedAt) : Number.NaN;
+    const fresh = Number.isFinite(fetched) && fetched <= nowMs && nowMs - fetched <= RESERVE_STALE_MS;
+    if (reserve > 0) {
+      if (fresh && account.credits <= reserve) { reserveBlocked += 1; continue; }
+      if (!fresh) { unknown += 1; continue; }
+    }
+    available += 1;
+  }
+  return {
+    pooled: accounts.length,
+    healthy,
+    available,
+    unknown,
+    creditBlocked: zero + expired + reserveBlocked,
+    reserveBlocked,
+    unavailable,
+  };
 }
 
 /** 选中标签的账号 uid 并集；null = 未选标签（不限，fail-open） */
@@ -113,6 +189,8 @@ export function computePoolMetrics(
   buddyAiAccounts: BuddyAiAccountView[] = [],
   tags: TagView[] = [],
   codeartsAccounts: CodeartsAccountView[] = [],
+  reserveCredits = 0,
+  nowMs = Date.now(),
 ): PoolMetrics {
   // Trae 池内口径：enabled_uids ∩ 分组（group_ids）∩ 标签（trae_tag_ids）。
   // 此前仅按 enabled_uids 过滤，被分组/标签拦截的账号被计入池内，使
@@ -213,5 +291,38 @@ export function computePoolMetrics(
     codeartsAccountTotal: codeartsAccounts.length,
     customEnabledCount: customModels.filter((m) => m.enabled).length,
     customModelTotal: customModels.length,
+    dispatchHealth: {
+      trae: summarizeHealth(traePoolAccounts.map((a) => ({
+        healthy: !a.refresh_token_invalid && a.cooldown_type == null,
+        credits: a.general_credits,
+        // AccountView 暂无 Trae 积分采集时间；保留未知，避免把陈旧余额当新鲜快照。
+        fetchedAt: null,
+        expiresAt: a.credits_expire_at,
+      })), reserveCredits, nowMs),
+      buddy: summarizeHealth(buddyPoolAccounts.map((a) => ({
+        healthy: !a.needs_relogin,
+        credits: a.credits_balance,
+        fetchedAt: a.credits_fetched_at,
+        expiresAt: null,
+      })), reserveCredits, nowMs),
+      buddyAi: summarizeHealth(buddyAiPoolAccounts.map((a) => ({
+        healthy: !a.needs_relogin,
+        credits: a.credits_balance,
+        fetchedAt: a.credits_fetched_at,
+        expiresAt: a.credits_expire_at,
+      })), reserveCredits, nowMs),
+      qoder: summarizeHealth(qoderPoolAccounts.map((a) => ({
+        healthy: !a.needs_relogin,
+        credits: a.credits_balance,
+        fetchedAt: a.credits_fetched_at,
+        expiresAt: null,
+      })), reserveCredits, nowMs),
+      codearts: summarizeHealth(codeartsPoolAccounts.map((a) => ({
+        healthy: !a.needs_relogin,
+        credits: a.credits_balance ?? null,
+        fetchedAt: a.credits_fetched_at ?? null,
+        expiresAt: a.credits_expire_at ?? null,
+      })), reserveCredits, nowMs),
+    },
   };
 }

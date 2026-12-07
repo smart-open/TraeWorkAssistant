@@ -74,6 +74,9 @@ export default function ApiService() {
   const [traeStickyTtlSecs, setTraeStickyTtlSecs] = useState(1800);
   // Trae 池竞速对冲阈值毫秒（0 = 关闭；缺省对齐后端 serde default 8s）
   const [traeHedgeThresholdMs, setTraeHedgeThresholdMs] = useState(8_000);
+  // Trae 池伪流式开关（issue #241）：持久化保存（api_pool），重启保留；
+  // null = 读取失败（开关置灰按默认关展示），点「刷新」可恢复
+  const [traePseudoEnabled, setTraePseudoEnabled] = useState<boolean | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
@@ -118,6 +121,10 @@ export default function ApiService() {
   // 在途镜像 ref（审查修复）：loadModels 的整表回填不得回退在途 toggle 的函数式回填
   // ——state 闭包值在 useCallback 中恒为挂载时旧值，守卫须读 ref 实时值
   const savingLongCtxRef = useRef<string | null>(null);
+  // 账号保持剩余积分阈值（issue #91，调度策略 dispatch_policy.reserve_credits；
+  // issue #237 口径对齐：「可用账号数」须感知该阈值，否则整池被保留积分排除时
+  // 指标卡仍显示「可被调度选中」，误导排查。取不到回退默认 50）
+  const [reserveCredits, setReserveCredits] = useState(50);
   // 快照序号（审查修复 TOCTOU）：toggle 落库成功时递增，使「先发出、toggle 落库
   // 后才返回」的旧整表快照失效——ref 镜像只覆盖「快照返回时 toggle 在途」，
   // 不覆盖该反向时序（快照返回时 ref 已清空，旧值会覆盖刚勾选的项）
@@ -131,6 +138,10 @@ export default function ApiService() {
     void loadTodayUsage();
     void loadUsage30();
     void loadModels();
+    api.apiServer
+      .dispatchPolicyGet()
+      .then((p) => setReserveCredits(p.reserve_credits))
+      .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshAccounts]);
 
@@ -244,6 +255,11 @@ export default function ApiService() {
       setTraePoolStickyTtlSecs(pool.trae_pool_sticky_ttl_secs ?? 300);
       setTraeStickyTtlSecs(Math.max(60, pool.trae_sticky_ttl_secs ?? 1800));
       setTraeHedgeThresholdMs(pool.trae_hedge_threshold_ms ?? 8_000);
+      // 伪流式开关回显（issue #241）：失败置 null（置灰按默认关展示）
+      api.apiServer
+        .pseudoStreamSwitchesGet()
+        .then((sw) => setTraePseudoEnabled(sw.trae))
+        .catch(() => setTraePseudoEnabled(null));
     } catch {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
       if (manual) toast('error', '加载账号池失败，请重试');
@@ -319,6 +335,20 @@ export default function ApiService() {
       else next.add(uid);
       return next;
     });
+  };
+
+  // ---- Trae 池伪流式开关（issue #241）：乐观更新 + 失败回滚，即时生效且持久化 ----
+  const toggleTraePseudo = async (enabled: boolean) => {
+    const prev = traePseudoEnabled;
+    setTraePseudoEnabled(enabled);
+    try {
+      await api.apiServer.pseudoStreamSwitchSet('trae', enabled);
+      toast('success', `已${enabled ? '开启' : '关闭'}Trae 池伪流式（即时生效，重启保留）`);
+    } catch (err) {
+      // 条件回滚（对齐 Buddy 页范式）：快速连点+失败时陈旧 prev 不覆盖新状态
+      setTraePseudoEnabled((cur) => (cur === enabled ? prev : cur));
+      toast('error', `切换伪流式开关失败：${String(err)}`);
+    }
   };
 
   const savePool = async () => {
@@ -473,9 +503,41 @@ export default function ApiService() {
 
   const poolCount = enabledUids.size;
 
-  // 池指标（§6.1）：可用 = 健康且未冷却（网关常驻，实时可得）；活跃 = 当日被调度使用；池内 = enabled_uids
+  // 池指标（§6.1）：可用 = 健康且未冷却且积分维度可调度（网关常驻，实时可得）；
+  // 活跃 = 当日被调度使用；池内 = enabled_uids
+  // issue #237 口径对齐：调度预检（pool::selectable）除 cooling/disabled 外还排除
+  // 零积分 / 积分过期 / 剩余积分 ≤ 保留阈值的账号——旧口径只看 cooling/disabled，
+  // 整池被「账号保持剩余积分」排除时指标卡仍显示 3 个「可被调度选中」，与实际
+  // 路由到其他池的事实矛盾。credits=null（快照缺失 fail-open）按可选计；
+  // 快照新鲜度前端不可知（陈旧快照后端 fail-open 仍调度），故 hint 注明以
+  // 网关调度预检为准。时间戳单位：后端 Unix 秒 → 前端比较乘 1000
+  // 审查 Low 修复：硬冷却（积分耗尽·次日 04:00 恢复）与保留积分暂停是两种
+  // 归因（排障动作不同），分开计数——混入同一 hint 会把「次日自动恢复」
+  // 误说成「调低阈值或补积分」
   const todayKey = new Date().toLocaleDateString('sv-SE');
-  const availableCount = poolStatus.filter((p) => !p.cooling && !p.disabled).length;
+  const creditBlocked = (p: PoolStatus): boolean =>
+    p.credits != null &&
+    (p.credits <= 0 ||
+      p.credits <= reserveCredits ||
+      (p.credits_expire_at != null && p.credits_expire_at > 0 && p.credits_expire_at * 1000 < Date.now()));
+  const hardCreditCount = poolStatus.filter((p) => !p.cooling && !p.disabled && p.hard_credit === true).length;
+  const reserveBlockedCount = poolStatus.filter(
+    (p) => !p.cooling && !p.disabled && p.hard_credit !== true && creditBlocked(p),
+  ).length;
+  const availableCount = poolStatus.filter(
+    (p) => !p.cooling && !p.disabled && p.hard_credit !== true && !creditBlocked(p),
+  ).length;
+  // 异常账号 hint 片段（保留积分暂停 / 硬冷却两归因分行拼接，均无则空串）
+  const availabilityHint = [
+    reserveBlockedCount > 0
+      ? `另有 ${reserveBlockedCount} 个账号剩余积分 ≤ 保留阈值(${reserveCredits})被暂停调度——调低「账号保持剩余积分」或补积分后恢复`
+      : '',
+    hardCreditCount > 0
+      ? `另有 ${hardCreditCount} 个账号积分耗尽进入硬冷却（次日 04:00 自动恢复）`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('；');
   const activeToday =
     usage.find((d) => d.date === todayKey)?.accounts.filter((a) => a.requests > 0).length ?? 0;
 
@@ -561,7 +623,11 @@ export default function ApiService() {
           label="可用账号数"
           value={availableCount}
           tone="green"
-          hint="健康且未冷却，可被调度选中"
+          hint={
+            availabilityHint
+              ? `健康且未冷却；${availabilityHint}（以网关调度预检为准）`
+              : '健康且未冷却，可被调度选中'
+          }
         />
         <StatCard
           label="活跃账号"
@@ -731,6 +797,10 @@ export default function ApiService() {
                     </div>
                   </div>
                 )}
+                <p className="text-xs text-slate-400 dark:text-zinc-500">
+                  分组筛选作用于网关取号范围，保存后即时生效；不选分组 = 全部参与。
+                  池间节点链请在全局 API 管理「资源总览 → 调度策略中心」配置；池内取号策略沿用已有配置。
+                </p>
                 {/* 标签筛选（P2 需求④）：与分组合取交集（D5）；标签在「账号管理 → 标签管理」维护 */}
                 {(tagDefs.length > 0 || poolTags.size > 0) && (
                   <div className="flex items-start gap-2">
@@ -785,7 +855,7 @@ export default function ApiService() {
                 )}
                 <p className="text-xs text-slate-400 dark:text-zinc-500">
                   分组筛选作用于网关取号范围，保存后即时生效；不选分组 = 全部参与。
-                  调度策略（池间 / 池内）请在全局 API 管理「资源总览 → 调度策略中心」配置。
+                  池间节点链请在全局 API 管理「资源总览 → 调度策略中心」配置；池内取号策略沿用已有配置。
                 </p>
               </div>
 
@@ -1008,11 +1078,35 @@ export default function ApiService() {
                         <span className="text-[11px] text-slate-400">ms</span>
                       </span>
                     </div>
+                    {/* Trae 池伪流式（issue #241）：开启后客户端流式请求内部走 Trae
+                        聚合管线，成功后合成 SSE 下发——流内 4054/断流/空完成全部可
+                        无损换号重试，不再把上游错误透传给会话 */}
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="min-w-0">
+                        <span className="block text-xs text-slate-700 dark:text-zinc-200">
+                          伪流式（断流自愈）
+                        </span>
+                        <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                          {traePseudoEnabled === null
+                            ? '配置读取失败：已按默认（关闭）展示并置灰'
+                            : '流式请求内部改走聚合管线，上游断流/瞬态报错可无损换号重试；状态已持久化，即时生效'}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                          checked={traePseudoEnabled ?? false}
+                          disabled={traePseudoEnabled === null}
+                          onChange={(e) => void toggleTraePseudo(e.target.checked)}
+                        />
+                      </span>
+                    </div>
                   </div>
                 </div>
                 <p className="mt-3 text-xs text-slate-400 dark:text-zinc-500">
                   上方勾选与分组筛选决定 Trae 池取号范围（保存后即时生效）；
-                  池间 / 池内调度策略在全局 API 管理「调度策略中心」配置。
+                  池间节点链在全局 API 管理「调度策略中心」配置；池内取号策略沿用已有配置。
                 </p>
               </div>
             </>

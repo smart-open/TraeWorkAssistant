@@ -19,6 +19,8 @@ import {
 } from 'lucide-react';
 import { useMemo } from 'react';
 import PageHeader from '../../components/PageHeader';
+import AccountSelectionBar from '../../components/AccountSelectionBar';
+import BatchDeleteConfirmModal from '../../components/BatchDeleteConfirmModal';
 import { Badge, EmptyState, Modal, Spinner } from '../../components/ui';
 import { BuddyHelpModal } from './HelpModal';
 import { GroupSelect } from '../accounts/GroupSelect';
@@ -31,6 +33,7 @@ import { listen, api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
 import { copyText } from '../../lib/clipboard';
+import { runBatch } from '../../lib/batch';
 import type {
   GroupView,
   TagView,
@@ -80,6 +83,11 @@ export default function BuddyAccounts() {
   const [scanPreview, setScanPreview] = useState<{ nickname: string; uid: string; exists: boolean; already_in_pool?: boolean } | null>(null);
   const [detailFor, setDetailFor] = useState<WorkBuddyAccountView | null>(null);
   const [deleteFor, setDeleteFor] = useState<WorkBuddyAccountView | null>(null);
+  // 多选 / 分选批量导出 / 批量删除（按账号 id 选择，与 uid 区分）
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [exportIds, setExportIds] = useState<string[] | null>(null);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const importFileRef = useRef<HTMLInputElement>(null);
   const [editFor, setEditFor] = useState<WorkBuddyAccountView | null>(null);
   const [editName, setEditName] = useState('');
@@ -158,6 +166,36 @@ export default function BuddyAccounts() {
   // OAuth done 事件、导入/删除后的自动刷新与手动刷新可三方并发，乱序 resolve 时
   // 旧响应会覆盖新响应（刚导入的账号闪没）或提前解除 loading
   const refreshSeqRef = useRef(0);
+  // 多选状态以账号 id 为准；切换分组/筛选时清空，避免跨列表误操作。
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => selectedIds.has(a.id)),
+    [accounts, selectedIds],
+  );
+  const allVisibleSelected = filtered.length > 0 && filtered.every((a) => selectedIds.has(a.id));
+  const clearSelection = () => setSelectedIds(new Set());
+  const toggleSelection = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const selectAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      filtered.forEach((a) => next.add(a.id));
+      return next;
+    });
+  };
+  const changeFilter = (next: string) => {
+    setFilter(next);
+    setSelectedIds(new Set());
+  };
+  const openBatchDelete = () => {
+    if (selectedAccounts.length > 0) setBatchDeleteOpen(true);
+  };
+
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
     setLoading(true);
@@ -356,6 +394,41 @@ export default function BuddyAccounts() {
     setDeleteFor(a);
   };
 
+  const confirmBatchDelete = async () => {
+    if (batchBusy || selectedAccounts.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const result = await runBatch(
+        selectedAccounts,
+        (a) => a.id,
+        async (a) => {
+          await api.workbuddy.accountRemove(a.id, false);
+        },
+      );
+      // 只移除成功项；失败项保留选中，便于直接重试。
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        result.succeeded.forEach((id) => next.delete(id));
+        return next;
+      });
+      try {
+        await refresh();
+      } catch (err) {
+        pushToast('error', `账号已处理，但刷新列表失败：${String(err)}`);
+      }
+      setBatchDeleteOpen(false);
+      if (result.failed.length > 0) {
+        pushToast('warn', `批量删除完成：成功 ${result.succeeded.length} 个，失败 ${result.failed.length} 个；失败项仍保持选中`);
+      } else {
+        pushToast('info', `已删除 ${result.succeeded.length} 个账号`);
+      }
+    } catch (err) {
+      pushToast('error', `批量删除失败：${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const confirmDelete = async () => {
     if (!deleteFor) return;
     setDeleteBusy(true);
@@ -399,24 +472,42 @@ export default function BuddyAccounts() {
       pushToast('warn', '没有账号可导出');
       return;
     }
+    setExportIds(null);
+    setCredExportConfirm(true);
+  };
+
+  const exportSelectedAccounts = () => {
+    if (selectedAccounts.length === 0) {
+      pushToast('warn', '请先勾选要导出的账号');
+      return;
+    }
+    setExportIds(selectedAccounts.map((a) => a.id));
     setCredExportConfirm(true);
   };
 
   // 导出确认（F-46 扩展）：默认含凭证副本（迁移场景必需）。
   // 确认弹框执行器（审查 P0-2；禁 window.confirm，红线）
   const doExport = async () => {
+    const ids = exportIds;
+    const requestedCount = ids?.length ?? accounts.length;
     setCredExportConfirm(false);
     setExportBusy(true);
     try {
-      const data = await withMinDelay(api.workbuddy.accountsExport(true), 1000);
+      const data = await withMinDelay(api.workbuddy.accountsExport(true, ids ?? undefined), 1000);
+      const exportedCount = Array.isArray(data.accounts) ? data.accounts.length : requestedCount;
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `workbuddy_accounts_${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `workbuddy_accounts_${ids ? 'selected_' : ''}${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
-      URL.revokeObjectURL(url);
-      pushToast('success', '账号池已导出（含凭证，文件等同密码请妥善保管）');
+      // 延迟回收 blob URL：click() 后立即 revoke 可能中断部分浏览器对 blob 的异步读取
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+      pushToast(
+        'success',
+        `${ids ? '选中账号' : '账号池'}已导出 ${exportedCount} 个（含凭证，文件等同密码请妥善保管）`,
+      );
+      if (ids) setSelectedIds(new Set());
     } catch (err) {
       pushToast('error', `导出失败：${String(err)}`);
     } finally {
@@ -536,13 +627,13 @@ export default function BuddyAccounts() {
       {accounts.length > 0 && (
         <div className="mb-3 mt-5 flex flex-wrap items-center gap-2 text-sm">
           <button
-            onClick={() => setFilter('all')}
+            onClick={() => changeFilter('all')}
             className={`chip border ${filter === 'all' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
           >
             全部 ({accounts.length})
           </button>
           <button
-            onClick={() => setFilter('ungrouped')}
+            onClick={() => changeFilter('ungrouped')}
             className={`chip border ${filter === 'ungrouped' ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
           >
             未分组 ({accounts.filter((a) => !a.group_id).length})
@@ -550,7 +641,7 @@ export default function BuddyAccounts() {
           {wbGroups.map((g) => (
             <button
               key={g.id}
-              onClick={() => setFilter(g.id)}
+              onClick={() => changeFilter(g.id)}
               className={`chip border ${filter === g.id ? 'border-brand-500 text-brand-600' : 'border-slate-300 text-slate-500'}`}
               style={{ borderColor: filter === g.id ? g.color : undefined }}
             >
@@ -560,6 +651,16 @@ export default function BuddyAccounts() {
           ))}
         </div>
       )}
+
+      <AccountSelectionBar
+        selectedCount={selectedAccounts.length}
+        visibleCount={filtered.length}
+        busy={batchBusy}
+        onSelectAll={selectAllVisible}
+        onClear={clearSelection}
+        onExport={exportSelectedAccounts}
+        onDelete={openBatchDelete}
+      />
 
       {/* 账号列表（对齐 Trae 账号管理表格） */}
       {accounts.length === 0 ? (
@@ -571,20 +672,29 @@ export default function BuddyAccounts() {
           />
         </div>
       ) : (
-        <div className="mt-5 card overflow-x-auto">
+        <div className="mt-5 card overflow-x-auto" role="region" aria-label="Buddy 账号列表" tabIndex={0}>
           <table className="w-full min-w-[980px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-4 py-2 text-left">账号</th>
-                <th className="px-4 py-2 text-left">分组</th>
-                <th className="px-4 py-2 text-left">标签</th>
-                <th className="px-4 py-2 text-left">会员套餐</th>
-                <th className="px-4 py-2 text-left">积分包</th>
-                <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-left">token 到期</th>
-                <th className="px-4 py-2 text-left">签到状态</th>
-                <th className="px-4 py-2 text-left">状态</th>
-                <th className="px-4 py-2 text-right">操作</th>
+                <th scope="col" className="px-4 py-2 text-left">
+                  <input
+                    type="checkbox"
+                    aria-label="选择当前列表中的全部账号"
+                    checked={allVisibleSelected}
+                    onChange={() => (allVisibleSelected ? clearSelection() : selectAllVisible())}
+                    className="h-4 w-4 cursor-pointer"
+                  />
+                </th>
+                <th scope="col" className="px-4 py-2 text-left">账号</th>
+                <th scope="col" className="px-4 py-2 text-left">分组</th>
+                <th scope="col" className="px-4 py-2 text-left">标签</th>
+                <th scope="col" className="px-4 py-2 text-left">会员套餐</th>
+                <th scope="col" className="px-4 py-2 text-left">积分包</th>
+                <th scope="col" className="px-4 py-2 text-right">可用积分</th>
+                <th scope="col" className="px-4 py-2 text-left">token 到期</th>
+                <th scope="col" className="px-4 py-2 text-left">签到状态</th>
+                <th scope="col" className="px-4 py-2 text-left">状态</th>
+                <th scope="col" className="px-4 py-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -601,6 +711,15 @@ export default function BuddyAccounts() {
                 const rowOpKind = rowOp && rowOp.id === a.id ? rowOp.kind : null;
                 return (
                   <tr key={a.id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
+                    <td className="px-4 py-3">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择账号 ${a.nickname || a.id}`}
+                        checked={selectedIds.has(a.id)}
+                        onChange={() => toggleSelection(a.id)}
+                        className="h-4 w-4 cursor-pointer"
+                      />
+                    </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5">
                         <span className="font-medium">{a.nickname || a.id}</span>
@@ -802,6 +921,16 @@ export default function BuddyAccounts() {
           <div className="mt-1 text-xs text-slate-400">仅移出账号池，不影响凭证文件。</div>
         </div>
       </Modal>
+
+      <BatchDeleteConfirmModal
+        open={batchDeleteOpen}
+        names={selectedAccounts.map((a) => a.nickname || a.id)}
+        busy={batchBusy}
+        onClose={() => {
+          if (!batchBusy) setBatchDeleteOpen(false);
+        }}
+        onConfirm={() => void confirmBatchDelete()}
+      />
 
       {/* 含凭证导出二次确认弹框（审查 P0-2；禁 window.confirm，红线） */}
       <Modal

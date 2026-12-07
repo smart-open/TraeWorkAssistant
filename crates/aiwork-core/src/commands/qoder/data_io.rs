@@ -179,10 +179,28 @@ pub(crate) fn kdf_scheme_of(payload: &Value) -> Result<KdfScheme, String> {
 /// 行为不变（明文，无敏感数据）。池字段全量导出（device_profile 恒带，
 /// 供异机导入沿用同一指纹）；凭证副本剥离 machine_id/machine_token（§5.10 对齐
 /// 导入侧：token store 正常不落指纹，历史残留防泄漏）。
-pub fn qoder_accounts_export(
+pub async fn qoder_accounts_export(
     state: &AppState,
     include_credentials: Option<bool>,
     password: Option<String>,
+    ids: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let st = state.clone();
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    // 审查 P3：vault 逐账号慢 IO + 10 万轮 KDF 均为阻塞耗时，整体移入
+    // spawn_blocking——不占 async worker（对齐 qoder_accounts_import 同款结构）
+    tokio::task::spawn_blocking(move || {
+        qoder_accounts_export_impl(&st, include_credentials, password, selected)
+    })
+    .await
+    .map_err(|e| format!("账号导出任务失败: {e}"))?
+}
+
+fn qoder_accounts_export_impl(
+    state: &AppState,
+    include_credentials: Option<bool>,
+    password: Option<String>,
+    selected: Option<std::collections::HashSet<String>>,
 ) -> Result<Value, String> {
     let pool = load_pool(state);
     let include_cred = include_credentials.unwrap_or(false);
@@ -207,6 +225,7 @@ pub fn qoder_accounts_export(
     let tag_map = crate::store::docs::account_tags_map(&crate::store::db(&state.data_dir));
     let accounts: Vec<Value> = pool
         .iter()
+        .filter(|a| selected.as_ref().map_or(true, |set| set.contains(&a.id)))
         .map(|a| {
             let mut v = serde_json::to_value(a).map_err(|e| format!("序列化失败: {e}"))?;
             v["tags"] = serde_json::json!(tag_map.get(&a.id).cloned().unwrap_or_default());

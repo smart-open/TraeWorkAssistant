@@ -441,7 +441,8 @@ export const api = {
       invoke<number>('cooldown_clear_all'),
     refreshJwt: (userId: string, force = false) =>
       invoke<string>('refresh_jwt', { userId, force }),
-    exportRaw: () => invoke<Record<string, unknown>>('accounts_export_raw'),
+    /** ids 省略=全部；传入数组=仅导出指定 userId（空数组导出空账号列表） */
+    exportRaw: (ids?: string[]) => invoke<Record<string, unknown>>('accounts_export_raw', { ids: ids ?? null }),
     importAccounts: (content: string, only?: number[]) =>
       invoke<ImportReport>('accounts_import', { content, only }),
     // F-46：导入前预览（解析账号/分组、标记已存在，不写盘）
@@ -722,9 +723,9 @@ export const api = {
     /** 手动同步 CodeArts 模型目录（复用每日调度任务入口；返回采纳模型数） */
     codeArtsCatalogSync: () => invoke<number>('codearts_catalog_sync'),
     // ---- 池级伪流式开关 / 重试预算 / keep-alive 间隔（issue #213：持久化保存，重启保留）----
-    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立配置；持久化值作启动默认
+    // wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立配置；trae = Trae 池（issue #241）
     pseudoStreamSwitchesGet: () => invoke<PseudoStreamSwitches>('pseudo_stream_switches_get'),
-    pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai', enabled: boolean) =>
+    pseudoStreamSwitchSet: (pool: 'wb' | 'buddy_ai' | 'trae', enabled: boolean) =>
       invoke<void>('pseudo_stream_switch_set', { pool, enabled }),
     // 池级换号重试预算：0 = 旧行为（重试机会 = 池内账号数）；持久化保存，重启保留
     retryBudgetsGet: () => invoke<RetryBudgets>('retry_budgets_get'),
@@ -847,8 +848,9 @@ export const api = {
     // ---- 统一网关命令（Phase 1 §8.1）：统一模型目录 / 网关设置 ----
     unifiedModels: (availableOnly?: boolean) =>
       invoke<UnifiedModel[]>('api_unified_models', { availableOnly: availableOnly ?? null }),
-    // 池间调度策略（dispatch_policy.json：strategy/priority/per_model/fallback）
+    // 池间调度节点链（dispatch_policy.json：nodes + per_model；strategy/priority/fallback 仅兼容保留）
     dispatchPolicyGet: () => invoke<DispatchPolicy>('dispatch_policy_get'),
+    // 整对象替换（非 patch）：前端保存 nodes/per_model 时必须带回 priority 等隐藏旧字段；
     // 返回规范化后的生效值（前端展示以返回值为准）；落盘即时生效无需重启网关
     dispatchPolicySet: (policy: DispatchPolicy) =>
       invoke<DispatchPolicy>('dispatch_policy_set', { policy }),
@@ -981,10 +983,11 @@ export const api = {
       ),
     /** 账号池导出（审查修复：includeCredentials=true 时**必须**提供导出密码——
      *  凭证以 AES-256-GCM 信封（AIWQENC1）加密，导入时需同一密码；对齐 Qoder 侧口径） */
-    accountsExport: (includeCredentials?: boolean, password?: string) =>
+    accountsExport: (includeCredentials?: boolean, password?: string, ids?: string[]) =>
       invoke<Record<string, unknown>>('buddy_ai_accounts_export', {
         includeCredentials: includeCredentials ?? null,
         password: password ?? null,
+        ids: ids ?? null,
       }),
     /** 账号池导入（accounts_export 回导；合并语义：同 id 跳过，凭证副本仅回灌缺失账号。
      *  加密信封文件须传导出时设置的 password） */
@@ -1059,8 +1062,11 @@ export const api = {
     settingsGet: () => invoke<WorkBuddySettings>('workbuddy_settings_get'),
     settingsSet: (patch: WorkBuddySettings) => invoke('workbuddy_settings_set', { patch }),
     // 账号库导入导出（F-46）
-    accountsExport: (includeCredentials?: boolean) =>
-      invoke<Record<string, unknown>>('workbuddy_accounts_export', { includeCredentials }),
+    accountsExport: (includeCredentials?: boolean, ids?: string[]) =>
+      invoke<Record<string, unknown>>('workbuddy_accounts_export', {
+        includeCredentials: includeCredentials ?? null,
+        ids: ids ?? null,
+      }),
     accountsImport: (payload: Record<string, unknown>) =>
       invoke<WbPoolImportResult>('workbuddy_accounts_import', { payload }),
     // OAuth 扫码全流程（后台线程执行，进度经 SSE wb-oauth-progress / wb-oauth-done 下发）
@@ -1174,10 +1180,11 @@ export const api = {
      * 账号池导出（M4；includeCredentials=true 必须提供 password——凭证经 AES-256-GCM
      * 加密为 AIWQENC1 信封后才写入导出文件，后端对无密码含凭证导出直接拒绝）
      */
-    accountsExport: (includeCredentials?: boolean, password?: string) =>
+    accountsExport: (includeCredentials?: boolean, password?: string, ids?: string[]) =>
       invoke<QoderPoolExport>('qoder_accounts_export', {
         includeCredentials: includeCredentials ?? null,
         password: password ?? null,
+        ids: ids ?? null,
       }),
     /**
      * 账号池导入（M4；kind 强校验 + uid 幂等原位更新 + device_profile 仅本地为空才补入）。
@@ -1208,8 +1215,9 @@ export const api = {
         groupId: groupId === undefined ? null : groupId || '',
       }),
     accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
-    /** 导出全部账号（含 vault 明文 AK/SK；调用前必须二次确认） */
-    accountsExport: () => invoke<Record<string, unknown>>('codearts_accounts_export'),
+    /** 导出账号（ids 省略=全部；含 vault 明文 AK/SK，调用前必须二次确认） */
+    accountsExport: (ids?: string[]) =>
+      invoke<Record<string, unknown>>('codearts_accounts_export', { ids: ids ?? null }),
     /** 导入预览（解析文件、标记已存在、列出将新增分组，不写盘） */
     importPreview: (content: string) =>
       invoke<CodeartsImportPreview>('codearts_accounts_import_preview', { content }),
@@ -1257,6 +1265,11 @@ export const api = {
       }),
     settingsGet: () => invoke<CodeartsSettings>('codearts_settings_get'),
     settingsSet: (patch: CodeartsSettings) => invoke('codearts_settings_set', { patch }),
+    /** 手动触发一轮全池凭证续期（与调度器 codearts-refresh 同款；调度 tick 同刻占用锁时返回 skipped） */
+    credentialsRefresh: () =>
+      invoke<{ ok: boolean; accounts?: number; refreshed?: number; needs_relogin?: number; skipped?: string }>(
+        'codearts_credentials_refresh',
+      ),
     /** 华为云浏览器 OAuth 登录（PKCE+DPoP）；返回授权 URL 供手动兜底 */
     oauthLogin: () => invoke<string>('codearts_oauth_login'),
     oauthCancel: () => invoke('codearts_oauth_cancel'),

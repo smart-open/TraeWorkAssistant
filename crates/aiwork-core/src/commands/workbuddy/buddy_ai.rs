@@ -1959,6 +1959,7 @@ pub fn buddy_ai_accounts_export(
     state: &AppState,
     include_credentials: Option<bool>,
     password: Option<String>,
+    ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let include_cred = include_credentials.unwrap_or(false);
     // 密码归一化：trim 后为空视为未提供（防误触空白密码）
@@ -1970,7 +1971,12 @@ pub fn buddy_ai_accounts_export(
                 .into(),
         );
     }
-    let pool = load_buddy_pool(&state);
+    let mut pool = load_buddy_pool(&state);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
+    if let Some(ref wanted) = selected {
+        pool.accounts.retain(|a| wanted.contains(&a.id));
+    }
+    let selected_ids: std::collections::HashSet<String> = pool.accounts.iter().map(|a| a.id.clone()).collect();
     let mut v = serde_json::to_value(&pool).map_err(|e| format!("序列化失败: {e}"))?;
     v["export_kind"] = json!("buddy-ai-pool");
     v["version"] = json!(1);
@@ -1980,11 +1986,14 @@ pub fn buddy_ai_accounts_export(
         // 凭证副本（vault 回填后明文，仅内存）；导出前剥离设备级字段（与 Qoder 侧
         // 同口径：machine_id/machine_token 等同设备凭证，不随文件外流）
         let mut tokens = load_buddy_tokens(&state).get("tokens").cloned().unwrap_or_default();
-        if let Some(obj) = tokens.as_object_mut() {
-            for (_id, rec) in obj.iter_mut() {
-                if let Some(r) = rec.as_object_mut() {
-                    r.remove("machine_id");
-                    r.remove("machine_token");
+        // 审查修复（第5项）：导出前剥离 machine_id/machine_token——token store
+        // 正常不落设备指纹，历史版本/旁路写入存在时防泄漏（对齐 Qoder 侧 §5.10）
+        if let Some(map) = tokens.as_object_mut() {
+            map.retain(|id, _| selected_ids.contains(id));
+            for rec in map.values_mut() {
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.remove("machine_id");
+                    obj.remove("machine_token");
                 }
             }
         }

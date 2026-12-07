@@ -77,7 +77,9 @@ export default function ToolAliasPanel() {
 
   /** 保存前置校验：from 必填且唯一、拒绝裸「*」（空前缀会改写全部工具名，
    * 后端落库层同样拒绝）；未停用行 to 必填非空（别名不可为空串，后端落库层
-   * 同样拒绝——工具名改写为空会破坏 function calling 协议） */
+   * 同样拒绝——工具名改写为空会破坏 function calling 协议）；空规则防护
+   * （issue #240）：别名与原名相同的规则改写零效果，且合并语义下同名覆盖
+   * 会让内置真实别名失效 */
   const validate = (): string | null => {
     const seen = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
@@ -89,6 +91,8 @@ export default function ToolAliasPanel() {
       if (seen.has(from)) return `「原工具名」重复：${from}`;
       seen.add(from);
       if (r.to !== null && !r.to.trim()) return `「${from}」的别名不能为空（停用请勾选停用）`;
+      if (r.to !== null && r.to.trim() === from)
+        return `「${from}」的别名与原名相同（空规则：改名零效果且覆盖内置别名）——如需停用请勾选停用，否则请填写语义保持的新名`;
     }
     return null;
   };

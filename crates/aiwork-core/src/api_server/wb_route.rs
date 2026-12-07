@@ -635,9 +635,10 @@ pub(crate) fn load_tool_alias_rules(state: &WbView) -> Vec<(String, String)> {
 /// 池级指纹短记忆标记、清洗后残留自检。样本由调用点取（来源各异：请求原文
 /// body_vec / chat_body 序列化），按请求去重守卫（last_11128_sample）与终局
 /// 说明（清洗后仍命中=模板需更新 vs 内容已流出=不可同号重试）留在调用点。
-/// probe（issue #195 三期 B1）：Some((creds, model)) 时终局以 detach 线程追加
-/// 归因探针——同号新会话极简规范请求二分风控维度（账号/池标记 vs 内容残留），
-/// 结论只落日志不改重试策略
+/// probe（issue #195 三期 B1 + issue #240 二分第二步）：Some((creds, model)) 时
+/// 终局以 detach 线程追加归因探针——第一步同号新会话极简规范请求二分风控维度
+/// （账号/池标记 vs 内容残留）；第一步通过且请求带 tools 时追加第二步
+/// 「极简句表 + 原工具集」二分句表 vs 工具集通道，结论只落日志不改重试策略
 fn log_and_record_11128(
     state: &WbView,
     sample: &str,
@@ -690,22 +691,29 @@ fn log_and_record_11128(
     // 时用同一账号发极简规范请求二分定位（账号/池标记 vs 内容残留），以日志
     // 证据收敛后再修复；结论只落日志，不改 Fatal 语义
     if let Some((creds, model)) = probe {
-        probe_11128_account_marked(state, creds, model);
+        probe_11128_account_marked(
+            state,
+            creds,
+            model,
+            wb_payload::extract_tools_for_probe(converted),
+        );
     }
 }
 
-/// 11128 归因探针（issue #195 三期 B1）：用**触发 11128 的同一账号**发一次
-/// 极简规范请求（无 tools、一句通用 system，零客户端指纹；会话用 gen_conv_id()
-/// 新 id 隔离会话维度——探针只二分账号/池维度 vs 内容维度，X-Conversation
-/// 三头由 make_wb_request 按新 id 同源补齐），二分定位风控维度：
+/// 11128 归因探针（issue #195 三期 B1 + issue #240 二分第二步）：用**触发 11128
+/// 的同一账号**发一次极简规范请求（无 tools、一句通用 system，零客户端指纹；
+/// 会话用 gen_conv_id() 新 id 隔离会话维度——探针只二分账号/池维度 vs 内容维度，
+/// X-Conversation 三头由 make_wb_request 按新 id 同源补齐），二分定位风控维度：
 /// - 探针仍 11128 → 账号/池维度标记嫌疑（内容无关——建议换号/换池对照验证；
 ///   11-09 同形态曾通过的记录提示标记可能随时效/池轮换消退）；
-/// - 探针通过 → 内容残留嫌疑（指纹样本/残留自检已落上方日志，继续模板
-///   路线热更新收敛）。
+/// - 探针通过 → 内容残留嫌疑；此时若原请求带 tools（issue #240：样本 tools=[]
+///   也是指纹载体，句表已净仍被拦的排查死角），追加第二步「极简句表 + 原工具集」
+///   探针二分句表 vs 工具集通道：被拦 → 工具集嫌疑（指引「工具别名」布防），
+///   放行 → 句表/正文嫌疑（继续句表热更新收敛）。
 /// 探针 detach 线程执行（ureq 读路径无整体超时上限，同步会拖延客户端 Fatal
 /// 错误下发）；仅 Fatal 终局执行一次；自身网络/响应异常 → 归因未知不落结论
 /// （防误导）。结论只落日志，不改重试策略
-fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str) {
+fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str, tools: Option<Value>) {
     // 进程级探针去重（2026-11-20 审查修复，Medium）：FP_BLOCK_TTL（600s）窗口内
     // 客户端重试风暴会让每个 11128 Fatal 终局都 spawn 探针线程向真实上游发请求
     // （耗账号额度 + 放大上游压力），且 detach 线程读路径无整体超时、上游挂起时
@@ -736,7 +744,7 @@ fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str) {
         .name("wb-11128-probe".to_string())
         .spawn({
             let state = state.clone();
-            move || probe_11128_probe_run(state, creds, model)
+            move || probe_11128_probe_run(state, creds, model, tools)
         });
     if let Err(e) = spawn {
         state
@@ -745,8 +753,12 @@ fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str) {
     }
 }
 
-/// 探针线程体（detach 发射后不管；持 WbView/WbCreds 克隆，'static）
-fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String) {
+/// 探针线程体（detach 发射后不管；持 WbView/WbCreds 克隆，'static）。
+/// 二分两步（issue #240 扩展）：第一步极简规范请求（无 tools）二分账号/池 vs
+/// 内容；第一步通过且原请求带 tools 时追加第二步「极简句表 + 原工具集」——
+/// 被拦=工具集通道嫌疑（句表清洗覆盖不到 tools 工具名/描述），放行=句表/正文
+/// 通道嫌疑。两步各用独立新会话 id（会话维度隔离）
+fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String, tools: Option<Value>) {
     let conv_id = gen_conv_id();
     state.logger.log_sched_event(&format!(
         "[11128 归因探针] 发起：同号新会话极简规范请求 pool={} uid={} model={model}",
@@ -771,12 +783,76 @@ fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String) {
             return;
         }
     };
-    let blocked = match wb_upstream::make_wb_request(&creds, &conv_id, &body_bytes) {
+    match probe_send_classify(&state, &creds, &conv_id, &body_bytes, "") {
+        // 归因未知已在 helper 内落日志，不落结论
+        None => {}
+        Some(true) => {
+            state.logger.log_sched_event(
+                "[11128 归因探针] 结论：同号新会话极简规范请求仍被拦（无工具/零指纹内容）→ 账号/池维度标记嫌疑；建议换号或换池对照验证（内容路线无需再加规则）",
+            );
+        }
+        Some(false) => {
+            state.logger.log_sched_event(
+                "[11128 归因探针] 结论：同号新会话极简规范请求通过 → 内容残留嫌疑；以上方指纹样本+残留自检定位漏网句，UI「指纹清洗」tab 热更新规则",
+            );
+            // 二分第二步（issue #240）：句表 vs 工具集。探针取清洗后工具集
+            // （extract_tools_for_probe 传入的即实际发往上游的形态），被拦而
+            // 极简句表放行 → 指纹在 tools 通道，句表加规则无法收敛
+            if let Some(tools) = tools {
+                let conv_id2 = gen_conv_id();
+                let body2 = serde_json::json!({
+                    "model": model,
+                    "stream": true,
+                    "conversation_id": conv_id2,
+                    "messages": [
+                        {"role": "system", "content": "You are a helpful assistant."},
+                        {"role": "user", "content": "hi"}
+                    ],
+                    "tools": tools,
+                });
+                let Ok(body2_bytes) = serde_json::to_vec(&body2) else {
+                    state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 探针体序列化失败，归因未知",
+                    );
+                    return;
+                };
+                match probe_send_classify(
+                    &state,
+                    &creds,
+                    &conv_id2,
+                    &body2_bytes,
+                    "·二分第二步",
+                ) {
+                    Some(true) => state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 结论：极简句表+原工具集仍被拦 → 工具集通道嫌疑（system 句表清洗覆盖不到 tools 工具名/描述）→ UI「工具别名」tab 布防特征工具名或核对别名覆盖，句表加规则对此无效",
+                    ),
+                    Some(false) => state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 结论：原工具集放行 → 漏网指纹在句表/正文通道 → 按指纹样本+残留自检继续句表热更新",
+                    ),
+                    None => state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 探针响应异常，归因未知（第一步结论不变：内容残留嫌疑）",
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// 探针发送+分类公共体（issue #240 从两步探针抽取）：发一次探针请求并按 11128
+/// 判定，返回 Some(true)=被拦 / Some(false)=通过 / None=归因未知。判定只走
+/// is_illegal_channel_error（"code":11128 键值精确匹配 + 英文关键词——裸匹配
+/// 数字 11128 会与 usage 帧 token 计数误撞，retry.rs 既定口径）
+fn probe_send_classify(
+    state: &WbView,
+    creds: &WbCreds,
+    conv_id: &str,
+    body_bytes: &[u8],
+    stage: &str,
+) -> Option<bool> {
+    match wb_upstream::make_wb_request(creds, conv_id, body_bytes) {
         Ok(reader) => {
             // HTTP 200：11128 亦可能以 SSE 错误帧形态下发（issue #123 实证）；
-            // 极简请求响应极短，读到 EOF 扫全文即可。判定只走
-            // is_illegal_channel_error（"code":11128 键值精确匹配 + 英文关键词）
-            // ——裸匹配数字 11128 会与 usage 帧 token 计数误撞（retry.rs 既定口径）
+            // 探针请求响应极短，读到 EOF 扫全文即可
             let mut reader = std::io::BufReader::new(reader);
             let mut text = String::new();
             // 审查修复（2026-11-20，Medium）：读取中途失败（text 可能截断）或 EOF 但
@@ -784,31 +860,25 @@ fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String) {
             // 嫌疑」——网络/响应异常一律归因未知，防把排查方向误导到「继续加清洗规则」
             //（与函数自声明的「自身网络/响应异常 → 归因未知不落结论」原则一致）
             if reader.read_to_string(&mut text).is_err() || text.trim().is_empty() {
-                state
-                    .logger
-                    .log_sched_event("[11128 归因探针] 响应读取失败或为空响应，归因未知");
-                return;
+                state.logger.log_sched_event(&format!(
+                    "[11128 归因探针{stage}] 响应读取失败或为空响应，归因未知"
+                ));
+                return None;
             }
-            super::retry::is_illegal_channel_error(&text)
+            Some(super::retry::is_illegal_channel_error(&text))
         }
         Err((code, ref msg, _)) => {
             if code == 400 && super::retry::is_illegal_channel_error(msg) {
-                true
+                Some(true)
             } else {
                 // 非 11128 上游错误（401/429/5xx…）：探针结论未知，不误导归因
                 state.logger.log_sched_event(&format!(
-                    "[11128 归因探针] 探针收到非 11128 上游错误（HTTP {code}），归因未知"
+                    "[11128 归因探针{stage}] 探针收到非 11128 上游错误（HTTP {code}），归因未知"
                 ));
-                return;
+                None
             }
         }
-    };
-    let verdict = if blocked {
-        "[11128 归因探针] 结论：同号新会话极简规范请求仍被拦（无工具/零指纹内容）→ 账号/池维度标记嫌疑；建议换号或换池对照验证（内容路线无需再加规则）"
-    } else {
-        "[11128 归因探针] 结论：同号新会话极简规范请求通过 → 内容残留嫌疑；以上方指纹样本+残留自检定位漏网句，UI「指纹清洗」tab 热更新规则"
-    };
-    state.logger.log_sched_event(verdict);
+    }
 }
 
 // ==================== 错误分类（WB 上游） ====================

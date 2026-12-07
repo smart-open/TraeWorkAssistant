@@ -292,9 +292,21 @@ pub fn cheapest_catalog_model_filtered(
 }
 
 /// 后台任务识别（标题/摘要类短请求，T5.6③/F-65）：
-/// max_tokens ≤ 128 且全部消息文本总长 ≤ 512 字符。
+/// max_tokens ≤ 128、消息 ≤ 2 条、全部消息文本总长 ≤ 512 字符、无 tools。
 /// 保守启发式：仅影响显式开启 wb_bg_downgrade 后的路由，误判代价 = 换低成本模型。
+/// issue #239 收紧：①无 messages / 多轮对话（>2 条）不判后台——真对话误降级
+/// 是本 issue 实证痛点；②带 tools 的 agent 请求不判后台——工具调用轮次
+/// 常配小 max_tokens（如 64）但语义是代理执行，降级会破坏任务质量
 pub fn is_background_task(body: &serde_json::Value) -> bool {
+    if body.get("tools").is_some() {
+        return false;
+    }
+    let Some(messages) = body.get("messages").and_then(|m| m.as_array()) else {
+        return false;
+    };
+    if messages.len() > 2 {
+        return false;
+    }
     let max_tokens = body
         .get("max_tokens")
         .and_then(|v| v.as_u64())
@@ -588,6 +600,21 @@ mod tests {
         // content blocks 形态
         let blocks = json!({"max_tokens": 100, "messages":[{"role":"user","content":[{"type":"text","text":"短"}]}]});
         assert!(is_background_task(&blocks));
+        // issue #239 收紧：带 tools 的 agent 请求不判后台（工具轮次常配小 max_tokens）
+        let tools = json!({"max_tokens": 64, "tools":[{"type":"function","function":{"name":"f"}}],
+                           "messages":[{"role":"user","content":"总结"}]});
+        assert!(!is_background_task(&tools));
+        // issue #239 收紧：多轮对话（>2 条消息）不判后台
+        let multi = json!({"max_tokens": 64, "messages":[
+            {"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}]});
+        assert!(!is_background_task(&multi));
+        // issue #239 收紧：无 messages（畸形体）不判后台
+        let no_msgs = json!({"max_tokens": 64});
+        assert!(!is_background_task(&no_msgs));
+        // 两条消息（含 system 的标题生成形态）仍判后台
+        let two = json!({"max_tokens": 64, "messages":[
+            {"role":"system","content":"生成标题"},{"role":"user","content":"短文本"}]});
+        assert!(is_background_task(&two));
     }
 
     #[test]

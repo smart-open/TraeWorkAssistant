@@ -701,9 +701,15 @@ fn lazy_renew_skippable(access_token_expires_at: Option<i64>, now_ts: i64) -> bo
 
 /// 导出账号池（F-46 扩展）：元数据必含；凭证副本默认附带（迁移场景必需，
 /// Web 一步简版导出；导出文件等同密码，由调用方提示）。与 Trae accounts_export_raw 同语义。
-pub fn workbuddy_accounts_export(state: &AppState, include_credentials: Option<bool>) -> Result<serde_json::Value, String> {
+/// `ids=None` 导出全部；`ids=Some(...)` 仅导出指定账号 id。
+pub fn workbuddy_accounts_export(
+    state: &AppState,
+    include_credentials: Option<bool>,
+    ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     let pool = load_pool(state);
     let include_cred = include_credentials.unwrap_or(true);
+    let selected: Option<std::collections::HashSet<String>> = ids.map(|list| list.into_iter().collect());
     let store: serde_json::Value = if include_cred {
         crate::tasks::wb_common::load_token_store(state)
     } else {
@@ -714,6 +720,7 @@ pub fn workbuddy_accounts_export(state: &AppState, include_credentials: Option<b
     let accounts: Vec<serde_json::Value> = pool
         .accounts
         .iter()
+        .filter(|a| selected.as_ref().map_or(true, |set| set.contains(&a.id)))
         .map(|a| {
             let mut v = serde_json::json!({
                 "id": a.id,

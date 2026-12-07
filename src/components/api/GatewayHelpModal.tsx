@@ -3,7 +3,7 @@
  * 左侧使用说明（端点 / 鉴权 / cURL 示例 / 资源调度 / 模型档位与 Max Mode，与 InterfaceConfig 文案一致）+
  * 右侧当前支持模型列表（供应商 / 模型名称 / 倍率 / 档位 / Max Mode / 图片 / 来源池，
  * table-fixed 定宽防横向滚动，带搜索过滤）。
- * 资源调度说明覆盖三层语义：自定义直达 → 池间选池（smart/priority+回退）→ 池内取号，
+ * 资源调度说明覆盖三层语义：自定义直达 → nodes 节点链（全局 / per_model）→ 池内取号，
  * 并指向「资源总览 → 调度策略中心」调整入口（任务7）。
  * 数据源：unified_models（实时聚合 Trae / Buddy / BuddyAI 国际 / Qoder / CodeArts / 自定义 多池）+ gateway_settings_get（默认模型）。
  */
@@ -226,8 +226,11 @@ export default function GatewayHelpModal({ open, onClose }: { open: boolean; onC
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">多源同名模型（Trae/Buddy/BuddyAI 国际/Qoder/CodeArts/自定义）：</span>
-                按「池间调度策略」选池——智能调度（默认）按 积分先到期 → 免费/低倍率 → 积分多 排序，全并列时按池优先级序；
-                固定优先级按序取首选可用池（Qoder / CodeArts / BuddyAI 国际 / 自定义默认序位于尾部，可在调度策略中心上移）；可选「首选池不可用时跨池回退」。仅单源可用时直接路由该池。
+                按「调度策略中心」的节点链从左到右取首个健康池，后续节点作为跨池移交顺序；`auto` 在原位对其余未入链的可用池按 积分先到期 → 免费/低倍率 → 积分多 智能兜底。空链等同 `[auto]`。仅单源可用时直接路由该池。
+              </p>
+              <p>
+                <span className="font-medium text-slate-600 dark:text-zinc-300">模型节点链（per_model）：</span>
+                为单个模型固定节点顺序，严格按所写顺序执行，不 smart 重排，也不自动补尾（issue #239）；`auto` 可在链中任意位置展开其余可用池。
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">模型目录标注来源池：</span>
@@ -235,14 +238,14 @@ export default function GatewayHelpModal({ open, onClose }: { open: boolean; onC
                 <code>trae/xxx</code>、<code>buddy/xxx</code>、<code>buddy-ai/xxx</code>、<code>qoder/xxx</code>、<code>codearts/xxx</code>、<code>custom/xxx</code>{' '}
                 别名条目（各池同名模型倍率与效果不同），
                 右表「来源」列同步标注模型由哪些池服务；请求使用带池前缀的模型 ID 即点名锁定该池——
-                单池服务、不参与跨池回退，该池不可用时直接报错（前缀优先级高于 Key 绑定与全局策略）；关闭时目录保持原形态。
+                单池服务、不参与跨池移交，该池不可用时直接报错（前缀优先级高于 Key 绑定与全局节点链）；关闭时目录保持原形态。
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">池内取号：</span>
                 Trae 池 / Buddy 池 / BuddyAI 国际池 / Qoder 池 / CodeArts 池各自独立配置策略（默认积分先过期优先，可选 余额多优先 / 随机 / 三因子加权 / P2C）。
               </p>
               <p className="text-slate-400 dark:text-zinc-500">
-                调整入口：「资源总览」Tab → 调度策略中心（内置最佳组合预设一键应用，运行中网关即时生效，无需重启）。
+                调整入口：「资源总览」Tab → 调度策略中心（节点可增删、拖动或按钮排序，运行中网关即时生效，无需重启）。
               </p>
             </div>
           </div>

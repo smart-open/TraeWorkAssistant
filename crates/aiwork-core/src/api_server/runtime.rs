@@ -487,6 +487,7 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
         // WB/BuddyAi 伪流式与换号重试预算（issue #213，api_pool.json，serde default 兼容旧文件）
         wb_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.wb_pseudo_stream),
         buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.buddy_ai_pseudo_stream),
+        trae_pseudo_stream: std::sync::atomic::AtomicBool::new(pool_file.trae_pseudo_stream),
         wb_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.wb_retry_budget),
         buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(pool_file.buddy_ai_retry_budget),
         pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(pool_file.pseudo_keepalive_secs),
@@ -689,8 +690,12 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
             // 审查修复（2026-11-21）：buddy-ai 池保鲜缺席——上方 M3 修复已给该池
             // 启用 reserve_credits（reserve 过滤依赖 credits_fetched_at 新鲜度），
             // 快照陈旧时过滤 fail-open，低余额账号照样被调度秃号，与 Trae/WB/Qoder
-            // 三池「启动即拨新」口径不一致
-            let buddy_ai_stale = shared2.buddy_ai_pool.has_stale_credits();
+            // 三池「启动即拨新」口径一致。到期判定补 has_zero_or_expired_credits
+            // （391a47f3，与 Qoder 池同款）：已到期快照会被 selectable 无条件排除
+            //（无新鲜度豁免），仅查 reserve 新鲜度覆盖不到——陈旧判定对
+            //「新鲜但已过期」恒 false，旧脏到期值会永久卡死整池
+            let buddy_ai_stale = shared2.buddy_ai_pool.has_stale_credits()
+                || shared2.buddy_ai_pool.has_zero_or_expired_credits();
             // CodeArts 池保鲜补全（2026-12-01 审查修复，移植 main 98d6c44f）：此前
             // 遗漏（仅四池检查），快照陈旧时 reserve fail-open——run_snapshot_task
             // 内部经 gateway_shared() 按 ok 行三键拨新（与 Qoder 池口径一致）
