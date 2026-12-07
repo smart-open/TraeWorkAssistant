@@ -6,8 +6,9 @@
  *     ai-work-assistant.exe     ← 主程序名取 tauri.conf.json 的 mainBinaryName
  *     resources/ps/              (来自 src-ps/；python 资源目录已随 Rust 化移除)
  *
- * zip 由 Windows 10+ 自带 tar.exe（bsdtar）按扩展名自动生成 zip 格式
+ * zip 由纯 Node 实现（node:zlib deflateRaw + 手写 ZIP 结构）生成
  * （deflate 压缩 + UTF-8 文件名标志，正确支持中文顶层目录名），零第三方依赖。
+ * 不用 tar.exe：CI runner 上 bsdtar 对含中文目录名的遍历恒崩溃（0xC0000005）。
  */
 import {
   copyFileSync,
@@ -18,9 +19,10 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { deflateRawSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -144,52 +146,113 @@ for (const [srcRel, destRaw] of Object.entries(resources)) {
   }
 }
 
-// 3) 打包（保留内部目录结构，顶层为产品名文件夹）：tar -a 按扩展名 .zip 生成 zip
-// Windows 显式用 System32 的 bsdtar（CI PATH 里 Git 的 GNU tar 优先且行为不一）；
-// 2026-11 起 CI 镜像 (win25-vs2026/20261116.315) System32 不再自带 tar.exe，
-// 自动回退 PATH 里的 bsdtar（Git for Windows 自带，支持 -a 生成 zip，UTF-8 名兼容）。
-// tar 的 argv 在 Windows 走 ANSI API：CI runner（en-US，ACP 1252）编不了中文产品名
-// （「AI Work 助手」→「??」导致打开失败；本机 ACP 936 无此问题，具有迷惑性）。
-// 规避：tar 的输出路径与目录参数全部 ASCII（临时 zip 名 + "."，目录内容由
-// libarchive 宽字符遍历保证 zip 内 UTF-8 名正确），打包完用 node rename 回中文名。
-const TAR_CANDIDATES =
-  process.platform === 'win32'
-    ? ['C:/Windows/System32/tar.exe', 'tar']
-    : ['tar'];
+// 3) 打包为 zip（保留内部目录结构，顶层为产品名文件夹）
+// 历史：曾用 Windows tar.exe（bsdtar）-a 生成 zip。CI runner 上该二进制对含中文
+// 顶层目录名的遍历恒崩溃（status=3221225477 / 0xC0000005 Access Violation，
+// System32 与 Git for Windows 两个 bsdtar 同样崩溃，本机 ACP 936 不复现）。
+// 现改为纯 Node 实现 zip（node:zlib deflateRaw + 手写 central directory），
+// 零外部依赖、不受平台 ACP 影响，且 UTF-8 文件名走通用标志位 bit 11。
+function crc32(buf) {
+  let c;
+  const table = crc32.table ?? (crc32.table = (() => {
+    const t = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c;
+    }
+    return t;
+  })());
+  let crc = -1;
+  for (let i = 0; i < buf.length; i++) crc = (crc >>> 8) ^ table[(crc ^ buf[i]) & 0xff];
+  return (crc ^ -1) >>> 0;
+}
+
+/** 递归收集待打包文件：[{ name: zip 内相对路径(正斜杠), abs }] */
+function collectFiles(dir, rel, out) {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP_DIRS.has(ent.name)) continue;
+    const abs = join(dir, ent.name);
+    const name = rel ? `${rel}/${ent.name}` : ent.name;
+    if (ent.isDirectory()) collectFiles(abs, name, out);
+    else out.push({ name, abs });
+  }
+  return out;
+}
+
+/**
+ * 写出 zip：每个文件 deflateRaw 压缩，条目名与内容均按 UTF-8 编码，
+ * 通用标志置 bit 11（0x800）声明 UTF-8 文件名——解压工具据此正确还原中文。
+ */
+function writeZip(zipPath, files) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  // 固定 DOS 时间戳（1980-01-01 00:00），避免产物因构建时刻不同而不稳定
+  const dosTime = 0;
+  const dosDate = (0 << 9) | (1 << 5) | 1;
+  for (const f of files) {
+    const raw = readFileSync(f.abs);
+    const deflated = deflateRawSync(raw, { level: 9 });
+    const crc = crc32(raw);
+    const nameBuf = Buffer.from(f.name, 'utf8');
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); // local file header
+    local.writeUInt16LE(20, 4); // version needed
+    local.writeUInt16LE(0x0800, 6); // flags: UTF-8 名
+    local.writeUInt16LE(8, 8); // method: deflate
+    local.writeUInt16LE(dosTime, 10);
+    local.writeUInt16LE(dosDate, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(deflated.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28); // extra len
+    localParts.push(local, nameBuf, deflated);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); // central dir header
+    central.writeUInt16LE(20, 4); // version made by
+    central.writeUInt16LE(20, 6); // version needed
+    central.writeUInt16LE(0x0800, 8); // flags
+    central.writeUInt16LE(8, 10); // method
+    central.writeUInt16LE(dosTime, 12);
+    central.writeUInt16LE(dosDate, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(deflated.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30); // extra
+    central.writeUInt16LE(0, 32); // comment
+    central.writeUInt16LE(0, 34); // disk
+    central.writeUInt16LE(0, 36); // internal attrs
+    central.writeUInt32LE(0, 38); // external attrs
+    central.writeUInt32LE(offset, 42); // 本地头偏移
+    centralParts.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + deflated.length;
+  }
+  const centralBuf = Buffer.concat(centralParts);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); // end of central dir
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12);
+  end.writeUInt32LE(offset, 16);
+  end.writeUInt16LE(0, 20);
+  writeFileSync(zipPath, Buffer.concat([...localParts, centralBuf, end]));
+}
+
 const tmpZip = join(OUT_DIR, '_portable_tmp.zip');
+rmSync(tmpZip, { force: true });
 console.log('正在打包:', zipPath);
-
-// CI 镜像的 System32 bsdtar 偶发 Access Violation（status=3221225477 / 0xC0000005）：
-// 同一 argv 在本机正常、在 runner 崩溃，属二进制自身缺陷。逐个候选尝试，
-// 任一成功即用——System32 失败时回退 PATH 的 bsdtar（Git for Windows 自带，
-// 同样支持 -a 生成 zip），避免整个产物线因打包步骤失败而拿不到安装包。
-let packed = false;
-const failures = [];
-for (const candidate of TAR_CANDIDATES) {
-  if (candidate.includes('/') && !existsSync(candidate)) continue;
-  rmSync(tmpZip, { force: true });
-  console.log('tar 尝试:', candidate);
-  const r = spawnSync(candidate, ['-a', '-cf', tmpZip, '.'], {
-    cwd: tmpRoot,
-    stdio: 'inherit',
-  });
-  if (r.error) {
-    failures.push(`${candidate}: 启动失败 ${r.error.message}`);
-    continue;
-  }
-  if (r.status === 0 && existsSync(tmpZip)) {
-    console.log('tar 成功:', candidate);
-    packed = true;
-    break;
-  }
-  failures.push(`${candidate}: status=${r.status} signal=${r.signal}`);
-}
-
+const entries = collectFiles(tmpRoot, '', []);
+console.log(`待打包文件数: ${entries.length}`);
+writeZip(tmpZip, entries);
 rmSync(tmpRoot, { recursive: true, force: true });
-if (!packed) {
-  rmSync(tmpZip, { force: true });
-  die(`ERROR: tar 打包 zip 失败，全部候选均失败：\n  ${failures.join('\n  ')}`);
-}
 renameSync(tmpZip, zipPath);
 const size = statSync(zipPath).size;
 console.log(`OK: ${zipPath}  (${(size / 1024 / 1024).toFixed(2)} MB)`);
