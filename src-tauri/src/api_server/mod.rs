@@ -802,6 +802,9 @@ pub enum ErrKind {
 }
 
 impl ErrKind {
+    /// 各类错误的冷却时长。注意 `PlanLimit` 的 12h 现在是**上限**而非定值：
+    /// 额度按自然日重置，pool::note_error_until 取 「12h」与「次日 04:00」的较早者，
+    /// 避免额度凌晨已恢复却空锁到次日（历史事故：22:39 命中锁到次日 10:39）。
     pub fn cooldown_duration(self) -> std::time::Duration {
         match self {
             ErrKind::PlanLimit => std::time::Duration::from_secs(12 * 3600),
