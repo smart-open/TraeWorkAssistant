@@ -65,9 +65,22 @@ export default function Settings() {
 
   const save = async () => {
     if (!form) return;
+    // 审查修复：只提交与基线的差异键（store 层 patch 方针）——全量发送会把其他
+    // 通道（系统设置弹框等）在挂载后刚保存的字段回滚成本页旧值；baselineRef 为
+    // 空时（异常形态）退回全量保持原行为
+    const baseline = baselineRef.current;
+    const patch: Record<string, unknown> = {};
+    if (baseline) {
+      for (const k of Object.keys(form) as (keyof SettingsType)[]) {
+        if (JSON.stringify(form[k]) !== JSON.stringify(baseline[k])) {
+          patch[k] = form[k];
+        }
+      }
+    }
+    const payload = baseline ? (patch as Partial<SettingsType>) : form;
     setSaving(true);
     try {
-      await withMinDelay(saveSettings(form));
+      await withMinDelay(saveSettings(payload));
       baselineRef.current = form; // 保存成功后以提交内容为新基线，恢复对外部变化的跟随
       toast('success', '配置已保存');
     } catch {
@@ -341,11 +354,22 @@ export default function Settings() {
                 type="time"
                 value={form.trae_checkin_hhmm}
                 onChange={(e) => update('trae_checkin_hhmm', e.target.value || '09:00')}
+                disabled={form.trae_checkin_random === true}
                 className="input h-9 !w-32 pl-8 text-sm"
               />
             </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+              <input
+                type="checkbox"
+                checked={form.trae_checkin_random === true}
+                onChange={(e) => update('trae_checkin_random', e.target.checked)}
+              />
+              随机签到
+            </label>
             <span className="text-xs text-slate-400">
-              每天 {form.trae_checkin_hhmm || '09:00'} 执行（应用关闭期间不执行）
+              {form.trae_checkin_random
+                ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                : `每天 ${form.trae_checkin_hhmm || '09:00'} 执行（应用关闭期间不执行）`}
             </span>
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">

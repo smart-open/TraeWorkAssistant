@@ -47,6 +47,8 @@ export default function DoubaoSettings() {
   // 应用内每日签到的签到时刻（单源 settings.doubao_checkin_hhmm）：纯应用内调度（不注册 schtasks）用户的修改入口，
   // 与上方 checkinTaskTime（Windows 计划任务注册时刻）是两个独立输入框
   const [checkinHhmm, setCheckinHhmm] = useState('09:15');
+  // 随机签到（doubao_checkin_random）：开启后每天为每账号规划随机时刻，固定时刻不生效
+  const [checkinRandom, setCheckinRandom] = useState(false);
   // 回写打回防护：checkinTaskTime 编辑期间（脏标记或输入框聚焦中）refresh 不回填覆盖，注册成功后复位恢复收敛
   const checkinTimeDirtyRef = useRef(false);
   const checkinTaskTimeInputRef = useRef<HTMLInputElement>(null);
@@ -244,6 +246,18 @@ export default function DoubaoSettings() {
     }
   };
 
+  // 随机签到开关（doubao_checkin_random）：对齐 toggleCheckinEnabled 的失败回滚模式
+  const changeCheckinRandom = async (v: boolean) => {
+    setCheckinRandom(v);
+    try {
+      await saveSettings({ doubao_checkin_random: v });
+      pushToast('success', v ? '已开启：每天为每个账号规划随机签到时刻（白天为主）' : '已关闭：恢复每日固定时刻签到');
+    } catch (err) {
+      setCheckinRandom(!v);
+      pushToast('error', `保存设置失败：${String(err)}`);
+    }
+  };
+
   const refreshTaskStatus = async () => {
     try {
       const s = await api.doubao.taskStatus();
@@ -324,6 +338,7 @@ export default function DoubaoSettings() {
       setKeepaliveEnabled(settings.doubao_keepalive_enabled !== false);
       setQuotaEnabled(settings.doubao_quota_enabled !== false);
       setCheckinEnabled(settings.doubao_checkin_enabled !== false);
+      setCheckinRandom(settings.doubao_checkin_random === true);
       setProbeAutoKeepalive(settings.doubao_probe_auto_keepalive !== false);
       if (cur.sync_mode && cur.sync_mode !== prev.sync_mode) setSyncMode(cur.sync_mode);
       if (cur.sync_hours && cur.sync_hours !== prev.sync_hours) setSyncHours(cur.sync_hours);
@@ -828,31 +843,45 @@ export default function DoubaoSettings() {
             </div>
 
             {/* 应用内每日签到调度开关 */}
-            <label className="flex cursor-pointer items-start gap-2.5">
-              <input
-                type="checkbox"
-                checked={checkinEnabled}
-                onChange={(e) => void toggleCheckinEnabled(e.target.checked)}
-                className="mt-0.5 h-4 w-4 shrink-0 accent-rose-500"
-              />
-              <span>
+            {/* 审查修复：label 不得嵌套——外层 label 包内层 label 时点击内层会
+                连带触发外层 checkbox（HTML 激活行为冒泡），随机签到会误切自动签到；
+                本页两个开关均为即时落库，一次点击会静默改两个持久化设置 */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="flex cursor-pointer items-center gap-2.5">
+                <input
+                  type="checkbox"
+                  checked={checkinEnabled}
+                  onChange={(e) => void toggleCheckinEnabled(e.target.checked)}
+                  className="h-4 w-4 shrink-0 accent-rose-500"
+                />
                 <span className="font-medium text-slate-600 dark:text-zinc-200">
                   应用内每日签到调度（每日 {settings?.doubao_checkin_hhmm || '09:15'}）
                 </span>
-                {/* 可编辑签到时刻（单源 doubao_checkin_hhmm）：纯应用内调度用户修改时刻的入口；交互对齐 syncHhmm（onChange 暂存、失焦校验保存） */}
+              </label>
+              {/* 可编辑签到时刻（单源 doubao_checkin_hhmm）：纯应用内调度用户修改时刻的入口；交互对齐 syncHhmm（onChange 暂存、失焦校验保存） */}
+              <input
+                value={checkinHhmm}
+                onChange={(e) => setCheckinHhmm(e.target.value)}
+                onBlur={(e) => void changeCheckinHhmm(e.target.value)}
+                disabled={checkinRandom}
+                placeholder="HH:MM"
+                className="input w-20 text-xs"
+              />
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs">
                 <input
-                  value={checkinHhmm}
-                  onChange={(e) => setCheckinHhmm(e.target.value)}
-                  onBlur={(e) => void changeCheckinHhmm(e.target.value)}
-                  placeholder="HH:MM"
-                  className="input ml-2 w-20 text-xs"
+                  type="checkbox"
+                  checked={checkinRandom}
+                  onChange={(e) => void changeCheckinRandom(e.target.checked)}
+                  className="h-4 w-4 accent-rose-500"
                 />
-                <span className="mt-0.5 block leading-relaxed">
-                  关闭后应用内调度器不再执行每日自动签到；与上方「每日任务」（Windows 计划任务）相互独立。
-                  无豆包账号时自动跳过，不记失败、不推送通知。
-                </span>
-              </span>
-            </label>
+                随机签到
+              </label>
+            </div>
+            <span className="mt-0.5 block leading-relaxed">
+              {checkinRandom
+                ? '随机签到开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效；与上方「每日任务」（Windows 计划任务）相互独立。'
+                : '关闭后应用内调度器不再执行每日自动签到；与上方「每日任务」（Windows 计划任务）相互独立。无豆包账号时自动跳过，不记失败、不推送通知。'}
+            </span>
 
             {/* probe 自动保活开关（方案 A） */}
             <label className="flex cursor-pointer items-start gap-2.5">

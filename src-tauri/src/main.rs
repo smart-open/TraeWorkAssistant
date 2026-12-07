@@ -978,11 +978,48 @@ fn main() {
                     std::thread::sleep(std::time::Duration::from_secs(60));
                     let st = app2.state::<AppState>();
                     fs_utils::app_log(&st.data_dir, "静默签到：启动延迟到期，开始检查签到");
-                    let opts = commands::checkin::CheckinOpts {
-                        scope: "all".into(),
-                        user_ids: None,
-                        skip_checked_in: true,
-                        skip_expired: false,
+                    // 需求 2（启动补签按今日状态过滤，tasks/random_checkin.rs）：
+                    // 今日已签（success/already）账号跳过不发网络请求，只补未签与
+                    // 普通失败账号（Trae 结果表无 message，风控类失败由服务端幂等
+                    // skip_checked_in 与调度器既有分类兜底）
+                    let all_uids: Vec<String> = crate::vault::load_accounts(&st)
+                        .accounts
+                        .iter()
+                        .map(|a| a.user_id.clone().unwrap_or_default())
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        &st,
+                        crate::tasks::random_checkin::PLAT_TRAE,
+                        &all_uids,
+                        false,
+                    );
+                    if plan.due.is_empty() && !all_uids.is_empty() {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!(
+                                "静默签到：今日无待补账号（已签 {}），跳过",
+                                plan.settled
+                            ),
+                        );
+                        return;
+                    }
+                    // all_uids 空（无账号/读取失败）回退全量 fail-open（对齐其他平台
+                    // 启动补签口径；无账号轮次自然空转）
+                    let opts = if all_uids.is_empty() {
+                        commands::checkin::CheckinOpts {
+                            scope: "all".into(),
+                            user_ids: None,
+                            skip_checked_in: true,
+                            skip_expired: false,
+                        }
+                    } else {
+                        commands::checkin::CheckinOpts {
+                            scope: "selected".into(),
+                            user_ids: Some(plan.due),
+                            skip_checked_in: true,
+                            skip_expired: false,
+                        }
                     };
                     if let Err(e) = commands::checkin::start_checkin_core(&app2, &st, opts, true) {
                         fs_utils::app_log(&st.data_dir, &format!("静默签到失败: {e}"));

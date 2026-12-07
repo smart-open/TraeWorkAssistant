@@ -183,7 +183,39 @@ pub fn startup_auto_checkin(app: AppHandle, state: AppState) {
     }
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(60));
-        let opts = CodeartsCheckinOpts::daily();
+        // 需求 2（启动补签按今日状态过滤，tasks/random_checkin.rs）：今日已签
+        // 与风控类失败账号跳过不发网络请求，只补未签到与普通失败账号
+        let all_uids: Vec<String> = crate::store::docs::codearts_pool_load(&crate::store::db(&state.data_dir))
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|x| x.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let plan = crate::tasks::random_checkin::filter_due(
+            &state,
+            crate::tasks::random_checkin::PLAT_CODEARTS,
+            &all_uids,
+            false,
+        );
+        let mut opts = CodeartsCheckinOpts::daily();
+        if plan.due.is_empty() && !all_uids.is_empty() {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "CodeArts 启动补签：今日无待补账号（已签/终态 {}，风控忽略 {}），跳过",
+                    plan.settled, plan.risk_skipped
+                ),
+            );
+            return;
+        }
+        // all_uids 空（空池/读取失败）不过滤全量 fail-open（同 wb 启动补签口径）
+        if !all_uids.is_empty() {
+            opts.user_ids = Some(plan.due);
+        }
         let data_dir = state.data_dir.clone();
         let app2 = app.clone();
         let mut sink = move |ev: &serde_json::Value| emit_event(&app2, &data_dir, ev);

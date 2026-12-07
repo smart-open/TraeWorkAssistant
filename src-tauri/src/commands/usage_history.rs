@@ -582,9 +582,17 @@ pub fn usage_history_fetch_impl(
     }
 
     cache.fetched_at = Some(now_ts);
-    let _ = serde_json::to_value(&cache)
+    // 审查修复：落库失败不再静默——lock_conn 超时兜底后现实可达，批量版一次失败
+    // 丢整批且调用方仍报成功，留痕可观测（旧数据完好，下次重拉自愈）
+    if let Err(e) = serde_json::to_value(&cache)
         .map_err(|e| e.to_string())
-        .and_then(|v| crate::store::docs::usage_history_save(&crate::store::db(&state.data_dir), &v));
+        .and_then(|v| crate::store::docs::usage_history_save(&crate::store::db(&state.data_dir), &v))
+    {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("[usage_history] 消耗明细落库失败（旧缓存保留，下次同步自愈）: {e}"),
+        );
+    }
 
     let mut out = Vec::new();
     for a in &accounts.accounts {

@@ -816,7 +816,8 @@ pub fn resolve_target(
     // 此前改写零日志，用户请求 A 实际服务 B 完全无感知，无从排查。
     // 此处为选池前的候选改写（改写候选未必最终中选），日志注明
     // 「实际生效以选池结果为准」，避免被读作已降级生效
-    if !downgrade_reason.is_empty() && buddy_final_model != r.model {
+    // 审查修复：候选改回请求原名（候选 == model）时无实际改写发生，不落日志
+    if !downgrade_reason.is_empty() && buddy_final_model != r.model && buddy_final_model != model {
         crate::fs_utils::app_log(
             &state.data_dir,
             &format!(
@@ -1102,6 +1103,7 @@ pub fn resolve_target(
                 let sticky_served = final_model_for(pool, &sources, model);
                 let degraded = if matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
                     && !downgrade_reason.is_empty()
+                    && sticky_served != model
                 {
                     Some(downgrade_reason)
                 } else {
@@ -1290,6 +1292,7 @@ pub fn resolve_target(
         // ≠ 实际服务模型据此可辨，与候选改写行（选池前）形成两级日志
         let degraded = if matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
             && !downgrade_reason.is_empty()
+            && win_model != model
         {
             Some(downgrade_reason)
         } else {
@@ -4124,6 +4127,63 @@ mod tests {
         let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
         assert_eq!(r.model, "glm-5.3", "候选 ∩ 白名单为空 → 回落原模型");
         assert_eq!(r.degraded, None, "未实际改写 → degraded = None");
+    }
+
+    /// 审查回归（#239 同源）：双收录模型 + CN/Intl 候选非对称改写时，degraded
+    /// 须比对实际 served 模型——降级候选在 Intl 域回落原模型（BuddyAi 池 served
+    /// 未变）时不得误标 degraded，否则可观测数据失真。
+    #[test]
+    fn t239_asymmetric_downgrade_degraded_tracks_served() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let bg_body = || {
+            json!({"model": "glm-5.3", "max_tokens": 16,
+                   "messages": [{"role": "user", "content": "生成标题"}]})
+        };
+        // 白名单含 hy3 → CN 域（Buddy 池）降级改写生效、served 实际变化
+        // （双收录 → 候选限 CN∩Intl，hy3 为交集内候选）
+        super::super::unified_catalog::save_whitelist(&f.dir, &["hy3".to_string()]).unwrap();
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
+        assert_eq!(r.model, "hy3", "白名单含 hy3 → CN 域降级改写生效");
+        assert_eq!(r.degraded, Some("bg"), "served 实际变化 → 标注 degraded");
+
+        // 白名单仅含 hy4-preview（仅 CN 收录）→ Intl 域候选集为空回落原模型：
+        // BuddyAi 池 served 未变，不得误标 degraded
+        super::super::unified_catalog::save_whitelist(&f.dir, &["hy4-preview".to_string()])
+            .unwrap();
+        // 关 Buddy 池并种 buddy-ai 健康账号，强制请求落 BuddyAi 池（非对称场景）
+        f.state
+            .wb_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        f.state.buddy_ai_pool.sync_from_wb(
+            &[super::super::pool::WbSyncAccount {
+                uid: "g1".into(),
+                name: "intl".into(),
+                token: "tk".into(),
+                domain: "www.workbuddy.ai".into(),
+                enterprise_id: String::new(),
+                global_region: true,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            }],
+            &["g1".to_string()],
+        );
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
+        assert_eq!(r.pool, TargetPool::BuddyAi, "Buddy 不可用 → 落 BuddyAi 池");
+        assert_eq!(r.model, "glm-5.3", "Intl 域候选 ∩ 白名单为空 → 回落原模型");
+        assert_eq!(
+            r.degraded, None,
+            "served 未变 → 不得误标 degraded（非对称改写防失真）"
+        );
     }
 
     // ==================== Qoder 源参与调度（p3-3） ====================

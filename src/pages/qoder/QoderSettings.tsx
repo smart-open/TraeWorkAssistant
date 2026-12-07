@@ -329,35 +329,54 @@ export default function QoderSettings() {
             <div className="my-4 border-t border-slate-100 dark:border-zinc-800" />
             <h3 className="mb-2 font-medium">签到行为</h3>
             <div className="grid gap-3">
-              <label
+              {/* 审查修复：label 不得嵌套——外层 label 包内层 label 时点击内层会
+                  连带触发外层 checkbox（HTML 激活行为冒泡），随机签到会误切自动签到 */}
+              <div
                 className={`flex items-start gap-2 rounded-lg border p-3 ${
                   settingsErr
                     ? 'border-amber-200 bg-amber-50/50 opacity-70 dark:border-amber-500/30 dark:bg-amber-500/5'
                     : 'border-slate-100 dark:border-zinc-800'
                 }`}
               >
-                <input
-                  type="checkbox"
-                  className="mt-0.5"
-                  disabled={settingsErr}
-                  checked={qoderSettings?.auto_checkin ?? true}
-                  onChange={(e) =>
-                    setQoderSettings((s) => (s ? { ...s, auto_checkin: e.target.checked } : s))
-                  }
-                />
-                <span className="text-sm">
-                  自动签到（默认开）
-                  <span className="block text-xs text-slate-400">
-                    启动补签 + 应用内调度器 qoder-checkin 启用判定；多账号并发签到，
-                    每账号绑定一份稳定设备指纹（账号页可查看），不同账号以不同设备身份请求，互不影响
-                  </span>
-                  {settingsErr && (
-                    <span className="mt-1 block text-xs text-amber-600 dark:text-amber-400">
-                      qoder-settings 加载失败，当前显示为默认值且不可修改；请点右上角「重新检测」重试
+                <label className="flex cursor-pointer items-start gap-2">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    disabled={settingsErr}
+                    checked={qoderSettings?.auto_checkin ?? true}
+                    onChange={(e) =>
+                      setQoderSettings((s) => (s ? { ...s, auto_checkin: e.target.checked } : s))
+                    }
+                  />
+                  <span className="text-sm">
+                    自动签到（默认开）
+                    <span className="block text-xs text-slate-400">
+                      启动补签 + 应用内调度器 qoder-checkin 启用判定；多账号并发签到，
+                      每账号绑定一份稳定设备指纹（账号页可查看），不同账号以不同设备身份请求，互不影响
                     </span>
-                  )}
-                </span>
-              </label>
+                    {settingsErr && (
+                      <span className="mt-1 block text-xs text-amber-600 dark:text-amber-400">
+                        qoder-settings 加载失败，当前显示为默认值且不可修改；请点右上角「重新检测」重试
+                      </span>
+                    )}
+                  </span>
+                </label>
+                <label className="mt-0.5 inline-flex cursor-pointer items-center gap-1.5 text-xs">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    disabled={settingsErr}
+                    checked={qoderSettings?.checkin_random ?? false}
+                    onChange={(e) =>
+                      setQoderSettings((s) => (s ? { ...s, checkin_random: e.target.checked } : s))
+                    }
+                  />
+                  随机签到
+                  <span className="text-slate-400">
+                    （开启后每天为每个账号规划随机签到时刻——白天为主、账号 ≥5 固定 1 个晚间，固定时刻不生效）
+                  </span>
+                </label>
+              </div>
             </div>
             {/* 网关上游开关已收口至 Qoder「资源调度」页（本页不再重复配置） */}
           </div>
@@ -428,11 +447,14 @@ export default function QoderSettings() {
                 </div>
               </div>
               <div className="flex items-center gap-2">
+                {/* 随机签到开启时固定时刻不生效，输入禁用并明示（对齐其余五页口径） */}
                 <input
                   type="time"
                   className="input h-9 !w-28 text-sm"
                   value={checkinHhmm}
                   onChange={(e) => setCheckinHhmm(e.target.value || '10:15')}
+                  disabled={settingsErr || qoderSettings?.checkin_random === true}
+                  title={qoderSettings?.checkin_random === true ? '随机签到开启期间固定时刻不生效' : undefined}
                 />
                 {taskTimes.length > 0 ? (
                   <button

@@ -198,7 +198,8 @@ fn resolve_wb_target(
     // （如 hy4-preview），发往国际上游模型不存在——国际档开启且路由模型双收录时
     // 候选须同时被 Intl 目录收录（t38/t38a 同语义：单收录路由模型不误伤，国际档
     // 关闭时 buddy-ai 池不可用、CN 专属低价候选不得被排除）
-    let buddy_in_both = wb_catalog::find(&intl_catalog, &r.model).is_some();
+    let buddy_in_both = wb_catalog::find(&intl_catalog, &r.model).is_some()
+        || wb_catalog::find(&intl_catalog, model).is_some();
     let in_wl_intl = |m: &str| {
         in_wl(m)
             && (!intl_on || !buddy_in_both || wb_catalog::find(&intl_catalog, m).is_some())

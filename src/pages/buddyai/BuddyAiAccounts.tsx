@@ -377,7 +377,7 @@ export default function BuddyAiAccounts() {
         exportIds ?? undefined,
       );
       // FL-5：导出计数取自导出载荷（页面快照可能已过期）；加密信封顶层无 accounts，回退本次导出范围
-      const exportedCount = Array.isArray(payload.accounts) ? payload.accounts.length : exportCount;
+      const exportedCount = Array.isArray(payload?.accounts) ? payload.accounts.length : exportCount;
       const filePath = await save({
         defaultPath: exportIds
           ? `buddy-ai-accounts-selected-${new Date().toISOString().slice(0, 10)}.json`
@@ -786,6 +786,7 @@ export default function BuddyAiAccounts() {
                 <th scope="col" className="px-4 py-2 text-left">
                   <input
                     type="checkbox"
+                    aria-label="选择当前列表中的全部账号"
                     checked={allSelected}
                     onChange={(e) =>
                       setSelected(
@@ -819,7 +820,12 @@ export default function BuddyAiAccounts() {
                 return (
                 <tr key={a.id} className="row-hover border-t border-slate-200 dark:border-zinc-800">
                   <td className="px-4 py-3">
-                    <input type="checkbox" checked={selected.has(a.id)} onChange={() => toggleSelect(a.id)} />
+                    <input
+                      type="checkbox"
+                      aria-label={`选择账号 ${a.nickname || a.id}`}
+                      checked={selected.has(a.id)}
+                      onChange={() => toggleSelect(a.id)}
+                    />
                   </td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1">

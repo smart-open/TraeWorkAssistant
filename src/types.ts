@@ -409,6 +409,8 @@ export interface Settings {
   doubao_checkin_enabled: boolean;
   /** 豆包每日签到时刻 HH:MM（默认 09:15，任务配置页可改） */
   doubao_checkin_hhmm: string;
+  /** 豆包每日签到随机时刻开关（默认关 = 固定时刻调度） */
+  doubao_checkin_random: boolean;
   /** 豆包 probe 自动保活（方案 A，默认开）：签到前 probe 缺失/过期时自动开代理+切客户端抓包对齐 */
   doubao_probe_auto_keepalive: boolean;
   /** 豆包保活单账号等待抓包秒数（默认 75；0/未配置 = 回退默认；后端读取侧 clamp 1..=600） */
@@ -461,6 +463,8 @@ export interface Settings {
   qoder_sessions_compact_hhmm: string;
   /** Trae 每日签到调度触发时刻 HH:MM（默认 09:00，环境配置页可改；Windows 计划任务注册时间复用该值） */
   trae_checkin_hhmm: string;
+  /** Trae 每日签到随机时刻开关（默认关 = 固定时刻调度；开启后每天为每账号规划随机时刻，白天为主、账号 ≥5 固定 1 个晚间） */
+  trae_checkin_random: boolean;
   /** Trae 签到多账号间隔秒（默认 3s，环境配置页可改，0=关闭；防上游频控） */
   trae_checkin_gap_secs: number | null;
   /** WorkBuddy 签到/成长多账号间隔秒（默认 3s，任务配置页可改，0=关闭；两轮共用） */
@@ -477,6 +481,8 @@ export interface Settings {
   wb_growth_hhmm: string;
   /** WorkBuddy 每日签到调度触发时刻 HH:MM（默认 09:10，任务配置页可改） */
   wb_checkin_hhmm: string;
+  /** WorkBuddy 每日签到随机时刻开关（默认关 = 固定时刻调度） */
+  wb_checkin_random: boolean;
   /** Buddy 积分与 Token 看板同步模式：off（关闭）| hourly（每小时）| daily（每日 HH:MM）| every_hours（每N小时，默认） */
   wb_credits_sync_mode: string;
   /** Buddy 积分与 Token 同步触发时刻 HH:MM（daily 模式生效，默认 23:30 对齐原快照时刻） */
@@ -556,6 +562,8 @@ export interface Settings {
   buddy_ai_checkin_enabled: boolean;
   /** buddy-ai 打卡调度时刻 HH:MM（默认 09:20） */
   buddy_ai_checkin_hhmm: string;
+  /** buddy-ai 每日打卡随机时刻开关（默认关 = 固定时刻调度） */
+  buddy_ai_checkin_random: boolean;
   /** buddy-ai 打卡多账号间隔秒（默认 3，0 = 关闭） */
   buddy_ai_checkin_gap_secs: number | null;
   /** buddy-ai 凭证兜底续期调度开关（默认开，lazy 48h——AT 到期前 48h 内才真正刷新） */
@@ -1943,6 +1951,8 @@ export interface QoderAccountView {
 export interface QoderSettings {
   /** 启动自动补签 + 应用内调度器启用判定（默认开） */
   auto_checkin: boolean;
+  /** 每日签到随机时刻开关（默认关 = 固定时刻调度；开启后每天为每账号规划随机时刻，白天为主） */
+  checkin_random: boolean;
 }
 
 /** 账号池导出文件（M4：aiwork-qoder-pool；include_credentials=true 时 accounts[].credential 附带凭证副本，导出文件等同密码） */
@@ -2270,6 +2280,8 @@ export interface CodeartsSettings {
   auto_checkin?: boolean;
   /** 签到时刻 HH:MM（老后端缺省 10:15） */
   checkin_hhmm?: string;
+  /** 每日签到随机时刻开关（默认关 = 固定时刻调度） */
+  checkin_random?: boolean;
   /** Token 定时续期开关（默认开）：codearts-refresh 按配置间隔惰性兜底刷新临期凭证 */
   token_renew_enabled?: boolean;
   /** Token 续期调度间隔（小时，1..=6，默认 1；老后端缺省经 serde default 回填） */

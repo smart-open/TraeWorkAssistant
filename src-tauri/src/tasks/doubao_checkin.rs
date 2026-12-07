@@ -1297,7 +1297,13 @@ fn spawn_pending_recheck(
 /// 「当日已跑」会让当日导入的账号失去调度补打。
 /// 跨进程轮次锁（对齐 wb-checkin try_acquire_wb_round 先例）：GUI 调度器与
 /// schtasks CLI 双进程互斥；Busy 幂等跳过、机制性失败 fail-closed。
-pub fn run_batch(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<Value, String> {
+/// `uids`：账号过滤（随机签到模式到期子集；None/空 = 全量，对齐 wb/qoder
+/// opts.uids 语义）。调用方：调度器（随机模式传 Some）、CLI/手动批量（None）
+pub fn run_batch(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    uids: Option<Vec<String>>,
+) -> Result<Value, String> {
     use crate::tasks::qoder_common::CrossProcLockFail;
     let _cross = match crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(
         &state.data_dir,
@@ -1315,10 +1321,14 @@ pub fn run_batch(state: &AppState, app: Option<&tauri::AppHandle>) -> Result<Val
                     &format!("豆包签到轮次锁获取失败：{}", fail.describe()),
                 );
             }
-            return Ok(json!({ "ok": true, "skipped": "其他进程正在执行签到，本轮跳过", "reason": fail.describe() }));
+            return Ok(json!({ "ok": true, "skipped": "其他进程正在执行签到，本轮跳过", "skipped_busy": true, "reason": fail.describe() }));
         }
     };
     let mut targets = collect_targets(state)?;
+    // 账号过滤（随机签到模式到期子集；None/空 = 全量）
+    if let Some(list) = uids.filter(|l| !l.is_empty()) {
+        targets.retain(|(uid, _, _, _)| list.iter().any(|u| u == uid));
+    }
     // probe 自动保活（方案 A，2026-11-06）：probe 缺失/过期 → 自动开客户端抓包对齐；
     // 失败仅记日志，签到照常走既有 probe 链（缺失回退内置稳定参数——该形态大概率被
     // 上游风控拒）。2026-11-07 可观测性：错误透传到返回值/汇总 Err，前端批量签到

@@ -1,0 +1,713 @@
+//! 每日签到随机时刻规划 + 今日状态过滤（启动补签风控防呆）。
+//!
+//! ## 需求 1：随机签到
+//!
+//! per-app 开启「随机签到」后，每天为每个账号**确定性**规划一个随机签到时刻：
+//! `FNV-1a hash(平台, uid, 当日日期) → 窗口内分钟`。同一天内重启应用规划不变
+//! （无需持久化），跨日自动重排。分布策略：
+//!
+//! - 白天窗口 08:30–18:00 容纳绝大多数账号；
+//! - 账号数 ≥5 时固定安排 1 个账号落在晚间窗口 19:00–22:30（「少数账号晚上」）；
+//! - 相邻账号规划时刻最小错峰 5 分钟（按 hash 序顺延，避免同分钟扎堆）。
+//!
+//! 调度器随机模式下每 tick 允许进入任务，任务分支按「已到期 && 今日未完成」
+//! 过滤账号后再跑轮次；全部账号到达终态后由调度器 mark_run 关闭当日
+//!（仍有账号未到期时不 mark_run，留给后续 tick）。
+//!
+//! ## 需求 2：启动补签按今日状态过滤
+//!
+//! 启动补签（及随机模式到期筛选）前查当日结果：已签（success/already/skip）
+//! 直接跳过不发网络请求；失败且命中风控类失败（[`is_risk_control_failure`]，
+//! 各平台不同逻辑集中判定）当日忽略不再重试；只重试未签到与普通失败账号。
+//!
+//! 接入面为五个启动链路：Trae 静默签到（main.rs）/ WorkBuddy / Qoder / CodeArts /
+//! buddy-ai（各自 startup_auto_checkin）。**豆包无启动补签系有意设计**——豆包签到
+//! 仅调度器 tick 与手动触发两路，由「随机模式到期筛选 + 服务端 already 幂等」兜底，
+//! 无需接入本过滤（防止后人当半成品误补）。
+//!
+//! 复用现有按日落库（`checkin_results` / `doubao_checkin_results` /
+//! `wb_checkin_results` / `buddy_ai_checkin_results` / `qoder_checkin_results` /
+//! `codearts_checkin_results`），不动表结构；日期键与本机时区 `today_key()`
+//! 及调度器 `chrono::Local` 口径一致。
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::state::AppState;
+
+// ── 平台标识 ────────────────────────────────────────────────────────────────
+
+pub const PLAT_TRAE: &str = "trae";
+pub const PLAT_WB: &str = "wb";
+pub const PLAT_DOUBAO: &str = "doubao";
+pub const PLAT_QODER: &str = "qoder";
+pub const PLAT_CODEARTS: &str = "codearts";
+pub const PLAT_BUDDY_AI: &str = "buddy-ai";
+
+/// 随机签到开关（按调度任务 key 读取对应设置）
+pub fn random_enabled(st: &AppState, task_key: &str) -> bool {
+    let s = st.settings();
+    match task_key {
+        "trae-checkin" => s.trae_checkin_random,
+        "wb-checkin" => s.wb_checkin_random,
+        "doubao-checkin" => s.doubao_checkin_random,
+        "buddy-ai-checkin" => s.buddy_ai_checkin_random,
+        "qoder-checkin" => crate::commands::qoder::load_settings(st).checkin_random,
+        "codearts-checkin" => crate::commands::codearts::load_settings(st).checkin_random,
+        _ => false,
+    }
+}
+
+// ── 确定性随机时刻规划 ──────────────────────────────────────────────────────
+
+/// 白天窗口起点 08:30（分钟数）
+const DAY_START_MIN: u32 = 8 * 60 + 30;
+/// 白天窗口终点 18:00（开区间上界）
+const DAY_END_MIN: u32 = 18 * 60;
+/// 晚间窗口起点 19:00
+const EVE_START_MIN: u32 = 19 * 60;
+/// 晚间窗口终点 22:30（开区间上界）
+const EVE_END_MIN: u32 = 22 * 60 + 30;
+/// 账号数达到该值时安排 1 个晚间时段账号（用户决策：账号 ≥5 固定 1 个晚上）
+const EVENING_MIN_ACCOUNTS: usize = 5;
+/// 相邻账号规划时刻的最小错峰分钟数（防同分钟扎堆触发风控）
+const MIN_SPREAD_MIN: u32 = 5;
+
+/// FNV-1a 64 位确定性哈希（本仓无 rand crate；std DefaultHasher 的 SipHash
+/// 键虽固定但跨 Rust 版本不保证稳定，自实现保证「同平台+同账号+同日期」
+/// 跨进程/跨版本规划一致）
+fn fnv1a(parts: &[&str]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for p in parts {
+        for b in p.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // 分隔符防拼接歧义（"ab","c" 与 "a","bc"）
+        h ^= 0x1f as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// 分钟数 → "HH:MM"（零填充）
+fn hhmm(min: u32) -> String {
+    format!("{:02}:{:02}", min / 60, min % 60)
+}
+
+/// 为当日账号集合规划随机签到时刻（分钟数），确定性：
+/// 同（平台, uid 集合, 日期）输入恒得同输出。
+///
+/// - 晚间名额：账号数 ≥ [`EVENING_MIN_ACCOUNTS`] 时固定 1 个（hash 最大者）；
+/// - 白天时刻：各账号独立 `hash % 窗口宽度`，按 hash 序顺延保证相邻错峰；
+///   白天窗口排满（账号 >114 极端形态）时回卷放弃错峰约束。
+/// 输出顺序不保证按时刻排序（调用方按需比对 HH:MM 字符串序）。
+pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(String, u32)> {
+    let mut items: Vec<(u64, String)> = uids
+        .iter()
+        .map(|u| (fnv1a(&[platform, u, date]), u.clone()))
+        .collect();
+    // hash 序：决定晚间名额归属与碰撞顺延顺序
+    items.sort_by_key(|(h, _)| *h);
+    let n = items.len();
+    let evening_n = if n >= EVENING_MIN_ACCOUNTS { 1 } else { 0 };
+    let day_n = n - evening_n;
+    let day_len = DAY_END_MIN - DAY_START_MIN;
+    let eve_len = EVE_END_MIN - EVE_START_MIN;
+    let mut out: Vec<(String, u32)> = Vec::with_capacity(n);
+    let mut last: Option<u32> = None;
+    for (h, uid) in items.iter().take(day_n) {
+        let mut m = DAY_START_MIN + (*h as u32) % day_len;
+        if let Some(prev) = last {
+            if m < prev + MIN_SPREAD_MIN {
+                m = prev + MIN_SPREAD_MIN;
+            }
+        }
+        if m >= DAY_END_MIN {
+            // 白天窗口排满（账号数超过 窗口/错峰 极端形态）：回卷到窗口头部
+            m = DAY_START_MIN + (m - DAY_END_MIN);
+        }
+        last = Some(m);
+        out.push((uid.clone(), m));
+    }
+    for (h, uid) in items.iter().skip(day_n) {
+        out.push((uid.clone(), EVE_START_MIN + (*h as u32) % eve_len));
+    }
+    out
+}
+
+/// 当日 uid → "HH:MM" 规划表
+pub fn plan_today(platform: &str, uids: &[String], date: &str) -> HashMap<String, String> {
+    plan_today_minutes(platform, uids, date)
+        .into_iter()
+        .map(|(u, m)| (u, hhmm(m)))
+        .collect()
+}
+
+// ── 今日结果读取 ────────────────────────────────────────────────────────────
+
+/// 单账号今日最终签到状态（重试轮以最后一条为准）
+#[derive(Clone, Debug)]
+pub struct TodayStatus {
+    pub status: String,
+    pub message: String,
+    /// qoder/codearts 结构化失败归因（其余平台空串）
+    pub fail_kind: String,
+    /// 结果行更新时间（"YYYY-MM-DD HH:MM:SS"）；当前仅 trae 填充（结果表唯一带
+    /// 时间戳且无 message 可分类的平台），供随机模式失败重试节流使用
+    pub updated_at: String,
+}
+
+/// 今日签到结果：uid → 最终状态（多轮重试取最后一条）
+pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodayStatus> {
+    let today = crate::checkin_results::today_key();
+    let db = crate::store::db(&st.data_dir);
+    let mut map: HashMap<String, TodayStatus> = HashMap::new();
+    let put = |map: &mut HashMap<String, TodayStatus>, uid: &str, r: TodayStatus| {
+        if uid.is_empty() {
+            return;
+        }
+        map.insert(uid.to_string(), r);
+    };
+    match platform {
+        // Trae：checkin_results（无 message 字段，风控判定不适用）
+        PLAT_TRAE => {
+            let f = crate::checkin_results::load(&st.data_dir);
+            if let Some(day) = f.days.get(&today) {
+                for (uid, a) in &day.accounts {
+                    put(
+                        &mut map,
+                        uid,
+                        TodayStatus {
+                            status: a.status.clone(),
+                            message: String::new(),
+                            fail_kind: String::new(),
+                            updated_at: a.updated_at.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        // WorkBuddy / buddy-ai：数组按追加序，遍历覆盖 = 最后一条为准
+        //（前提固化：wb/buddy-ai 结果写入路径均为末尾追加、无乱序合并——若未来
+        // 出现乱序写入形态，需改为按 time 字段取最大者，否则终态判定可能失真）
+        PLAT_WB | PLAT_BUDDY_AI => {
+            let root = if platform == PLAT_WB {
+                crate::store::docs::wb_checkin_results_load(&db)
+            } else {
+                crate::store::docs::buddy_ai_checkin_results_load(&db)
+            };
+            if let Some(rows) = root.get("results").and_then(Value::as_array) {
+                for r in rows {
+                    if r.get("date").and_then(Value::as_str) != Some(today.as_str()) {
+                        continue;
+                    }
+                    put(
+                        &mut map,
+                        r.get("user_id").and_then(Value::as_str).unwrap_or(""),
+                        TodayStatus {
+                            status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                            message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                            fail_kind: String::new(),
+                            updated_at: String::new(),
+                        },
+                    );
+                }
+            }
+        }
+        // Qoder / CodeArts：行文档（rowid 追加序），含 fail_kind
+        PLAT_QODER | PLAT_CODEARTS => {
+            let rows: Vec<Value> = if platform == PLAT_QODER {
+                crate::store::docs::qoder_checkin_results_load(&db)
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                crate::store::docs::codearts_checkin_results_load(&db)
+            };
+            for r in &rows {
+                if r.get("date").and_then(Value::as_str) != Some(today.as_str()) {
+                    continue;
+                }
+                put(
+                    &mut map,
+                    r.get("user_id").and_then(Value::as_str).unwrap_or(""),
+                    TodayStatus {
+                        status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
+                        message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
+                        fail_kind: r.get("fail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
+                        updated_at: String::new(),
+                    },
+                );
+            }
+        }
+        // 豆包：按日 ResultsFile（uid → status/message）
+        PLAT_DOUBAO => {
+            let f = crate::store::docs::doubao_checkin_results_load(&db);
+            if let Some(day) = f.days.get(&today) {
+                for (uid, a) in &day.accounts {
+                    put(
+                        &mut map,
+                        uid,
+                        TodayStatus {
+                            status: a.status.clone(),
+                            message: a.message.clone().unwrap_or_default(),
+                            fail_kind: String::new(),
+                            updated_at: String::new(),
+                        },
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+    map
+}
+
+// ── 风控类失败判定（各平台不同逻辑，集中实现）───────────────────────────────
+
+/// 失败是否为风控/限流类（当日停手不重试）。仅匹配明确的平台风控信号，
+/// 保守口径：识别不了的一律返回 false（照常重试，宁多勿漏）。
+pub fn is_risk_control_failure(platform: &str, r: &TodayStatus) -> bool {
+    if r.status != "fail" {
+        return false;
+    }
+    let m = r.message.to_ascii_lowercase();
+    match platform {
+        // Trae：结果表无 message，风控类失败由调度器既有 error_type 分类兜底
+        PLAT_TRAE => false,
+        // WorkBuddy / buddy-ai：封禁/限制类关键词（对齐 wb_common::refresh_fail_hint
+        // 口径，不含 forbidden——WAF 403 拦截页误报）
+        PLAT_WB | PLAT_BUDDY_AI => {
+            m.contains("disabled")
+                || m.contains("banned")
+                || m.contains("suspended")
+                || m.contains("blocked")
+                || m.contains("风控")
+                || m.contains("频率")
+                || m.contains("频繁")
+        }
+        // 豆包：IP/设备级风控信号（is_risk_stop_signal 同口径：HTTP 429 /
+        // 710022004 风控验证码）与账号级风控文案
+        PLAT_DOUBAO => {
+            m.contains("http 429")
+                || m.contains("710022004")
+                || m.contains("风控")
+                || m.contains("限流")
+        }
+        // Qoder：风控信任未建立（issue #190 fail_kind=blocked_need_trust）。
+        // fail_kind 单源判定（落库行恒带 fail_kind，qoder_checkin 随记录写入）：
+        // message 子串宽匹配会把 503 RISK_DEPENDENCY_UNAVAILABLE 暂态失败（文案含
+        // 「风控依赖暂不可用」但 fail_kind 无 blocked 标记、固定模式下走 30min
+        // 冷却自动重试）误判为当日终态——两模式口径不一致且 503 持续到当日结束
+        // 会漏签（审查修复）
+        PLAT_QODER => r.fail_kind.contains("blocked"),
+        PLAT_CODEARTS => m.contains("风控") || m.contains("频率") || m.contains("too many") || m.contains("rate limit"),
+        _ => false,
+    }
+}
+
+/// 今日是否已到终态（无需再签）：成功 / 已签 / 确定性跳过 / 风控类失败当日忽略
+/// / 当日永久失败
+pub fn is_settled(platform: &str, r: &TodayStatus) -> bool {
+    matches!(r.status.as_str(), "success" | "already" | "skip")
+        || is_risk_control_failure(platform, r)
+        || is_day_permanent_failure(platform, r)
+}
+
+/// 当日永久失败（重试注定失败）。口径对齐调度器各分支 failed_permanent 剔除逻辑：
+/// 这些失败在 Ok 结尾分支不计入可重试 Err（当日不再冷却重试），随机模式下若不按
+/// 终态处理，会让对应账号每 tick（60s）重试直到当日关闭——正是 failed_permanent
+/// 设计要避免的无效重试面（审查修复）。
+fn is_day_permanent_failure(platform: &str, r: &TodayStatus) -> bool {
+    if r.status != "fail" {
+        return false;
+    }
+    match platform {
+        // qoder/codearts：permanent_auth（pat_rejected / expired_needs_relogin /
+        // auth_dead / token 永久失效等，落库 fail_kind 可直接判定）
+        PLAT_QODER | PLAT_CODEARTS => r.fail_kind == "permanent_auth",
+        // WorkBuddy：凭证级失效（对齐 wb-checkin 分支 failed_permanent 事件过滤
+        // 口径；buddy-ai 不设永久类——其全部失败走 Err 冷却重试，401 自愈可成功）
+        PLAT_WB => r.message.contains("需重新登录") || r.message.contains("无可用凭证"),
+        // trae 结果表无 message 无法分类（由随机模式失败重试节流兜底，见
+        // failed_recently）；豆包确定性拒绝在复查轮自愈为 skip；其余不设永久类
+        _ => false,
+    }
+}
+
+/// 随机模式下失败账号的最小重试间隔秒（对齐调度器 mark_fail 首败冷却 30 分钟）。
+/// 结果表无法分类失败原因的平台（trae 无 message 字段），普通失败账号若不加节流，
+/// 会在「仍有账号未到随机时刻」期间每 tick（60s）重试一次（审查修复）
+const FAIL_RETRY_COOLDOWN_SECS: i64 = 30 * 60;
+
+/// 失败记录是否落在重试节流窗口内（updated_at 缺失/解析失败按不节流处理，宁多勿漏）
+fn failed_recently(r: &TodayStatus) -> bool {
+    if r.status != "fail" || r.updated_at.is_empty() {
+        return false;
+    }
+    match chrono::NaiveDateTime::parse_from_str(&r.updated_at, "%Y-%m-%d %H:%M:%S") {
+        Ok(t) => {
+            let elapsed = (chrono::Local::now().naive_local() - t).num_seconds();
+            elapsed >= 0 && elapsed < FAIL_RETRY_COOLDOWN_SECS
+        }
+        Err(_) => false,
+    }
+}
+
+/// CLI 计划任务臂的随机模式预检（审查修复）：`--task-run` schtasks 直调此前
+/// 全量执行，GUI 关闭时段会按注册固定时刻整池连签，静默击穿随机化（随机时刻
+/// 防风控正是本功能的目的）。
+///
+/// 返回 `Some(plan)` = 随机已开——`plan.due` 为空时调用方直接 skip 不进轮次，
+/// 否则只跑 due 子集；`None` = 随机未开或花名册空（fail-open，保持原全量语义，
+/// 空池由轮次自身 skipped_empty_pool 豁免）。
+///
+/// 注意：CLI 单次触发无 tick 补签——随机模式下若 schtasks 注册时刻早于部分账号
+/// 的随机时刻且当日 GUI 未运行，这些账号当日不被签到（与「随机签到 + 计划任务
+/// 相互独立」的文档口径一致，GUI 运行日由调度器逐 tick 补齐）。
+pub fn cli_random_plan(
+    st: &AppState,
+    task_key: &str,
+    plat: &str,
+    all_uids: &[String],
+) -> Option<DuePlan> {
+    if all_uids.is_empty() || !random_enabled(st, task_key) {
+        return None;
+    }
+    Some(filter_due(st, plat, all_uids, true))
+}
+
+/// 无到期账号时任务分支返回的 skipped 载荷：
+/// - 仍有未到期账号 → `skipped_pending_random`（tick 不 mark_run、静默，下一 tick 继续）；
+/// - 全部账号终态 → `skipped_all_done`（tick mark_run 关闭当日，防止后续空转 tick）
+pub fn skip_payload(label: &str, plan: &DuePlan) -> Value {
+    if plan.pending > 0 {
+        serde_json::json!({
+            "ok": true,
+            "skipped": format!("{label}随机签到：{} 个账号已处理，{} 个未到随机时刻", plan.settled, plan.pending),
+            "skipped_pending_random": true,
+        })
+    } else {
+        serde_json::json!({
+            "ok": true,
+            "skipped": format!("{label}随机签到：今日 {} 个账号已全部完成", plan.settled),
+            "skipped_all_done": true,
+        })
+    }
+}
+
+// ── 到期筛选（随机模式触发 + 启动补签共用）─────────────────────────────────
+
+/// 到期筛选结果
+#[derive(Default, Debug)]
+pub struct DuePlan {
+    /// 本轮应签到的 uid（随机模式 = 已到期且未终态；启动补签 = 全部未终态）
+    pub due: Vec<String>,
+    /// 未到随机时刻的账号数（仅随机模式；启动补签恒 0）
+    pub pending: usize,
+    /// 今日已终态账号数（成功/已签/跳过/风控忽略）
+    pub settled: usize,
+    /// 其中因风控类失败被当日忽略的账号数
+    pub risk_skipped: usize,
+}
+
+/// 从账号全集筛出本轮需签到的 uid。
+///
+/// - `random_mode=true`（调度随机签到）：只取「今日随机时刻已到 && 未终态」；
+/// - `random_mode=false`（启动补签）：取全部未终态（未签到 + 普通失败）；
+///   风控类失败与已签账号直接跳过。
+/// 冷却判定（纯函数便于单测）：`Some(true)` = 当日终态（冷却终点越过当日，
+/// 永久类/拨明日，当日不再重试）、`Some(false)` = 当日内稍后重试、`None` = 未在冷却。
+/// `until` 单位 = UTC 秒（trae_checkin::save_cooldown）
+fn cooldown_verdict(until: i64, now_s: i64, today_end_s: i64) -> Option<bool> {
+    if until <= now_s {
+        None
+    } else {
+        Some(until > today_end_s)
+    }
+}
+
+pub fn filter_due(
+    st: &AppState,
+    platform: &str,
+    all_uids: &[String],
+    random_mode: bool,
+) -> DuePlan {
+    let outcomes = today_outcomes(st, platform);
+    let now_hm = chrono::Local::now().format("%H:%M").to_string();
+    let plans = if random_mode {
+        plan_today(platform, all_uids, &crate::checkin_results::today_key())
+    } else {
+        HashMap::new()
+    };
+    // Trae 冷却剔除（审查修复）：trae 结果表无 message 无法分类失败，
+    // SessionDead/AuthRejected/BadJwt（永久冷却）与 DeviceSigned（拨明日 00:05）
+    // 恒非终态——随机模式若不剔除，这些账号每天 08:30 起每 30min 真实重签直到
+    // 午夜；启动补签若不剔除，每次开机都发一次注定失败的真实请求。冷却表即
+    // 现成停手机制：
+    // - 终点越过当日（永久类/拨明日）→ 按终态计（随机模式供 skip_payload
+    //   skipped_all_done 正常 mark_run 关闭当日；启动补签直接跳过）；
+    // - 当日内短冷却（Server/Client 600s 等）→ 随机模式计入 pending（冷却到期
+    //   自然重试），启动补签保持 due（一次性入口接受重试，行为不回退）。
+    let cooldowns = if platform == PLAT_TRAE {
+        crate::store::docs::account_cooldowns_load(&crate::store::db(&st.data_dir)).cooldowns
+    } else {
+        Default::default()
+    };
+    let now_s = chrono::Local::now().timestamp();
+    use chrono::TimeZone;
+    let today_end_s = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(23, 59, 59)
+        .and_then(|t| chrono::Local.from_local_datetime(&t).single())
+        .map(|t| t.timestamp())
+        .unwrap_or(i64::MAX);
+    let mut plan = DuePlan::default();
+    for uid in all_uids {
+        if let Some(cd) = cooldowns.get(uid.as_str()) {
+            match cooldown_verdict(cd.until, now_s, today_end_s) {
+                Some(true) => {
+                    plan.settled += 1;
+                    continue;
+                }
+                Some(false) if random_mode => {
+                    plan.pending += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let Some(r) = outcomes.get(uid) else {
+            // 今日无记录：随机模式看时刻是否已到，启动补签一律算到期
+            if random_mode {
+                match plans.get(uid) {
+                    Some(hhmm) if hhmm.as_str() > now_hm.as_str() => plan.pending += 1,
+                    _ => plan.due.push(uid.clone()),
+                }
+            } else {
+                plan.due.push(uid.clone());
+            }
+            continue;
+        };
+        if is_settled(platform, r) {
+            plan.settled += 1;
+            if is_risk_control_failure(platform, r) {
+                plan.risk_skipped += 1;
+            }
+            continue;
+        }
+        // 今日有未终态记录（普通失败/无结果）：随机模式下也按时刻判定到期
+        //（首次失败发生在时刻之后，重试不该抢跑后续时段；启动补签一律重试）
+        if random_mode {
+            if failed_recently(r) {
+                // 失败重试节流（30 分钟，审查修复）：结果表无法分类失败原因的平台
+                //（trae）按最小间隔重试，避免 Ok 结尾分支下 60s 高频重试
+                plan.pending += 1;
+                continue;
+            }
+            match plans.get(uid) {
+                Some(hhmm) if hhmm.as_str() > now_hm.as_str() => plan.pending += 1,
+                _ => plan.due.push(uid.clone()),
+            }
+        } else {
+            plan.due.push(uid.clone());
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uids(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("uid{i}")).collect()
+    }
+
+    /// 规划确定性：同输入恒同输出
+    #[test]
+    fn plan_deterministic() {
+        let list = uids(6);
+        let a = plan_today_minutes("wb", &list, "2026-12-07");
+        let b = plan_today_minutes("wb", &list, "2026-12-07");
+        assert_eq!(a, b);
+        // 跨日重排：大概率不同（弱断言，仅防「日期未参与哈希」退化）
+        let c = plan_today_minutes("wb", &list, "2026-12-08");
+        assert_ne!(a, c);
+    }
+
+    /// 账号 ≥5 时恰 1 个晚间（19:00–22:30），其余白天（08:30–18:00）
+    #[test]
+    fn evening_slot_only_when_at_least_five() {
+        for n in [1usize, 2, 4] {
+            let plans = plan_today_minutes("wb", &uids(n), "2026-12-07");
+            assert!(plans.iter().all(|(_, m)| *m >= DAY_START_MIN && *m < DAY_END_MIN), "n={n} 应全白天");
+        }
+        for n in [5usize, 8, 12] {
+            let plans = plan_today_minutes("wb", &uids(n), "2026-12-07");
+            let eve = plans.iter().filter(|(_, m)| *m >= EVE_START_MIN && *m < EVE_END_MIN).count();
+            assert_eq!(eve, 1, "n={n} 应恰 1 个晚间账号");
+            let day = plans.iter().filter(|(_, m)| *m >= DAY_START_MIN && *m < DAY_END_MIN).count();
+            assert_eq!(day, n - 1);
+        }
+    }
+
+    /// 白天相邻账号错峰 ≥5 分钟（正常规模不触窗口排满回卷）
+    #[test]
+    fn day_times_min_spread() {
+        let mut plans = plan_today_minutes("wb", &uids(10), "2026-12-07");
+        plans.retain(|(_, m)| *m < DAY_END_MIN);
+        plans.sort_by_key(|(_, m)| *m);
+        for w in plans.windows(2) {
+            assert!(w[1].1 >= w[0].1 + MIN_SPREAD_MIN, "相邻账号应错峰 ≥{MIN_SPREAD_MIN} 分钟");
+        }
+    }
+
+    /// 时刻落在窗口内且格式合法
+    #[test]
+    fn hhmm_format_and_bounds() {
+        for n in [1usize, 5, 20] {
+            for (_, m) in plan_today_minutes("qoder", &uids(n), "2026-12-07") {
+                assert!(m >= DAY_START_MIN && m < DAY_END_MIN || m >= EVE_START_MIN && m < EVE_END_MIN);
+            }
+        }
+        assert_eq!(hhmm(8 * 60 + 30), "08:30");
+        assert_eq!(hhmm(22 * 60 + 30), "22:30");
+    }
+
+    /// 白天窗口排满回卷（>114 账号极端形态，声明放弃错峰）：不 panic、时刻全落界内、
+    /// 无重复 uid、晚间名额仍恰 1 个（锚定回卷分支 m = DAY_START_MIN + (m - DAY_END_MIN)
+    /// 数学恒在窗口内）
+    #[test]
+    fn overflow_wrap_stays_in_bounds() {
+        for n in [115usize, 130, 200] {
+            let plans = plan_today_minutes("wb", &uids(n), "2026-12-07");
+            assert_eq!(plans.len(), n);
+            let mut seen = std::collections::HashSet::new();
+            for (u, m) in &plans {
+                assert!(seen.insert(u.clone()), "uid 不得重复: {u}");
+                assert!(
+                    (*m >= DAY_START_MIN && *m < DAY_END_MIN) || (*m >= EVE_START_MIN && *m < EVE_END_MIN),
+                    "n={n} 时刻越界: {m}"
+                );
+            }
+            let eve = plans.iter().filter(|(_, m)| *m >= EVE_START_MIN && *m < EVE_END_MIN).count();
+            assert_eq!(eve, 1, "n={n} 应恰 1 个晚间账号");
+        }
+    }
+
+    /// Trae 冷却判定（审查修复回归）：未在冷却 None；当日内短冷却稍后重试；
+    /// 越过当日的长冷却（永久类 9_999_999_999 / DeviceSigned 拨明日 00:05）按终态
+    #[test]
+    fn cooldown_verdict_boundary() {
+        let now = 1_765_000_000i64; // 任一 UTC 秒
+        let today_end = now + 3600; // 当日 23:59:59
+        assert_eq!(cooldown_verdict(now, now, today_end), None, "恰好到期 = 未在冷却");
+        assert_eq!(cooldown_verdict(now - 1, now, today_end), None, "已过期 = 未在冷却");
+        assert_eq!(cooldown_verdict(0, now, today_end), None, "计数条目 until=0 = 未在冷却");
+        assert_eq!(cooldown_verdict(now + 1, now, today_end), Some(false), "当日内 = 稍后重试");
+        assert_eq!(cooldown_verdict(today_end, now, today_end), Some(false), "恰好当日终点 = 稍后重试");
+        assert_eq!(cooldown_verdict(today_end + 1, now, today_end), Some(true), "越过当日 = 终态");
+        assert_eq!(cooldown_verdict(9_999_999_999, now, today_end), Some(true), "永久哨兵 = 终态");
+    }
+
+    /// 风控类失败判定：各平台信号命中、非 fail 不误判、识别不了不误判
+    #[test]
+    fn risk_control_classification() {
+        let fail = |m: &str| TodayStatus { status: "fail".into(), message: m.into(), fail_kind: String::new(), updated_at: String::new() };
+        // 豆包：429 / 710022004 / 风控文案
+        assert!(is_risk_control_failure(PLAT_DOUBAO, &fail("签到提交：HTTP 429")));
+        assert!(is_risk_control_failure(PLAT_DOUBAO, &fail("接口返回异常 code=710022004")));
+        assert!(is_risk_control_failure(PLAT_DOUBAO, &fail("触发风控验证码")));
+        // WB：封禁关键词（大小写不敏感）
+        assert!(is_risk_control_failure(PLAT_WB, &fail("account blocked")));
+        assert!(is_risk_control_failure(PLAT_WB, &fail("user is Banned")));
+        // WB 会话失效不是风控
+        assert!(!is_risk_control_failure(PLAT_WB, &fail("刷新失败（HTTP 401）：invalid_grant（服务端会话已失效）")));
+        assert!(!is_risk_control_failure(PLAT_WB, &fail("需重新登录")));
+        // Qoder：fail_kind=blocked_need_trust（风控信任未建立）
+        let q = TodayStatus { status: "fail".into(), message: "被拦截".into(), fail_kind: "blocked_need_trust".into(), updated_at: String::new() };
+        assert!(is_risk_control_failure(PLAT_QODER, &q));
+        // Qoder：503 RISK_DEPENDENCY_UNAVAILABLE 暂态失败（文案含「风控」但
+        // fail_kind 无 blocked 标记）不是风控终态——固定模式 30min 冷却可自愈，
+        // 随机模式不得当日停手（审查修复回归）
+        let q503 = TodayStatus {
+            status: "fail".into(),
+            message: "服务端风控依赖暂不可用（503 RISK_DEPENDENCY_UNAVAILABLE），稍后将自动重试".into(),
+            fail_kind: String::new(),
+            updated_at: String::new(),
+        };
+        assert!(!is_risk_control_failure(PLAT_QODER, &q503));
+        assert!(!is_settled(PLAT_QODER, &q503));
+        // Trae：无 message，恒不判定（保守不误杀）
+        assert!(!is_risk_control_failure(PLAT_TRAE, &fail("任意失败")));
+        // 非 fail 状态不判定
+        let ok = TodayStatus { status: "success".into(), message: "HTTP 429".into(), fail_kind: String::new(), updated_at: String::new() };
+        assert!(!is_risk_control_failure(PLAT_DOUBAO, &ok));
+    }
+
+    /// 当日永久失败按终态处理（审查修复）：qoder/codearts permanent_auth、
+    /// wb 凭证级失效；buddy-ai/豆包/trae 不设永久类
+    #[test]
+    fn day_permanent_failures_settled() {
+        let s = |_plat: &str, msg: &str, fk: &str| TodayStatus {
+            status: "fail".into(),
+            message: msg.into(),
+            fail_kind: fk.into(),
+            updated_at: String::new(),
+        };
+        // qoder/codearts：permanent_auth 终态；普通失败非终态
+        assert!(is_settled(PLAT_QODER, &s(PLAT_QODER, "PAT 校验失败", "permanent_auth")));
+        assert!(is_settled(PLAT_CODEARTS, &s(PLAT_CODEARTS, "token 失效", "permanent_auth")));
+        assert!(!is_settled(PLAT_QODER, &s(PLAT_QODER, "网络超时", "")));
+        // wb：需重新登录 / 无可用凭证 终态（对齐调度器 failed_permanent 口径）
+        assert!(is_settled(PLAT_WB, &s(PLAT_WB, "刷新失败（HTTP 401）：会话已失效，需重新登录", "")));
+        assert!(is_settled(PLAT_WB, &s(PLAT_WB, "无可用凭证", "")));
+        assert!(!is_settled(PLAT_WB, &s(PLAT_WB, "网络超时", "")));
+        // buddy-ai：不设永久类（全失败走 Err 冷却重试，401 自愈可成功）
+        assert!(!is_settled(PLAT_BUDDY_AI, &s(PLAT_BUDDY_AI, "需重新登录", "")));
+        // 非 fail 不判定
+        assert!(!is_day_permanent_failure(PLAT_QODER, &TodayStatus {
+            status: "success".into(), message: String::new(), fail_kind: "permanent_auth".into(), updated_at: String::new(),
+        }));
+    }
+
+    /// 失败重试节流（审查修复）：30 分钟窗口内失败暂缓、窗口外/缺失/解析失败不节流
+    #[test]
+    fn fail_retry_throttle_window() {
+        let mk = |secs_ago: i64| TodayStatus {
+            status: "fail".into(),
+            message: "网络超时".into(),
+            fail_kind: String::new(),
+            updated_at: (chrono::Local::now() - chrono::Duration::seconds(secs_ago))
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+        };
+        assert!(failed_recently(&mk(60)), "1 分钟前失败应节流");
+        assert!(!failed_recently(&mk(31 * 60)), "31 分钟前失败应放行");
+        // 未来时间戳（时钟回拨）不节流
+        assert!(!failed_recently(&mk(-120)));
+        // updated_at 缺失/解析失败不节流（宁多勿漏）
+        let no_ts = TodayStatus { status: "fail".into(), message: "x".into(), fail_kind: String::new(), updated_at: String::new() };
+        assert!(!failed_recently(&no_ts));
+        let bad_ts = TodayStatus { status: "fail".into(), message: "x".into(), fail_kind: String::new(), updated_at: "not-a-time".into() };
+        assert!(!failed_recently(&bad_ts));
+        // 非 fail 不节流
+        let ok = TodayStatus { status: "success".into(), message: String::new(), fail_kind: String::new(), updated_at: mk(60).updated_at };
+        assert!(!failed_recently(&ok));
+    }
+
+    /// 终态判定：成功/已签/跳过/风控失败终态；普通失败非终态
+    #[test]
+    fn is_settled_rules() {
+        let s = |st: &str, m: &str| TodayStatus { status: st.into(), message: m.into(), fail_kind: String::new(), updated_at: String::new() };
+        assert!(is_settled(PLAT_WB, &s("success", "")));
+        assert!(is_settled(PLAT_WB, &s("already", "")));
+        assert!(is_settled(PLAT_WB, &s("skip", "体验版未满足资格")));
+        assert!(is_settled(PLAT_WB, &s("fail", "account blocked")));
+        assert!(!is_settled(PLAT_WB, &s("fail", "网络超时")));
+    }
+}

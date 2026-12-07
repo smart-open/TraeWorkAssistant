@@ -570,8 +570,44 @@ pub fn startup_auto_checkin(app: &AppHandle, state: &AppState) {
             return;
         };
         fs_utils::app_log(&state2.data_dir, "WorkBuddy 启动补签：开始核验签到状态");
+        // 需求 2（启动补签按今日状态过滤，tasks/random_checkin.rs）：今日已签
+        //（success/already/skip）与风控类失败账号直接跳过不发网络请求，只补
+        // 未签到与普通失败账号（服务端 skip-checked 幂等仍保留兜底）
+        let all_uids: Vec<String> = crate::store::docs::wb_pool_load(&crate::store::db(&state2.data_dir))
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|x| x.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let plan = crate::tasks::random_checkin::filter_due(
+            &state2,
+            crate::tasks::random_checkin::PLAT_WB,
+            &all_uids,
+            false,
+        );
+        if plan.due.is_empty() && !all_uids.is_empty() {
+            fs_utils::app_log(
+                &state2.data_dir,
+                &format!(
+                    "WorkBuddy 启动补签：今日无待补账号（已签/终态 {}，风控忽略 {}），跳过",
+                    plan.settled, plan.risk_skipped
+                ),
+            );
+            return;
+        }
+        // all_uids 空（空池/读取失败）不过滤全量 fail-open（空池由轮次自身豁免；
+        // 读取失败时 fail-closed 会静默放弃整轮补签）
+        let opts = if all_uids.is_empty() {
+            CheckinOpts::daily()
+        } else {
+            CheckinOpts { uids: plan.due, ..CheckinOpts::daily() }
+        };
         // issue #134 方案1：后台轮次接入事件管线（此前空闭包，前端零显示撞锁不可辨）
-        let done = wb_checkin::run_checkin_round(&state2, &CheckinOpts::daily(), &mut |ev| {
+        let done = wb_checkin::run_checkin_round(&state2, &opts, &mut |ev| {
             emit_wb_event(&app2, ev);
         });
         let msg = format!(

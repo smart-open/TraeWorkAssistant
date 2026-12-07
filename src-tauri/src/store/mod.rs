@@ -19,6 +19,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+/// 单连接锁获取超时（卡死兜底）：`Store` 背后是进程内唯一的
+/// `Mutex<rusqlite::Connection>`，`busy_timeout` 只作用于跨进程 SQLITE_BUSY，
+/// 对进程内 Mutex 完全无效。一旦某条路径持锁读库期间再去等别的全局锁
+/// （典型：runtime 锁）形成环，就是永久挂起且无日志、无崩溃报告。
+/// 此处给锁获取设上限：超时快速失败并落日志，让调用方拿到明确错误，
+/// 而不是整机静默冻结。阈值远大于任何单次事务耗时（实测 25k 行表
+/// count/group-by/prune 均 <20ms），正常路径零影响。
+const CONN_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// 超时后轮询间隔（避免忙等；正常路径 try_lock 直接命中，不进入本分支）
+const CONN_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
 pub struct Store {
     conn: Mutex<rusqlite::Connection>,
     /// 数据根目录（供 docs 层写 app_log 等辅助用途；db_path 上两级）
@@ -94,12 +105,43 @@ impl Store {
         Ok(Arc::new(Store { conn: Mutex::new(conn), data_dir: data_dir.to_path_buf() }))
     }
 
+    /// 取连接锁（带超时，卡死兜底）：超时返回 Err 并落 app.log 留证，
+    /// 避免单连接 Mutex 被长占时整机永久挂起。
+    /// 中毒恢复沿用原语义（`into_inner`）：一次 panic 不应让后续查询全不可用。
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, String> {
+        let deadline = std::time::Instant::now() + CONN_LOCK_TIMEOUT;
+        loop {
+            match self.conn.try_lock() {
+                Ok(g) => return Ok(g),
+                // 中毒：取出内部值继续用（与原 unwrap_or_else(into_inner) 一致）
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        // 落日志：卡死现场最缺的就是「谁在等谁」，这条记录即证据
+                        crate::fs_utils::app_log(
+                            &self.data_dir,
+                            &format!(
+                                "[store] 数据库连接锁等待超时（{}s）：疑似锁序死锁或超长事务，本次操作已放弃（应用未冻结）",
+                                CONN_LOCK_TIMEOUT.as_secs()
+                            ),
+                        );
+                        return Err(format!(
+                            "数据库繁忙：连接锁等待超过 {}s（疑似锁序冲突），本次操作已放弃，请稍后重试",
+                            CONN_LOCK_TIMEOUT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(CONN_LOCK_POLL);
+                }
+            }
+        }
+    }
+
     /// 在连接上执行（串行化访问的统一出口）
     pub fn with_conn<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, String> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.lock_conn()?;
         f(&conn).map_err(|e| format!("SQLite 操作失败: {e}"))
     }
 
@@ -187,7 +229,7 @@ impl Store {
         f: impl FnOnce(&mut serde_json::Value) -> Result<bool, E>,
     ) -> Result<(), String> {
         use rusqlite::OptionalExtension;
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE;")
             .map_err(|e| format!("开启 kv[{key}] 写事务失败: {e}"))?;
         // 读-改-写全程入 catch_unwind（AssertUnwindSafe：f 与连接守卫非 UnwindSafe，

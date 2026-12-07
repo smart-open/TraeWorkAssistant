@@ -31,6 +31,18 @@ const CLIENT_PATH: &[u8] = b"main";
 /// 临时凭据文件名前缀（位于应用数据目录；启动时按此前缀清理残留）
 const TEMP_ACCOUNTS_PREFIX: &str = "trae_checkin_accounts_";
 
+/// 测试专用：vault 测试串行互斥守卫。
+///
+/// `VAULTS` 是进程级全局缓存，凡触碰它的测试（经 `load_accounts` /
+/// `save_accounts` 等入口）都应显式持有本守卫串行执行——不依赖「凭据全空 +
+/// 临时目录 pid 唯一」这类隐式前提。持锁至测试结束（guard 绑定到 `_guard`
+/// 局部变量）。
+#[cfg(test)]
+pub(crate) fn vault_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 单账号凭据记录（vault 内 JSON 序列化存储）
 #[derive(serde::Serialize, serde::Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct SecretEntry {

@@ -252,11 +252,11 @@ export default function GatewayHelpModal({ open, onClose }: { open: boolean; onC
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">多源同名模型（Trae/Buddy/BuddyAI 国际/Qoder/CodeArts/自定义）：</span>
-                按「调度策略中心」的节点链从左到右取首个健康池，后续节点作为跨池移交顺序；`auto` 在原位对其余未入链的可用池按 积分先到期 → 免费/低倍率 → 积分多 智能兜底。空链等同 `[auto]`。仅单源可用时直接路由该池。
+                按「调度策略中心」的节点链从左到右取首个健康池，后续节点作为跨池移交顺序；<code>auto</code> 在原位对其余未入链的可用池按 积分先到期 → 免费/低倍率 → 积分多 智能兜底。空链等同 <code>[auto]</code>。仅单源可用时直接路由该池。
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">模型节点链（per_model）：</span>
-                为单个模型固定节点顺序，严格按所写顺序执行，不 smart 重排，也不自动补尾（issue #239）；`auto` 可在链中任意位置展开其余可用池。
+                为单个模型固定节点顺序，严格按所写顺序执行，不 smart 重排，也不自动补尾（issue #239）；<code>auto</code> 可在链中任意位置展开其余可用池。
               </p>
               <p>
                 <span className="font-medium text-slate-600 dark:text-zinc-300">模型目录标注来源池：</span>
