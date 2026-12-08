@@ -70,10 +70,28 @@ fn normalized(mut s: GatewaySettings) -> GatewaySettings {
 /// SQLite 化（P2）：原 data/api_gateway_settings.json → kv 键 `api_gateway_settings`。
 pub fn load(data_dir: &Path) -> GatewaySettings {
     let store = crate::store::db(data_dir);
-    if let Some(text) = store.kv_get_raw("api_gateway_settings") {
-        if let Ok(s) = serde_json::from_str::<GatewaySettings>(&text) {
-            return normalized(s);
+    // R1 fail-closed（审查修复）：读库失败（lock_conn 超时兜底后现实可达）绝不
+    // 进入迁移分支——Default 落盘会把用户端口/host/默认模型静默重置（host 回
+    // 127.0.0.1 = 局域网访问静默失效）。本次回退内存默认值且不落盘，下次读取重试
+    match store.kv_get_raw_checked("api_gateway_settings") {
+        Err(e) => {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!("[api_gateway_settings] 读取失败，本次回退默认值且不落盘: {e}"),
+            );
+            return normalized(GatewaySettings {
+                port: default_port(),
+                host: default_host(),
+                default_model: String::new(),
+                updated_at: 0,
+            });
         }
+        Ok(Some(text)) => {
+            if let Ok(s) = serde_json::from_str::<GatewaySettings>(&text) {
+                return normalized(s);
+            }
+        }
+        Ok(None) => {}
     }
     // 一次性迁移：旧字段缺失/损坏均回退默认值（read_json 语义一致）
     let legacy: serde_json::Value = store.kv_get("app_settings");

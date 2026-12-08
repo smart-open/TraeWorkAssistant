@@ -1,12 +1,11 @@
-//! CodeArts OAuth 凭据定时刷新兜底（对齐 qoder_refresh；间隔可配 1..=6h，默认 1h
-//! —— issue #236：STS 临时凭据有效期约 2h，旧 6h 间隔长于凭据寿命）。
+//! CodeArts OAuth 凭据定时刷新兜底（对齐 qoder_refresh）。
 //!
 //! 现有 `ensure_fresh_creds` 为「用时惰性刷新」（请求前临期才刷，窗口 30min）：
 //! 应用长开但用户不触发请求时，凭证可能静默过期；且 30min 窗口太短，一旦
 //! refresh_token 因他进程争抢被消耗（STS5.1806「has been used」），健康账号
 //! 立即掉线。本任务后台兜底：
-//! - 按配置间隔（默认 1h，环境配置页可调）遍历池内 OAuth 账号，提前 7h 窗口
-//!   执行续期（窗口 > 间隔上限保证必命中）；
+//! - 调度间隔可配 1..=6h，默认 1h（issue #236），遍历池内 OAuth 账号，提前 7h
+//!   窗口执行续期（窗口 > 间隔上限保证必命中）；
 //! - 跨进程互斥：安装版调度 tick 与 CLI `--task-run` 同刻刷新同账号会以同一
 //!   refresh_token 轮换，后到者拿到失效 token 被误标 needs_relogin（实测事故根因）；
 //! - 永久失败（refresh_token 被拒/无续期材料）：落池 needs_relogin 徽标，停止
@@ -64,7 +63,7 @@ fn renew_account(state: &AppState, acct_id: &str) -> RenewOutcome {
         return RenewOutcome::Permanent("凭据缺少续期材料（refresh_token/verifier/DPoP key）".into());
     }
     // 进程内互斥（`ensure_fresh_creds` 用同一把锁，避免与请求热路径并发刷新）。
-    // 传与门槛一致的 7h 窗口（否则内部 30min 窗口小于外部续期间隔，兜底落空）。
+    // 传与门槛一致的 7h 窗口（否则内部 30min 窗口小于外部间隔上限 6h，兜底落空）。
     let creds = match codearts_common::ensure_fresh_creds_with_lead(data_dir, acct_id, lead) {
         Ok(c) => c,
         Err(e) => {

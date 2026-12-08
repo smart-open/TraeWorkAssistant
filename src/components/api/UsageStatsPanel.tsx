@@ -354,6 +354,10 @@ export default function UsageStatsPanel() {
         acc.prompt += d.prompt_tokens;
         acc.completion += d.completion_tokens;
         acc.cached += d.cached_tokens ?? 0;
+        // issue #251：get_session_usage 请求级回查对账值（独立维度，不与 cached 混算）
+        acc.reconciled += d.reconciled_cached_tokens ?? 0;
+        // 回查口径命中率分母（同一账单快照的 input 差值，与 reconciled 同源）
+        acc.reconciledInput += d.reconciled_input_tokens ?? 0;
         acc.weightedDuration += d.avg_duration_ms * d.total_requests;
         acc.ttfbSamples += d.ttfb_samples ?? 0;
         acc.weightedTtfb += (d.avg_ttfb_ms ?? 0) * (d.ttfb_samples ?? 0);
@@ -385,6 +389,8 @@ export default function UsageStatsPanel() {
         prompt: 0,
         completion: 0,
         cached: 0,
+        reconciled: 0,
+        reconciledInput: 0,
         weightedDuration: 0,
         ttfbSamples: 0,
         weightedTtfb: 0,
@@ -402,6 +408,11 @@ export default function UsageStatsPanel() {
       topModels,
       latencyModels,
       successRate: t.requests > 0 ? ((t.ok / t.requests) * 100).toFixed(1) : '—',
+      // 回查口径缓存命中率（issue #251：Δcache/Δinput 同源差值对；取不到保持 undefined）
+      reconciledHitRate:
+        t.reconciled > 0 && t.reconciledInput > 0
+          ? ((t.reconciled / t.reconciledInput) * 100).toFixed(1)
+          : undefined,
       avgDuration: t.requests > 0 ? Math.round(t.weightedDuration / t.requests) : 0,
       avgTtfb: t.ttfbSamples > 0 ? Math.round(t.weightedTtfb / t.ttfbSamples) : undefined,
       p95Ttfb: maxOptList(usage.map((d) => d.p95_ttfb_ms)),
@@ -500,7 +511,11 @@ export default function UsageStatsPanel() {
             // Trae 池 2026-10-28 起上游 token_usage 事件显式下发 cached_tokens=0（账单侧
             // 正常计费，issue #169）；有缓存落库（cached_tokens>0 的历史数据或缓存正常的
             // 池）时展示转发口径缓存值辅助识别
-            (summary.cached > 0 ? ` / 缓存读取 ${fmtTokens(summary.cached)}` : '')
+            (summary.cached > 0 ? ` / 缓存读取 ${fmtTokens(summary.cached)}` : '') +
+            // issue #251：session 级账单差值对账值（独立维度；Trae 池 SSE 恒 0 时真实命中在此）
+            (summary.reconciled > 0 ? ` / 实时回查缓存 ${fmtTokens(summary.reconciled)}` : '') +
+            // 回查口径命中率（Δcache/Δinput 同源差值对；取不到不显示，不降级成 0%）
+            (summary.reconciledHitRate != null ? ` / 回查命中率 ${summary.reconciledHitRate}%` : '')
           }
         />
         <StatCard

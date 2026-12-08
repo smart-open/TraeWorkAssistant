@@ -1015,18 +1015,58 @@ fn main() {
 
             // 启动静默签到（T11）：延迟 60s 后对未签到账号自动执行一轮签到，
             // 复用托盘签到链路（含防重入锁，与手动/托盘签到天然互斥）；
-            // skip_checked_in=true 保证幂等，重复开机不会重复签
-            if settings.silent_checkin {
+            // skip_checked_in=true 保证幂等，重复开机不会重复签。
+            // issue #255：trae_checkin_enabled 为 Trae 自动签到总开关（对齐 WB
+            // auto_checkin 同管调度+启动补签先例）——总开关关闭时启动静默签到
+            // 一并停用（silent_checkin 为启动路径子开关）
+            if settings.silent_checkin && settings.trae_checkin_enabled {
                 let app2 = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(60));
                     let st = app2.state::<AppState>();
                     fs_utils::app_log(&st.data_dir, "静默签到：启动延迟到期，开始检查签到");
-                    let opts = commands::checkin::CheckinOpts {
-                        scope: "all".into(),
-                        user_ids: None,
-                        skip_checked_in: true,
-                        skip_expired: false,
+                    // 需求 2（启动补签按今日状态过滤，tasks/random_checkin.rs）：
+                    // 今日已签（success/already）账号跳过不发网络请求，只补未签与
+                    // 普通失败账号（Trae 结果表无 message，风控类失败由服务端幂等
+                    // skip_checked_in 与调度器既有分类兜底）
+                    let all_uids: Vec<String> = crate::vault::load_accounts(&st)
+                        .accounts
+                        .iter()
+                        .map(|a| a.user_id.clone().unwrap_or_default())
+                        .filter(|u| !u.is_empty())
+                        .collect();
+                    let plan = crate::tasks::random_checkin::filter_due(
+                        &st,
+                        crate::tasks::random_checkin::PLAT_TRAE,
+                        &all_uids,
+                        false,
+                    );
+                    if plan.due.is_empty() && !all_uids.is_empty() {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!(
+                                "静默签到：今日无待补账号（已签 {}），跳过",
+                                plan.settled
+                            ),
+                        );
+                        return;
+                    }
+                    // all_uids 空（无账号/读取失败）回退全量 fail-open（对齐其他平台
+                    // 启动补签口径；无账号轮次自然空转）
+                    let opts = if all_uids.is_empty() {
+                        commands::checkin::CheckinOpts {
+                            scope: "all".into(),
+                            user_ids: None,
+                            skip_checked_in: true,
+                            skip_expired: false,
+                        }
+                    } else {
+                        commands::checkin::CheckinOpts {
+                            scope: "selected".into(),
+                            user_ids: Some(plan.due),
+                            skip_checked_in: true,
+                            skip_expired: false,
+                        }
                     };
                     if let Err(e) = commands::checkin::start_checkin_core(&app2, &st, opts, true) {
                         fs_utils::app_log(&st.data_dir, &format!("静默签到失败: {e}"));

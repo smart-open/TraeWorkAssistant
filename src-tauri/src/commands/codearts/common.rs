@@ -66,6 +66,9 @@ pub struct CodeartsSettings {
     pub auto_checkin: bool,
     #[serde(default = "default_checkin_hhmm")]
     pub checkin_hhmm: String,
+    /// 每日签到随机时刻开关（默认关 = 固定时刻调度；tasks/random_checkin.rs）
+    #[serde(default)]
+    pub checkin_random: bool,
     /// Token 定时续期开关（默认开）：调度器 codearts-refresh 按配置间隔惰性兜底
     /// 刷新临期 OAuth 凭证（lazy 7h 窗口；真正是否刷新由到期时间判定，轮换次数不增加）。
     /// 关闭后仅签到/同步等任务内部各自的刷新链路仍生效
@@ -73,8 +76,8 @@ pub struct CodeartsSettings {
     pub token_renew_enabled: bool,
     /// Token 续期调度间隔（小时，1..=6，默认 1；issue #236）：STS 临时凭据有效期
     /// 仅约 2h，旧默认 6h 长于凭据寿命——新导入临期账号在无请求触发用时刷新时
-    /// 可能在下一次调度前先过期。间隔必须 ≤6h（lazy 窗口 7h > 间隔上限才保证必命中），
-    /// 非法值在调度器侧 clamp 回 1..=6（0/负值→1，>6→6）
+    /// 可能在下一次调度前先过期。间隔必须 ≤6h（lazy 窗口 7h > 间隔才保证必命中），
+    /// 非法值 clamp 回 1..=6（0/负值→1，>6→6；调度器与 settings_set 入口同口径）
     #[serde(default = "default_renew_interval_hours")]
     pub token_renew_interval_hours: i64,
     /// 官方用量数据同步模式（对齐各平台积分同步五模式，默认 daily）：
@@ -115,6 +118,7 @@ impl Default for CodeartsSettings {
         Self {
             auto_checkin: true,
             checkin_hhmm: default_checkin_hhmm(),
+            checkin_random: false,
             token_renew_enabled: true,
             token_renew_interval_hours: default_renew_interval_hours(),
             usage_sync_mode: default_usage_sync_mode(),
@@ -208,6 +212,11 @@ pub fn codearts_settings_set(state: State<AppState>, patch: CodeartsSettings) ->
         "daily" => crate::commands::misc::validate_hhmm(&patch.usage_sync_hhmm)?,
         other => return Err(format!("usage_sync_mode 非法档位: {other}（合法集 off/hourly/every_hours/daily）")),
     }
+    // 审查修复：续期间隔入口归一（与调度器 clamp 1..=6 同口径，归一落库而非
+    // 拒绝式，避免破坏旧前端 patch 流——手编 API 落 0/99 时设置页回显与实际
+    // 运行值不一致）
+    let mut patch = patch;
+    patch.token_renew_interval_hours = patch.token_renew_interval_hours.clamp(1, 6);
     crate::store::db(&state.data_dir).kv_set("codearts_settings", &patch)
 }
 

@@ -829,9 +829,9 @@ pub fn resolve_target(
     // issue #184 修复（可观测性）：降级改写模型名必须落 app_log——
     // 此前改写零日志，用户请求 A 实际服务 B 完全无感知，无从排查。
     // 此处为选池前的候选改写（改写候选未必最终中选），日志注明
-    // 「实际生效以选池结果为准」，避免被读作已降级生效。
-    // CN/Intl 两域候选改写合并为单行落盘：单请求一行、不误读为两次降级
-    if !downgrade_reason.is_empty() && (buddy_final_model != r.model || buddy_final_intl != r.model) {
+    // 「实际生效以选池结果为准」，避免被读作已降级生效
+    // 审查修复：候选改回请求原名（候选 == model）时无实际改写发生，不落日志
+    if !downgrade_reason.is_empty() && buddy_final_model != r.model && buddy_final_model != model {
         crate::fs_utils::app_log(
             &state.data_dir,
             &format!(
@@ -1155,7 +1155,7 @@ pub fn resolve_target(
                 // 改写时 reason 非空 ≠ served 必变，再比对实际 served 模型防误标
                 let degraded = if matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
                     && !downgrade_reason.is_empty()
-                    && sticky_served != r.model
+                    && sticky_served != model
                 {
                     Some(downgrade_reason)
                 } else {
@@ -1365,16 +1365,10 @@ pub fn resolve_target(
     if let Some((pool, win_model, effort_hint, max_mode_hint)) = win {
         // issue #239 可观测：降级实际生效且胜出池为 Buddy 源（Buddy/BuddyAi，
         // 双收录模型可落国际池）时，落逐请求 served 明细行——客户端请求模型
-        // ≠ 实际服务模型据此可辨，与候选改写行（选池前）形成两级日志。
-        // 审查修复（Medium）：CN/Intl 候选可非对称改写（一域改写另一域回落），
-        // downgrade_reason 非空 ≠ served 必变——再比对实际 served 模型：
-        // Buddy 池看 CN 域 final（buddy_final_model）、BuddyAi 池看 Intl 域
-        // final（buddy_final_intl），防「路由到未改写域 → served=原模型」被误标
-        let served_differs = matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
-            && win_model != r.model;
+        // ≠ 实际服务模型据此可辨，与候选改写行（选池前）形成两级日志
         let degraded = if matches!(pool, TargetPool::Buddy | TargetPool::BuddyAi)
             && !downgrade_reason.is_empty()
-            && served_differs
+            && win_model != model
         {
             Some(downgrade_reason)
         } else {
@@ -4379,55 +4373,39 @@ mod tests {
         assert_eq!(r.degraded, None, "未实际改写 → degraded = None");
     }
 
-    /// 审查修复（Medium）回归：CN/Intl 候选非对称改写（一域改写另一域回落原模型）
-    /// 时 degraded 不得误标——路由到未改写域 → served = 原模型 → degraded = None；
-    /// 路由到已改写域 → served = 候选 → degraded = Some("bg")。
-    /// 场景：CN 目录含 hy4-preview（改写命中），Intl 目录仅含 glm-5.3（无更廉候选
-    /// → intl_final 回落原模型）。wb 开 → Buddy 池 served=hy4-preview 误标不再；
-    /// wb 关 + intl 开 → BuddyAi 池 served=glm-5.3 但 reason 非空（修复前误标 Some）
+    /// 审查回归（#239 同源）：双收录模型 + CN/Intl 候选非对称改写时，degraded
+    /// 须比对实际 served 模型——降级候选在 Intl 域回落原模型（BuddyAi 池 served
+    /// 未变）时不得误标 degraded，否则可观测数据失真。
     #[test]
     fn t239_asymmetric_downgrade_degraded_tracks_served() {
-        use std::sync::atomic::Ordering;
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let bg_body = || {
             json!({"model": "glm-5.3", "max_tokens": 16,
                    "messages": [{"role": "user", "content": "生成标题"}]})
         };
-
-        // CN 目录：glm-5.3 + 低价候选 hy4-preview；Intl 目录：仅 glm-5.3
-        let seed_intl = |f: &Fixture| {
-            crate::store::db(&f.dir)
-                .kv_set(
-                    super::super::wb_catalog::BUDDY_AI_CATALOG_KEY,
-                    &json!({"models": [
-                        {"id": "glm-5.3", "display": "glm-5.3", "context_length": 128000,
-                         "max_tokens": 64000, "supports_image": false,
-                         "supported_efforts": ["low","medium","high"], "rate": 0.5}
-                    ]}),
-                )
-                .unwrap();
-            super::super::config_cache::invalidate(&f.dir, super::super::wb_catalog::BUDDY_AI_CATALOG_KEY);
-        };
-
-        // ① 路由到已改写域（Buddy，CN final=hy4-preview）→ degraded = Some("bg")
-        let f = fixture(&["glm-5.3"], Some(&["glm-5.3", "hy4-preview"]), Some(&policy_default()));
-        f.seed_healthy(false);
-        f.state.buddy_ai_enabled.store(true, Ordering::Relaxed);
-        f.state.wb_bg_downgrade.store(true, Ordering::Relaxed);
-        super::super::unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
-        seed_intl(&f);
+        // 白名单含 hy3 → CN 域（Buddy 池）降级改写生效、served 实际变化
+        // （双收录 → 候选限 CN∩Intl，hy3 为交集内候选）
+        super::super::unified_catalog::save_whitelist(&f.dir, &["hy3".to_string()]).unwrap();
         let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
-        assert_eq!(r.pool, TargetPool::Buddy);
-        assert_eq!(r.model, "hy4-preview");
-        assert_eq!(r.degraded, Some("bg"), "served 已改写 → 正常标注");
+        assert_eq!(r.model, "hy3", "白名单含 hy3 → CN 域降级改写生效");
+        assert_eq!(r.degraded, Some("bg"), "served 实际变化 → 标注 degraded");
 
-        // ② 路由到未改写域（BuddyAi，Intl final 回落 glm-5.3）→ degraded = None
-        //    （修复前：reason 非空 + BuddyAi 胜出 → 误标 Some("bg")）
-        let f2 = fixture(&["glm-5.3"], Some(&["glm-5.3", "hy4-preview"]), Some(&policy_default()));
-        f2.state.wb_enabled.store(false, Ordering::Relaxed);
-        f2.state.trae_enabled.store(false, Ordering::Relaxed);
-        f2.state.buddy_ai_enabled.store(true, Ordering::Relaxed);
-        f2.state.wb_bg_downgrade.store(true, Ordering::Relaxed);
-        f2.state.buddy_ai_pool.sync_from_wb(
+        // 白名单仅含 hy4-preview（仅 CN 收录）→ Intl 域候选集为空回落原模型：
+        // BuddyAi 池 served 未变，不得误标 degraded
+        super::super::unified_catalog::save_whitelist(&f.dir, &["hy4-preview".to_string()])
+            .unwrap();
+        // 关 Buddy 池并种 buddy-ai 健康账号，强制请求落 BuddyAi 池（非对称场景）
+        f.state
+            .wb_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        f.state.buddy_ai_pool.sync_from_wb(
             &[super::super::pool::WbSyncAccount {
                 uid: "g1".into(),
                 name: "intl".into(),
@@ -4443,14 +4421,12 @@ mod tests {
             }],
             &["g1".to_string()],
         );
-        super::super::unified_catalog::save_whitelist(&f2.dir, &[]).unwrap();
-        seed_intl(&f2);
-        let r2 = resolve_target(&f2.state, "glm-5.3", &bg_body(), None, false).unwrap();
-        assert_eq!(r2.pool, TargetPool::BuddyAi);
-        assert_eq!(r2.model, "glm-5.3", "Intl 目录无更廉候选 → served 回落原模型");
+        let r = resolve_target(&f.state, "glm-5.3", &bg_body(), None, false).unwrap();
+        assert_eq!(r.pool, TargetPool::BuddyAi, "Buddy 不可用 → 落 BuddyAi 池");
+        assert_eq!(r.model, "glm-5.3", "Intl 域候选 ∩ 白名单为空 → 回落原模型");
         assert_eq!(
-            r2.degraded, None,
-            "served 未变 → 不得误标 degraded（非对称改写形态）"
+            r.degraded, None,
+            "served 未变 → 不得误标 degraded（非对称改写防失真）"
         );
     }
 

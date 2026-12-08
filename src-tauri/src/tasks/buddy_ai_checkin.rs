@@ -1166,8 +1166,37 @@ fn sanitize_err_body(body: &str) -> String {
 pub fn run_checkin_round(
     state: &AppState,
     runtime: Option<&std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>,
+    uids: Option<Vec<String>>,
     emit: &mut dyn FnMut(&Value),
 ) -> Value {
+    // 跨进程互斥（审查修复）：新增 CLI --task-run buddy-ai-checkin 臂后，GUI 调度器
+    // /UI/启动补跑与 CLI 手工触发可跨进程并发整轮——try_acquire_buddy_ai_round 仅
+    // 进程内 atomic CAS（独立进程恒成功），而结果落库为 load→改→save 无跨进程锁，
+    // 并发会丢行 + 同账号六步链重复请求。对齐 qoder_checkin::run_checkin_round 先例：
+    // 3s 等待区分「瞬时竞争」（短暂等待后获取）与「对方长跑」（放弃跳过，重试幂等
+    // 无损失）；抢锁失败方 emit done + skipped_busy（调度器据此不记当日已跑）。
+    // 机制性失败（CreateFailed/WaitFailed）落日志人工排查，Busy 不落（防 tick 刷屏）
+    let (_cross_round, lock_fail) = crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(
+        &state.data_dir,
+        "buddy-ai",
+        "round",
+        3_000,
+    );
+    let Some(_cross_round) = _cross_round else {
+        let reason = lock_fail.as_ref().map(|f| f.describe()).unwrap_or_default();
+        if lock_fail.as_ref() != Some(&crate::tasks::qoder_common::CrossProcLockFail::Busy) {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!("[buddy-ai] 打卡轮次锁获取失败：{reason}"),
+            );
+        }
+        let done = json!({
+            "type": "done", "ok": 0, "already": 0, "failed": 0,
+            "skipped_busy": true,
+        });
+        emit(&done);
+        return done;
+    };
     // 花名册经 buddy_ai.rs 公开 helper
     // 仅含凭证账号参与（无凭证跳过——手工导入无 rt 也打不了卡）
     let store = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir);
@@ -1176,7 +1205,7 @@ pub fn run_checkin_round(
     // P3-11 审查修复：roster 四元组携带 proxy_url——按账号独立出口代理（口径对齐
     // wb_checkin::run_round；同账号 wb 签到已走 proxy 而 buddy-ai 打卡直连，出口
     // 不一致本身是风控画像信号）。None/空 = 直连
-    let accounts: Vec<(String, String, String, Option<String>)> = roster
+    let mut accounts: Vec<(String, String, String, Option<String>)> = roster
         .into_iter()
         .filter(|(id, _, _, _)| {
             tokens
@@ -1187,6 +1216,10 @@ pub fn run_checkin_round(
                 .unwrap_or(false)
         })
         .collect();
+    // 账号过滤（随机签到模式到期子集；None/空 = 全量，对齐 wb/qoder opts.uids 语义）
+    if let Some(list) = uids.filter(|l| !l.is_empty()) {
+        accounts.retain(|(id, _, _, _)| list.iter().any(|u| u == id));
+    }
     // 审查 #15：空池空轮打 skipped_empty_pool 标记——调度器 tick 据此不 mark_run
     //（mark_run 固化「当日已跑」，当日新增账号会失去调度补打）；事件流契约不变
     //（start/done 齐备，UI/CLI 零改动），结果落库亦跳过（无事件可记）

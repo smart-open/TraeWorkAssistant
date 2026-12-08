@@ -162,6 +162,15 @@ pub fn accounts_export_raw(
     state: State<AppState>,
     ids: Option<Vec<String>>,
 ) -> Result<serde_json::Value, String> {
+    accounts_export_raw_impl(&state, ids)
+}
+
+/// 实现体拆出（与 renew_due_accounts_impl 同模式）：State 解引用后纯 &AppState，
+/// 供单测直接构造临时目录调用（ids 过滤回归锁定）。
+fn accounts_export_raw_impl(
+    state: &AppState,
+    ids: Option<Vec<String>>,
+) -> Result<serde_json::Value, String> {
     let accounts = crate::vault::load_accounts(&state);
     let groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
     let device_map: DeviceMap = crate::store::docs::device_map_load(&crate::store::db(&state.data_dir));
@@ -3004,16 +3013,19 @@ mod tests {
     }
 
     // ── renew_due_accounts_impl 批量续期编排测试（issue #27）───────────────
-    // 约束：VAULT 为进程级单例（首个 open() 绑定目录），且「临期触发刷新」分支
-    // 会发起真实网络请求——故全部断言共用一个临时目录，且只种可离线判定的账号
-    // （无 rt / 已失效 / JWT 新鲜）；网络刷新成功路径不入单测（联调覆盖）。
+    // 约束：vault 全局缓存 VAULTS 按 data_dir 分条缓存（load/save_accounts 触碰），
+    // 「临期触发刷新」分支会发起真实网络请求——故全部断言共用一个临时目录，且只种
+    // 可离线判定的账号（无 rt / 已失效 / JWT 新鲜）；网络刷新成功路径不入单测
+    // （联调覆盖）。vault_test_guard 与同文件 ids 导出测试互斥串行（全仓仅此两个
+    // 测试触碰 VAULTS）。
     #[test]
     fn test_renew_due_accounts_skip_branches_and_counts() {
+        let _vault_guard = crate::vault::vault_test_guard();
         let dir = std::env::temp_dir()
             .join(format!("aiwork_renew_orch_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(dir.join("data"));
         let state = crate::state::AppState {
-            data_dir: dir,
+            data_dir: dir.clone(),
             jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -3063,5 +3075,73 @@ mod tests {
                 .any(|d| d.as_str().unwrap_or("").contains("invalid")),
             "失效账号应出现在明细中（提示重新 OAuth 登录）"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── accounts_export_raw ids 过滤回归（批量导出正确性核心）────────────────
+    // 三形态：None=整池（旧行为不变）/ Some(空)=空列表 / 部分命中=仅命中账号且
+    // 未命中 id 不外流。凭据全空 → vault 无写入路径（save_accounts 零凭据可写），
+    // 离线可跑；vault_test_guard 串行互斥隔离 vault 全局缓存，末尾清理临时目录。
+    #[test]
+    fn accounts_export_raw_ids_filter_none_empty_partial() {
+        // 串行互斥（显式声明消除隐式依赖）：本测试触碰 vault 全局缓存 VAULTS，
+        // 与其他 vault 测试经 vault_test_guard 串行，不依赖「凭据全空 + 目录
+        // pid 唯一」前提；guard 持有至测试结束。
+        let _vault_guard = crate::vault::vault_test_guard();
+        let dir = std::env::temp_dir()
+            .join(format!("aiwork_export_ids_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let state = crate::state::AppState {
+            data_dir: dir.clone(),
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        };
+        let acc = |name: &str, uid: &str| RawAccount {
+            name: name.into(),
+            user_id: Some(uid.into()),
+            ..Default::default()
+        };
+        let mut f = AccountsFile {
+            accounts: vec![acc("a", "uid-a"), acc("b", "uid-b"), acc("c", "uid-c")],
+        };
+        crate::vault::save_accounts(&state, &mut f).unwrap();
+
+        // ① None → 整池导出
+        let v = accounts_export_raw_impl(&state, None).unwrap();
+        assert_eq!(v["accountCount"].as_u64(), Some(3), "ids=None 导出全部账号");
+        assert_eq!(v["accounts"].as_array().unwrap().len(), 3);
+
+        // ② Some(空) → 空账号列表（显式空选 = 什么都不导）
+        let v = accounts_export_raw_impl(&state, Some(vec![])).unwrap();
+        assert_eq!(v["accountCount"].as_u64(), Some(0), "ids=Some([]) 导出空列表");
+        assert_eq!(v["accounts"].as_array().unwrap().len(), 0);
+
+        // ③ 部分命中 → 仅命中账号；未命中 id 不外流
+        let v = accounts_export_raw_impl(
+            &state,
+            Some(vec!["uid-a".into(), "uid-c".into(), "uid-gone".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            v["accountCount"].as_u64(),
+            Some(2),
+            "部分命中：陈旧 id（uid-gone）被过滤，仅命中 a/c"
+        );
+        let uids: Vec<&str> = v["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["userId"].as_str().unwrap_or(""))
+            .collect();
+        assert!(uids.contains(&"uid-a") && uids.contains(&"uid-c"), "命中账号在列: {uids:?}");
+        assert!(!uids.contains(&"uid-b") && !uids.contains(&"uid-gone"), "未命中 id 不外流: {uids:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

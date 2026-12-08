@@ -227,6 +227,10 @@ pub struct Settings {
     /// 审查修复 2026-11-18 #3：读取侧 clamp 1..=600，误配极大值不会拖死整轮签到）
     #[serde(default)]
     pub doubao_probe_keepalive_wait_secs: Option<u64>,
+    /// Trae 每日签到调度开关（issue #255，默认开）：调度器 trae-checkin 与
+    /// CLI 计划任务（--task-run checkin）共用；state::settings 对零值统一回填默认开
+    #[serde(default = "default_true")]
+    pub trae_checkin_enabled: bool,
     /// Trae 每日签到调度触发时刻 HH:MM（默认 09:00，环境配置页可改；
     /// Windows 计划任务注册时间复用该值）
     #[serde(default = "default_trae_checkin_hhmm")]
@@ -239,6 +243,21 @@ pub struct Settings {
     /// 签到与成长两轮共用同一配置）
     #[serde(default)]
     pub wb_checkin_gap_secs: Option<u64>,
+    // ── 每日签到随机时刻（防风控）：开启后每天为每个账号确定性规划一个随机
+    // 签到时刻（白天为主，账号 ≥5 固定 1 个晚间；tasks/random_checkin.rs），
+    // 固定签到时刻不再参与调度判定 ──
+    /// Trae 每日签到随机时刻开关（默认关 = 固定时刻调度）
+    #[serde(default)]
+    pub trae_checkin_random: bool,
+    /// WorkBuddy 每日签到随机时刻开关（默认关）
+    #[serde(default)]
+    pub wb_checkin_random: bool,
+    /// 豆包每日签到随机时刻开关（默认关）
+    #[serde(default)]
+    pub doubao_checkin_random: bool,
+    /// Buddy 国际版每日打卡随机时刻开关（默认关）
+    #[serde(default)]
+    pub buddy_ai_checkin_random: bool,
     /// Qoder 签到多账号间隔秒（默认 3s；任务配置页可改，0 = 关闭）
     #[serde(default)]
     pub qoder_checkin_gap_secs: Option<u64>,

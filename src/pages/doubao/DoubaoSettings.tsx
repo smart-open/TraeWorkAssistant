@@ -54,6 +54,8 @@ export default function DoubaoSettings() {
   const [checkinTaskTime, setCheckinTaskTime] = useState('09:15');
   const [checkinTaskState, setCheckinTaskState] = useState<'loading' | 'registered' | 'not_registered' | 'error'>('loading');
   const [checkinTaskTimeShown, setCheckinTaskTimeShown] = useState('');
+  // 随机签到（doubao_checkin_random）：开启后每天为每账号规划随机时刻，固定时刻不生效
+  const [checkinRandom, setCheckinRandom] = useState(false);
   const [checkinRunning, setCheckinRunning] = useState(false);
   const [checkinEnabled, setCheckinEnabled] = useState(true);
   // 输入框对齐真实注册时刻（审查修复：恢复基线防呆——已注册 15:00 的用户打开页面
@@ -120,7 +122,7 @@ export default function DoubaoSettings() {
     }
   };
 
-  // 应用内调度器 doubao-checkin 开关（默认开）
+  // 应用内调度器 doubao-checkin 开关（默认开；issue #255 起同步停用 CLI 计划任务触发）
   const toggleCheckinEnabled = async (v: boolean) => {
     setCheckinEnabled(v);
     try {
@@ -129,7 +131,7 @@ export default function DoubaoSettings() {
         'success',
         v
           ? '已开启：应用内调度恢复每日自动签到'
-          : `已关闭：应用内调度不再执行每日自动签到${platform === 'windows' ? '（不影响已注册的 Windows 计划任务）' : ''}`,
+          : `已关闭：应用内调度与启动补签不再执行每日自动签到${platform === 'windows' ? '；已注册的 Windows 计划任务同样停用（到点自动跳过，零网络请求）' : ''}`,
       );
     } catch (err) {
       setCheckinEnabled(!v);
@@ -271,6 +273,18 @@ export default function DoubaoSettings() {
     }
   };
 
+  // 随机签到开关（doubao_checkin_random）：对齐 toggleCheckinEnabled 的失败回滚模式
+  const changeCheckinRandom = async (v: boolean) => {
+    setCheckinRandom(v);
+    try {
+      await saveSettings({ doubao_checkin_random: v });
+      pushToast('success', v ? '已开启：每天为每个账号规划随机签到时刻（白天为主）' : '已关闭：恢复每日固定时刻签到');
+    } catch (err) {
+      setCheckinRandom(!v);
+      pushToast('error', `保存设置失败：${String(err)}`);
+    }
+  };
+
   const refreshTaskStatus = async () => {
     try {
       const s = await api.doubao.taskStatus();
@@ -348,6 +362,7 @@ export default function DoubaoSettings() {
       setKeepaliveEnabled(settings.doubao_keepalive_enabled !== false);
       setQuotaEnabled(settings.doubao_quota_enabled !== false);
       setCheckinEnabled(settings.doubao_checkin_enabled !== false);
+      setCheckinRandom(settings.doubao_checkin_random === true);
       setProbeAutoKeepalive(settings.doubao_probe_auto_keepalive !== false);
       if (cur.sync_mode && cur.sync_mode !== prev.sync_mode) setSyncMode(cur.sync_mode);
       if (cur.sync_hours && cur.sync_hours !== prev.sync_hours) setSyncHours(cur.sync_hours);
@@ -372,7 +387,7 @@ export default function DoubaoSettings() {
       void refreshCheckinTaskStatus();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings?.doubao_path, settings?.doubao_renew_url, settings?.doubao_quota_url, settings?.doubao_snapshot_include_idb, settings?.doubao_keepalive_enabled, settings?.doubao_quota_enabled, settings?.doubao_checkin_enabled, settings?.doubao_checkin_hhmm, settings?.doubao_sync_mode, settings?.doubao_sync_hours, settings?.doubao_sync_hhmm, settings?.doubao_probe_auto_keepalive, settings?.doubao_probe_keepalive_wait_secs]);
+  }, [settings?.doubao_path, settings?.doubao_renew_url, settings?.doubao_quota_url, settings?.doubao_snapshot_include_idb, settings?.doubao_keepalive_enabled, settings?.doubao_quota_enabled, settings?.doubao_checkin_enabled, settings?.doubao_checkin_hhmm, settings?.doubao_checkin_random, settings?.doubao_sync_mode, settings?.doubao_sync_hours, settings?.doubao_sync_hhmm, settings?.doubao_probe_auto_keepalive, settings?.doubao_probe_keepalive_wait_secs]);
 
   const detect = async () => {
     setDetecting(true);
@@ -957,34 +972,52 @@ export default function DoubaoSettings() {
             )}
           </div>
 
-          {/* 应用内每日签到调度开关 */}
-          <label className="flex cursor-pointer items-start gap-2.5">
+          {/* 应用内每日签到调度开关（审查修复：label 不得嵌套——外层 label 包内层
+              输入时点击内层会连带触发外层 checkbox（HTML 激活行为冒泡），随机签到
+              会误切自动签到；两开关均即时落库，一次点击会静默改两个持久化设置） */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="flex cursor-pointer items-center gap-2.5">
+              <input
+                type="checkbox"
+                checked={checkinEnabled}
+                onChange={(e) => void toggleCheckinEnabled(e.target.checked)}
+                className="h-4 w-4 shrink-0 accent-rose-500"
+              />
+              <span className="font-medium text-slate-600 dark:text-zinc-200">应用内每日签到调度（每日</span>
+            </label>
             <input
-              type="checkbox"
-              checked={checkinEnabled}
-              onChange={(e) => void toggleCheckinEnabled(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-rose-500"
+              type="time"
+              value={checkinHhmmDraft}
+              onChange={(e) => saveCheckinHhmm(e.target.value)}
+              onBlur={commitCheckinHhmm}
+              disabled={checkinRandom || !checkinEnabled}
+              className="input h-7 !w-28 text-xs"
+              aria-label="应用内签到调度时刻"
+              title={
+                checkinRandom
+                  ? '随机签到开启期间固定时刻不生效'
+                  : !checkinEnabled
+                    ? '每日定时签到已关闭，启用后可配置触发时刻'
+                    : undefined
+              }
             />
-            <span>
-              <span className="font-medium text-slate-600 dark:text-zinc-200">
-                应用内每日签到调度（每日
-                <input
-                  type="time"
-                  value={checkinHhmmDraft}
-                  onChange={(e) => saveCheckinHhmm(e.target.value)}
-                  onBlur={commitCheckinHhmm}
-                  className="input mx-1 h-7 !w-28 align-middle text-xs"
-                  aria-label="应用内签到调度时刻"
-                />
-                ）
-              </span>
-              <span className="mt-0.5 block leading-relaxed">
-                {/* macOS 兼容：「每日任务」schtasks 卡仅 Windows 渲染，跨平台引用不可见元素会误导 */}
-                {`关闭后应用内调度器不再执行每日自动签到${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}。`}
-                无豆包账号时自动跳过，不记失败、不推送通知。
-              </span>
-            </span>
-          </label>
+            <span className="font-medium text-slate-600 dark:text-zinc-200">）</span>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs">
+              <input
+                type="checkbox"
+                checked={checkinRandom}
+                onChange={(e) => void changeCheckinRandom(e.target.checked)}
+                className="h-4 w-4 accent-rose-500"
+              />
+              随机签到
+            </label>
+          </div>
+          <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">
+            {checkinRandom
+              ? `随机签到开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效。${platform === 'windows' ? '与上方「每日任务」（Windows 计划任务）相互独立。' : ''}`
+              : `关闭后应用内调度器不再执行每日自动签到${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}。`}
+            无豆包账号时自动跳过，不记失败、不推送通知。
+          </span>
 
           {/* probe 自动保活开关（main 2026-11-06，方案 A） */}
           <label className="flex cursor-pointer items-start gap-2.5">

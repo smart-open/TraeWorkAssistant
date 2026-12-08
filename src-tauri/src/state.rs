@@ -348,8 +348,12 @@ impl AppState {
         if s.buddy_ai_checkin_hhmm.trim().is_empty() {
             s.buddy_ai_checkin_hhmm = "09:20".into();
         }
-        // Trae 每日签到时刻零值回填（默认 09:00；签到恒开无独立开关）
+        // Trae 每日签到时刻零值回填（默认 09:00）：开关 trae_checkin_enabled
+        //（issue #255，默认开）同款回填——kv 完全缺失走派生 Default（bool=false）
+        // 会漏开；kv 存在时由 serde default_true 兜底，用户显式关闭后 hhmm 保持
+        // 非空，不会被此处重新打开
         if s.trae_checkin_hhmm.trim().is_empty() {
+            s.trae_checkin_enabled = true;
             s.trae_checkin_hhmm = "09:00".into();
         }
         // Qoder 调度零值回填（F-80 §5.7）：时刻为空视为从未配置，回填默认开（教训对照 wb_growth_hhmm）

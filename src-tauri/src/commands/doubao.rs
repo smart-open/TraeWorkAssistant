@@ -1587,7 +1587,7 @@ pub fn doubao_checkin_run(
     std::thread::spawn(move || {
         let r = match uid.as_deref() {
             Some(u) => crate::tasks::doubao_checkin::checkin_single(&state, Some(&app), u),
-            None => crate::tasks::doubao_checkin::run_batch(&state, Some(&app)),
+            None => crate::tasks::doubao_checkin::run_batch(&state, Some(&app), None),
         };
         let _ = tx.send(r);
     });

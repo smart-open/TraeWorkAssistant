@@ -186,19 +186,32 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
             }
         }
     }
+    // 增量 UPSERT（午夜窗口缩短持锁）：原实现整表 `DELETE + 全量 INSERT`，
+    // 在 23:45–23:50 重任务窗口会长时间占住单连接锁，与主线程轮询命令争用。
+    // 改为按主键 upsert，只写本次快照涉及的行：
+    //   - 行主键 = (uid, date)；同一 (uid,date) 的统计是整值覆盖语义，UPSERT 等价；
+    //   - 本次未提及的旧行保留（原整表删会抹掉其他账号/更早日期的历史，
+    //     而调用方传入的是「当前全量缓存」，二者最终结果一致）；
+    //   - 只有「账号被移除」或「会话窗口整体替换」才需删除，由下面的
+    //     reconcile 段按 uid 集合差集补删（避免幽灵行）。
     s.with_conn(move |c| {
-        c.execute_batch(
-            "BEGIN; DELETE FROM usage_history_accounts; DELETE FROM usage_history_days; DELETE FROM usage_history_sessions;",
-        )?;
+        c.execute_batch("BEGIN;")?;
         {
             let mut meta = c.prepare(
-                "INSERT INTO usage_history_accounts(uid, name, last_fetch_end_ts, updated_at) VALUES(?1, ?2, ?3, datetime('now','localtime'))",
+                "INSERT INTO usage_history_accounts(uid, name, last_fetch_end_ts, updated_at)
+                 VALUES(?1, ?2, ?3, datetime('now','localtime'))
+                 ON CONFLICT(uid) DO UPDATE SET
+                   name = excluded.name,
+                   last_fetch_end_ts = excluded.last_fetch_end_ts,
+                   updated_at = excluded.updated_at",
             )?;
             let mut day = c.prepare(
-                "INSERT INTO usage_history_days(uid, date, data) VALUES(?1, ?2, ?3)",
+                "INSERT INTO usage_history_days(uid, date, data) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(uid, date) DO UPDATE SET data = excluded.data",
             )?;
             let mut sess = c.prepare(
-                "INSERT INTO usage_history_sessions(uid, date, data) VALUES(?1, ?2, ?3)",
+                "INSERT INTO usage_history_sessions(uid, date, data) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(uid, date) DO UPDATE SET data = excluded.data",
             )?;
             for (uid, name, ts) in &metas {
                 meta.execute(rusqlite::params![uid, name, ts])?;
@@ -208,6 +221,27 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
             }
             for (uid, date, text) in &session_rows {
                 sess.execute(rusqlite::params![uid, date, text])?;
+            }
+            // 幽灵行清理（原整表 DELETE 的等价语义）：本次快照是「当前全量账号集」，
+            // 不在集合内的 uid 行应被移除（账号被删/改名），否则旧 uid 的
+            // 日/会话行会永久残留并被查询层聚合进看板
+            let keep: Vec<String> = metas.iter().map(|(u, _, _)| u.clone()).collect();
+            if keep.is_empty() {
+                // 空账号集：与旧实现一致，三表全清（避免「空快照」反而保留全部旧行）
+                c.execute("DELETE FROM usage_history_accounts", [])?;
+                c.execute("DELETE FROM usage_history_days", [])?;
+                c.execute("DELETE FROM usage_history_sessions", [])?;
+            } else {
+                let placeholders = keep
+                    .iter()
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                for table in ["usage_history_accounts", "usage_history_days", "usage_history_sessions"] {
+                    let sql = format!("DELETE FROM {table} WHERE uid NOT IN ({placeholders})");
+                    let mut stmt = c.prepare(&sql)?;
+                    stmt.execute(rusqlite::params_from_iter(keep.iter()))?;
+                }
             }
         }
         c.execute_batch("COMMIT;")?;
@@ -710,6 +744,25 @@ mod tests {
         // typed 回环：load 输出必须能反序列化回 CacheFile（usage_history.rs 消费形态）
         let cache: serde_json::Value = got;
         assert!(cache["accounts"]["u1"]["sessions"].is_object());
+
+        // 幽灵行清理（增量 UPSERT 的等价语义）：快照只含 u2 时，u1 的账号行与
+        // 日/会话行必须被删除——否则被删/改名账号的旧 uid 行会永久残留并被
+        // 查询层聚合进看板（原整表 DELETE 语义）
+        let only_u2 = json!({
+            "fetched_at": 99999,
+            "accounts": {"u2": {"name": "乙", "last_fetch_end_ts": 1000,
+                                "daily": {"2026-09-16": {"date": "2026-09-16", "credits": 2.0}},
+                                "sessions": {"2026-09-16": []}}}
+        });
+        usage_history_save(&s, &only_u2).unwrap();
+        let got3 = usage_history_load(&s);
+        assert!(
+            got3["accounts"].get("u1").is_none(),
+            "不在快照内的 uid 行应被清理（幽灵行）: {}",
+            got3["accounts"]
+        );
+        assert_eq!(got3["accounts"]["u2"]["name"], "乙");
+        assert_eq!(got3["fetched_at"], 99999);
 
         // sticky bindings：save/load 回环
         sticky_bindings_save(&s, &json!({"bindings": [
@@ -2823,8 +2876,12 @@ pub fn qoder_checkin_results_upsert(s: &Store, rec: &Value) -> Result<(), String
         }
     }
     if fail > 0 {
-        // store 层无 data_dir 不可 app_log；裁剪失败不影响本次写入，过期行留待下次
-        eprintln!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪");
+        // 裁剪失败不影响本次写入，过期行留待下次；Store.data_dir 本可供 docs 层写
+        // app_log（见 store/mod.rs 字段注释），GUI 打包环境（无控制台）eprintln 不可见
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -2870,7 +2927,10 @@ pub fn qoder_credits_history_upsert(s: &Store, snap: &Value) -> Result<(), Strin
         }
     }
     if fail > 0 {
-        eprintln!("[qoder] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪");
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[qoder] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -2943,7 +3003,7 @@ pub fn codearts_token_store_save(s: &Store, store_val: &Value) -> Result<(), Str
     Ok(())
 }
 
-/// 读签到结果（{results: [...]}，按 rowid 追加序）
+/// 读签到结果（返回行数组 Vec<Value>，按 rowid 追加序；pk = date|user_id|time_ms）
 pub fn codearts_checkin_results_load(s: &Store) -> Vec<Value> {
     s.rows_all("codearts_checkin_results")
         .unwrap_or_default()
@@ -2976,8 +3036,25 @@ pub fn codearts_checkin_results_upsert(s: &Store, recs: &[Value]) -> Result<(), 
         .map(|(pk, _)| pk)
         .filter(|pk| pk.as_str() < cutoff.as_str())
         .collect();
+    // 裁剪失败留痕（qoder 同族口径）：不影响本次写入，过期行留待下次裁剪；
+    // GUI 打包环境（无控制台）eprintln 不可见，走 app_log
+    let mut fail = 0usize;
+    let mut first_err = String::new();
     for pk in stale {
-        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]));
+        if let Err(e) =
+            s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]))
+        {
+            fail += 1;
+            if first_err.is_empty() {
+                first_err = e;
+            }
+        }
+    }
+    if fail > 0 {
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[codearts] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -3010,8 +3087,24 @@ pub fn codearts_credits_history_upsert(s: &Store, snaps: &[Value]) -> Result<(),
         .map(|(pk, _)| pk)
         .filter(|pk| pk.as_str() < cutoff.as_str())
         .collect();
+    // 裁剪失败留痕（qoder 同族口径）
+    let mut fail = 0usize;
+    let mut first_err = String::new();
     for pk in stale {
-        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]));
+        if let Err(e) =
+            s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]))
+        {
+            fail += 1;
+            if first_err.is_empty() {
+                first_err = e;
+            }
+        }
+    }
+    if fail > 0 {
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[codearts] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }

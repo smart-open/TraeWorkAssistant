@@ -67,6 +67,9 @@ pub struct QoderSettings {
     /// 启动自动补签 + 应用内调度器 qoder-checkin 启用判定（默认开，§5.7）
     #[serde(default = "default_true")]
     pub auto_checkin: bool,
+    /// 每日签到随机时刻开关（默认关 = 固定时刻调度；tasks/random_checkin.rs）
+    #[serde(default)]
+    pub checkin_random: bool,
 }
 
 fn default_true() -> bool {

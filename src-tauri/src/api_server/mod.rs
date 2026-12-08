@@ -20,6 +20,7 @@ pub mod retry;
 pub mod routes;
 pub mod server;
 pub mod sse;
+pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
 pub mod wb_catalog;
@@ -532,6 +533,29 @@ impl ApiSharedState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.record_cached_in(bucket, &day, cached);
+        drop(guard);
+        self.usage_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((bucket, day));
+    }
+
+    /// 记录一次缓存回查 tokens 测量（issue #251：get_session_usage 账单按
+    /// session 差值对账的独立维度；input/cache 为同一账单快照的差值对，
+    /// 构成回查口径命中率分子/分母；双 0 不入账不标脏，对齐 record_usage_cached）
+    pub fn record_usage_reconciled(&self, bucket: usage::UsageBucket, input: u64, cached: u64) {
+        if input == 0 && cached == 0 {
+            return;
+        }
+        let mut guard = self
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 本函数内一次取日：写入与标脏落盘共用同一日期键（跨零点不分裂）。
+        // 已知边界：与 trae_reconcile::apply_delta 的 kv 快照 day 键为两次独立取日，
+        // 跨零点瞬间可能出现单轮快照/用量分日（量级可忽略，不修）
+        let day = usage::today_key();
+        guard.record_reconciled_in(bucket, &day, input, cached);
         drop(guard);
         self.usage_dirty
             .lock()

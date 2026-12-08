@@ -288,7 +288,39 @@ pub fn startup_auto_checkin(app: &AppHandle, state: &AppState) {
             fs_utils::app_log(&state2.data_dir, "Qoder 启动补签跳过：已有签到任务在执行中");
             return;
         };
-        let opts = QoderCheckinOpts::daily();
+        // 需求 2（启动补签按今日状态过滤，tasks/random_checkin.rs）：今日已签
+        // 与风控类失败（fail_kind=blocked_need_trust 等）账号跳过不发网络请求
+        let all_uids: Vec<String> = crate::store::docs::qoder_pool_load(&crate::store::db(&state2.data_dir))
+            .get("accounts")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|x| x.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let plan = crate::tasks::random_checkin::filter_due(
+            &state2,
+            crate::tasks::random_checkin::PLAT_QODER,
+            &all_uids,
+            false,
+        );
+        let mut opts = QoderCheckinOpts::daily();
+        if plan.due.is_empty() && !all_uids.is_empty() {
+            fs_utils::app_log(
+                &state2.data_dir,
+                &format!(
+                    "Qoder 启动补签：今日无待补账号（已签/终态 {}，风控忽略 {}），跳过",
+                    plan.settled, plan.risk_skipped
+                ),
+            );
+            return;
+        }
+        // all_uids 空（空池/读取失败）不过滤全量 fail-open（同 wb 启动补签口径）
+        if !all_uids.is_empty() {
+            opts.uids = plan.due;
+        }
         fs_utils::app_log(&state2.data_dir, "Qoder 启动补签：开始核验签到状态");
         // 网关运行态句柄（镜像 api_server.rs 先例）：CREDITS 奖励增量回写 qoder_pool
         let rt = app2.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();

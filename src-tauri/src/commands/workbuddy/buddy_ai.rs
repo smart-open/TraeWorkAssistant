@@ -975,11 +975,10 @@ pub fn buddy_ai_checkin_start(
     let st = state.inner().clone();
     std::thread::spawn(move || {
         let _round = _round; // 显式移动进闭包，Drop 自动复位 BUSY（含 panic 展开）
-        // 审查 #4：取运行期网关句柄传入打卡轮——到账（success 且 reward>0）增量
-        // 回写运行期 buddy_ai_pool，否则该账号被零积分过滤持续排除至下次积分同步
-        let runtime = app.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
         let mut events: Vec<Value> = Vec::new();
-        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(runtime.inner()), &mut |ev| {
+        // 审查 #4：传入网关运行态句柄——打卡到账运行期拨进 buddy_ai_pool
+        let rt = app.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
+        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(rt.inner()), None, &mut |ev| {
             // NDJSON 契约对齐 wb-checkin：payload 为序列化 JSON 字符串
             let _ = app.emit("buddy-ai-checkin-progress", serde_json::to_string(ev).unwrap_or_default());
             events.push(ev.clone());
@@ -1197,6 +1196,7 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(app: &AppHandle, state: &AppS
             let done = crate::tasks::buddy_ai_checkin::run_checkin_round(
                 &st,
                 Some(rt.inner()),
+                None,
                 &mut |ev| events.push(ev.clone()),
             );
             fs_utils::app_log(
@@ -1251,11 +1251,47 @@ pub fn startup_auto_checkin_buddy_ai(app: &tauri::AppHandle, state: &AppState) {
         let Ok(_guard) = try_acquire_buddy_ai_round() else {
             return;
         };
+        // 需求 2（启动补跑按今日状态过滤，tasks/random_checkin.rs）：今日已完成
+        // 与风控类失败账号跳过不发网络请求，只补未完成与普通失败账号。
+        // 花名册口径与 run_checkin_round 内部一致（仅含凭证账号，对齐 scheduler
+        // 随机分支）：无凭证账号永不产生结果、不会到终态，混入会令补跑日志计数虚高
+        let store = crate::tasks::wb_common::buddy_ai_token_store_load(&data_dir);
+        let tokens = store.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
+        let all_uids: Vec<String> = crate::commands::workbuddy::buddy_pool_roster(&st)
+            .into_iter()
+            .filter(|(id, _, _, _)| {
+                tokens
+                    .get(id)
+                    .and_then(|r| r.get("access_token"))
+                    .and_then(Value::as_str)
+                    .map(|t| !t.is_empty())
+                    .unwrap_or(false)
+            })
+            .map(|(id, _, _, _)| id)
+            .filter(|id| !id.is_empty())
+            .collect();
+        let plan = crate::tasks::random_checkin::filter_due(
+            &st,
+            crate::tasks::random_checkin::PLAT_BUDDY_AI,
+            &all_uids,
+            false,
+        );
+        if plan.due.is_empty() && !all_uids.is_empty() {
+            fs_utils::app_log(
+                &data_dir,
+                &format!(
+                    "buddy-ai: 启动补跑——今日无待补账号（已完成 {}，风控忽略 {}），跳过",
+                    plan.settled, plan.risk_skipped
+                ),
+            );
+            return;
+        }
         let mut events: Vec<Value> = Vec::new();
-        // 审查 #4：运行期网关句柄透传——到账增量回写运行期 buddy_ai_pool
-        //（与手动打卡/调度器同口径；网关未运行时 run_checkin_round 内部自跳过）
-        let runtime = app2.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
-        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(runtime.inner()), &mut |ev| events.push(ev.clone()));
+        // 审查 #4：传入网关运行态句柄——打卡到账运行期拨进 buddy_ai_pool
+        let rt = app2.state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>();
+        // all_uids 空（空池/读取失败）传 None 全量 fail-open（空池由轮次自身豁免）
+        let uids_arg = if all_uids.is_empty() { None } else { Some(plan.due) };
+        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, Some(rt.inner()), uids_arg, &mut |ev| events.push(ev.clone()));
         let ok = done.get("ok").and_then(Value::as_i64).unwrap_or(0);
         let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
         fs_utils::app_log(

@@ -348,7 +348,8 @@ pub(crate) fn delete_inner(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut refs_changed = false;
-        let mut pool_file = crate::commands::api_server::load_pool_file(&state.data_dir);
+        // R1 fail-closed（审查修复）：读失败上抛放弃写，不以 Default 为基线整键写回
+        let mut pool_file = crate::commands::api_server::load_pool_file_checked(&state.data_dir)?;
         for ids in [
             &mut pool_file.group_ids,
             &mut pool_file.wb_group_ids,

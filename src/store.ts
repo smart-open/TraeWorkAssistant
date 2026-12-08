@@ -238,6 +238,7 @@ function defaultSettings(): Settings {
     // 豆包每日签到（landing/checkin）：调度开关默认开、默认 09:15 错峰 quota 09:30
     doubao_checkin_enabled: true,
     doubao_checkin_hhmm: '09:15',
+    doubao_checkin_random: false,
     // 豆包 probe 自动保活（方案 A，默认开）：签到前 probe 缺失/过期自动抓包对齐
     doubao_probe_auto_keepalive: true,
     // 保活单账号等待抓包秒数（null = 默认 75；后端读取侧 clamp 1..=600）
@@ -256,8 +257,10 @@ function defaultSettings(): Settings {
     api_default_model: 'deepseek-v4-flash',
     // F-74：切换时自动迁移会话——默认关（旧行为保持"只切登录态，不写会话"）
     buddy_switch_migrate_chats: false,
-    // Trae 每日签到调度时刻（环境配置页可改，默认 09:00；schtasks 注册时间复用该值）
+    // Trae 每日签到调度（环境配置页可改，默认开；schtasks 注册时间复用 hhmm 值）
+    trae_checkin_enabled: true,
     trae_checkin_hhmm: '09:00',
+    trae_checkin_random: false,
     // 签到多账号间隔秒（默认 3s，防上游频控；0=关闭；Trae/Buddy/Qoder 各自环境配置页可改，Buddy 签到与成长共用）
     trae_checkin_gap_secs: 3,
     wb_checkin_gap_secs: 3,
@@ -270,6 +273,7 @@ function defaultSettings(): Settings {
     wb_growth_hhmm: '09:00',
     // WorkBuddy 每日签到调度时刻（任务配置页可改，默认 09:10）
     wb_checkin_hhmm: '09:10',
+    wb_checkin_random: false,
     // 积分/Token 同步：Buddy 与 Trae 默认每 2 小时（issue #82 会话明细定时落盘），
     // 间隔可在环境配置页手工设置；daily 模式时刻 23:30 / 23:40；模型同步默认开（05:45 / 05:40）
     wb_credits_sync_mode: 'every_hours',
@@ -312,6 +316,7 @@ function defaultSettings(): Settings {
     // buddy-ai 每日活跃打卡（阶段 3b）：调度开关默认关（显式开启制）、时刻 09:20、间隔 3s
     buddy_ai_checkin_enabled: false,
     buddy_ai_checkin_hhmm: '09:20',
+    buddy_ai_checkin_random: false,
     buddy_ai_checkin_gap_secs: 3,
     // buddy-ai 定时同步/续期（2026-10-16 六页对齐批 3）：默认开，时刻错峰
     buddy_ai_renew_enabled: true,

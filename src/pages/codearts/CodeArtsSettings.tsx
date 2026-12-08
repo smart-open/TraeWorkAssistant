@@ -39,7 +39,9 @@ export default function CodeArtsSettings() {
       (codeartsSettings.token_renew_interval_hours ?? 1) !== (savedSnap.token_renew_interval_hours ?? 1) ||
       (codeartsSettings.usage_sync_mode ?? 'daily') !== (savedSnap.usage_sync_mode ?? 'daily') ||
       (codeartsSettings.usage_sync_hhmm ?? '') !== (savedSnap.usage_sync_hhmm ?? '') ||
-      (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false)
+      (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false) ||
+      // 审查修复：漏比较会致只切随机签到时 dirty 恒 false、保存按钮禁用（静默丢开关）
+      (codeartsSettings.checkin_random ?? false) !== (savedSnap.checkin_random ?? false)
     );
   }, [codeartsSettings, savedSnap]);
 
@@ -294,8 +296,20 @@ export default function CodeArtsSettings() {
                 <Clock size={15} className="pointer-events-none absolute left-2.5 text-slate-400" />
                 <input
                   type="time"
+                  aria-label="每日触发时刻"
                   className="input h-9 !w-32 pl-8 text-sm"
-                  disabled={settingsErr}
+                  disabled={
+                    settingsErr ||
+                    codeartsSettings?.checkin_random === true ||
+                    codeartsSettings?.auto_checkin === false
+                  }
+                  title={
+                    codeartsSettings?.checkin_random === true
+                      ? '随机签到开启期间固定时刻不生效'
+                      : codeartsSettings?.auto_checkin === false
+                        ? '每日定时签到已关闭，启用后可配置触发时刻'
+                        : undefined
+                  }
                   value={codeartsSettings?.checkin_hhmm ?? '10:15'}
                   onChange={(e) =>
                     setCodeartsSettings((s) =>
@@ -304,8 +318,23 @@ export default function CodeArtsSettings() {
                   }
                 />
               </div>
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  disabled={settingsErr}
+                  checked={codeartsSettings?.checkin_random ?? false}
+                  onChange={(e) =>
+                    setCodeartsSettings((s) =>
+                      s ? { ...s, checkin_random: e.target.checked } : s,
+                    )
+                  }
+                />
+                随机签到
+              </label>
               <span className="text-xs text-slate-400">
-                每天 {hhmm} 自动执行（应用关闭期间不执行）
+                {codeartsSettings?.checkin_random === true
+                  ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                  : `每天 ${hhmm} 自动执行（应用关闭期间不执行）`}
               </span>
             </div>
             {/* Windows 计划任务兜底卡：mac 无 schtasks，整卡隐藏（对齐 DoubaoSettings 平台门控） */}

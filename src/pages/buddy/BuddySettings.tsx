@@ -187,6 +187,8 @@ function TaskConfigCard({
   setCreditsForm,
   checkinHhmm,
   setCheckinHhmm,
+  checkinRandom,
+  setCheckinRandom,
   checkinGap,
   setCheckinGap,
 }: {
@@ -202,6 +204,8 @@ function TaskConfigCard({
   setCreditsForm: (f: { mode: string; hhmm: string; hours: string }) => void;
   checkinHhmm: string;
   setCheckinHhmm: (v: string) => void;
+  checkinRandom: boolean;
+  setCheckinRandom: (v: boolean) => void;
   checkinGap: number;
   setCheckinGap: (v: number) => void;
 }) {
@@ -406,12 +410,31 @@ function TaskConfigCard({
           <span className="text-xs font-medium text-slate-500">每日签到时刻</span>
           <input
             type="time"
+            aria-label="每日签到时刻"
             value={checkinHhmm}
             onChange={(e) => setCheckinHhmm(e.target.value || '09:10')}
+            disabled={checkinRandom || settings?.auto_checkin === false}
+            title={
+              checkinRandom
+                ? '随机签到开启期间固定时刻不生效'
+                : settings?.auto_checkin === false
+                  ? '每日定时签到已关闭，启用后可配置触发时刻'
+                  : undefined
+            }
             className="input h-9 !w-28 text-sm"
           />
+          <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+            <input
+              type="checkbox"
+              checked={checkinRandom}
+              onChange={(e) => setCheckinRandom(e.target.checked)}
+            />
+            随机签到
+          </label>
           <span className="text-xs text-slate-400">
-            每天 {checkinHhmm || '09:10'} 自动签到；当天已过该时刻，下次启动应用会自动补跑
+            {checkinRandom
+              ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+              : `每天 ${checkinHhmm || '09:10'} 自动签到；当天已过该时刻，下次启动应用会自动补跑`}
           </span>
         </div>
         {/* 多账号签到/成长间隔（wb_checkin_gap_secs 存 app Settings，随「保存配置」统一提交；两轮共用） */}
@@ -719,6 +742,7 @@ export default function BuddySettings() {
   const [creditsForm, setCreditsForm] = useState({ mode: 'every_hours', hhmm: '23:30', hours: '2' });
   // 每日签到调度时刻与多账号间隔（wb_checkin_hhmm/gap_secs 存 app Settings，随「保存配置」统一提交）
   const [checkinHhmm, setCheckinHhmm] = useState('09:10');
+  const [checkinRandom, setCheckinRandom] = useState(false);
   const [checkinGap, setCheckinGap] = useState(3);
   const [detecting, setDetecting] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -783,6 +807,7 @@ export default function BuddySettings() {
       hours: appSettings.wb_credits_sync_hours || '2',
     });
     setCheckinHhmm(appSettings.wb_checkin_hhmm || '09:10');
+    setCheckinRandom(appSettings.wb_checkin_random ?? false);
     setCheckinGap(appSettings.wb_checkin_gap_secs ?? 3);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appSettings, locWbDone, locCbDone, locWb, locCb, env]);
@@ -804,6 +829,7 @@ export default function BuddySettings() {
         wb_credits_sync_hhmm: creditsForm.hhmm.trim() || '23:30',
         wb_credits_sync_hours: creditsForm.hours.trim() || '2',
         wb_checkin_hhmm: checkinHhmm.trim() || '09:10',
+        wb_checkin_random: checkinRandom,
         wb_checkin_gap_secs: checkinGap,
       });
       pushToast('success', '配置已保存');
@@ -998,6 +1024,8 @@ export default function BuddySettings() {
           setCreditsForm={setCreditsForm}
           checkinHhmm={checkinHhmm}
           setCheckinHhmm={setCheckinHhmm}
+          checkinRandom={checkinRandom}
+          setCheckinRandom={setCheckinRandom}
           checkinGap={checkinGap}
           setCheckinGap={setCheckinGap}
         />

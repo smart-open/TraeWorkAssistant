@@ -258,7 +258,8 @@ fn delete_inner(
         let _cfg = crate::commands::api_server::POOL_CFG_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut pool_file = crate::commands::api_server::load_pool_file(&state.data_dir);
+        // R1 fail-closed（审查修复）：读失败上抛放弃写，不以 Default 为基线整键写回
+        let mut pool_file = crate::commands::api_server::load_pool_file_checked(&state.data_dir)?;
         let mut pool_changed = false;
         for ids in [
             &mut pool_file.trae_tag_ids,

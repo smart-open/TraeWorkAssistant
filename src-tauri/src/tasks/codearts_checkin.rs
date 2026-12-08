@@ -285,6 +285,15 @@ fn process_account(
                     last_fail = Some((format!("{TRANSIENT_ERR_TAG} 网络不可达（claim）"), String::new()));
                     continue;
                 }
+                if cs == 429 {
+                    // 接口限流（对齐活动列表 429 口径，审查修复）：blocked 归因——
+                    // 随机模式当日停手、固定模式 failed_blocked 分类（仍按退避重试）
+                    last_fail = Some((
+                        format!("{TRANSIENT_ERR_TAG} 上游限流（claim HTTP 429），稍后自动重试"),
+                        FAIL_BLOCKED.into(),
+                    ));
+                    continue;
+                }
                 if cs >= 500 {
                     last_fail = Some((format!("claim 服务端错误（HTTP {cs}）"), FAIL_BLOCKED.into()));
                     continue;

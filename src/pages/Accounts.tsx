@@ -372,10 +372,9 @@ export default function Accounts() {
     const requestedCount = ids?.length ?? accounts.length;
     try {
       const payload = await api.accounts.exportRaw(ids ?? undefined);
-      // 实际导出条数以载荷为准（选中账号在导出前被删时后端按 ids 过滤，请求数偏大）
-      const exportedCount = Array.isArray((payload as { accounts?: unknown[] }).accounts)
-        ? (payload as { accounts: unknown[] }).accounts.length
-        : requestedCount;
+      // 导出计数以载荷实际条数为准（对齐 Buddy 页口径）：陈旧选中集里账号
+      // 已被他端删除时后端按 ids 过滤，请求时快照数会高估；载荷形态异常回退请求数
+      const count = Array.isArray(payload?.accounts) ? payload.accounts.length : requestedCount;
       const content = JSON.stringify(payload, null, 2);
       const fileStamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
       const filePath = await save({
@@ -384,7 +383,7 @@ export default function Accounts() {
       });
       if (!filePath) return;
       await api.misc.writeTextFile(filePath, content);
-      toast('success', `已导出 ${exportedCount} 个账号到 ${filePath}`);
+      toast('success', `已导出 ${count} 个账号到 ${filePath}`);
       if (ids) clearSelection();
     } catch (err) {
       toast('error', `导出失败：${String(err)}`);
