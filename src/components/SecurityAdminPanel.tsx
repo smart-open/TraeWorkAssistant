@@ -132,9 +132,10 @@ export default function SecurityAdminPanel() {
   const toggleWebAuth = async () => {
     setWebAuthSaving(true);
     try {
-      const cur = await api.misc.settingsGet();
       const next = !webAuthOff;
-      await withMinDelay(api.misc.settingsSet({ ...cur, web_auth_disabled: next }));
+      // settings_set 为真 patch 合并语义：只发本键（第三轮审查 M：原全量展开
+      // settingsGet 基底存在 TOCTOU 回滚面——窗口内其他通道写入的键被旧值覆盖）
+      await withMinDelay(api.misc.settingsSet({ web_auth_disabled: next }));
       setWebAuthOff(next);
       toast('success', next ? '已开启免令牌访问，刷新页面即可免登录' : '已恢复令牌登录，未登录设备需重新认证');
     } catch (e) {

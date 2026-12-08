@@ -273,6 +273,7 @@ function defaultSettings(): Settings {
   // buddy-ai 每日活跃打卡（阶段 3b）：调度开关默认关（显式开启制）、时刻 09:20、间隔 3s
   buddy_ai_checkin_enabled: false,
   buddy_ai_checkin_hhmm: '09:20',
+  buddy_ai_checkin_random: false,
   buddy_ai_checkin_gap_secs: 3,
   // buddy-ai 定时同步/续期（2026-10-16 六页对齐批 3）：默认开，时刻错峰
   buddy_ai_renew_enabled: true,
@@ -287,10 +288,14 @@ function defaultSettings(): Settings {
   // CodeArts 模型目录每日同步（CodeArts 资源调度页可改；05:58 错峰其余目录任务）
   codearts_catalog_sync_enabled: true,
   codearts_catalog_sync_hhmm: '05:58',
-    // 签到多账号间隔秒（默认 3s 防上游频控，0=关闭；Trae/Buddy/Qoder 各自配置页可改，Buddy 签到与成长共用）
-    trae_checkin_gap_secs: 3,
-    wb_checkin_gap_secs: 3,
-    qoder_checkin_gap_secs: 3,
+  // 签到多账号间隔秒（默认 3s 防上游频控，0=关闭；Trae/Buddy/Qoder 各自配置页可改，Buddy 签到与成长共用）
+  // Trae 每日签到调度（环境配置页可改，默认开；#255 允许关闭）；随机时刻开关默认关
+  trae_checkin_enabled: true,
+  trae_checkin_random: false,
+  wb_checkin_random: false,
+  trae_checkin_gap_secs: 3,
+  wb_checkin_gap_secs: 3,
+  qoder_checkin_gap_secs: 3,
     // Qoder 调度默认值（对齐 main；docker 后端调度走 scheduler_cfg，settings_get
     // 暂不回传这些字段，QoderSettings 等组件读取时按此兜底）
     qoder_checkin_hhmm: '10:15',

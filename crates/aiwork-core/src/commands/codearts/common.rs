@@ -64,6 +64,9 @@ pub struct CodeartsSettings {
     pub auto_checkin: bool,
     #[serde(default = "default_checkin_hhmm")]
     pub checkin_hhmm: String,
+    /// 每日签到随机时刻开关（默认关 = 固定时刻调度；tasks/random_checkin.rs）
+    #[serde(default)]
+    pub checkin_random: bool,
     /// Token 定时续期开关（默认开）：调度器 codearts-refresh 按配置间隔惰性兜底
     /// 刷新临期 OAuth 凭证（lazy 7h 窗口；真正是否刷新由到期时间判定，轮换次数不增加）。
     /// 关闭后仅签到/同步等任务内部各自的刷新链路仍生效
@@ -113,6 +116,7 @@ impl Default for CodeartsSettings {
         Self {
             auto_checkin: true,
             checkin_hhmm: default_checkin_hhmm(),
+            checkin_random: false,
             token_renew_enabled: true,
             token_renew_interval_hours: default_renew_interval_hours(),
             usage_sync_mode: default_usage_sync_mode(),

@@ -818,22 +818,48 @@ fn save_account_session_rows(
     rows: &[WbSessionRow],
     full_refresh: bool,
 ) {
+    save_account_session_rows_batch(state, &[(acct_id.to_string(), name.to_string(), rows.to_vec())], full_refresh);
+}
+
+/// 批量版（单次读-改-写）：全账号聚合原本逐账号调用单条版，导致「读 4.7MB 整键 →
+/// 改一个桶 → 写回 4.7MB」重复 N 次（实测单次往返 ≈97ms，6 账号 ≈390ms，且全程
+/// 持单连接锁）——午夜重任务窗口与前端轮询命令争用，是卡死的主要持锁来源。
+/// 此处改为一次读出、循环合并全部账号桶、一次写回：往返次数从 N 降为 1。
+fn save_account_session_rows_batch(
+    state: &AppState,
+    entries: &[(String, String, Vec<WbSessionRow>)],
+    full_refresh: bool,
+) {
+    if entries.is_empty() {
+        return;
+    }
     const KEY: &str = "workbuddy_usage_sessions_cache";
     let _guard = sessions_kv_lock().lock().unwrap_or_else(|e| e.into_inner());
     let db = crate::store::db(&state.data_dir);
-    let mut cache: Value = db.kv_get(KEY);
-    if !cache.is_object() {
-        cache = serde_json::json!({ "fetched_at": 0, "accounts": {} });
-    }
-    if !cache.get("accounts").map(Value::is_object).unwrap_or(false) {
-        cache["accounts"] = serde_json::json!({});
-    }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if full_refresh {
-        cache["fetched_at"] = serde_json::json!(now_ms);
+    // 读-改-写收敛到 kv_update（审查 H/M 终版）：BEGIN IMMEDIATE 跨进程原子，
+    // 读基线失败在事务内上抛放弃写回——绝不以空基线整键覆写清掉其他账号会话桶；
+    // kv 键不存在 = 首次落盘，以空对象起步；落盘失败留痕（批量版一次失败丢整批
+    // 且调用方仍报成功，日志是唯一痕迹）
+    if let Err(e) = db.kv_update::<String>(KEY, |cur| {
+        if !cur.get("accounts").map(Value::is_object).unwrap_or(false) {
+            cur["accounts"] = serde_json::json!({});
+        }
+        if full_refresh {
+            cur["fetched_at"] = serde_json::json!(now_ms);
+        }
+        // 一次合并全部账号桶（原逐账号版每次只写一个桶，导致 N 次整键往返）
+        for (acct_id, name, rows) in entries {
+            cur["accounts"][acct_id.as_str()] =
+                serde_json::json!({ "name": name, "fetched_at": now_ms, "rows": rows });
+        }
+        Ok(true)
+    }) {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("会话明细缓存 {KEY} 读基线/落盘失败，放弃本次批量落盘（防空基线整键覆写）：{e}"),
+        );
     }
-    cache["accounts"][acct_id] = serde_json::json!({ "name": name, "fetched_at": now_ms, "rows": rows });
-    let _ = db.kv_set(KEY, &cache);
 }
 
 /// 官方请求用量（F-25）：user_id 指定账号，缺省取 auth 文件当前账号或首个有凭证账号。
@@ -918,7 +944,17 @@ pub(crate) fn workbuddy_usage_official_impl(
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
-    let _ = crate::store::db(&state.data_dir).kv_set(cache_path, &payload);
+    // 落盘收敛 kv_update（审查 M）：原子 + 读/写失败均 fail-closed 留痕，
+    // 不再 `let _` 静默（payload 为全量替换语义，读失败仅触发重拉无丢数据面）
+    if let Err(e) = crate::store::db(&state.data_dir).kv_update::<String>(cache_path, |cur| {
+        *cur = payload.clone();
+        Ok(true)
+    }) {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("官方用量缓存 {cache_path} 落盘失败：{e}"),
+        );
+    }
     // 行级明细落盘（issue #82 Buddy 会话明细 Tab；31 天窗口全量替换该账号桶）
     let acct_name = pool
         .accounts
@@ -1221,20 +1257,23 @@ pub(crate) fn workbuddy_usage_official_all_impl(
     let mut model_totals: std::collections::HashMap<String, (u64, f64)> = std::collections::HashMap::new();
     let mut ok = 0usize;
     let mut req_total = 0u64;
+    // 行级明细先收集，循环结束后一次批量落盘（issue #82 Buddy 会话明细 Tab；
+    // 31 天窗口全量替换该账号桶）。原实现每账号一次 save_account_session_rows，
+    // 即「读 4.7MB 整键 → 改一桶 → 写回 4.7MB」重复 N 次（实测单次往返 ≈97ms，
+    // 6 账号 ≈390ms 全程持单连接锁），是午夜重任务窗口的主要持锁来源
+    let mut session_batch: Vec<(String, String, Vec<WbSessionRow>)> = Vec::new();
     for (id, token, domain) in &list {
         let Ok((p, session_rows)) = usage_official_fetch(id, token, domain) else {
             continue;
         };
         ok += 1;
-        // 行级明细落盘（issue #82 Buddy 会话明细 Tab；31 天窗口全量替换该账号桶）
         let acct_name = pool
             .accounts
             .iter()
             .find(|a| &a.id == id)
             .map(|a| a.nickname.clone())
             .unwrap_or_default();
-        // 全账号批量刷新：更新全局 fetched_at（审查 G6）
-        save_account_session_rows(state, id, &acct_name, &session_rows, true);
+        session_batch.push((id.clone(), acct_name, session_rows));
         req_total += p.get("request_count_total").and_then(Value::as_u64).unwrap_or(0);
         for row in p.get("daily").and_then(Value::as_array).into_iter().flatten() {
             let Some(date) = row.get("date").and_then(Value::as_str) else { continue };
@@ -1252,6 +1291,8 @@ pub(crate) fn workbuddy_usage_official_all_impl(
     if ok == 0 {
         return fail("全部账号官方用量拉取失败（凭证可能已失效，请续期后重试）");
     }
+    // 批量落盘行级明细（单次读-改-写，见 save_account_session_rows_batch 注释）
+    save_account_session_rows_batch(state, &session_batch, true);
 
     let mut models_out: Vec<serde_json::Value> = model_totals
         .into_iter()
@@ -1306,7 +1347,17 @@ pub(crate) fn workbuddy_usage_official_all_impl(
         "daily": daily_out,
         "models": models_out,
     });
-    let _ = crate::store::db(&state.data_dir).kv_set(cache_path, &payload);
+    // 落盘收敛 kv_update（审查 M）：原子 + 读/写失败均 fail-closed 留痕，
+    // 不再 `let _` 静默（payload 为全量替换语义，读失败仅触发重拉无丢数据面）
+    if let Err(e) = crate::store::db(&state.data_dir).kv_update::<String>(cache_path, |cur| {
+        *cur = payload.clone();
+        Ok(true)
+    }) {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("官方用量缓存 {cache_path} 落盘失败：{e}"),
+        );
+    }
     fs_utils::app_log(
         &state.data_dir,
         &format!("workbuddy: 全账号官方用量聚合（{ok}/{} 账号，{} 行）", list.len(), req_total),
@@ -1619,7 +1670,17 @@ pub fn workbuddy_activity_info(
         "errors": errors,
         "fetched_at_ms": chrono::Utc::now().timestamp_millis(),
     });
-    let _ = crate::store::db(&state.data_dir).kv_set(cache_path, &payload);
+    // 落盘收敛 kv_update（审查 M）：原子 + 读/写失败均 fail-closed 留痕，
+    // 不再 `let _` 静默（payload 为全量替换语义，读失败仅触发重拉无丢数据面）
+    if let Err(e) = crate::store::db(&state.data_dir).kv_update::<String>(cache_path, |cur| {
+        *cur = payload.clone();
+        Ok(true)
+    }) {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("官方用量缓存 {cache_path} 落盘失败：{e}"),
+        );
+    }
     Ok(payload)
 }
 

@@ -10,7 +10,7 @@ import type { QoderSettings } from '../../types';
 
 /**
  * qoder-settings 环境配置（F-80 §5.8，布局对齐 BuddySettings，docker 版裁剪）：
- * 左列 通用配置（自动签到开关 + 多账号签到间隔）；右列 定时任务（SchedulerTasksCard
+ * 左列 通用配置（自动签到开关 + 随机签到开关 + 多账号签到间隔）；右列 定时任务（SchedulerTasksCard
  * 统一配置 qoder-checkin / qoder-refresh / qoder-credits-snapshot / qoder-catalog-sync /
  * qoder-sessions-compact）。qoder-checkin 开关绑定 QoderSettings.auto_checkin
  * （单源：同时门控定时签到与启动补签）；积分快照与会话流水合并由服务端内置调度器
@@ -62,24 +62,46 @@ export default function QoderSettings() {
     // 配置未加载时静默返回会让用户误以为保存成功（对齐 BuddyApiService 守卫模式）
     // 已上移守卫；此处直接落值
     setSaving(true);
+    // 双写改顺序执行并按侧区分上报（第四轮审查 L：对齐 BuddySettings 口径——
+    // 原 Promise.all 任一失败只弹统一「保存失败」，另一侧可能已落库）
+    const saved: string[] = [];
+    const failed: string[] = [];
     try {
       await withMinDelay(
-        Promise.all([
-          api.qoder.settingsSet(settings),
-          // app Settings 仅落有后端消费的键（qoder_checkin_gap_secs，models.rs/
-          // qoder_checkin.rs 消费）；积分快照与会话合并调度由 scheduler_cfg 驱动，
-          // 在右侧定时任务卡配置（2026-10-12 审查 P5）
-          api.misc.settingsSet({
-            ...(await api.misc.settingsGet()),
-            qoder_checkin_gap_secs: checkinGap,
-          }),
-        ]),
+        (async () => {
+          try {
+            await api.qoder.settingsSet(settings);
+            saved.push('Qoder 设置');
+          } catch (err) {
+            failed.push(`Qoder 设置：${String(err)}`);
+          }
+          try {
+            // app Settings 仅落有后端消费的键（qoder_checkin_gap_secs，models.rs/
+            // qoder_checkin.rs 消费）；settings_set 为真 patch 合并语义，只发本键
+            // （第三轮审查 M：原全量展开 settingsGet 基底存在 TOCTOU 回滚面——
+            // 加载后其他通道已改的键会被旧快照静默回滚）。
+            // 积分快照与会话合并调度由 scheduler_cfg 驱动，在右侧定时任务卡配置
+            //（2026-10-12 审查 P5）
+            await api.misc.settingsSet({ qoder_checkin_gap_secs: checkinGap });
+            saved.push('签到间隔');
+          } catch (err) {
+            failed.push(`签到间隔：${String(err)}`);
+          }
+        })(),
         800,
       );
-      pushToast('success', '配置已保存');
+      if (failed.length === 0) {
+        pushToast('success', '配置已保存');
+      } else {
+        pushToast(
+          'error',
+          `配置保存部分失败${saved.length > 0 ? `（已落库：${saved.join('、')}）` : ''}——${failed.join('；')}`,
+        );
+      }
       await refresh();
     } catch (err) {
-      pushToast('error', `保存失败：${String(err)}`);
+      // 两侧写错误已被内层 catch 收集进 failed，能到达这里只剩 refresh 抛错
+      pushToast('error', `配置已保存，但刷新失败：${String(err)}`);
     } finally {
       setSaving(false);
     }
@@ -87,12 +109,22 @@ export default function QoderSettings() {
 
   // qoder-checkin 开关：绑定 auto_checkin 并即时保存（与定时任务卡其他开关交互一致）。
   // 写回基底用 savedSettingsRef（main 3.7.9 防过期快照）：整文档写回时以最近一次
-  // 持久化快照为基底、UI 仅 patch 本次开关字段，不连带持久化左侧卡内未保存的本地编辑；
-  // 成功后就地推进基底，连续两次单项保存互不回滚
+  // 持久化快照为基底、UI 仅 patch 本次开关字段；成功后就地推进基底，连续两次单项
+  // 保存互不回滚。
+  // 审查修复：checkin_random 与 auto_checkin 同属「每日自动签到」功能组（同一设置
+  // 文档、同一保存入口），从当前 settings 显式携带——否则用户在左列勾选随机签到
+  // 未及「保存配置」就点右列即时开关时，未保存的勾选会被持久化快照回退丢弃
+  // （UI 与后端同时回退）。qoder 文档无其他未保存编辑面（间隔存 app Settings），
+  // 携带同组字段不违背「不连带持久化无关未保存编辑」的基底语义
   const toggleCheckin = async (v: boolean) => {
     if (!settings) return;
     const prev = settings;
-    const next = { ...(savedSettingsRef.current ?? settings), auto_checkin: v };
+    const base = savedSettingsRef.current ?? settings;
+    const next = {
+      ...base,
+      auto_checkin: v,
+      checkin_random: settings.checkin_random ?? base.checkin_random,
+    };
     setSettings(next);
     setCheckinToggleBusy(true);
     try {
@@ -182,6 +214,34 @@ export default function QoderSettings() {
               </span>
             </label>
 
+            {/* 随机签到开关（checkin_random，3.9.11 移植；独立兄弟节点避免嵌套 label 回归；
+                随「保存配置」统一提交，qoder-checkin 调度读该字段决定随机/固定模式） */}
+            <label
+              className={`flex items-start gap-2 rounded-lg border p-3 ${
+                settings
+                  ? 'border-slate-100 dark:border-zinc-800'
+                  : 'border-amber-200 bg-amber-50/50 opacity-70 dark:border-amber-500/30 dark:bg-amber-500/5'
+              }`}
+            >
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                disabled={!settings}
+                checked={settings?.checkin_random ?? false}
+                onChange={(e) =>
+                  setSettings((s) => (s ? { ...s, checkin_random: e.target.checked } : s))
+                }
+              />
+              <span className="text-sm">
+                随机签到（默认关）
+                <span className="block text-xs text-slate-400">
+                  {settings?.checkin_random === true
+                    ? '开启：每天为每个账号规划随机签到时刻（白天为主、账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                    : '关闭：每天按 qoder-checkin 固定时刻自动签到（默认 10:15）'}
+                </span>
+              </span>
+            </label>
+
             {/* 多账号签到间隔（qoder_checkin_gap_secs 存 app Settings，随「保存配置」统一提交） */}
             <div className="rounded-lg bg-slate-50 px-3 py-2.5 dark:bg-zinc-900">
               <label className="label">账号间隔（秒）</label>
@@ -225,6 +285,13 @@ export default function QoderSettings() {
           taskKeys={['qoder-checkin', 'qoder-refresh', 'qoder-credits-snapshot', 'qoder-catalog-sync', 'qoder-sessions-compact']}
           overrides={overrides}
           desc="服务端内置调度器自动执行，覆盖每日签到 / 凭证定时刷新 / 积分快照 / 模型目录同步 / 会话流水合并。推荐保持全部启用。"
+          // 随机签到开启时锁定 qoder-checkin 固定时刻输入（与 Settings.tsx Trae 口径
+          // 对齐，第四轮审查 M）
+          timeLockedTitles={
+            settings?.checkin_random === true
+              ? { 'qoder-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
+              : undefined
+          }
         />
       </div>
     </div>

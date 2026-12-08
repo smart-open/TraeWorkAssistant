@@ -889,7 +889,7 @@ pub fn buddy_ai_checkin_start(state: &AppState, emit: BuddyAiCheckinEmitter) -> 
     std::thread::spawn(move || {
         let _round = _round; // 显式移动进闭包，Drop 自动复位 BUSY（含 panic 展开）
         let mut events: Vec<Value> = Vec::new();
-        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, &mut |ev| {
+        let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, None, &mut |ev| {
             // NDJSON 契约对齐 wb-checkin：payload 为序列化 JSON 字符串
             let _ = emit(
                 "buddy-ai-checkin-progress",
@@ -1094,7 +1094,11 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(state: &AppState, target_id: 
                 return; // 抢不到轮次锁（UI/调度轮次在跑）= 幂等跳过
             };
             let mut events: Vec<Value> = Vec::new();
-            let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, &mut |ev| {
+            // 有意取舍（第四轮审查 L）：OAuth 登录后自动 catchup 不接随机时刻/
+            // 今日状态过滤——登录动作本身即用户显式意图，未签账号在登录时刻
+            // 集中补签（服务端 already 幂等兜已签部分）；如需随机化对齐需评估
+            // filter_due 接入（buddy-ai 随机规划键与 OAuth 目标账号的口径）
+            let done = crate::tasks::buddy_ai_checkin::run_checkin_round(&st, None, &mut |ev| {
                 events.push(ev.clone());
             });
             crate::fs_utils::app_log(

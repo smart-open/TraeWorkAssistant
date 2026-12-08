@@ -256,7 +256,9 @@ pub fn pool_set(
 ) -> Result<(), String> {
     // 读-改-写互斥（审查 B1）：整文档覆盖写，防与其他写点并发时旧副本覆盖丢更新
     let _pool_cfg = crate::api_server::runtime::api_pool_cfg_lock();
-    let existing: ApiPoolFile = crate::api_server::runtime::load_pool_file(&state.data_dir);
+    // R1 fail-closed（审查修复）：读改写基线走严格版读取——读失败上抛放弃写，
+    // 绝不以 Default 为基线整键写回（否则 api_pool 全量配置覆盖丢失）
+    let existing: ApiPoolFile = crate::api_server::runtime::load_pool_file_checked(&state.data_dir)?;
     let mut pool_file = merge_pool_set(
         &existing,
         uids,
@@ -628,7 +630,8 @@ fn persist_pseudo_pool_fields(
     apply: impl FnOnce(&mut ApiPoolFile),
 ) -> Result<(), String> {
     let _cfg = crate::api_server::runtime::api_pool_cfg_lock();
-    let mut pf = crate::api_server::runtime::load_pool_file(data_dir);
+    // R1 fail-closed（审查修复）：读失败上抛放弃写，不以 Default 为基线整键写回
+    let mut pf = crate::api_server::runtime::load_pool_file_checked(data_dir)?;
     apply(&mut pf);
     crate::store::db(data_dir).kv_set("api_pool", &pf)
 }
@@ -893,6 +896,11 @@ pub fn spawn_pool_reconciler(state: AppState) {
     // 热重载未收敛退避 tick 数（审查修复）：重载后指纹仍未复现一致时跳过
     // 若干轮再重试，防口径漂移场景下每 60s 无限全量重建
     const RELOAD_BACKOFF_TICKS: u32 = 2;
+    // 未收敛熔断阈值（卡死修复）：退避只是降频，不终止循环——口径漂移稳定存在时
+    // 「重载→未收敛→退避 2 tick→再重载」会永久空转（实测 20:06–23:48 连续 3h42m、
+    // 75 次全量重建，夜间重任务窗口叠加后把进程拖死）。连续未收敛达本阈值即
+    // 停止重载（只留首次与熔断时的日志），直至迭代一次收敛成功才复位计数。
+    const RELOAD_MAX_UNCONVERGED: u32 = 3;
     // 原子闸门：防重复拉起（OnceLock 语义下单次进程只会注册一次，闸门为防御冗余）
     static RECONCILER_RUNNING: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -913,6 +921,11 @@ pub fn spawn_pool_reconciler(state: AppState) {
             // catch_unwind 返回 Ok 仅在理论自退路径成立 → while 条件不成立，
             // 线程终止并在循环外统一释放闸门
             let mut reload_backoff: u32 = 0;
+            // 连续未收敛计数（熔断用，跨 tick/panic 重启持久）：达 RELOAD_MAX_UNCONVERGED
+            // 后停止重载，避免口径漂移下无限全量重建
+            let mut unconverged: u32 = 0;
+            // 熔断日志只记一次的标志（复位收敛时清零，使下一轮熔断仍能留痕）
+            let mut unconverged_logged = false;
             while let Err(payload) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
                 std::thread::sleep(std::time::Duration::from_secs(RECONCILE_INTERVAL_SECS));
@@ -977,7 +990,37 @@ pub fn spawn_pool_reconciler(state: AppState) {
                     continue; // wb_enabled=false：本轮跳过
                 };
                 if expected == actual {
+                    // 一致：无事可做（绝大多数 tick 命中此分支）。
+                    // 顺带复位熔断/退避计数：口径重新对齐后恢复重载能力（如用户改池
+                    // 配置、重登账号），否则一次熔断会让巡检永久失效
+                    if unconverged > 0 {
+                        unconverged = 0;
+                        unconverged_logged = false;
+                        reload_backoff = 0;
+                        crate::fs_utils::app_log(
+                            &state.data_dir,
+                            "池一致性巡检: 指纹已重新收敛，恢复热重载能力",
+                        );
+                    }
                     continue; // 一致：无事可做（绝大多数 tick 命中此分支）
+                }
+                // 熔断（卡死修复）：连续未收敛达阈值即停止重载。口径漂移稳定存在时
+                // 重载永远无法让两侧指纹相等，退避只能降频不改结局——继续重载只会
+                // 持续空转全量重建、放大夜间任务窗口的锁争用。此处只降级为告警
+                // （首次达阈值记一条），不再重建；待后续任一 tick 收敛（如用户改了
+                // 池配置/重登账号使口径对齐）计数自然归零，重载能力随之恢复
+                if unconverged >= RELOAD_MAX_UNCONVERGED {
+                    if !unconverged_logged {
+                        unconverged_logged = true;
+                        crate::fs_utils::app_log(
+                            &state.data_dir,
+                            &format!(
+                                "池一致性巡检: 连续 {} 次热重载后指纹仍未收敛，判定口径漂移，已停止热重载（仅告警）。DB={expected} 运行={actual}",
+                                RELOAD_MAX_UNCONVERGED
+                            ),
+                        );
+                    }
+                    continue;
                 }
                 // 退避中：跳过本轮重载（防口径漂移导致无限重载），计数递减
                 if reload_backoff > 0 {
@@ -995,60 +1038,90 @@ pub fn spawn_pool_reconciler(state: AppState) {
                 // 注意副作用：sync_from_* 全量重建会清零账号冷却/熔断计数
                 //（err_count/until/cb_trips）——与人工配置变更触发的重载同口径；
                 // 指纹不含冷却态，正常运行不会误触发，仅在 uid/策略真实漂移时发生
-                let (_, wb_n, wb_total, _, _) = crate::api_server::runtime::apply_pool_snapshot(
+                match crate::api_server::runtime::apply_pool_snapshot(
                     &state,
                     &shared.pool,
                     &shared.wb_pool,
                     &shared.qoder_pool,
                     &shared.buddy_ai_pool,
                     &shared.codearts_pool,
-                );
-                // 策略同步（审查修复）：apply_pool_snapshot 只重建账号条目；
-                // 绕过 pool_set 直写 kv 改策略的场景运行侧指纹含旧策略永不
-                // 收敛 → 每 3 tick 空转重载。四池口径与 pool_set 热应用段/
-                // 启动装配一致（Qoder/buddy-ai 空 = 跟随 Trae 池；WB 空 =
-                // fair_rotation 专属默认，resolve_wb 各自解析）
-                let pool_file_now = crate::api_server::runtime::load_pool_file(&state.data_dir);
-                shared.pool.set_strategy(crate::api_server::pool::PoolStrategy::parse(
-                    &pool_file_now.strategy,
-                ));
-                shared.wb_pool.set_strategy(crate::api_server::pool::PoolStrategy::resolve_wb(
-                    &pool_file_now.strategy,
-                    &pool_file_now.wb_strategy,
-                ));
-                shared.qoder_pool.set_strategy(
-                    crate::api_server::pool::PoolStrategy::resolve_qoder(
-                        &pool_file_now.strategy,
-                        &pool_file_now.qoder_strategy,
-                    ),
-                );
-                shared.buddy_ai_pool.set_strategy(
-                    crate::api_server::pool::PoolStrategy::resolve_buddy_ai(
-                        &pool_file_now.strategy,
-                        &pool_file_now.buddy_ai_strategy,
-                    ),
-                );
-                shared.codearts_pool.set_strategy(
-                    crate::api_server::pool::PoolStrategy::resolve_codearts(
-                        &pool_file_now.strategy,
-                        &pool_file_now.codearts_strategy,
-                    ),
-                );
-                crate::fs_utils::app_log(
-                    &state.data_dir,
-                    &format!("池一致性巡检: WB 池热重载完成（入池 {wb_n} / 上游 {wb_total} 个账号）"),
-                );
-                // 收敛复验（审查修复）：重载后重算运行池指纹比对 DB 侧口径，
-                // 未收敛视为疑似口径漂移 → 进入退避，下轮重试
-                let converged = shared.wb_pool.config_fingerprint() == expected;
-                if converged {
-                    reload_backoff = 0;
-                } else {
-                    reload_backoff = RELOAD_BACKOFF_TICKS;
-                    crate::fs_utils::app_log(
-                        &state.data_dir,
-                        "池一致性巡检: 热重载后指纹仍未收敛（疑似口径漂移），进入退避、下轮重试",
-                    );
+                ) {
+                    Ok((_, wb_n, wb_total, _, _)) => {
+                        // 策略同步（审查修复）：apply_pool_snapshot 只重建账号条目；
+                        // 绕过 pool_set 直写 kv 改策略的场景运行侧指纹含旧策略永不
+                        // 收敛 → 每 3 tick 空转重载。四池口径与 pool_set 热应用段/
+                        // 启动装配一致（Qoder/buddy-ai 空 = 跟随 Trae 池；WB 空 =
+                        // fair_rotation 专属默认，resolve_wb 各自解析）。
+                        // R1 fail-closed：读失败时跳过策略同步（运行态策略不被默认值
+                        // 刷写），未收敛复验自然进入退避、下轮重试
+                        match crate::api_server::runtime::load_pool_file_checked(&state.data_dir) {
+                            Ok(pool_file_now) => {
+                                shared.pool.set_strategy(crate::api_server::pool::PoolStrategy::parse(
+                                    &pool_file_now.strategy,
+                                ));
+                                shared.wb_pool.set_strategy(crate::api_server::pool::PoolStrategy::resolve_wb(
+                                    &pool_file_now.strategy,
+                                    &pool_file_now.wb_strategy,
+                                ));
+                                shared.qoder_pool.set_strategy(
+                                    crate::api_server::pool::PoolStrategy::resolve_qoder(
+                                        &pool_file_now.strategy,
+                                        &pool_file_now.qoder_strategy,
+                                    ),
+                                );
+                                shared.buddy_ai_pool.set_strategy(
+                                    crate::api_server::pool::PoolStrategy::resolve_buddy_ai(
+                                        &pool_file_now.strategy,
+                                        &pool_file_now.buddy_ai_strategy,
+                                    ),
+                                );
+                                shared.codearts_pool.set_strategy(
+                                    crate::api_server::pool::PoolStrategy::resolve_codearts(
+                                        &pool_file_now.strategy,
+                                        &pool_file_now.codearts_strategy,
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                crate::fs_utils::app_log(
+                                    &state.data_dir,
+                                    &format!("池一致性巡检: 策略同步读取 api_pool 失败，本轮跳过（运行态策略保持不变）: {e}"),
+                                );
+                            }
+                        }
+                        crate::fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("池一致性巡检: WB 池热重载完成（入池 {wb_n} / 上游 {wb_total} 个账号）"),
+                        );
+                        // 收敛复验（审查修复）：重载后重算运行池指纹比对 DB 侧口径，
+                        // 未收敛视为疑似口径漂移 → 进入退避，下轮重试
+                        let converged = shared.wb_pool.config_fingerprint() == expected;
+                        if converged {
+                            reload_backoff = 0;
+                            unconverged = 0;
+                        } else {
+                            reload_backoff = RELOAD_BACKOFF_TICKS;
+                            unconverged += 1;
+                            crate::fs_utils::app_log(
+                                &state.data_dir,
+                                &format!(
+                                    "池一致性巡检: 热重载后指纹仍未收敛（疑似口径漂移，{}/{RELOAD_MAX_UNCONVERGED}），进入退避、下轮重试",
+                                    unconverged
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        // 装配读取失败（lock_conn 超时兜底现实化）：池态保留（apply
+                        // 内部已落日志），本轮不递增 unconverged 熔断额度（第三轮审查
+                        // L：装配读失败 ≠ 口径漂移，瞬时锁超时不该消耗熔断额度），
+                        // 仅进退避下轮重试
+                        crate::fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("池一致性巡检: 装配读取 api_pool 失败，本轮跳过重载（池态保留），仅进退避: {e}"),
+                        );
+                        reload_backoff = RELOAD_BACKOFF_TICKS;
+                    }
                 }
             })) {
                 // panic 恢复点（移植 main d04de4fc）：提取 payload 记日志（&str/String

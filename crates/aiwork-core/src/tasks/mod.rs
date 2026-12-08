@@ -21,6 +21,7 @@ pub mod qoder_oauth;
 pub mod qoder_refresh;
 pub mod qoder_sign;
 pub mod qoder_upstream;
+pub mod random_checkin;
 pub mod trae_checkin;
 pub mod wb_checkin;
 pub mod wb_common;
@@ -164,29 +165,170 @@ pub fn parse_task_mode(args: &[String]) -> Option<String> {
     None
 }
 
+/// issue #255：应用内「自动签到」开关关闭时，CLI 计划任务（容器 exec / 手动兜底
+/// 直调）同步幂等空转——与调度器 enabled() 同源判定，关开关后 CLI 到点只落一条
+/// skipped JSON（退出码 0），不发任何签到/状态查询请求。
+/// 跳过落 app_log：CLI stdout 可能无人捕获，日志是用户确认
+/// 「关开关真的不签了」的唯一痕迹；每平台每日至多触发频次一条，量可忽略
+/// pub(crate)：scheduler::run_task 的 trae-checkin 分支复用（--task-run 别名臂
+/// 直调 run_task 不经过 sched_plan 门，#255 审查 M 修复）
+pub(crate) fn cli_checkin_disabled(state: &AppState, task: &str) -> serde_json::Value {
+    crate::fs_utils::app_log(
+        &state.data_dir,
+        &format!("计划任务 {task} 跳过：未开启自动签到"),
+    );
+    cli_checkin_disabled_payload()
+}
+
+/// 纯 payload 构造（cli_checkin_disabled 的可测内核，无 IO）
+fn cli_checkin_disabled_payload() -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "skipped": "未开启自动签到，本轮跳过",
+        "skipped_disabled": true
+    })
+}
+
 /// CLI 任务分发（aiwork-server `--task-run` 兜底入口）。
 /// 成功输出任务结果 JSON，失败输出 {"ok":false,"error":...}；返回进程退出码。
 pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
     let result = match name {
         // Trae 每日签到：vault 解密全量账号跑单轮（状态核验幂等）
         "checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !state.settings().trae_checkin_enabled {
+                // 审查 L：任务名统一用调度器键 "trae-checkin"（与 wb/qoder/codearts
+                // 臂同口径），日志排查时易与调度器/别名臂关联
+                let v = cli_checkin_disabled(state, "trae-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
             let accounts = crate::vault::load_accounts(state);
             let retry = state.settings().retry.max(0) as u32;
-            Ok(trae_checkin::run_round(state, &accounts.accounts, retry, &mut |ev| {
-                println!("{}", serde_json::to_string(ev).unwrap_or_default());
-            }))
+            // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
+            // scheduler trae-checkin 分支）；uid 全空 fail-open 保持全量——
+            // 有意取舍（第四轮审查 L）：CLI 为单次触发无 tick 补齐，跳过=当日
+            // 彻底不签；fail-open 在触发时刻整池一次签到 ≈ 固定时刻行为，且
+            // 该形态已被 scheduler 臂每日日志提示，属异常导入
+            let mut round_accounts = accounts.accounts.clone();
+            let mut skip: Option<serde_json::Value> = None;
+            {
+                let uids: Vec<String> = accounts
+                    .accounts
+                    .iter()
+                    .map(|a| a.user_id.clone().unwrap_or_default())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if let Some(plan) = random_checkin::cli_random_plan(
+                    state,
+                    "trae-checkin",
+                    random_checkin::PLAT_TRAE,
+                    &uids,
+                ) {
+                    if plan.due.is_empty() {
+                        skip = Some(random_checkin::skip_payload("Trae", &plan));
+                    } else {
+                        let due: std::collections::HashSet<&str> =
+                            plan.due.iter().map(|s| s.as_str()).collect();
+                        round_accounts.retain(|a| {
+                            a.user_id.as_deref().map(|u| due.contains(u)).unwrap_or(false)
+                        });
+                    }
+                }
+            }
+            match skip {
+                Some(s) => Ok(s),
+                None => Ok(trae_checkin::run_round(state, &round_accounts, retry, &mut |ev| {
+                    println!("{}", serde_json::to_string(ev).unwrap_or_default());
+                })),
+            }
         }
         // WorkBuddy 每日签到（--json-stream --skip-checked 同款参数）
-        "wb-checkin" => Ok(wb_checkin::run_checkin_round(
-            state,
-            &wb_checkin::CheckinOpts::daily(),
-            &mut |ev| println!("{}", serde_json::to_string(ev).unwrap_or_default()),
-        )),
+        "wb-checkin" => {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::workbuddy::wb_auto_checkin_enabled(state) {
+                let v = cli_checkin_disabled(state, "wb-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
+            // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
+            // scheduler wb-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            let mut opts = wb_checkin::CheckinOpts::daily();
+            let mut skip: Option<serde_json::Value> = None;
+            let pool = crate::store::docs::wb_pool_load_raw(&crate::store::db(&state.data_dir))
+                .unwrap_or_default();
+            let roster: Vec<String> = pool
+                .get("accounts")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|x| x.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(plan) = random_checkin::cli_random_plan(
+                state,
+                "wb-checkin",
+                random_checkin::PLAT_WB,
+                &roster,
+            ) {
+                if plan.due.is_empty() {
+                    skip = Some(random_checkin::skip_payload("WorkBuddy", &plan));
+                } else {
+                    opts.uids = plan.due;
+                }
+            }
+            match skip {
+                Some(s) => Ok(s),
+                None => Ok(wb_checkin::run_checkin_round(
+                    state,
+                    &opts,
+                    &mut |ev| println!("{}", serde_json::to_string(ev).unwrap_or_default()),
+                )),
+            }
+        }
         // WorkBuddy token 兜底续期（lazy 24h）
         "wb-renew" => Ok(wb_checkin::run_renew_only(state, 24)),
         // Qoder 每日签到（F-80；CLI 直调 + 应用内调度器共用；10:15 单次覆盖双活动）
         "qoder-checkin" => {
-            let opts = qoder_checkin::QoderCheckinOpts::daily();
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::qoder::load_settings(state).auto_checkin {
+                let v = cli_checkin_disabled(state, "qoder-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
+            // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
+            // scheduler qoder-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            let mut opts = qoder_checkin::QoderCheckinOpts::daily();
+            let mut skip: Option<serde_json::Value> = None;
+            let pool = crate::store::docs::qoder_pool_load_raw(&crate::store::db(&state.data_dir))
+                .unwrap_or_default();
+            let roster: Vec<String> = pool
+                .get("accounts")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|x| x.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(plan) = random_checkin::cli_random_plan(
+                state,
+                "qoder-checkin",
+                random_checkin::PLAT_QODER,
+                &roster,
+            ) {
+                if plan.due.is_empty() {
+                    skip = Some(random_checkin::skip_payload("Qoder", &plan));
+                } else {
+                    opts.uids = plan.due;
+                }
+            }
+            if skip.is_some() {
+                Ok(skip.unwrap())
+            } else {
             let done = qoder_checkin::run_checkin_round(state, &opts, &mut |ev| {
                 if ev.get("type").and_then(serde_json::Value::as_str) != Some("done") {
                     println!("{}", serde_json::to_string(ev).unwrap_or_default());
@@ -218,6 +360,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
             } else {
                 Ok(done)
             }
+            }
         }
         // Qoder 积分快照（调度器/CLI 共用；空池自然空转）。CLI 独立任务模式无
         // 网关运行态（gateway_shared() 未注册），函数内部仅落 doc 快照不拨新内存池
@@ -226,9 +369,45 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         "qoder-refresh" => qoder_refresh::run_task(state),
         // Qoder 模型目录每日同步（调度器/CLI 共用；空池/无凭证空转，p3-3 收尾）
         "qoder-catalog-sync" => qoder_catalog::run_task(state),
-        // CodeArts 每日签到（schtasks 直调 + 应用内调度器共用）
+        // CodeArts 每日签到（CLI 直调 + 应用内调度器共用）
         "codearts-checkin" => {
-            let opts = codearts_checkin::CodeartsCheckinOpts::daily();
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::codearts::load_settings(state).auto_checkin {
+                let v = cli_checkin_disabled(state, "codearts-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
+            // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
+            // scheduler codearts-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            let mut opts = codearts_checkin::CodeartsCheckinOpts::daily();
+            let mut skip: Option<serde_json::Value> = None;
+            let pool = crate::store::docs::codearts_pool_load_checked(&crate::store::db(&state.data_dir))
+                .unwrap_or_default();
+            let roster: Vec<String> = pool
+                .get("accounts")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|x| x.get("id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(plan) = random_checkin::cli_random_plan(
+                state,
+                "codearts-checkin",
+                random_checkin::PLAT_CODEARTS,
+                &roster,
+            ) {
+                if plan.due.is_empty() {
+                    skip = Some(random_checkin::skip_payload("CodeArts", &plan));
+                } else {
+                    opts.user_ids = Some(plan.due);
+                }
+            }
+            if let Some(s) = skip {
+                Ok(s)
+            } else {
             let done = codearts_checkin::run_checkin_round(state, &opts, &mut |ev| {
                 if ev.get("type").and_then(serde_json::Value::as_str) != Some("done") {
                     println!("{}", serde_json::to_string(ev).unwrap_or_default());
@@ -241,6 +420,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 Err(format!("CodeArts 签到：{fail} 个账号失败"))
             } else {
                 Ok(done)
+            }
             }
         }
         // CodeArts 积分快照（调度器/CLI 共用）
@@ -283,9 +463,55 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         // 已逐行打印失败明细）。不设 permanent 剔除：buddy-ai 凭证 401 可经续期/
         // 401 自愈轮换新值重试成功（T7 归一语义），CLI 无冷却重试链、次日调度覆盖
         "buddy-ai-checkin" => {
-            match crate::commands::workbuddy::try_acquire_buddy_ai_round() {
+            // issue #255：开关关闭时 CLI 计划任务空转（与调度器 enabled() 同源）
+            if !crate::commands::workbuddy::buddy_ai_checkin_enabled(state) {
+                let v = cli_checkin_disabled(state, "buddy-ai-checkin");
+                println!("{}", serde_json::to_string(&v).unwrap_or_default());
+                return 0;
+            }
+            // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
+            // scheduler buddy-ai-checkin 分支）。花名册与轮次内部一致：仅凭证账号；
+            // 花名册空 fail-open 保持全量（轮次自身 skipped_empty_pool 豁免）
+            let mut uids_filter: Option<Vec<String>> = None;
+            let mut skip: Option<serde_json::Value> = None;
+            {
+                let store = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir);
+                let tokens = store
+                    .get("tokens")
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let roster: Vec<String> = crate::commands::workbuddy::buddy_pool_roster(state)
+                    .into_iter()
+                    .filter(|(id, _, _)| {
+                        tokens
+                            .get(id)
+                            .and_then(|r| r.get("access_token"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(|t| !t.is_empty())
+                            .unwrap_or(false)
+                    })
+                    .map(|(id, _, _)| id)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                if let Some(plan) = random_checkin::cli_random_plan(
+                    state,
+                    "buddy-ai-checkin",
+                    random_checkin::PLAT_BUDDY_AI,
+                    &roster,
+                ) {
+                    if plan.due.is_empty() {
+                        skip = Some(random_checkin::skip_payload("Buddy 国际版", &plan));
+                    } else {
+                        uids_filter = Some(plan.due);
+                    }
+                }
+            }
+            match skip {
+                Some(s) => Ok(s),
+                None => match crate::commands::workbuddy::try_acquire_buddy_ai_round() {
                 Ok(_round) => {
-                    let done = buddy_ai_checkin::run_checkin_round(state, &mut |ev| {
+                    let done = buddy_ai_checkin::run_checkin_round(state, uids_filter, &mut |ev| {
                         println!("{}", serde_json::to_string(ev).unwrap_or_default());
                     });
                     let ok = done.get("ok").and_then(serde_json::Value::as_i64).unwrap_or(0);
@@ -310,6 +536,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过",
                     "skipped_busy": true
                 })),
+                },
             }
         }
         // Trae 消耗明细同步（issue #61；调度器/CLI 共用；无账号跳过，全部账号拉取失败返 Err）
@@ -359,5 +586,21 @@ mod tests {
         assert_eq!(sanitize_proxy_url_for_log(" http://host:8080 "), "http://host:8080");
         // 无 scheme：不猜结构，整段不回显
         assert_eq!(sanitize_proxy_url_for_log("user:pass@host"), "<无 scheme>");
+    }
+
+    /// issue #255：CLI 计划任务关开关跳过负载——ok=true（退出码 0 不误报
+    /// 计划任务失败）+ skipped_disabled 显式标记（区分 busy/随机/空池跳过，排查可见）
+    #[test]
+    fn cli_checkin_disabled_payload_shape() {
+        let v = super::cli_checkin_disabled_payload();
+        assert_eq!(v.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            v.get("skipped_disabled").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            v.get("skipped").and_then(serde_json::Value::as_str),
+            Some("未开启自动签到，本轮跳过")
+        );
     }
 }

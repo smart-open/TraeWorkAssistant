@@ -1093,15 +1093,17 @@ fn redact_sensitive(obj: Option<&mut serde_json::Map<String, Value>>, keys: &[&s
 }
 
 /// 打卡整轮：buddy-ai 池全账号串行（NDJSON 管线复用 wb-checkin 契约）。
-/// 返回 done 事件（ok/already/failed 计数），供调度器/启动钩子直接消费。
-pub fn run_checkin_round(state: &AppState, emit: &mut dyn FnMut(&Value)) -> Value {
+/// 返回 done 事件（ok/already/failed 计数），供调度器/CLI 直接消费。
+/// `uids`：账号过滤（随机签到模式到期子集；None/空 = 全量，对齐 wb/qoder
+/// opts.uids 语义）
+pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut dyn FnMut(&Value)) -> Value {
     let agent = crate::tasks::http_agent(30);
     // 花名册经 buddy_ai.rs 公开 helper（WbPool 字段不对 tasks 暴露）；
     // 仅含凭证账号参与（无凭证跳过——手工导入无 rt 也打不了卡）
     let store = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir);
     let tokens = store.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
     let roster = crate::commands::workbuddy::buddy_pool_roster(state);
-    let accounts: Vec<(String, String, String)> = roster
+    let mut accounts: Vec<(String, String, String)> = roster
         .into_iter()
         .filter(|(id, _, _)| {
             tokens
@@ -1112,6 +1114,10 @@ pub fn run_checkin_round(state: &AppState, emit: &mut dyn FnMut(&Value)) -> Valu
                 .unwrap_or(false)
         })
         .collect();
+    // 账号过滤（随机签到模式到期子集；None/空 = 全量，对齐 wb/qoder opts.uids 语义）
+    if let Some(list) = uids.filter(|l| !l.is_empty()) {
+        accounts.retain(|(id, _, _)| list.iter().any(|u| u == id));
+    }
     // 审查 #15：空池空轮打 skipped_empty_pool 标记——调度器 tick 据此不 mark_run
     //（mark_run 固化「当日已跑」，当日新增账号会失去调度补打）；事件流契约不变
     //（start/done 齐备，UI/CLI 零改动），结果落库亦跳过（无事件可记）

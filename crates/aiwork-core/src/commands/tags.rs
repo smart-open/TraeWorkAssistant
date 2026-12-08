@@ -256,7 +256,8 @@ fn delete_inner(state: &AppState, id: &str) -> Result<(), String> {
     // 审查 B1：api_pool 整文档覆盖写互斥——锁内完成读改写+落盘，热重载放锁外）
     let pool_changed = {
         let _pool_cfg = crate::api_server::runtime::api_pool_cfg_lock();
-        let mut pool_file = crate::api_server::runtime::load_pool_file(&state.data_dir);
+        // R1 fail-closed（审查修复）：读失败上抛放弃写，不以 Default 为基线整键写回
+        let mut pool_file = crate::api_server::runtime::load_pool_file_checked(&state.data_dir)?;
         let mut pool_changed = false;
         for ids in [
             &mut pool_file.trae_tag_ids,

@@ -205,6 +205,22 @@ pub struct Settings {
     /// None = 未配置按默认（Settings::default() 路径同款，state 不做零值回填）
     #[serde(default)]
     pub trae_checkin_gap_secs: Option<u64>,
+    /// Trae 每日签到调度开关（issue #255，默认开）：调度器 trae-checkin 与
+    /// CLI 计划任务（--task-run checkin）共用；state::settings 对 kv 缺失统一回填默认开
+    #[serde(default = "default_true")]
+    pub trae_checkin_enabled: bool,
+    // ── 每日签到随机时刻（防风控）：开启后每天为每个账号确定性规划一个随机
+    // 签到时刻（白天为主，账号 ≥5 固定 1 个晚间；tasks/random_checkin.rs），
+    // 固定签到时刻不再参与调度判定 ──
+    /// Trae 每日签到随机时刻开关（默认关 = 固定时刻调度）
+    #[serde(default)]
+    pub trae_checkin_random: bool,
+    /// WorkBuddy 每日签到随机时刻开关（默认关）
+    #[serde(default)]
+    pub wb_checkin_random: bool,
+    /// Buddy 国际版每日打卡随机时刻开关（默认关）
+    #[serde(default)]
+    pub buddy_ai_checkin_random: bool,
     /// WorkBuddy 签到/成长多账号间隔秒（默认 3s；任务配置页可改，0 = 关闭；
     /// 签到与成长两轮共用同一配置）
     #[serde(default)]

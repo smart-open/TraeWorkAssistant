@@ -53,10 +53,35 @@ fn normalized(mut s: GatewaySettings) -> GatewaySettings {
 /// SQLite 化（P2）：原 data/api_gateway_settings.json → kv 键 `api_gateway_settings`。
 pub fn load(data_dir: &Path) -> GatewaySettings {
     let store = crate::store::db(data_dir);
-    if let Some(text) = store.kv_get_raw("api_gateway_settings") {
-        if let Ok(s) = serde_json::from_str::<GatewaySettings>(&text) {
-            return normalized(s);
+    // R1 fail-closed（审查修复）：读库失败（lock_conn 超时兜底后现实可达）绝不
+    // 进入迁移分支——Default 落盘会把用户端口/默认模型静默重置。本次回退内存
+    // 默认值且不落盘，下次读取重试
+    match store.kv_get_raw_checked("api_gateway_settings") {
+        Err(e) => {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!("[api_gateway_settings] 读取失败，本次回退默认值且不落盘: {e}"),
+            );
+            return normalized(GatewaySettings {
+                port: default_port(),
+                default_model: String::new(),
+                updated_at: 0,
+            });
         }
+        Ok(Some(text)) => {
+            match serde_json::from_str::<GatewaySettings>(&text) {
+                Ok(s) => return normalized(s),
+                // 第四轮审查 L：键存在但内容损坏（区别于键缺失）也落迁移分支，
+                // 补一条留痕防「端口被旧字段覆写」时无从归因
+                Err(e) => {
+                    crate::fs_utils::app_log(
+                        data_dir,
+                        &format!("[api_gateway_settings] 内容损坏（不可解析），按一次性迁移口径重建: {e}"),
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
     }
     // 一次性迁移：旧字段缺失/损坏均回退默认值（read_json 语义一致）
     let legacy: serde_json::Value = store.kv_get("app_settings");

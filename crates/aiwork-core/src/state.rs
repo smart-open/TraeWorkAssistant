@@ -339,7 +339,27 @@ impl AppState {
     pub fn settings(&self) -> Settings {
         // SQLite 化（docs/sqllite-storage-plan.md P2）：kv 文档读取，
         // 缺失/为空/解析失败均回退默认（与原 fs_utils::read_json 语义一致）
-        let mut s: Settings = crate::store::db(&self.data_dir).kv_get("app_settings");
+        let db = crate::store::db(&self.data_dir);
+        // 单次读取（审查 L）：settings() 是每 tick 多任务调用的热路径，此前
+        // kv_get + kv_get_raw 对同一整文档 SELECT 两次纯属浪费——raw 只取一次，
+        // Settings 反序列化与「键是否存在」判定共用同一次解析结果
+        let raw = db.kv_get_raw("app_settings");
+        let parsed = raw.as_deref().and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok());
+        let mut s: Settings = parsed
+            .clone()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        // Trae 每日签到开关（issue #255，默认开）：serde default_true 只覆盖
+        // 「kv 存在但字段缺失」——kv 键整体缺失/解析失败走派生 Default（bool=false）
+        // 会漏开。按 kv JSON 是否携带本键精确回填：显式 false 永不被此处复活，
+        // 字段缺失或整键缺失回填默认开（对齐 buddy_ai_renew_enabled 既有定式）
+        if !parsed
+            .as_ref()
+            .map(|v| v.get("trae_checkin_enabled").is_some())
+            .unwrap_or(false)
+        {
+            s.trae_checkin_enabled = true;
+        }
         // proxy_domains 为空时回填默认值，确保设置页始终展示默认解密白名单；
         // 仍为历届旧默认时也迁移到新默认（用户未自定义过才替换）。新默认移出
         // doubao.com 宽后缀：豆包客户端 ttnet 原生栈对其证书锁定，解密会被拒

@@ -22,6 +22,7 @@ pub mod runtime;
 pub mod server;
 pub mod sse;
 pub mod status_page;
+pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
 pub mod wb_catalog;
@@ -515,6 +516,27 @@ impl ApiSharedState {
         // 入口取日（审查修复）：同请求的 cached_tokens 与请求统计落同一日期行
         let day = usage::today_key();
         guard.record_cached_in_on(bucket, &day, cached);
+        drop(guard);
+        self.usage_dirty
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((bucket, day));
+    }
+
+    /// 记录一次缓存回查 tokens 测量（issue #251：get_session_usage 账单按
+    /// session 差值对账的独立维度；input/cache 为同一账单快照的差值对，
+    /// 构成回查口径命中率分子/分母；双 0 不入账不标脏，对齐 record_usage_cached）
+    pub fn record_usage_reconciled(&self, bucket: usage::UsageBucket, input: u64, cached: u64) {
+        if input == 0 && cached == 0 {
+            return;
+        }
+        let mut guard = self
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 调用方定日语义：写入与标脏落盘共用同一日期键（跨零点不分裂）
+        let day = usage::today_key();
+        guard.record_reconciled_in(bucket, &day, input, cached);
         drop(guard);
         self.usage_dirty
             .lock()

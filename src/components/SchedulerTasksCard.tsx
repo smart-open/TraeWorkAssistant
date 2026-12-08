@@ -52,6 +52,7 @@ export default function SchedulerTasksCard({
   title = '定时任务',
   desc = '由服务端内置调度器每日自动执行，失败 30 分钟后自动重试。',
   overrides,
+  timeLockedTitles,
   className,
 }: {
   taskKeys: string[];
@@ -59,6 +60,9 @@ export default function SchedulerTasksCard({
   desc?: string;
   /** 需要（部分开关）绑定到其他配置源时提供，如 wb-checkin → auto_checkin */
   overrides?: Record<string, TaskToggleOverride>;
+  /** 锁定特定任务的每日时刻输入（key → 提示文案），如随机签到开启时固定时刻不生效
+   *（第三轮审查 L：与 CodeArts/BuddyAi 页 TaskRow 的 disabled 口径对齐） */
+  timeLockedTitles?: Record<string, string>;
   className?: string;
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
@@ -324,19 +328,19 @@ export default function SchedulerTasksCard({
                         <input
                           type="time"
                           value={t.time}
-                          disabled={timeSaving === key}
+                          disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                           onChange={(e) => void saveTime(key, e.target.value)}
                           className="w-[92px] rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-xs tabular-nums text-slate-600 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
-                          title="每日触发时刻（修改即时保存；留空恢复默认）"
+                          title={timeLockedTitles?.[key] ?? '每日触发时刻（修改即时保存；留空恢复默认）'}
                         />
                       )
                     )}
                     {times[key] && t?.time !== undefined && (
                       <button
                         onClick={() => void saveTime(key, '')}
-                        disabled={timeSaving === key}
+                        disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                         className="text-xs text-slate-400 underline-offset-2 hover:text-brand-500 hover:underline"
-                        title="恢复该任务的默认时刻"
+                        title={timeLockedTitles?.[key] ?? '恢复该任务的默认时刻'}
                       >
                         默认
                       </button>

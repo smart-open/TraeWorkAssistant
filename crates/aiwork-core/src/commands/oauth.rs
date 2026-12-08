@@ -280,14 +280,42 @@ pub struct OAuthDevice {
 fn load_or_create_oauth_device(state: &AppState) -> OAuthDevice {
     // SQLite 化（P2）：oauth_device.json → kv `oauth_device`
     let store = crate::store::db(&state.data_dir);
-    let mut dev: OAuthDevice = store.kv_get("oauth_device");
+    // R1 写回链 fail-closed（审查 M）：读失败折 Default 会让下面「随机再生 →
+    // 立即 kv_set」把随机身份持久化，本机 OAuth 设备身份静默漂移（DeviceProof /
+    // 20403 类校验失配）。读失败时本进程只使用临时身份（icube 凭证优先、其余
+    // 随机补齐、一律不落盘），下次读成功即恢复稳定身份；kv 键不存在或内容损坏
+    // 仍按首次/自愈口径生成并落盘（旧值本就不可恢复）。
+    let (mut dev, read_failed) = match store.kv_get_raw_checked("oauth_device") {
+        Err(e) => (OAuthDevice::default(), Some(e)),
+        Ok(None) => (OAuthDevice::default(), None),
+        Ok(Some(raw)) => match serde_json::from_str::<OAuthDevice>(&raw) {
+            Ok(d) => (d, None),
+            Err(e) => {
+                // 第四轮审查 L：损坏再生此前静默——落一条日志区分「首次」与
+                // 「损坏自愈再生」（与 persist_bound/rollback 的损坏留痕纪律对齐）
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("oauth_device 内容损坏（不可解析），按自愈口径再生并落盘覆盖: {e}"),
+                );
+                (OAuthDevice::default(), None)
+            }
+        },
+    };
+    if let Some(e) = &read_failed {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("oauth_device 读基线失败，本次登录使用临时设备身份（不落盘，防随机身份持久化漂移）：{e}"),
+        );
+    }
     // device_id 首选 icube 设备凭证（F-78 DeviceProof）：签名私钥与 icube-dc
     // deviceId 绑定，登录 URL 的 device_id 必须与之同源，否则服务端 20403/20405；
     // 恒覆盖旧值（旧值是随机/device_map 对齐的，与私钥不匹配）
     if let Some(cred) = icube_device_creds(&state.data_dir).first() {
         if dev.device_id != cred.device_id {
             dev.device_id = cred.device_id.clone();
-            let _ = store.kv_set("oauth_device", &dev);
+            if read_failed.is_none() {
+                let _ = store.kv_set("oauth_device", &dev);
+            }
         }
     }
     if dev.machine_id.is_empty() || dev.device_id.is_empty() {
@@ -310,8 +338,11 @@ fn load_or_create_oauth_device(state: &AppState) -> OAuthDevice {
                 })
                 .collect();
         }
-        // 写回失败不阻断登录（下次重新生成，仅损失一次稳定性）
-        let _ = store.kv_set("oauth_device", &dev);
+        // 写回失败不阻断登录（下次重新生成，仅损失一次稳定性）；读基线失败时
+        // 不落盘（见上，防随机身份持久化漂移）
+        if read_failed.is_none() {
+            let _ = store.kv_set("oauth_device", &dev);
+        }
     }
     dev
 }
@@ -527,7 +558,18 @@ fn writeback_oauth_device(state: &AppState, uid: &str, device_id: &str) {
     // 防并发整表覆盖丢他账号条目
     let _dm = crate::store::docs::DEVICE_MAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let store = crate::store::db(&state.data_dir);
-    let mut map = crate::store::docs::device_map_load(&store);
+    // R1 写回链 fail-closed（审查 M）：读失败折空表会让空基线整表覆写清掉全部
+    // 设备映射——回写本就「失败不阻断登录」，读失败同样放弃（留痕，下次登录重写）
+    let mut map = match crate::store::docs::device_map_load_checked(&store) {
+        Ok(m) => m,
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("[OAuth登录] device_map 读基线失败，放弃本次设备指纹回写（防空表整表覆写）：{e}"),
+            );
+            return;
+        }
+    };
     let entry = map.entry(uid.to_string()).or_insert_with(|| {
         let d = crate::commands::accounts::derive_device(uid);
         DeviceEntry {
@@ -971,7 +1013,29 @@ fn persist_bound_device_id(data_dir: &std::path::Path, body: &serde_json::Value)
         return;
     };
     let store = crate::store::db(data_dir);
-    let mut dev: OAuthDevice = store.kv_get("oauth_device");
+    // R1 写回链 fail-closed（审查 M）：读失败或内容损坏（第三轮审查补：损坏折
+    // Default 后整键写回 = 以「Default + 本次 bound_device_id」覆写，清掉已存的
+    // machine_id/device_id）均放弃本次持久化；键缺失（首次）才按 Default 基线落盘
+    let mut dev: OAuthDevice = match store.kv_get_raw_checked("oauth_device") {
+        Ok(Some(raw)) => match serde_json::from_str(&raw) {
+            Ok(d) => d,
+            Err(e) => {
+                fs_utils::app_log(
+                    data_dir,
+                    &format!("[OAuth] oauth_device 内容损坏（不可解析），放弃持久化 BoundDeviceID（防 Default+bound 整键覆写丢设备身份）：{e}"),
+                );
+                return;
+            }
+        },
+        Ok(None) => OAuthDevice::default(),
+        Err(e) => {
+            fs_utils::app_log(
+                data_dir,
+                &format!("[OAuth] oauth_device 读基线失败，放弃持久化 BoundDeviceID（防整键覆写丢设备身份）：{e}"),
+            );
+            return;
+        }
+    };
     if dev.bound_device_id.as_deref() == Some(bound.as_str()) {
         return;
     }
@@ -1882,8 +1946,38 @@ pub fn oauth_login(
     //（上游直接 return Err 无回滚；bound_device_id 是全局 kv，不回滚会让登错账号的
     // 设备指纹污染全体账号的后续刷新；陈旧 PKCE verifier 不得残留到下次登录）
     let rollback_rejected_login = || {
+        // 在途会话状态清理与 oauth_device 读取解耦（第四轮审查 M）：下方读失败/
+        // 内容损坏 early-return 不得跳过本段——陈旧 PKCE verifier/loginTrace 残留
+        // 会弱化下次登录的 CSRF 比对、误拒新回调、并让 code 兑换拿到旧 verifier。
+        // 原语义即无条件清理（与 kv_set 成败无关），提前不改变行为
+        {
+            let mut guard = LAST_OAUTH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+        }
         let store = crate::store::db(&state.data_dir);
-        let mut dev: OAuthDevice = store.kv_get("oauth_device");
+        // R1 写回链 fail-closed（审查 M）：读失败或内容损坏（第三轮审查补）均放弃
+        // 回滚——损坏折 Default 会以「Default + bound_before」整键覆写清掉已存设备
+        // 身份。回滚是 best-effort，放弃（留痕人工核对，与既有 kv_set 失败留痕同口径）
+        let mut dev: OAuthDevice = match store.kv_get_raw_checked("oauth_device") {
+            Ok(Some(raw)) => match serde_json::from_str(&raw) {
+                Ok(d) => d,
+                Err(e) => {
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!("[OAuth] uid 校验拒绝，oauth_device 内容损坏（不可解析），放弃回滚 BoundDeviceID（需人工核对 kv oauth_device）: {e}"),
+                    );
+                    return;
+                }
+            },
+            Ok(None) => OAuthDevice::default(),
+            Err(e) => {
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("[OAuth] uid 校验拒绝，oauth_device 读基线失败，放弃回滚 BoundDeviceID（防整键覆写丢设备身份，需人工核对）: {e}"),
+                );
+                return;
+            }
+        };
         if dev.bound_device_id != bound_before {
             dev.bound_device_id = bound_before;
             if let Err(e) = store.kv_set("oauth_device", &dev) {
@@ -1893,8 +1987,6 @@ pub fn oauth_login(
                 );
             }
         }
-        let mut guard = LAST_OAUTH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
     };
 
     if cb_mismatch || expect_mismatch {

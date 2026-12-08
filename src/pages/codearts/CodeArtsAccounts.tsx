@@ -463,10 +463,13 @@ export default function CodeArtsAccounts() {
   const doExportAccounts = async () => {
     setExportConfirming(false);
     const ids = exportIds;
-    const count = ids?.length ?? accounts.length;
+    const requestedCount = ids?.length ?? accounts.length;
     setExporting(true);
     try {
       const payload = await api.codearts.accountsExport(ids ?? undefined);
+      // 导出计数以载荷实际条数为准（对齐 Buddy 页口径）：陈旧选中集里账号
+      // 已被他端删除时后端按 ids 过滤，请求时快照数会高估；载荷形态异常回退请求数
+      const count = Array.isArray(payload?.accounts) ? payload.accounts.length : requestedCount;
       const content = JSON.stringify(payload, null, 2);
       // 本地时间戳（toISOString 是 UTC，北京时间晚上导出文件名会「早一天」）：
       // YYYYMMDD-HHmmss 本地时区格式化

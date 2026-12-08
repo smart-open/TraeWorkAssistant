@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Save, RotateCcw, ClipboardCheck } from 'lucide-react';
 import PageHeader from '../components/PageHeader';
 import SchedulerTasksCard from '../components/SchedulerTasksCard';
@@ -19,16 +19,28 @@ export default function Settings() {
 
   // 本地表单状态：用户编辑后点击「保存」才持久化，避免每次按键都写文件
   const [form, setForm] = useState<SettingsType | null>(null);
+  // form 与 store settings 的同步基线：form 等于基线（用户未编辑）时跟随外部变化回填，
+  // 防止挂载时旧快照把系统设置弹框等外部通道刚保存的值覆盖回滚
+  const baselineRef = useRef<SettingsType | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     void refreshSettings();
   }, [refreshSettings]);
 
-  // settings 从后端加载完毕后同步到本地 form
+  // settings 加载/变化时同步 form：仅初始化与「用户未编辑且与最新值有差异」两种情形
   useEffect(() => {
-    if (settings && !form) {
+    if (!settings) return;
+    if (!form) {
       setForm(settings);
+      baselineRef.current = settings;
+      return;
+    }
+    const unchanged = JSON.stringify(form) === JSON.stringify(baselineRef.current);
+    const drifted = JSON.stringify(form) !== JSON.stringify(settings);
+    if (unchanged && drifted) {
+      setForm(settings);
+      baselineRef.current = settings;
     }
   }, [settings, form]);
 
@@ -40,9 +52,23 @@ export default function Settings() {
 
   const save = async () => {
     if (!form) return;
+    // 审查修复：只提交与基线的差异键（store 层 patch 方针）——全量发送会把其他
+    // 通道（系统设置弹框等）在挂载后刚保存的字段回滚成本页旧值；baselineRef 为
+    // 空时（异常形态）退回全量保持原行为
+    const baseline = baselineRef.current;
+    const patch: Record<string, unknown> = {};
+    if (baseline) {
+      for (const k of Object.keys(form) as (keyof SettingsType)[]) {
+        if (JSON.stringify(form[k]) !== JSON.stringify(baseline[k])) {
+          patch[k] = form[k];
+        }
+      }
+    }
+    const payload = baseline ? (patch as Partial<SettingsType>) : form;
     setSaving(true);
     try {
-      await withMinDelay(saveSettings(form));
+      await withMinDelay(saveSettings(payload));
+      baselineRef.current = form; // 保存成功后以提交内容为新基线，恢复对外部变化的跟随
       toast('success', '配置已保存');
     } catch {
       /* toast 已发出 */
@@ -52,7 +78,10 @@ export default function Settings() {
   };
 
   const reset = () => {
-    if (settings) setForm({ ...settings });
+    if (settings) {
+      setForm({ ...settings });
+      baselineRef.current = settings;
+    }
   };
 
   if (!form) {
@@ -155,6 +184,35 @@ export default function Settings() {
                 </span>
               </div>
             </div>
+            {/* issue #255 + 随机签到（3.9.11 移植）：Trae 每日签到总闸与随机时刻 */}
+            <div className="rounded-lg bg-slate-50 px-3 py-2.5 dark:bg-zinc-900">
+              <label className="label">每日定时签到</label>
+              <div className="mt-1.5 flex flex-wrap items-center gap-4">
+                <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={form.trae_checkin_enabled !== false}
+                    onChange={(e) => update('trae_checkin_enabled', e.target.checked)}
+                  />
+                  启用
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={form.trae_checkin_random === true}
+                    onChange={(e) => update('trae_checkin_random', e.target.checked)}
+                  />
+                  随机签到
+                </label>
+                <span className="text-xs text-slate-400">
+                  {form.trae_checkin_enabled === false
+                    ? '已关闭：服务端调度器与 CLI 计划任务均不再执行 Trae 每日签到'
+                    : form.trae_checkin_random
+                      ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                      : '按「定时任务」中 trae-checkin 的固定时刻执行'}
+                </span>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -162,6 +220,13 @@ export default function Settings() {
         <SchedulerTasksCard
           taskKeys={['trae-jwt-renew', 'models-sync', 'trae-checkin', 'trae-credits-snapshot']}
           desc="服务端内置调度器每日自动执行，覆盖自动续期 / 自动签到 / 自动同步服务器数据（模型列表 + 积分看板）。推荐保持全部启用。"
+          // 随机签到开启时锁定 trae-checkin 固定时刻输入（调度器按随机时刻执行），
+          // 与 CodeArts/BuddyAi 页 TaskRow 的 disabled 口径对齐（第三轮审查 L）
+          timeLockedTitles={
+            form.trae_checkin_random === true
+              ? { 'trae-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效（开关随「保存配置」落库生效）' }
+              : undefined
+          }
         />
       </div>
 

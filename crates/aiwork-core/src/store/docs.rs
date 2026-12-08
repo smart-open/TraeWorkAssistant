@@ -186,19 +186,32 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
             }
         }
     }
+    // 增量 UPSERT（午夜窗口缩短持锁）：原实现整表 `DELETE + 全量 INSERT`，
+    // 在 23:45–23:50 重任务窗口会长时间占住单连接锁，与主线程轮询命令争用。
+    // 改为按主键 upsert，只写本次快照涉及的行：
+    //   - 行主键 = (uid, date)；同一 (uid,date) 的统计是整值覆盖语义，UPSERT 等价；
+    //   - 本次未提及的旧行保留（原整表删会抹掉其他账号/更早日期的历史，
+    //     而调用方传入的是「当前全量缓存」，二者最终结果一致）；
+    //   - 只有「账号被移除」或「会话窗口整体替换」才需删除，由下面的
+    //     reconcile 段按 uid 集合差集补删（避免幽灵行）。
     s.with_conn(move |c| {
-        c.execute_batch(
-            "BEGIN; DELETE FROM usage_history_accounts; DELETE FROM usage_history_days; DELETE FROM usage_history_sessions;",
-        )?;
+        c.execute_batch("BEGIN;")?;
         {
             let mut meta = c.prepare(
-                "INSERT INTO usage_history_accounts(uid, name, last_fetch_end_ts, updated_at) VALUES(?1, ?2, ?3, datetime('now','localtime'))",
+                "INSERT INTO usage_history_accounts(uid, name, last_fetch_end_ts, updated_at)
+                 VALUES(?1, ?2, ?3, datetime('now','localtime'))
+                 ON CONFLICT(uid) DO UPDATE SET
+                   name = excluded.name,
+                   last_fetch_end_ts = excluded.last_fetch_end_ts,
+                   updated_at = excluded.updated_at",
             )?;
             let mut day = c.prepare(
-                "INSERT INTO usage_history_days(uid, date, data) VALUES(?1, ?2, ?3)",
+                "INSERT INTO usage_history_days(uid, date, data) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(uid, date) DO UPDATE SET data = excluded.data",
             )?;
             let mut sess = c.prepare(
-                "INSERT INTO usage_history_sessions(uid, date, data) VALUES(?1, ?2, ?3)",
+                "INSERT INTO usage_history_sessions(uid, date, data) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(uid, date) DO UPDATE SET data = excluded.data",
             )?;
             for (uid, name, ts) in &metas {
                 meta.execute(rusqlite::params![uid, name, ts])?;
@@ -209,12 +222,40 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
             for (uid, date, text) in &session_rows {
                 sess.execute(rusqlite::params![uid, date, text])?;
             }
+            // 幽灵行清理（原整表 DELETE 的等价语义）：本次快照是「当前全量账号集」，
+            // 不在集合内的 uid 行应被移除（账号被删/改名），否则旧 uid 的
+            // 日/会话行会永久残留并被查询层聚合进看板
+            let keep: Vec<String> = metas.iter().map(|(u, _, _)| u.clone()).collect();
+            if keep.is_empty() {
+                // 空账号集：与旧实现一致，三表全清（避免「空快照」反而保留全部旧行）
+                c.execute("DELETE FROM usage_history_accounts", [])?;
+                c.execute("DELETE FROM usage_history_days", [])?;
+                c.execute("DELETE FROM usage_history_sessions", [])?;
+            } else {
+                let placeholders = keep
+                    .iter()
+                    .map(|_| "?")
+                    .collect::<Vec<_>>()
+                    .join(",");
+                for table in ["usage_history_accounts", "usage_history_days", "usage_history_sessions"] {
+                    let sql = format!("DELETE FROM {table} WHERE uid NOT IN ({placeholders})");
+                    let mut stmt = c.prepare(&sql)?;
+                    stmt.execute(rusqlite::params_from_iter(keep.iter()))?;
+                }
+            }
         }
         c.execute_batch("COMMIT;")?;
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        // 事务中途失败回滚；对齐 kv_update rollback_cleanup 口径（第三轮审查）：
+        // is_autocommit 结构化区分良性竞态与真实残留，残留毒化共享连接须留痕
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store::usage_history_save] 事务回滚后连接仍残留事务: {msg}（原始错误: {e}）");
+        }
         Err(e)
     })?;
     // 365 天滚动裁剪（原实现无界增长，P6 修复）
@@ -281,7 +322,12 @@ pub fn sticky_bindings_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -347,7 +393,12 @@ pub fn sticky_bindings_save_ns(
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -889,6 +940,37 @@ mod tests {
         let cache: serde_json::Value = got;
         assert!(cache["accounts"]["u1"]["sessions"].is_object());
 
+        // 幽灵行清理（增量 UPSERT 的等价语义）：快照只含 u2 时，u1 的账号行与
+        // 日/会话行必须被删除——否则被删/改名账号的旧 uid 行会永久残留并被
+        // 查询层聚合进看板（原整表 DELETE 语义）
+        let only_u2 = json!({
+            "fetched_at": 99999,
+            "accounts": {"u2": {"name": "乙", "last_fetch_end_ts": 1000,
+                                "daily": {"2026-09-16": {"date": "2026-09-16", "credits": 2.0}},
+                                "sessions": {"2026-09-16": []}}}
+        });
+        usage_history_save(&s, &only_u2).unwrap();
+        let got3 = usage_history_load(&s);
+        assert!(
+            got3["accounts"].get("u1").is_none(),
+            "不在快照内的 uid 行应被清理（幽灵行）: {}",
+            got3["accounts"]
+        );
+        assert_eq!(got3["accounts"]["u2"]["name"], "乙");
+        assert_eq!(got3["fetched_at"], 99999);
+
+        // 空集陷阱防护（审查 L）：空账号快照必须三表全清（等价旧 DELETE 全表），
+        // 不得因 keep.is_empty() 分支缺失而保留全部旧行
+        let empty_snapshot = json!({ "fetched_at": 100000, "accounts": {} });
+        usage_history_save(&s, &empty_snapshot).unwrap();
+        let got4 = usage_history_load(&s);
+        assert!(
+            got4["accounts"].as_object().map(|m| m.is_empty()).unwrap_or(false),
+            "空快照后账号表应为空: {}",
+            got4["accounts"]
+        );
+        assert_eq!(got4["fetched_at"], 100000);
+
         // sticky bindings：save/load 回环
         sticky_bindings_save(&s, &json!({"bindings": [
             {"key": "cid:a", "uid": "u1", "conv_id": "c1", "last_seen": 10, "explicit": true}
@@ -1060,7 +1142,12 @@ pub fn accounts_save(s: &Store, f: &AccountsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -1119,7 +1206,12 @@ pub fn accounts_save_raw(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -1131,6 +1223,30 @@ pub fn device_map_load(s: &Store) -> DeviceMap {
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(uid, data)| serde_json::from_value::<DeviceEntry>(data).ok().map(|e| (uid, e)))
+        .collect()
+}
+
+/// 严格版设备映射读（R1 写回链 fail-closed，审查 M）：全部写方（get_device_for
+/// 插入新条目 / OAuth 登录回写 / 删账号清理）是「load 整表 → 内存改 → 整表覆写」，
+/// 读失败折空表会让空基线参与整表覆写，清掉全部设备映射（指纹漂移 / DeviceProof
+/// 失配）。写方读基线必须走本函数，Err 即放弃写；损坏行同样拒绝（防「load 丢行
+/// → save 覆盖」静默丢条目，对齐 qoder 池 load_pool_checked 范式）。
+/// 纯读展示面可用 [`device_map_load`]（折空 + 调用方兜底）。
+pub fn device_map_load_checked(s: &Store) -> Result<DeviceMap, String> {
+    s.rows_all("device_map")?
+        .into_iter()
+        .map(|(uid, data)| {
+            let uid_ref = uid.clone();
+            // 显式拒绝 null（第三轮审查 L）：rows_all 把 JSON 解析失败的 data 折成
+            // Value::Null，依赖「from_value(Null) 必失败」的间接链路判损坏——若未来
+            // DeviceEntry 改为 Null 兼容形态该守卫会静默失效，空基线写回链重开
+            if data.is_null() {
+                return Err(format!("device_map 行损坏（data 不可解析）uid={uid_ref}"));
+            }
+            serde_json::from_value::<DeviceEntry>(data)
+                .map(|e| (uid, e))
+                .map_err(|e| format!("device_map 行解析失败 uid={uid_ref}: {e}"))
+        })
         .collect()
 }
 
@@ -1202,7 +1318,12 @@ pub fn groups_save(s: &Store, f: &GroupsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -1250,7 +1371,12 @@ pub fn group_defs_save(s: &Store, defs: &[crate::models::Group]) -> Result<(), S
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -1285,7 +1411,12 @@ pub fn tags_save(s: &Store, defs: &[crate::models::Tag]) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -1470,6 +1601,38 @@ pub fn account_cooldowns_load(s: &Store) -> AccountCooldownsFile {
         .collect();
     let updated_at = s.kv_get::<Option<String>>("account_cooldowns_updated_at");
     AccountCooldownsFile { cooldowns, updated_at }
+}
+
+/// 严格版冷却表读（R1 写回链 fail-closed，审查 M）：写方（save_cooldown / 冷却
+/// 清理与解冻命令 / 积分刷新解冻回写）是「load 整表 → 内存改 → 整表覆写」，读失败
+/// 折空表会让空基线参与整表覆写，清掉全部冷却条目（已冷却账号被重新探测连打上游）。
+/// 写方读基线必须走本函数，Err 即放弃写；损坏行同样拒绝（对齐 qoder 池
+/// load_pool_checked 范式）。纯读面（调度决策 / filter_due 判据 / 视图）可用
+/// [`account_cooldowns_load`]。
+pub fn account_cooldowns_load_checked(s: &Store) -> Result<AccountCooldownsFile, String> {
+    let cooldowns = s
+        .rows_all("account_cooldowns")?
+        .into_iter()
+        .map(|(uid, data)| {
+            let uid_ref = uid.clone();
+            // 显式拒绝 null（第三轮审查 L）：同 device_map_load_checked——
+            // 不依赖「from_value(Null) 必失败」的间接链路
+            if data.is_null() {
+                return Err(format!("account_cooldowns 行损坏（data 不可解析）uid={uid_ref}"));
+            }
+            serde_json::from_value::<CooldownEntry>(data)
+                .map(|e| (uid, e))
+                .map_err(|e| format!("account_cooldowns 行解析失败 uid={uid_ref}: {e}"))
+        })
+        .collect::<Result<std::collections::HashMap<String, CooldownEntry>, String>>()?;
+    // updated_at 为纯展示元数据（第三轮审查 L）：主表已 fail-closed，此处读失败
+    // 容忍为 None（写回仅抹时间戳，不丢冷却条目），与宽松版读口径一致
+    let updated_at = s
+        .kv_get_raw_checked("account_cooldowns_updated_at")
+        .unwrap_or(None)
+        .and_then(|raw| serde_json::from_str::<Option<String>>(&raw).ok())
+        .flatten();
+    Ok(AccountCooldownsFile { cooldowns, updated_at })
 }
 
 pub fn account_cooldowns_save(s: &Store, f: &AccountCooldownsFile) -> Result<(), String> {
@@ -1853,7 +2016,12 @@ pub fn api_usage_save(s: &Store, f: &UsageFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -2331,7 +2499,12 @@ pub fn credits_history_save(s: &Store, f: &CreditsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -2381,7 +2554,12 @@ pub fn credits_daily_save(s: &Store, f: &CreditsDailyFile) -> Result<(), String>
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -2435,7 +2613,12 @@ pub fn checkin_results_save(s: &Store, f: &crate::checkin_results::ResultsFile) 
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -2496,7 +2679,12 @@ pub fn wb_checkin_results_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -2558,7 +2746,12 @@ pub fn buddy_ai_checkin_results_save(s: &Store, root: &Value) -> Result<(), Stri
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }
@@ -2660,7 +2853,12 @@ pub fn doubao_health_save(s: &Store, events: &[Value]) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        let rb = s.with_conn(|c| {
+            Ok::<_, rusqlite::Error>(crate::store::Store::rollback_cleanup(c))
+        });
+        if let Ok(Some(msg)) = &rb {
+            eprintln!("[store] 事务回滚后连接仍残留事务: {msg}（残留会毒化共享连接）");
+        }
         Err(e)
     })
 }

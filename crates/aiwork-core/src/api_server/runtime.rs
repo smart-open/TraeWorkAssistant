@@ -47,10 +47,32 @@ pub(crate) fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPo
     pf
 }
 
-/// 便捷封装：读 api_pool 原始文本 + Buddy 旧共享值迁移（pub(crate)：build_shared /
-/// apply_pool_snapshot / commands 层 pool_list / pool_set / qoder groups 写回统一入口）
+/// 严格版读取（R1 fail-closed，审查修复）：区分「无键（Ok(None)）」与「读库失败
+///（Err，lock_conn 超时兜底后现实可达）」。**全部读改写基线必须走本入口**——
+/// 读失败折成 Default 再整键写回，会把 api_pool 全量配置（四池开关/策略/白名单/
+/// TTL/并发/伪流式开关）覆盖丢失；与 migrate.rs redirect_api_pool_group_ids 同纪律
+pub(crate) fn load_pool_file_checked(data_dir: &std::path::Path) -> Result<ApiPoolFile, String> {
+    match store::db(data_dir).kv_get_raw_checked("api_pool")? {
+        None => Ok(ApiPoolFile::default()),
+        Some(raw) => Ok(load_pool_file_with_legacy_migration(Some(raw))),
+    }
+}
+
+/// 便捷封装：读 api_pool 原始文本 + Buddy 旧共享值迁移（pub(crate)：纯展示/只读
+/// 面统一走此入口——读失败落日志回退 Default，与既有 SQLite 错误口径一致，仅
+/// 丢失展示不影响落库）。读改写基线（pool_set / persist_pseudo_pool_fields /
+/// tags / shared_groups）必须走 [`load_pool_file_checked`] fail-closed
 pub(crate) fn load_pool_file(data_dir: &std::path::Path) -> ApiPoolFile {
-    load_pool_file_with_legacy_migration(store::db(data_dir).kv_get_raw("api_pool"))
+    match load_pool_file_checked(data_dir) {
+        Ok(pf) => pf,
+        Err(e) => {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!("[api_pool] 读取失败，本次展示回退默认值（写回路径已 fail-closed，不落盘）: {e}"),
+            );
+            ApiPoolFile::default()
+        }
+    }
 }
 
 /// api_pool 配置读-改-写互斥（审查 B1）：kv("api_pool") 为整文档覆盖写，
@@ -227,8 +249,12 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     qoder_pool.set_reserve_credits(reserve_credits);
     buddy_ai_pool.set_reserve_credits(reserve_credits);
     codearts_pool.set_reserve_credits(reserve_credits);
+    // 启动期（无现有池态可保留）：读失败跳过装配得空池（apply_pool_snapshot
+    // 内部已落日志），配置面按 Default 装配——唯一存留降级口径，落库无损、
+    // pool_size=0 诊断日志可观测，下次凭据变更/巡检重载自愈
     let (pool_count, wb_uids_len, wb_accounts_total, buddy_ai_count, codearts_count) =
-        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool);
+        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool)
+            .unwrap_or((0, 0, 0, 0, 0));
 
     let healthy_count = pool.diagnose().iter().filter(|d| d.reason.starts_with("healthy")).count();
     fs_utils::app_log(
@@ -832,10 +858,25 @@ pub fn apply_pool_snapshot(
     qoder_pool: &ApiPool,
     buddy_ai_pool: &ApiPool,
     codearts_pool: &ApiPool,
-) -> (usize, usize, usize, usize, usize) {
+) -> Result<(usize, usize, usize, usize, usize), String> {
     let accounts = crate::vault::load_accounts(state);
-    // 走迁移入口（防止直读落 serde default 后整表写回静默覆盖迁移值）
-    let pool_file: ApiPoolFile = load_pool_file(&state.data_dir);
+    // R1 fail-closed（审查修复）：热重载装配读 api_pool 失败（lock_conn 超时兜底后
+    // 现实可达）不再折 Default 重建——默认空白名单 fail-open 全量入池、sync_from_*
+    // 全量重建清零账号冷却/熔断计数、运行态配置被默认值整份覆盖。改跳过本次装配、
+    // 保留现有池态，由下次凭据变更/巡检重载自愈；启动期（build_shared）无现有态，
+    // 同样跳过得到空池 + 日志（pool_size=0 可观测），落库无损。
+    let pool_file: ApiPoolFile = match load_pool_file_checked(&state.data_dir) {
+        Ok(pf) => pf,
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "[api_pool] 池装配读取失败，跳过本次装配（保留现有池态，下次重载自愈）: {e}"
+                ),
+            );
+            return Err(e);
+        }
+    };
     let groups_file: GroupsFile = store::docs::groups_load(&store::db(&state.data_dir));
     let cooldowns_file: AccountCooldownsFile =
         store::docs::account_cooldowns_load(&store::db(&state.data_dir));
@@ -1032,13 +1073,13 @@ pub fn apply_pool_snapshot(
         pool_file.codearts_enabled_uids.clone()
     };
     codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
-    (
+    Ok((
         pool.count(),
         wb_uids.len(),
         wb_accounts.len(),
         buddy_ai_pool.count(),
         codearts_pool.count(),
-    )
+    ))
 }
 
 /// Buddy 池生效入池白名单（纯函数，便于单测）：显式 wb_enabled_uids 优先；
@@ -1232,20 +1273,27 @@ pub fn gateway_shared() -> Option<Arc<ApiSharedState>> {
 /// 网关在运行时全量重建五池条目（Trae/WB/Qoder/BuddyAI/CodeArts）；未注册（CLI 模式）时静默跳过。
 pub fn reload_pools_after_change(state: &AppState) {
     let Some(shared) = gateway_shared() else { return };
-    let (n, wb_uids, wb_total, buddy_ai, codearts) = apply_pool_snapshot(
+    match apply_pool_snapshot(
         state,
         &shared.pool,
         &shared.wb_pool,
         &shared.qoder_pool,
         &shared.buddy_ai_pool,
         &shared.codearts_pool,
-    );
-    fs_utils::app_log(
-        &state.data_dir,
-        &format!(
-            "凭据变更热重载: trae_pool={n} wb_uids={wb_uids} wb_accounts={wb_total} buddy_ai_pool={buddy_ai} codearts_pool={codearts}"
-        ),
-    );
+    ) {
+        Ok((n, wb_uids, wb_total, buddy_ai, codearts)) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "凭据变更热重载: trae_pool={n} wb_uids={wb_uids} wb_accounts={wb_total} buddy_ai_pool={buddy_ai} codearts_pool={codearts}"
+                ),
+            );
+        }
+        Err(_e) => {
+            // 读失败跳过装配（apply_pool_snapshot 内部已落日志），池态保留；
+            // 不打全零计数日志，防误读为「池被清空」（第三轮审查 L）
+        }
+    }
 }
 
 #[cfg(test)]

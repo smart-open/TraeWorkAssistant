@@ -656,15 +656,26 @@ pub fn account_delete(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let store = crate::store::db(&state.data_dir);
-        let mut map = crate::store::docs::device_map_load(&store);
-        if map.remove(&user_id).is_some() {
-            // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
-            // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
-            if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+        // R1 写回链 fail-closed（审查 M）：读失败折空表会让空基线整表覆写清掉
+        // 全部设备映射——清理是数据卫生操作，读失败跳过本次清理（不中断删除主流程）
+        match crate::store::docs::device_map_load_checked(&store) {
+            Err(e) => {
                 fs_utils::app_log(
                     &state.data_dir,
-                    &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                    &format!("账号 {user_id} device_map 读基线失败，跳过本次设备指纹清理（防空表整表覆写）：{e}"),
                 );
+            }
+            Ok(mut map) => {
+                if map.remove(&user_id).is_some() {
+                    // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
+                    // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
+                    if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1355,7 +1366,9 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cd_latest =
-            crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+            // R1 写回链 fail-closed（审查 M）：回写阶段持锁重读基线走严格版，
+            // 读失败上抛放弃解冻回写（防「空基线整表覆写清空全部冷却」）
+            crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         for (uid, snap) in &thawed_uids {
             let unchanged_since_snap = cd_latest.cooldowns.get(uid).map_or(true, |e| {
                 e.error_type == snap.error_type
@@ -1540,7 +1553,9 @@ pub fn cooldown_clear(state: &AppState, user_id: String) -> Result<(), String> {
         let _cd_lock = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // R1 写回链 fail-closed（审查 M）：读基线走严格版，读失败上抛放弃写回
+        // （防「空基线整表覆写清空全部冷却」）；本命令为 Result 面，失败即报错可重试
+        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let removed = cd.cooldowns.remove(&user_id).is_some();
         if removed {
             cd.updated_at = Some(fs_utils::now_iso());
@@ -1581,7 +1596,9 @@ pub fn cooldown_clear_all(state: &AppState) -> Result<usize, String> {
         let _cd_lock = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // R1 写回链 fail-closed（审查 M）：读基线走严格版，读失败上抛放弃写回
+        // （防「空基线整表覆写清空全部冷却」）；本命令为 Result 面，失败即报错可重试
+        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let n = cd.cooldowns.len();
         if n > 0 {
             cd.cooldowns.clear();
@@ -1943,7 +1960,9 @@ pub fn refresh_jwt_impl(state: &AppState, user_id: &str, force: bool) -> Result<
         let _cd_lock = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // R1 写回链 fail-closed（审查 M）：读基线走严格版，读失败上抛放弃写回
+        // （防「空基线整表覆写清空全部冷却」）；本命令为 Result 面，失败即报错可重试
+        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let removed = cd.cooldowns.remove(user_id);
         if removed.is_some() {
             cd.updated_at = Some(fs_utils::now_iso());

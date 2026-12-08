@@ -279,7 +279,7 @@ export default function BuddyAiAccounts() {
         exportIds ?? undefined,
       );
       // FL-5：导出计数取自导出载荷（页面快照可能已过期）；加密信封顶层无 accounts，回退本次导出范围
-      const exportedCount = Array.isArray(payload.accounts) ? payload.accounts.length : exportCount;
+      const exportedCount = Array.isArray(payload?.accounts) ? payload.accounts.length : exportCount;
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');

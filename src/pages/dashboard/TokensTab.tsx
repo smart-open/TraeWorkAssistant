@@ -162,6 +162,8 @@ export default function TokensTab({
         }
       }
     }
+    let reconciled = 0;
+    let reconciledInput = 0;
     if (source === 'gateway') {
       for (const day of gwPoolsFor(gateway, scope)) {
         if (!inRange(day.date)) continue;
@@ -174,6 +176,11 @@ export default function TokensTab({
           cache_write: 0,
           calls: day.total_requests,
         });
+        // issue #251：get_session_usage 请求级回查对账值（独立维度，不混入 cache_read
+        // 的堆叠/命中率计算；Trae 池上游 SSE 缓存恒 0，真实命中在此展示）
+        reconciled += day.reconciled_cached_tokens ?? 0;
+        // 回查口径命中率分母（同一账单快照的 input 差值，与 reconciled 同源）
+        reconciledInput += day.reconciled_input_tokens ?? 0;
         for (const m of day.models) {
           // 趋势图恒为全模型；网关源无按模型 token 明细，趋势口径 = 请求数（§3.1 同款诚实声明）
           addModelDay(day.date, m.name, m.requests);
@@ -238,7 +245,7 @@ export default function TokensTab({
       cache_write += v.cache_write;
       calls += v.calls;
     }
-    return { byDate, modelByDate, input, output, cache_read, cache_write, calls, billingCacheRead };
+    return { byDate, modelByDate, input, output, cache_read, cache_write, calls, reconciled, reconciledInput, billingCacheRead };
   }, [source, buddyActive, traeActive, codeartsActive, tokenStats, gateway, scope, usage, codeartsUsageRows, modelFilter, startStr, todayStr]);
 
   // ---- 口径派生：总 Token / 缓存命中率 / 堆叠段 ----
@@ -251,6 +258,15 @@ export default function TokensTab({
     source !== 'gateway' && !codeartsActive && agg.input > 0
       ? agg.cache_read / agg.input
       : null;
+  // Trae 网关源回查口径缓存命中率（issue #251 报告者判据「取得到就显示真数」）：
+  // 分子分母同为 get_session_usage 差值对账（Δcache/Δinput），同源自洽、不与
+  // SSE 口径混算（SSE prompt_tokens 与账单 input 语义不同源）。任一为 0
+  // （未回查/取不到）时置 null 保持 '—'（fail-open，不降级成 0%）
+  const reconciledHitRate =
+    source === 'gateway' && traeActive && agg.reconciled > 0 && agg.reconciledInput > 0
+      ? agg.reconciled / agg.reconciledInput
+      : null;
+  const displayHitRate = hitRate ?? reconciledHitRate;
   // Trae 网关源账单口径缓存命中率（issue #169 对账）：官方账单 cache_read / 官网 input
   // （官网 input 按供应商语义已含缓存读取，与官网源 hitRate 同分母口径）。转发口径恒 0
   // 时用户在此直接看到真实命中率
@@ -449,13 +465,17 @@ export default function TokensTab({
             />
             <StatCard
               label="缓存命中率"
-              value={hitRate != null ? `${(hitRate * 100).toFixed(1)}%` : '—'}
+              value={displayHitRate != null ? `${(displayHitRate * 100).toFixed(1)}%` : '—'}
               hint={
                 source === 'gateway'
                   ? // 审查修复：缓存提示数据驱动——WB/Qoder 池 cached_tokens 有真实入账，
                     // 不得在值 > 0 时仍断言「上游未下发为 0」（Qoder 页默认网关源）
                     `转发口径缓存 ${fmtTokens(agg.cache_read)}` +
                     (agg.cache_read > 0 ? '' : '（上游未下发，如实保持 0）') +
+                    // issue #251：get_session_usage 请求级回查对账值（session 差值口径，
+                    // 独立维度）——Trae 池上游 SSE 恒 0 时在此直接看到真实缓存命中；
+                    // 有回查数据时上值即命中率 = Δcache/Δinput（回查口径，非 SSE 口径）
+                    (agg.reconciled > 0 ? ` · 实时回查 ${fmtTokens(agg.reconciled)}` : '') +
                     (agg.billingCacheRead.total > 0
                       ? ` · 账单口径 ${fmtTokens(agg.billingCacheRead.total)}`
                       : '')

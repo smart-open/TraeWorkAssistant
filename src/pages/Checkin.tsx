@@ -24,6 +24,9 @@ const COOLDOWN_LABELS: Record<string, string> = {
   BusinessError: '业务错误',
   DeviceSigned: '设备已签',
   AuthRejected: '认证被拒',
+  // Trae 随机模式终态冷却（1.7.3 第四轮：run_round 早退分支落永久冷却后徽标可见）
+  NoJwt: '未配置凭证',
+  BadJwt: '凭证损坏',
 };
 
 function MiniCooldownBadge({ type, until }: { type: string; until: number | null }) {

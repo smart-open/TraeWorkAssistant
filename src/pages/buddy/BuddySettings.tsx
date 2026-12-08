@@ -42,6 +42,7 @@ export default function BuddySettings() {
       setAuthPath(app?.wb_auth_file_path ?? '');
       // 多账号签到/成长间隔存 app Settings（与签到共用，随「保存配置」统一提交）
       setCheckinGap(app?.wb_checkin_gap_secs ?? 3);
+      setCheckinRandom(app?.wb_checkin_random ?? false);
     } catch (err) {
       pushToast('error', `读取配置失败：${String(err)}`);
     }
@@ -56,22 +57,48 @@ export default function BuddySettings() {
   const save = async () => {
     if (!settings) return;
     setSaving(true);
+    // 双写改顺序执行并按侧区分上报（审查 M）：原 Promise.all 任一失败只弹统一
+    // 「保存失败」，但另一侧可能已落库——部分成功无提示会让用户误判全失败重复
+    // 重试，或误以为未保存
+    const saved: string[] = [];
+    const failed: string[] = [];
     try {
       await withMinDelay(
-        Promise.all([
-          api.workbuddy.settingsSet(settings),
-          api.misc.settingsSet({
-            ...(await api.misc.settingsGet()),
-            wb_auth_file_path: authPath.trim() || null,
-            wb_checkin_gap_secs: checkinGap,
-          }),
-        ]),
+        (async () => {
+          try {
+            await api.workbuddy.settingsSet(settings);
+            saved.push('WorkBuddy 设置');
+          } catch (err) {
+            failed.push(`WorkBuddy 设置：${String(err)}`);
+          }
+          try {
+            // settings_set 为真 patch 合并语义（misc.rs kv_update 逐键 insert）：
+            // 只发本页消费的三个键（第三轮审查 M：原全量展开 settingsGet 基底存在
+            // TOCTOU 回滚面——加载后其他通道已改的键会被旧快照静默回滚）
+            await api.misc.settingsSet({
+              wb_auth_file_path: authPath.trim() || null,
+              wb_checkin_gap_secs: checkinGap,
+              wb_checkin_random: checkinRandom,
+            });
+            saved.push('签到参数');
+          } catch (err) {
+            failed.push(`签到参数（auth 路径 / 账号间隔 / 随机签到）：${String(err)}`);
+          }
+        })(),
         800,
       );
-      pushToast('success', '配置已保存');
+      if (failed.length === 0) {
+        pushToast('success', '配置已保存');
+      } else {
+        pushToast(
+          'error',
+          `配置保存部分失败${saved.length > 0 ? `（已落库：${saved.join('、')}）` : ''}——${failed.join('；')}`,
+        );
+      }
       await refresh();
     } catch (err) {
-      pushToast('error', `保存失败：${String(err)}`);
+      // 两侧写错误已被内层 catch 收集进 failed，能到达这里只剩 refresh 抛错
+      pushToast('error', `配置已保存，但刷新失败：${String(err)}`);
     } finally {
       setSaving(false);
     }
@@ -83,6 +110,8 @@ export default function BuddySettings() {
 
   // 多账号签到/成长间隔（app Settings 侧 state，随「保存配置」统一提交）
   const [checkinGap, setCheckinGap] = useState(3);
+  // 随机签到开关（wb_checkin_random 存 app Settings，3.9.11 移植；随「保存配置」统一提交）
+  const [checkinRandom, setCheckinRandom] = useState(false);
 
   // wb-checkin 开关：绑定 auto_checkin 并即时保存（与定时任务卡其他开关交互一致）。
   // 整文档写回以 savedSettingsRef（最近持久化/加载快照，缺失时回退当前 settings）为
@@ -206,6 +235,23 @@ export default function BuddySettings() {
                 多账号串行签到/成长的间隔，默认 3 秒防频控，0 = 关闭
               </span>
             </label>
+            {/* 随机签到开关（wb_checkin_random，3.9.11 移植；独立兄弟节点避免嵌套 label） */}
+            <div className="rounded-lg bg-slate-50 px-3 py-2.5 dark:bg-zinc-900">
+              <span className="mb-1 block text-xs font-medium text-slate-500">随机签到</span>
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  checked={checkinRandom}
+                  onChange={(e) => setCheckinRandom(e.target.checked)}
+                />
+                开启随机签到
+              </label>
+              <span className="mt-1 block text-xs text-slate-400">
+                {checkinRandom
+                  ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                  : '关闭：按定时任务卡 wb-checkin 的固定时刻自动签到'}
+              </span>
+            </div>
           </div>
         </section>
 
@@ -214,6 +260,11 @@ export default function BuddySettings() {
           taskKeys={['wb-checkin', 'wb-growth', 'wb-renew', 'wb-catalog-sync', 'wb-credits-snapshot']}
           overrides={overrides}
           desc="服务端内置调度器自动执行，覆盖自动签到 / 自动成长 / 自动续期 / 自动同步模型目录与积分看板数据。推荐保持全部启用。"
+          // 随机签到开启时锁定 wb-checkin 固定时刻输入（与 Settings.tsx Trae 口径对齐，
+          // 第四轮审查 M）
+          timeLockedTitles={
+            checkinRandom ? { 'wb-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' } : undefined
+          }
         />
       </div>
     </div>

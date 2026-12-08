@@ -36,7 +36,9 @@ export default function CodeArtsSettings() {
       (codeartsSettings.token_renew_interval_hours ?? 1) !== (savedSnap.token_renew_interval_hours ?? 1) ||
       (codeartsSettings.usage_sync_mode ?? 'daily') !== (savedSnap.usage_sync_mode ?? 'daily') ||
       (codeartsSettings.usage_sync_hhmm ?? '') !== (savedSnap.usage_sync_hhmm ?? '') ||
-      (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false)
+      (codeartsSettings.diag_enabled ?? false) !== (savedSnap.diag_enabled ?? false) ||
+      // 审查修复：漏比较会致只切随机签到时 dirty 恒 false、保存按钮禁用（静默丢开关）
+      (codeartsSettings.checkin_random ?? false) !== (savedSnap.checkin_random ?? false)
     );
   }, [codeartsSettings, savedSnap]);
 
@@ -197,7 +199,7 @@ export default function CodeArtsSettings() {
                 <input
                   type="time"
                   className="input h-9 !w-32 pl-8 text-sm"
-                  disabled={settingsErr}
+                  disabled={settingsErr || codeartsSettings?.checkin_random === true}
                   value={codeartsSettings?.checkin_hhmm ?? '10:15'}
                   onChange={(e) =>
                     setCodeartsSettings((s) =>
@@ -206,8 +208,23 @@ export default function CodeArtsSettings() {
                   }
                 />
               </div>
+              <label className="flex cursor-pointer items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  disabled={settingsErr}
+                  checked={codeartsSettings?.checkin_random ?? false}
+                  onChange={(e) =>
+                    setCodeartsSettings((s) =>
+                      s ? { ...s, checkin_random: e.target.checked } : s,
+                    )
+                  }
+                />
+                随机签到
+              </label>
               <span className="text-xs text-slate-400">
-                每天 {hhmm} 自动执行
+                {codeartsSettings?.checkin_random === true
+                  ? '开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效'
+                  : `每天 ${hhmm} 自动执行`}
               </span>
             </div>
           </div>
@@ -361,6 +378,13 @@ export default function CodeArtsSettings() {
                 setCodeartsSettings((s) => (s ? { ...s, usage_sync_mode: v ? lastUsageModeRef.current : 'off' } : s)),
             },
           }}
+          // 随机签到开启时锁定 codearts-checkin 固定时刻输入（与左列 TaskRow disabled
+          // 同口径对齐，第四轮审查 M：消除「左列锁、右列不锁」的同页双口径）
+          timeLockedTitles={
+            codeartsSettings?.checkin_random === true
+              ? { 'codearts-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
+              : undefined
+          }
         />
       </div>
 

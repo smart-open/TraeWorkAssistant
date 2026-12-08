@@ -130,7 +130,19 @@ fn get_device_for(state: &AppState, uid: &str) -> DeviceEntry {
     // 整表读-改-写互斥（审查 P4/P5）：与 OAuth 登录回写等其他写方共锁，
     // 防并发整表覆盖丢他账号条目
     let _dm = crate::store::docs::DEVICE_MAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let map = crate::store::docs::device_map_load(&crate::store::db(&state.data_dir));
+    let store = crate::store::db(&state.data_dir);
+    // R1 写回链 fail-closed（审查 M）：读失败折空表会让空基线参与整表覆写，
+    // 清掉全部设备映射——读失败放弃插入与落盘，本次按派生设备兜底返回
+    let map = match crate::store::docs::device_map_load_checked(&store) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!("device_map 读基线失败，放弃设备映射写入（防空表整表覆写）：{e}"),
+            );
+            return derive_device(uid);
+        }
+    };
     if let Some(e) = map.get(uid) {
         if !e.device_id.is_empty() {
             return e.clone();
@@ -386,7 +398,18 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let store = crate::store::db(&state.data_dir);
-    let mut data = crate::store::docs::account_cooldowns_load(&store);
+    // R1 写回链 fail-closed（审查 M）：读失败折空表会让空基线整表覆写清掉全部
+    // 冷却条目（已冷却账号被重新探测连打上游）——读失败放弃本次冷却写入
+    let mut data = match crate::store::docs::account_cooldowns_load_checked(&store) {
+        Ok(d) => d,
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("account_cooldowns 读基线失败，放弃本次冷却写入（防空表整表覆写）：{e}"),
+            );
+            return;
+        }
+    };
     if cooldown_seconds == 0 {
         data.cooldowns.remove(uid);
         data.updated_at = Some(fs_utils::now_iso());
@@ -662,7 +685,16 @@ pub fn run_round(
                 "status": "fail", "message": "未配置 jwt",
             }));
             round_names.insert(uid.clone(), name.clone());
-            outcome.statuses.insert(uid, "fail");
+            outcome.statuses.insert(uid.clone(), "fail");
+            // 终态失败落永久冷却（第三轮审查 M）：结果表 entries 无 message，随机
+            // 模式无法按内容判终态——不落冷却时 cooldown_verdict 恒 pending，当日
+            // 永不 mark_run 且每 30min 空转轮刷一行摘要日志。落 until=永久哨兵后
+            // filter_due 判 settled 正常关日（固定模式 failed_permanent 语义不变；
+            // 补配 jwt 后成功路径既有 clear_cooldown 复位）。空 uid 不落
+            // （filter_due 只查非空 uid，空键条目只污染冷却视图）
+            if !uid.is_empty() {
+                save_cooldown(state, &uid, "NoJwt", -1, "未配置 jwt");
+            }
             continue;
         }
 
@@ -688,7 +720,19 @@ pub fn run_round(
                 "error_type": "BadJwt", "cooldown_until": 9_999_999_999i64,
             }));
             outcome.statuses.insert(uid.clone(), "fail");
-            round_names.insert(uid, name.clone());
+            round_names.insert(uid.clone(), name.clone());
+            // 终态失败落永久冷却（第三轮审查 M）：同「未配置 jwt」分支——emit 已带
+            // cooldown_until=永久哨兵但冷却表未写，随机模式当日永不关日。摘要键用
+            // 配置 user_id（与结果表同口径）；重抓 jwt 后成功路径 clear_cooldown 复位
+            if !uid.is_empty() {
+                save_cooldown(
+                    state,
+                    &uid,
+                    "BadJwt",
+                    -1,
+                    "jwt 无法解析（损坏或不完整），请重新抓取",
+                );
+            }
             continue;
         }
 
@@ -738,6 +782,16 @@ pub fn run_round(
         if ok {
             // 签到成功 → 清除冷却 + 积分三层兜底（复查 status 失败可容忍）
             clear_cooldown(state, &uid_str);
+            // 双键清除（第四轮审查 L）：NoJwt/BadJwt 终态冷却按「配置 user_id」落键，
+            // 配置 uid ≠ JWT 派生 uid 的异常形态下只清派生键会残留永久冷却哑弹
+            //（随机模式该账号恒 settled 静默不签）——幂等双清从根上消除
+            if let Some(cfg_uid) = acc
+                .user_id
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != uid_str.as_str())
+            {
+                clear_cooldown(state, cfg_uid);
+            }
             let mut recheck = || {
                 let r = status_check(state, &agent, &jwt, info.user_id.as_deref());
                 (r.ok, r.credits)
