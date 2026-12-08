@@ -330,6 +330,7 @@ export default function SchedulerTasksCard({
                           value={t.time}
                           disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                           onChange={(e) => void saveTime(key, e.target.value)}
+                          aria-label={`${t.name ?? key} 触发时刻`}
                           className="w-[92px] rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-xs tabular-nums text-slate-600 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
                           title={timeLockedTitles?.[key] ?? '每日触发时刻（修改即时保存；留空恢复默认）'}
                         />

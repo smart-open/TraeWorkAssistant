@@ -766,6 +766,15 @@ pub fn run_round(
             if let Some(c) = pre.credits {
                 save_credits_history(state, &uid_str, c, 0);
             }
+            // 双清（审查修复）：NoJwt/BadJwt 冷却按「配置 user_id」落键，配置 uid ≠
+            // JWT 派生 uid 时只清派生键会残留永久冷却哑弹——幂等双清消除
+            if let Some(cfg_uid) = acc
+                .user_id
+                .as_deref()
+                .filter(|u| !u.is_empty() && *u != uid_str.as_str())
+            {
+                clear_cooldown(state, cfg_uid);
+            }
             outcome.statuses.insert(uid_str.clone(), "already");
             round_names.insert(uid_str, name.clone());
             continue;

@@ -220,12 +220,15 @@ export default function Settings() {
         <SchedulerTasksCard
           taskKeys={['trae-jwt-renew', 'models-sync', 'trae-checkin', 'trae-credits-snapshot']}
           desc="服务端内置调度器每日自动执行，覆盖自动续期 / 自动签到 / 自动同步服务器数据（模型列表 + 积分看板）。推荐保持全部启用。"
-          // 随机签到开启时锁定 trae-checkin 固定时刻输入（调度器按随机时刻执行），
-          // 与 CodeArts/BuddyAi 页 TaskRow 的 disabled 口径对齐（第三轮审查 L）
+          // 随机签到开启或签到停用时锁定 trae-checkin 固定时刻输入（与 CodeArts/
+          // BuddyAi 页 disabled 口径对齐；停用态对齐 main 审查修复：开关关 =
+          // 调度器与 CLI 计划任务均不执行该任务）
           timeLockedTitles={
-            form.trae_checkin_random === true
-              ? { 'trae-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效（开关随「保存配置」落库生效）' }
-              : undefined
+            form.trae_checkin_enabled === false
+              ? { 'trae-checkin': '签到已停用，启用后可编辑' }
+              : form.trae_checkin_random === true
+                ? { 'trae-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效（开关随「保存配置」落库生效）' }
+                : undefined
           }
         />
       </div>

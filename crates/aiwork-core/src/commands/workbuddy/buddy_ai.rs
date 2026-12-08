@@ -1104,10 +1104,15 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(state: &AppState, target_id: 
             crate::fs_utils::app_log(
                 &st.data_dir,
                 &format!(
-                    "buddy-ai: OAuth 重登后打卡补跑——ok={} already={} failed={}",
+                    "buddy-ai: OAuth 重登后打卡补跑——ok={} already={} failed={}{}",
                     done.get("ok").and_then(Value::as_i64).unwrap_or(0),
                     done.get("already").and_then(Value::as_i64).unwrap_or(0),
                     done.get("failed").and_then(Value::as_i64).unwrap_or(0),
+                    // skipped 原因随行（轮次被跨进程锁/空池跳过时 0/0/0 不至于误读为空跑成功）
+                    done.get("skipped")
+                        .and_then(Value::as_str)
+                        .map(|s| format!("（{s}）"))
+                        .unwrap_or_default(),
                 ),
             );
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);

@@ -252,11 +252,20 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 return 0;
             }
             // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
-            // scheduler wb-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            // scheduler wb-checkin 分支）；花名册空 fail-open 保持全量（轮次自身
+            // skipped_empty_pool 豁免），池读取失败落 app_log 留痕
             let mut opts = wb_checkin::CheckinOpts::daily();
             let mut skip: Option<serde_json::Value> = None;
-            let pool = crate::store::docs::wb_pool_load_raw(&crate::store::db(&state.data_dir))
-                .unwrap_or_default();
+            let pool = match crate::store::docs::wb_pool_load_raw(&crate::store::db(&state.data_dir)) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!("[CLI wb-checkin] WorkBuddy 池读取失败，随机规划退化全量: {e}"),
+                    );
+                    Default::default()
+                }
+            };
             let roster: Vec<String> = pool
                 .get("accounts")
                 .and_then(serde_json::Value::as_array)
@@ -299,11 +308,20 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 return 0;
             }
             // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
-            // scheduler qoder-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            // scheduler qoder-checkin 分支）；花名册空 fail-open 保持全量（轮次自身
+            // skipped_empty_pool 豁免），池读取失败落 app_log 留痕
             let mut opts = qoder_checkin::QoderCheckinOpts::daily();
             let mut skip: Option<serde_json::Value> = None;
-            let pool = crate::store::docs::qoder_pool_load_raw(&crate::store::db(&state.data_dir))
-                .unwrap_or_default();
+            let pool = match crate::store::docs::qoder_pool_load_raw(&crate::store::db(&state.data_dir)) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!("[CLI qoder-checkin] Qoder 池读取失败，随机规划退化全量: {e}"),
+                    );
+                    Default::default()
+                }
+            };
             let roster: Vec<String> = pool
                 .get("accounts")
                 .and_then(serde_json::Value::as_array)
@@ -378,11 +396,20 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 return 0;
             }
             // 随机签到模式（审查修复）：CLI 直调同样只跑到期子集（口径同
-            // scheduler codearts-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            // scheduler codearts-checkin 分支）；花名册空 fail-open 保持全量（轮次自身
+            // skipped_empty_pool 豁免），池读取失败落 app_log 留痕
             let mut opts = codearts_checkin::CodeartsCheckinOpts::daily();
             let mut skip: Option<serde_json::Value> = None;
-            let pool = crate::store::docs::codearts_pool_load_checked(&crate::store::db(&state.data_dir))
-                .unwrap_or_default();
+            let pool = match crate::store::docs::codearts_pool_load_checked(&crate::store::db(&state.data_dir)) {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!("[CLI codearts-checkin] CodeArts 池读取失败，随机规划退化全量: {e}"),
+                    );
+                    Default::default()
+                }
+            };
             let roster: Vec<String> = pool
                 .get("accounts")
                 .and_then(serde_json::Value::as_array)

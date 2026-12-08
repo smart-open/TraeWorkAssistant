@@ -285,12 +285,14 @@ export default function QoderSettings() {
           taskKeys={['qoder-checkin', 'qoder-refresh', 'qoder-credits-snapshot', 'qoder-catalog-sync', 'qoder-sessions-compact']}
           overrides={overrides}
           desc="服务端内置调度器自动执行，覆盖每日签到 / 凭证定时刷新 / 积分快照 / 模型目录同步 / 会话流水合并。推荐保持全部启用。"
-          // 随机签到开启时锁定 qoder-checkin 固定时刻输入（与 Settings.tsx Trae 口径
-          // 对齐，第四轮审查 M）
+          // 随机签到开启或签到停用时锁定 qoder-checkin 固定时刻输入（与 Settings.tsx
+          // Trae 口径对齐；停用态锁定对齐 main 审查修复：开关关 = 调度器不执行该任务）
           timeLockedTitles={
-            settings?.checkin_random === true
-              ? { 'qoder-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
-              : undefined
+            settings?.auto_checkin === false
+              ? { 'qoder-checkin': '签到已停用，启用后可编辑' }
+              : settings?.checkin_random === true
+                ? { 'qoder-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
+                : undefined
           }
         />
       </div>

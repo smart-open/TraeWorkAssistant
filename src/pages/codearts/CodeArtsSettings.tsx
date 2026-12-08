@@ -199,7 +199,19 @@ export default function CodeArtsSettings() {
                 <input
                   type="time"
                   className="input h-9 !w-32 pl-8 text-sm"
-                  disabled={settingsErr || codeartsSettings?.checkin_random === true}
+                  disabled={
+                    settingsErr ||
+                    codeartsSettings?.checkin_random === true ||
+                    codeartsSettings?.auto_checkin === false
+                  }
+                  title={
+                    codeartsSettings?.checkin_random === true
+                      ? '已启用随机签到，签到时刻由系统随机规划'
+                      : codeartsSettings?.auto_checkin === false
+                        ? '签到已停用，启用后可编辑'
+                        : undefined
+                  }
+                  aria-label="CodeArts 签到时刻"
                   value={codeartsSettings?.checkin_hhmm ?? '10:15'}
                   onChange={(e) =>
                     setCodeartsSettings((s) =>
@@ -378,12 +390,15 @@ export default function CodeArtsSettings() {
                 setCodeartsSettings((s) => (s ? { ...s, usage_sync_mode: v ? lastUsageModeRef.current : 'off' } : s)),
             },
           }}
-          // 随机签到开启时锁定 codearts-checkin 固定时刻输入（与左列 TaskRow disabled
-          // 同口径对齐，第四轮审查 M：消除「左列锁、右列不锁」的同页双口径）
+          // 随机签到开启或签到停用时锁定 codearts-checkin 固定时刻输入（与左列
+          // TaskRow disabled 同口径对齐；停用态对齐 main 审查修复：开关关 =
+          // 调度器不执行该任务）
           timeLockedTitles={
-            codeartsSettings?.checkin_random === true
-              ? { 'codearts-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
-              : undefined
+            codeartsSettings?.auto_checkin === false
+              ? { 'codearts-checkin': '签到已停用，启用后可编辑' }
+              : codeartsSettings?.checkin_random === true
+                ? { 'codearts-checkin': '随机签到已开启：按每日随机时刻执行，固定时刻不生效' }
+                : undefined
           }
         />
       </div>

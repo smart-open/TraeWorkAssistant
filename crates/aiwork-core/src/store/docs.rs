@@ -424,6 +424,8 @@ pub fn qoder_pool_load_raw(s: &Store) -> Result<Value, String> {
         .rows_all("qoder_accounts")?
         .into_iter()
         .map(|(_, data)| data)
+        // 显式拒绝 null/损坏行（审查修复）：不再依赖消费方 from_value 兜底的间接链路
+        .filter(|v| v.is_object())
         .collect();
     Ok(json!({ "accounts": accounts }))
 }
@@ -531,8 +533,12 @@ pub fn qoder_checkin_results_upsert(s: &Store, rec: &Value) -> Result<(), String
         }
     }
     if fail > 0 {
-        // store 层无 data_dir 不可 app_log；裁剪失败不影响本次写入，过期行留待下次
-        eprintln!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪");
+        // 裁剪失败不影响本次写入，过期行留待下次；app_log 留痕（GUI 打包环境
+        // 无控制台，eprintln 不可见）
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -578,7 +584,10 @@ pub fn qoder_credits_history_upsert(s: &Store, snap: &Value) -> Result<(), Strin
         }
     }
     if fail > 0 {
-        eprintln!("[qoder] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪");
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[qoder] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -1782,6 +1791,8 @@ pub fn wb_pool_load_raw(s: &Store) -> Result<Value, String> {
         .rows_all("wb_accounts")?
         .into_iter()
         .map(|(_, data)| data)
+        // 显式拒绝 null/损坏行（审查修复）：不再依赖消费方 from_value 兜底的间接链路
+        .filter(|v| v.is_object())
         .collect();
     Ok(json!({ "accounts": accounts }))
 }
@@ -2883,6 +2894,8 @@ pub fn codearts_pool_load_checked(s: &Store) -> Result<Value, String> {
         .rows_all("codearts_accounts")?
         .into_iter()
         .map(|(_, data)| data)
+        // 显式拒绝 null/损坏行（审查修复）：不再依赖消费方 from_value 兜底的间接链路
+        .filter(|v| v.is_object())
         .collect();
     Ok(json!({ "accounts": accounts }))
 }
@@ -2966,8 +2979,23 @@ pub fn codearts_checkin_results_upsert(s: &Store, recs: &[Value]) -> Result<(), 
         .map(|(pk, _)| pk)
         .filter(|pk| pk.as_str() < cutoff.as_str())
         .collect();
+    let mut fail = 0usize;
+    let mut first_err = String::new();
     for pk in stale {
-        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]));
+        if let Err(e) =
+            s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]))
+        {
+            fail += 1;
+            if first_err.is_empty() {
+                first_err = e;
+            }
+        }
+    }
+    if fail > 0 {
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[codearts] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -3001,8 +3029,23 @@ pub fn codearts_credits_history_upsert(s: &Store, snaps: &[Value]) -> Result<(),
         .map(|(pk, _)| pk)
         .filter(|pk| pk.as_str() < cutoff.as_str())
         .collect();
+    let mut fail = 0usize;
+    let mut first_err = String::new();
     for pk in stale {
-        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]));
+        if let Err(e) =
+            s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]))
+        {
+            fail += 1;
+            if first_err.is_empty() {
+                first_err = e;
+            }
+        }
+    }
+    if fail > 0 {
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[codearts] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }

@@ -1310,18 +1310,17 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
             let ok = done.get("ok").and_then(Value::as_i64).unwrap_or(0);
             let already = done.get("already").and_then(Value::as_i64).unwrap_or(0);
-            // streak 更新：任一成功（含 already）→ 清零；全轮失败 → +1；混合视作部分自愈不计数
-            let new_streak = if ok > 0 || already > 0 {
-                0
-            } else if failed > 0 {
-                streak + 1
-            } else {
-                0
-            };
-            let _ = crate::store::db(&st.data_dir).kv_set(
-                "buddy_ai_checkin_fail_streak",
-                &json!({ "date": today, "streak": new_streak }),
-            );
+            // streak 更新（移植 main 第6项审查修复）：任一成功（含 already）→ 清零；
+            // 全轮失败 → +1；两者皆 0（空池空转、跨进程锁 busy 跳过）→ 原值不动。
+            // 值不变不落库，省一次 kv 写——跨进程锁 busy 跳过载荷（ok/already/failed
+            // 全 0）穿透到这里时不得清零连击，否则当日全败暂停门禁被重置
+            let new_streak = buddy_ai_streak_next(streak, ok + already, failed);
+            if new_streak != streak {
+                let _ = crate::store::db(&st.data_dir).kv_set(
+                    "buddy_ai_checkin_fail_streak",
+                    &json!({ "date": today, "streak": new_streak }),
+                );
+            }
             if failed > 0 {
                 // 失败明细落 app_log（对齐 main 蓝本「定时打卡失败明细」格式）
                 fs_utils::app_log(

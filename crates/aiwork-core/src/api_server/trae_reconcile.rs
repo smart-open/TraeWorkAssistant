@@ -18,7 +18,8 @@
 //!   + stats 侧 baseline / reconcile（差值异常）/ gone（账号不在池）/ kv（状态
 //!   写失败）/ skip_full（并发闸满）观测标签；`empty`（账单未落账，input_token
 //!   缺失或 ≤ 0）是常态非故障。
-//! - **判据 4（桶键一次算定）**：复用记账层「调用方定日」语义；判据 7（只认 > 0）
+//! - **判据 4（桶键一次算定）**：复用记账层入账（记账函数内部以 today_key() 取当日，
+//!   写入与标脏落盘共用同一日期键，跨零点不分裂）；判据 7（只认 > 0）
 //!   ：0 值不入账（`record_usage_reconciled` 双 0 早退 + `parse_billing` 正值过滤）。
 //! - 回查结果入 `DayStats.reconciled_cached_tokens` **独立维度**（不与 SSE 转发口径
 //!   `cached_tokens` 混算，杜绝报告者指出的「SSE 侧 + 回查侧」双计减半问题）。

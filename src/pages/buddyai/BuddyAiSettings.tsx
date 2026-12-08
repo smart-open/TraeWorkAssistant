@@ -29,6 +29,8 @@ function TaskRow({
   form,
   onChange,
   showRandom = false,
+  timeAriaLabel,
+  disabledHint = '签到已停用，启用后可编辑',
 }: {
   title: string;
   desc: string;
@@ -36,6 +38,10 @@ function TaskRow({
   onChange: (f: TaskForm) => void;
   /** 显示「随机签到」勾选框（仅每日打卡卡）：开启后每天为每账号规划随机时刻 */
   showRandom?: boolean;
+  /** 时刻输入 aria-label（读屏语义；不传回落 `${title}时刻`） */
+  timeAriaLabel?: string;
+  /** 开关关闭时的禁用提示语（打卡卡默认「签到已停用…」；续期行语义不同需覆写） */
+  disabledHint?: string;
 }) {
   return (
     <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">
@@ -56,6 +62,14 @@ function TaskRow({
             value={form.hhmm}
             onChange={(e) => onChange({ ...form, hhmm: e.target.value || '00:00' })}
             disabled={!form.enabled || form.random === true}
+            title={
+              form.random === true
+                ? '已启用随机签到，签到时刻由系统随机规划'
+                : !form.enabled
+                  ? disabledHint
+                  : undefined
+            }
+            aria-label={timeAriaLabel ?? `${title}时刻`}
             className="input h-8 !w-28 text-sm"
           />
           {showRandom && (
@@ -168,6 +182,7 @@ export default function BuddyAiSettings() {
               desc="每日定时巡检，token 到期前 48h 内自动走 workbuddy.ai 刷新端点轮换（lazy 48h，未临期空转不计失败）；网关 401 亦会触发即时续期。"
               form={renewForm}
               onChange={setRenewForm}
+              disabledHint="续期任务已停用，启用后可编辑"
             />
             <TaskRow
               title="每日自动打卡"
@@ -175,6 +190,7 @@ export default function BuddyAiSettings() {
               form={checkinForm}
               onChange={setCheckinForm}
               showRandom
+              timeAriaLabel="Buddy AI 签到时刻"
             />
             {/* 积分数据同步（五模式对齐国内：每小时/每N小时/每N天/每日定时/关闭，随「保存配置」生效） */}
             <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">

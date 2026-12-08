@@ -534,7 +534,8 @@ impl ApiSharedState {
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // 调用方定日语义：写入与标脏落盘共用同一日期键（跨零点不分裂）
+        // 内部定日语义（注释修正，审查核对）：函数不接收日期参数，写入与标脏
+        // 落盘共用本次调用经 today_key() 取得的同一日期键（跨零点不分裂）
         let day = usage::today_key();
         guard.record_reconciled_in(bucket, &day, input, cached);
         drop(guard);
