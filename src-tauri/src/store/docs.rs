@@ -248,7 +248,7 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })?;
     // 365 天滚动裁剪（原实现无界增长，P6 修复）
@@ -315,7 +315,7 @@ pub fn sticky_bindings_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -381,7 +381,7 @@ pub fn sticky_bindings_save_ns(
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -905,7 +905,7 @@ pub fn accounts_save(s: &Store, f: &AccountsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -964,7 +964,7 @@ pub fn accounts_save_raw(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -992,6 +992,21 @@ pub fn device_map_save(s: &Store, map: &DeviceMap) -> Result<(), String> {
         .collect::<Result<_, _>>()
         .map_err(|e| format!("序列化失败: {e}"))?;
     s.rows_replace("device_map", &rows)
+}
+
+/// 严格版设备映射读取（审查修复，对齐 qoder 池 checked 范式）：读库失败或存在
+/// 损坏行（解析失败/Null）一律显式上抛。凡「读基线参与整表覆写」的写点必须用
+/// 本版本——宽松版折空表会让空基线覆盖整表（设备映射整表丢失 → 指纹漂移）；
+/// 纯展示/只读点用宽松版 `device_map_load` 即可。
+pub fn device_map_load_checked(s: &Store) -> Result<DeviceMap, String> {
+    s.rows_all("device_map")?
+        .into_iter()
+        .map(|(uid, data)| {
+            serde_json::from_value::<DeviceEntry>(data)
+                .map(|e| (uid.clone(), e))
+                .map_err(|e| format!("device_map 损坏行 uid={uid}: {e}"))
+        })
+        .collect()
 }
 
 // ── 分组（groups.json → groups + group_members 表）───────────────────────────
@@ -1056,7 +1071,7 @@ pub fn groups_save(s: &Store, f: &GroupsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1102,7 +1117,7 @@ pub(crate) fn group_defs_save_unlocked(s: &Store, defs: &[crate::models::Group])
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1139,7 +1154,7 @@ pub fn tags_save(s: &Store, defs: &[crate::models::Tag]) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1348,6 +1363,25 @@ pub fn account_cooldowns_save(s: &Store, f: &AccountCooldownsFile) -> Result<(),
     s.rows_replace_with_kv("account_cooldowns", &rows, "account_cooldowns_updated_at", &kv)
 }
 
+/// 严格版冷却表读取（审查修复，对齐 device_map_load_checked 范式）：读库失败或
+/// 存在损坏行（解析失败/Null）一律显式上抛。凡「读基线参与整表覆写」的写点
+/// （save_cooldown / 冷却清理 / 解冻回写等）必须用本版本——宽松版折空表会让
+/// 空基线整表覆写（冷却丢失 → 已冷却账号被重新探测、对上游连打）。updated_at
+/// 元数据为纯展示面，严格读容忍（Err 折 None，不影响行数据判定）。
+pub fn account_cooldowns_load_checked(s: &Store) -> Result<AccountCooldownsFile, String> {
+    let cooldowns = s
+        .rows_all("account_cooldowns")?
+        .into_iter()
+        .map(|(uid, data)| {
+            serde_json::from_value::<CooldownEntry>(data)
+                .map(|e| (uid.clone(), e))
+                .map_err(|e| format!("account_cooldowns 损坏行 uid={uid}: {e}"))
+        })
+        .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
+    let updated_at = s.kv_get::<Option<String>>("account_cooldowns_updated_at");
+    Ok(AccountCooldownsFile { cooldowns, updated_at })
+}
+
 // ── 套餐身份（pay_status.json → pay_status 表）───────────────────────────────
 
 pub fn pay_status_load(s: &Store) -> crate::commands::trae_apps::PayStatusFile {
@@ -1485,6 +1519,8 @@ pub fn wb_pool_load_checked(s: &Store) -> Result<Value, String> {
         .rows_all("wb_accounts")?
         .into_iter()
         .map(|(_, data)| data)
+        // 显式拒绝 null/损坏行（审查修复）：不再依赖消费方 from_value 兜底的间接链路
+        .filter(|v| v.is_object())
         .collect();
     Ok(json!({ "accounts": accounts }))
 }
@@ -1720,7 +1756,7 @@ pub fn api_usage_save(s: &Store, f: &UsageFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2164,7 +2200,7 @@ pub fn credits_history_save(s: &Store, f: &CreditsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2214,7 +2250,7 @@ pub fn credits_daily_save(s: &Store, f: &CreditsDailyFile) -> Result<(), String>
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2268,7 +2304,7 @@ pub fn checkin_results_save(s: &Store, f: &crate::checkin_results::ResultsFile) 
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2330,7 +2366,7 @@ pub fn doubao_checkin_results_save(
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2391,7 +2427,7 @@ pub fn wb_checkin_results_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2452,7 +2488,7 @@ pub fn buddy_ai_checkin_results_save(s: &Store, root: &Value) -> Result<(), Stri
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2554,7 +2590,7 @@ pub fn doubao_health_save(s: &Store, events: &[Value]) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2578,6 +2614,7 @@ pub fn qoder_pool_load_checked(s: &Store) -> Result<Value, String> {
         .rows_all("qoder_accounts")?
         .into_iter()
         .map(|(_, data)| data)
+        .filter(|v| v.is_object())
         .collect();
     Ok(json!({ "accounts": accounts }))
 }
@@ -2685,8 +2722,12 @@ pub fn qoder_checkin_results_upsert(s: &Store, rec: &Value) -> Result<(), String
         }
     }
     if fail > 0 {
-        // store 层无 data_dir 不可 app_log；裁剪失败不影响本次写入，过期行留待下次
-        eprintln!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪");
+        // 裁剪失败不影响本次写入，过期行留待下次；app_log 留痕（GUI 打包环境
+        // 无控制台，eprintln 不可见）
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -2732,7 +2773,10 @@ pub fn qoder_credits_history_upsert(s: &Store, snap: &Value) -> Result<(), Strin
         }
     }
     if fail > 0 {
-        eprintln!("[qoder] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪");
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[qoder] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -2757,6 +2801,7 @@ pub fn codearts_pool_load_checked(s: &Store) -> Result<Value, String> {
         .rows_all("codearts_accounts")?
         .into_iter()
         .map(|(_, data)| data)
+        .filter(|v| v.is_object())
         .collect();
     Ok(json!({ "accounts": accounts }))
 }
@@ -2838,8 +2883,23 @@ pub fn codearts_checkin_results_upsert(s: &Store, recs: &[Value]) -> Result<(), 
         .map(|(pk, _)| pk)
         .filter(|pk| pk.as_str() < cutoff.as_str())
         .collect();
+    let mut fail = 0usize;
+    let mut first_err = String::new();
     for pk in stale {
-        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]));
+        if let Err(e) =
+            s.with_conn(|c| c.execute("DELETE FROM codearts_checkin_results WHERE pk = ?1", [&pk]))
+        {
+            fail += 1;
+            if first_err.is_empty() {
+                first_err = e;
+            }
+        }
+    }
+    if fail > 0 {
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[codearts] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }
@@ -2872,8 +2932,23 @@ pub fn codearts_credits_history_upsert(s: &Store, snaps: &[Value]) -> Result<(),
         .map(|(pk, _)| pk)
         .filter(|pk| pk.as_str() < cutoff.as_str())
         .collect();
+    let mut fail = 0usize;
+    let mut first_err = String::new();
     for pk in stale {
-        let _ = s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]));
+        if let Err(e) =
+            s.with_conn(|c| c.execute("DELETE FROM codearts_credits_history WHERE pk = ?1", [&pk]))
+        {
+            fail += 1;
+            if first_err.is_empty() {
+                first_err = e;
+            }
+        }
+    }
+    if fail > 0 {
+        crate::fs_utils::app_log(
+            &s.data_dir,
+            &format!("[codearts] 积分快照滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
+        );
     }
     Ok(())
 }

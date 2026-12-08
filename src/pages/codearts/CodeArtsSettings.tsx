@@ -276,7 +276,19 @@ export default function CodeArtsSettings() {
                 <input
                   type="time"
                   className="input h-9 !w-32 pl-8 text-sm"
-                  disabled={settingsErr || codeartsSettings?.checkin_random === true}
+                  disabled={
+                    settingsErr ||
+                    codeartsSettings?.checkin_random === true ||
+                    codeartsSettings?.auto_checkin === false
+                  }
+                  title={
+                    codeartsSettings?.checkin_random === true
+                      ? '已启用随机签到，签到时刻由系统随机规划'
+                      : codeartsSettings?.auto_checkin === false
+                        ? '签到已停用，启用后可编辑'
+                        : undefined
+                  }
+                  aria-label="CodeArts 签到时刻"
                   value={codeartsSettings?.checkin_hhmm ?? '10:15'}
                   onChange={(e) =>
                     setCodeartsSettings((s) =>

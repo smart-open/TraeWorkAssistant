@@ -591,8 +591,16 @@ fn write_accounts(ctx: &ProxyCtx, cfg: &serde_json::Value) -> Result<(), String>
 /// 新 JWT 捕获成功 → 自动解除该账号冷却（对齐 Python clear_cooldown 意图；
 /// Python 版实为 NameError 空转，此处为真实修复）
 fn clear_cooldown(ctx: &ProxyCtx, user_id: &str) {
-    // SQLite 化（P3）：冷却状态经 store 读写
-    let mut cd = crate::store::docs::account_cooldowns_load(&crate::store::db(&ctx.data_dir));
+    // SQLite 化（P3）：冷却状态经 store 读写（严格版，审查修复）：读库失败/损坏行
+    // 放弃解冻写——宽松版折空表会让空基线整表覆写（冷却整表丢失 → 已冷却账号
+    // 被重新探测、对上游连打）
+    let mut cd = match crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&ctx.data_dir)) {
+        Ok(d) => d,
+        Err(e) => {
+            ctx.log.log(&format!("  [冷却解除] uid={user_id} 冷却表读取失败（{e}），本次跳过"));
+            return;
+        }
+    };
     if cd.cooldowns.remove(user_id).is_some() {
         cd.updated_at = Some(crate::fs_utils::now_iso());
         if crate::store::docs::account_cooldowns_save(&crate::store::db(&ctx.data_dir), &cd).is_ok() {

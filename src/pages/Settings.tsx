@@ -366,6 +366,14 @@ export default function Settings() {
                 value={form.trae_checkin_hhmm}
                 onChange={(e) => update('trae_checkin_hhmm', e.target.value || '09:00')}
                 disabled={form.trae_checkin_random === true || form.trae_checkin_enabled === false}
+                title={
+                  form.trae_checkin_random === true
+                    ? '已启用随机签到，签到时刻由系统随机规划'
+                    : form.trae_checkin_enabled === false
+                      ? '签到已停用，启用后可编辑'
+                      : undefined
+                }
+                aria-label="Trae 签到时刻"
                 className="input h-9 !w-32 pl-8 text-sm"
               />
             </div>

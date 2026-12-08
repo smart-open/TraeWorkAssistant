@@ -648,10 +648,27 @@ fn run_task(
                     .map(|a| a.user_id.clone().unwrap_or_default())
                     .filter(|s| !s.is_empty())
                     .collect();
-                // 审查修复：uid 全空（异常导入形态）不过滤、全量轮次 fail-open——
-                // 空 uid 账号在结果表永不落行（record_today 过滤空 uid），若纳入
-                // 随机规划会因「永不终态」每 tick 重签
-                if !uids.is_empty() {
+                // 全空 user_id（异常导入形态）改跳过（审查修复）：此前 fail-open
+                // 全量轮次——空 uid 账号在结果表永不落行（record_today 过滤空 uid）、
+                // 无终态可判，午夜后首个 tick 整池真实签到且零日志。跳过本轮 + 补
+                // skipped_empty_pool 豁免键：tick 静默不 mark_run（不误报「每日签到
+                // 完成」）、每 60s 重试，当日修复导入即恢复（与空池豁免
+                // 「漏跑=丢收益」口径一致）
+                if uids.is_empty() {
+                    log_empty_uid_defect_daily(
+                        st,
+                        &format!(
+                            "Trae 随机签到: {} 个账号 user_id 全空（结果表无法跟踪），随机模式跳过；请检查账号导入",
+                            accounts.accounts.len()
+                        ),
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "skipped": "Trae 账号 user_id 全空（导入数据缺陷），本轮跳过",
+                        "skipped_empty_pool": true,
+                    }));
+                }
+                {
                     let plan = crate::tasks::random_checkin::filter_due(
                         st,
                         crate::tasks::random_checkin::PLAT_TRAE,
@@ -664,15 +681,16 @@ fn run_task(
                     random_pending = plan.pending;
                     // 审查修复（M）：混合形态（部分账号 user_id 为空）下空 uid 账号被
                     // retain 剔除且结果表永不落行——随机模式全天不会签它们且此前无
-                    // 任何痕迹。落一行日志说明，便于发现导入数据缺陷
+                    // 任何痕迹。落日志说明（按日去重，审查修复：每 tick 刷屏），便于
+                    // 发现导入数据缺陷
                     let empty_uid = accounts
                         .accounts
                         .iter()
                         .filter(|a| a.user_id.as_deref().map(str::is_empty).unwrap_or(true))
                         .count();
                     if empty_uid > 0 {
-                        fs_utils::app_log(
-                            &st.data_dir,
+                        log_empty_uid_defect_daily(
+                            st,
                             &format!("Trae 随机签到: {empty_uid} 个账号 user_id 为空（结果表无法跟踪），随机模式跳过；请检查账号导入"),
                         );
                     }
@@ -1561,6 +1579,18 @@ fn success_pushable(task_key: &str) -> bool {
         task_key,
         "trae-checkin" | "wb-checkin" | "qoder-checkin" | "buddy-ai-checkin" | "doubao-checkin" | "codearts-checkin" | "wb-growth"
     )
+}
+
+/// 空 uid 导入缺陷日志按日去重（审查修复）：trae-checkin 每 30 分钟一 tick 都会
+/// 走到该分支，不 dedup 会刷屏；每日首见落一行
+fn log_empty_uid_defect_daily(st: &AppState, msg: &str) {
+    static LAST: std::sync::Mutex<Option<(String,)>> = std::sync::Mutex::new(None);
+    let today = crate::checkin_results::today_key();
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().map(|(d,)| d.as_str()) != Some(today.as_str()) {
+        *g = Some((today,));
+        fs_utils::app_log(&st.data_dir, msg);
+    }
 }
 
 /// 随机签到模式（tasks/random_checkin.rs）：轮次完成后仍有未到期账号 →

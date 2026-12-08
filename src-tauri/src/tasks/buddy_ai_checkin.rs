@@ -1115,6 +1115,33 @@ pub fn run_checkin_round(
     uids: Option<Vec<String>>,
     emit: &mut dyn FnMut(&Value),
 ) -> Value {
+    // 跨进程互斥（审查修复，对齐 qoder_checkin::run_checkin_round 同款）：CLI
+    // （--task-run buddy-ai-checkin）与 GUI（UI 手动打卡/调度器/启动补签）可并发
+    // 整轮——进程内 tokio 轮次锁对 CLI 独立进程无效，结果落库 load→改→save 会
+    // 丢行 + 同账号重复请求上游。锁进轮次函数内（三路调用共用一处，避开 Windows
+    // 命名互斥体的线程亲和陷阱）；3s 等待区分瞬时竞争与对方长跑。抢锁失败一律
+    // fail-closed 幂等跳过（done 带 skipped_busy，调度器据此不记当日已跑），
+    // 机制性失败（锁创建失败≠他方占用）落日志留痕
+    let (_cross, lock_fail) = crate::tasks::qoder_common::CrossProcLock::try_acquire_ns(
+        &state.data_dir,
+        "buddy-ai",
+        "round",
+        3_000,
+    );
+    let Some(_cross) = _cross else {
+        let reason = lock_fail.as_ref().map(|f| f.describe()).unwrap_or_default();
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("[buddy-ai] 打卡未执行（{reason}），本轮幂等跳过"),
+        );
+        let done = json!({
+            "type": "done", "ok": 0, "already": 0, "failed": 0,
+            "skipped": "其他进程正在执行打卡，本轮跳过",
+            "skipped_busy": true,
+        });
+        emit(&done);
+        return done;
+    };
     let agent = crate::tasks::http_agent(30);
     // 花名册经 buddy_ai.rs 公开 helper（WbPool 字段不对 tasks 暴露）；
     // 仅含凭证账号参与（无凭证跳过——手工导入无 rt 也打不了卡）

@@ -816,7 +816,10 @@ pub fn fetch_credits(state: &AppState, user_id: Option<&str>, fresh: bool) -> Re
     // 返回污染结果（失败账号余额显示为 null/旧值且 cached=true 掩盖暂态错误）；
     // 部分失败不写缓存，下次查询自然重拉（暂态失败自愈）
     if user_id.is_none() && ok_count == rows.len() {
-        let _ = db.kv_set("qoder_credits_cache", &out);
+        // 审查修复：失败留痕（覆盖写失败 = 旧缓存完好，下次刷新自愈）
+        if let Err(e) = db.kv_set("qoder_credits_cache", &out) {
+            crate::fs_utils::app_log(&state.data_dir, &format!("[qoder] 积分缓存落盘失败: {e}"));
+        }
     }
     Ok(out)
 }

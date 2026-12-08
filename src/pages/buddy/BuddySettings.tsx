@@ -403,7 +403,15 @@ function TaskConfigCard({
             type="time"
             value={checkinHhmm}
             onChange={(e) => setCheckinHhmm(e.target.value || '09:10')}
-            disabled={checkinRandom}
+            disabled={checkinRandom || !(settings?.auto_checkin ?? true)}
+            title={
+              checkinRandom
+                ? '已启用随机签到，签到时刻由系统随机规划'
+                : !(settings?.auto_checkin ?? true)
+                  ? '签到已停用，启用后可编辑'
+                  : undefined
+            }
+            aria-label="WorkBuddy 签到时刻"
             className="input h-9 !w-28 text-sm"
           />
           <label className="flex cursor-pointer items-center gap-1.5 text-sm">
@@ -795,8 +803,15 @@ export default function BuddySettings() {
   const save = async () => {
     if (!settings) return;
     setSaving(true);
+    // 审查修复：wb 侧与 misc 侧顺序双写、逐侧 try/catch 收集明细——任一侧失败
+    // 不再把另一侧已成功的写入一并报「保存失败」；部分失败精确提示已保存侧
+    const failed: string[] = [];
     try {
       await withMinDelay(api.workbuddy.settingsSet(settings), 800);
+    } catch (err) {
+      failed.push(`wb 侧保存失败：${String(err)}`);
+    }
+    try {
       // 路径配置随「保存配置」一并提交：settings_set 真 patch 语义，只写本页维护的字段——
       // 不 spread appSettings 快照（挂载时旧快照会把系统设置弹框等外部通道刚保存的值回滚）
       await api.misc.settingsSet({
@@ -812,13 +827,24 @@ export default function BuddySettings() {
         wb_checkin_random: checkinRandom,
         wb_checkin_gap_secs: checkinGap,
       });
-      pushToast('success', '配置已保存');
-      await refresh();
     } catch (err) {
-      pushToast('error', `保存失败：${String(err)}`);
-    } finally {
-      setSaving(false);
+      failed.push(`misc 侧保存失败：${String(err)}`);
     }
+    if (failed.length === 0) {
+      pushToast('success', '配置已保存');
+    } else if (failed.length === 1) {
+      const other = failed[0].startsWith('wb') ? 'misc' : 'wb';
+      pushToast('error', `${failed[0]}（${other} 侧已保存）`);
+    } else {
+      pushToast('error', `${failed[0]}；${failed[1]}`);
+    }
+    try {
+      // 刷新失败不影响保存结果上报（原实现 refresh 失败会误报「保存失败」）
+      await refresh();
+    } catch {
+      /* 刷新失败静默，保存结果已按写入侧上报 */
+    }
+    setSaving(false);
   };
 
   const patch = (p: Partial<WorkBuddySettings>) => {

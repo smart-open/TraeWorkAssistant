@@ -210,7 +210,17 @@ pub async fn do_start(
     buddy_ai_pool.set_reserve_credits(reserve_credits);
     codearts_pool.set_reserve_credits(reserve_credits);
     let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
-        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool);
+        match apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool) {
+            Ok(t) => t,
+            Err(e) => {
+                // 启动期唯一存留降级口径：以空池启动（巡检热重载/凭据变更重载自愈）
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("[api_pool] 启动装配读失败，以空池启动（重载自愈）: {e}"),
+                );
+                (0, 0, 0, 0, 0)
+            }
+        };
 
     let healthy_count = pool.diagnose().iter().filter(|d| d.reason.starts_with("healthy")).count();
     fs_utils::app_log(
@@ -1117,8 +1127,11 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
             // 熔断（卡死修复）：连续未收敛达阈值即停止重载。口径漂移稳定存在时
             // 重载永远无法让两侧指纹相等，退避只能降频不改结局——继续重载只会
             // 持续空转全量重建、放大夜间任务窗口的锁争用。此处只降级为告警
-            // （首次达阈值记一条），不再重建；待后续任一 tick 收敛（如用户改了
-            // 池配置/重登账号使口径对齐）计数自然归零，重载能力随之恢复
+            // （首次达阈值记一条），不再重建。
+            // 恢复途径（如实披露，审查修复）：熔断期热重载停摆、运行侧指纹不再
+            // 变化（rt_fp 仅 reload 可变），本巡检自身不会自然收敛——复位依赖
+            // 事件驱动重载（凭据/成员变更联动 reload_pools_if_running、pool_set
+            // 热应用后重算）或应用重启；重启后计数归零、恢复重载能力
             if unconverged.get() >= RELOAD_MAX_UNCONVERGED {
                 if !unconverged_logged.get() {
                     unconverged_logged.set(true);
@@ -1160,14 +1173,14 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
             // 与巡检并发时表现为进程整体冻结、日志与 API 同时静默）
             let shared = safe_lock(&runtime_state).as_ref().map(|rt| rt.shared.clone());
             let reload_result = match shared {
-                Some(shared) => Ok(apply_pool_snapshot(
+                Some(shared) => apply_pool_snapshot(
                     &state,
                     &shared.pool,
                     &shared.wb_pool,
                     &shared.qoder_pool,
                     &shared.buddy_ai_pool,
                     &shared.codearts_pool,
-                )),
+                ),
                 None => Err("网关已停止".to_string()),
             };
             match reload_result {
@@ -1237,9 +1250,10 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
                     }
                 }
                 Err(e) => {
-                    // Err 实际来源 = 指纹计算后、取 shared 前网关被 stop 的竞态窗口
-                    //（apply_pool_snapshot 不返 Err）。进入退避防御未来 Err 来源
-                    // 扩展；退出检测（absent_ticks）在循环开头先于退避判定，
+                    // Err 来源 = ①api_pool 读库失败（apply_pool_snapshot fail-closed
+                    // 上抛，审查修复：装配跳过、现有池态保留，不消耗 unconverged
+                    // 熔断额度）②指纹计算后、取 shared 前网关被 stop 的竞态窗口。
+                    // 进入退避防御；退出检测（absent_ticks）在循环开头先于退避判定，
                     // 不会延迟网关停止后的线程退出
                     reload_backoff.set(RELOAD_BACKOFF_TICKS);
                     fs_utils::app_log(
@@ -1484,6 +1498,10 @@ fn merge_pool_expire_times(rc: &RemainingCreditsFile) -> std::collections::HashM
 /// 池装配公共逻辑（do_start 构建 / 凭据变更热重载共用）：
 /// 读取 vault 账号 + 池配置 + 分组 + 冷却 + 积分 + 设备映射，全量重建三池内条目。
 /// 返回 (trae 池条目数, wb 白名单长度, wb 账号总数, qoder 池条目数, codearts 池条目数) 供调用方记日志。
+/// 读失败返 Err（审查修复 fail-closed）：api_pool 读失败折 Default 重建会
+/// 空白名单 fail-open 全量入池 + sync_from_* 全量重建清零账号冷却/熔断计数 +
+/// 运行态配置被默认值整份覆盖——调用方据此跳过本次装配、保留现有池态
+///（下次重载自愈）；启动期调用方以空池降级（唯一存留降级口径，巡检可自愈）。
 fn apply_pool_snapshot(
     state: &AppState,
     pool: &ApiPool,
@@ -1491,9 +1509,9 @@ fn apply_pool_snapshot(
     qoder_pool: &ApiPool,
     buddy_ai_pool: &ApiPool,
     codearts_pool: &ApiPool,
-) -> (usize, usize, usize, usize, usize) {
+) -> Result<(usize, usize, usize, usize, usize), String> {
     let accounts = crate::vault::load_accounts(state);
-    let pool_file = load_pool_file(&state.data_dir);
+    let pool_file = load_pool_file_checked(&state.data_dir)?;
     let groups_file: crate::models::GroupsFile =
         crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
     let cooldowns_file: AccountCooldownsFile =
@@ -1712,7 +1730,7 @@ fn apply_pool_snapshot(
         pool_file.codearts_enabled_uids.clone()
     };
     codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
-    (pool.count(), wb_uids.len(), wb_accounts.len(), qoder_pool.count(), codearts_pool.count())
+    Ok((pool.count(), wb_uids.len(), wb_accounts.len(), qoder_pool.count(), codearts_pool.count()))
 }
 
 /// 网关运行中热重载两池（凭据/成员变更联动）：OAuth 重登、refresh_token 刷新、
@@ -1731,14 +1749,24 @@ pub fn reload_pools_if_running(
     // dispatch_policy_set 等）交叉成 ABBA 死锁
     let shared = safe_lock(runtime).as_ref().map(|rt| rt.shared.clone());
     let Some(shared) = shared else { return };
-    let (trae, wb_uids, wb_total, qoder, codearts) = apply_pool_snapshot(
+    let (trae, wb_uids, wb_total, qoder, codearts) = match apply_pool_snapshot(
         state,
         &shared.pool,
         &shared.wb_pool,
         &shared.qoder_pool,
         &shared.buddy_ai_pool,
         &shared.codearts_pool,
-    );
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            // 审查修复 fail-closed：读失败跳过本次装配、保留现有池态（下次重载自愈）
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("[api_pool] 凭据/成员变更联动热重载读失败，保留现有池态: {e}"),
+            );
+            return;
+        }
+    };
     fs_utils::app_log(
         &state.data_dir,
         &format!(

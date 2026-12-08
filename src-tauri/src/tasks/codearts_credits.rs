@@ -581,7 +581,10 @@ pub fn fetch_credits(
         "fetched_at_ms": now_ms, "message": "",
     });
     if user_id.is_none() && ok_count == rows.len() {
-        let _ = db.kv_set("codearts_credits_cache", &out);
+        // 审查修复：失败留痕（覆盖写失败 = 旧缓存完好，下次刷新自愈）
+        if let Err(e) = db.kv_set("codearts_credits_cache", &out) {
+            crate::fs_utils::app_log(&state.data_dir, &format!("[codearts] 积分缓存落盘失败: {e}"));
+        }
     }
     Ok(out)
 }

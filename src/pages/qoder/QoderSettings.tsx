@@ -443,8 +443,19 @@ export default function QoderSettings() {
                   className="input h-9 !w-28 text-sm"
                   value={checkinHhmm}
                   onChange={(e) => setCheckinHhmm(e.target.value || '10:15')}
-                  disabled={settingsErr || qoderSettings?.checkin_random === true}
-                  title={qoderSettings?.checkin_random === true ? '随机签到开启期间固定时刻不生效' : undefined}
+                  disabled={
+                    settingsErr ||
+                    qoderSettings?.checkin_random === true ||
+                    qoderSettings?.auto_checkin === false
+                  }
+                  title={
+                    qoderSettings?.checkin_random === true
+                      ? '已启用随机签到，签到时刻由系统随机规划'
+                      : qoderSettings?.auto_checkin === false
+                        ? '签到已停用，启用后可编辑'
+                        : undefined
+                  }
+                  aria-label="Qoder 签到时刻"
                 />
                 {taskTimes.length > 0 ? (
                   <button

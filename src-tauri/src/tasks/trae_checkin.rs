@@ -130,8 +130,19 @@ fn get_device_for(state: &AppState, uid: &str) -> DeviceEntry {
     let _g = crate::store::docs::DEVICE_MAP_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // SQLite 化（P3）：device_map 表
-    let map = crate::store::docs::device_map_load(&crate::store::db(&state.data_dir));
+    // SQLite 化（P3）：device_map 表（严格版，审查修复）：读库失败/损坏行时
+    // 放弃写回、仅返回临时派生身份——宽松版折空表会让空基线整表覆写（设备映射
+    // 整表丢失 → 指纹漂移）。派生身份确定性可复算，下次读取成功后正常落盘
+    let map = match crate::store::docs::device_map_load_checked(&crate::store::db(&state.data_dir)) {
+        Ok(m) => m,
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("[trae] device_map 读取失败（{e}），本次使用临时派生身份、不落盘"),
+            );
+            return derive_device(uid);
+        }
+    };
     if let Some(e) = map.get(uid) {
         if !e.device_id.is_empty() {
             return e.clone();
@@ -383,9 +394,20 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
     let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    // SQLite 化（P3）：account_cooldowns 表
+    // SQLite 化（P3）：account_cooldowns 表（严格版，审查修复）：读库失败/损坏行
+    // 放弃本次写——宽松版折空表会让空基线整表覆写（冷却整表丢失 → 已冷却账号
+    // 被重新探测、对上游连打）。错失一次计数/冷却写入无自愈损失（下次失败重记）
     let store = crate::store::db(&state.data_dir);
-    let mut data = crate::store::docs::account_cooldowns_load(&store);
+    let mut data = match crate::store::docs::account_cooldowns_load_checked(&store) {
+        Ok(d) => d,
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("[trae] account_cooldowns 读取失败（{e}），放弃本次冷却写入"),
+            );
+            return;
+        }
+    };
     if cooldown_seconds == 0 {
         data.cooldowns.remove(uid);
         data.updated_at = Some(fs_utils::now_iso());
@@ -653,6 +675,13 @@ pub fn run_round(
         if jwt.is_empty() {
             failed += 1;
             let uid = acc.user_id.clone().unwrap_or_default();
+            // 落永久冷却（审查修复）：结果表 entries 无 message 判不了终态，不落盘
+            // 会让随机模式该账号当日永不 mark_run、每 30 分钟空转轮刷日志。固定模式
+            // failed_permanent 语义不变（调度器剔除判定按 error_type 事件）；补配 jwt
+            // 后成功路径 clear_cooldown 复位。空 uid 不落键（无处挂靠）
+            if !uid.is_empty() {
+                save_cooldown(state, &uid, "NoJwt", -1, "未配置 jwt（永久冷却，补配后自动解除）");
+            }
             results.push(json!({
                 "name": name, "user_id": uid, "ok": false, "message": "未配置 jwt",
             }));
@@ -676,6 +705,11 @@ pub fn run_round(
             // 交叉审查修复：摘要键用账号配置的 user_id（与「未配置 jwt」路径同口径）
             // ——JWT 损坏时派生 uid 为空串，多损坏账号会碰撞空键
             let uid = acc.user_id.clone().unwrap_or_default();
+            // 落永久冷却（审查修复）：口径同 NoJwt——按配置 user_id 落键（BadJwt
+            // 派生 uid 为空串无处挂靠）
+            if !uid.is_empty() {
+                save_cooldown(state, &uid, "BadJwt", -1, "jwt 无法解析（永久冷却，重新抓取后自动解除）");
+            }
             results.push(json!({
                 "name": name, "user_id": uid, "ok": false, "code": 0,
                 "message": "jwt 无法解析（损坏或不完整），请重新抓取",
@@ -721,6 +755,11 @@ pub fn run_round(
             if let Some(c) = pre.credits {
                 save_credits_history(state, &uid_str, c, 0);
             }
+            // 双清（审查修复）：NoJwt/BadJwt 冷却按「配置 user_id」落键，配置 uid ≠
+            // JWT 派生 uid 时只清派生键会残留永久冷却哑弹——幂等双清消除
+            if let Some(cfg_uid) = acc.user_id.as_deref().filter(|u| !u.is_empty() && *u != uid_str) {
+                clear_cooldown(state, cfg_uid);
+            }
             outcome.statuses.insert(uid_str.clone(), "already");
             round_names.insert(uid_str, name.clone());
             continue;
@@ -737,6 +776,10 @@ pub fn run_round(
         if ok {
             // 签到成功 → 清除冷却 + 积分三层兜底（复查 status 失败可容忍）
             clear_cooldown(state, &uid_str);
+            // 双清（审查修复）：同 already 路径——配置 uid ≠ 派生 uid 时清残留永久冷却
+            if let Some(cfg_uid) = acc.user_id.as_deref().filter(|u| !u.is_empty() && *u != uid_str) {
+                clear_cooldown(state, cfg_uid);
+            }
             let mut recheck = || {
                 let r = status_check(state, &agent, &jwt, info.user_id.as_deref());
                 (r.ok, r.credits)

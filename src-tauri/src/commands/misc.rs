@@ -19,9 +19,10 @@ pub const INVITE_LINK: &str =
 
 #[tauri::command]
 pub fn device_reset(state: State<AppState>, user_id: String) -> Result<(), String> {
-    // SQLite 化（P3）：device_map.json → device_map 表
+    // SQLite 化（P3）：device_map.json → device_map 表（严格版：读失败上抛，
+    // 防空基线整表覆写丢失其余设备映射）
     let store = crate::store::db(&state.data_dir);
-    let mut map: DeviceMap = crate::store::docs::device_map_load(&store);
+    let mut map: DeviceMap = crate::store::docs::device_map_load_checked(&store)?;
     map.remove(&user_id);
     crate::store::docs::device_map_save(&store, &map)?;
     Ok(())

@@ -145,6 +145,20 @@ impl Store {
         f(&conn).map_err(|e| format!("SQLite 操作失败: {e}"))
     }
 
+    /// 事务回滚清理（审查修复）：写事务失败路径的 `let _ = ROLLBACK` 统一收口。
+    /// is_autocommit=true 时事务已被服务端收束（如 SQLITE_FULL/IOERR 等致命错误
+    /// 自动回退），ROLLBACK 报「No transaction is active」属良性竞态，静默跳过；
+    /// false 时回滚失败意味着可能残留打开的事务（毒化后续所有写操作），落日志留痕。
+    /// 本方法为 best-effort：不改变调用方的错误传播路径。
+    pub(crate) fn rollback_cleanup(&self) {
+        let _ = self.with_conn(|c| {
+            if c.is_autocommit() {
+                return Ok(());
+            }
+            c.execute_batch("ROLLBACK;")
+        });
+    }
+
     // ── KV 文档表 ───────────────────────────────────────────────────────────
 
     pub fn kv_get_raw(&self, key: &str) -> Option<String> {
@@ -355,7 +369,7 @@ impl Store {
         })
         .or_else(|e| {
             // 事务中途失败回滚（连接可能残留未结束的事务）
-            let _ = self.with_conn(|c| c.execute_batch("ROLLBACK;"));
+            self.rollback_cleanup();
             Err(e)
         })
     }
@@ -404,7 +418,7 @@ impl Store {
         })
         .or_else(|e| {
             // 事务中途失败回滚（连接可能残留未结束的事务）
-            let _ = self.with_conn(|c| c.execute_batch("ROLLBACK;"));
+            self.rollback_cleanup();
             Err(e)
         })
     }

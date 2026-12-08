@@ -863,7 +863,15 @@ export default function DoubaoSettings() {
                 value={checkinHhmm}
                 onChange={(e) => setCheckinHhmm(e.target.value)}
                 onBlur={(e) => void changeCheckinHhmm(e.target.value)}
-                disabled={checkinRandom}
+                disabled={checkinRandom || !checkinEnabled}
+                title={
+                  checkinRandom
+                    ? '已启用随机签到，签到时刻由系统随机规划'
+                    : !checkinEnabled
+                      ? '签到已停用，启用后可编辑'
+                      : undefined
+                }
+                aria-label="豆包签到时刻"
                 placeholder="HH:MM"
                 className="input w-20 text-xs"
               />
