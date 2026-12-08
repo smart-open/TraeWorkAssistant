@@ -378,10 +378,15 @@ export default function BuddyAiAccounts() {
       );
       // FL-5：导出计数取自导出载荷（页面快照可能已过期）；加密信封顶层无 accounts，回退本次导出范围
       const exportedCount = Array.isArray(payload?.accounts) ? payload.accounts.length : exportCount;
+      // 本地时间戳（审查修复，对齐 Accounts/CodeArtsAccounts 口径）：toISOString 是
+      // UTC，北京时间晚上导出文件名会「早一天」
+      const now = new Date();
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      const fileStamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}`;
       const filePath = await save({
         defaultPath: exportIds
-          ? `buddy-ai-accounts-selected-${new Date().toISOString().slice(0, 10)}.json`
-          : `buddy-ai-accounts-${new Date().toISOString().slice(0, 10)}.json`,
+          ? `buddy-ai-accounts-selected-${fileStamp}.json`
+          : `buddy-ai-accounts-${fileStamp}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!filePath) {

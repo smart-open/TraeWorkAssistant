@@ -792,8 +792,13 @@ export default function BuddyAccounts() {
       const exportedCount = Array.isArray(data.accounts) ? data.accounts.length : requestedCount;
       // 原生另存为对话框：用户可选保存位置，defaultPath 给出默认文件名
       //（对齐 Accounts.tsx 导出；不再走 WebView 伪下载——落盘位置不可控且不弹对话框）
+      // 本地时间戳（审查修复，对齐 Accounts/CodeArtsAccounts 口径）：toISOString 是
+      // UTC，北京时间晚上导出文件名会「早一天」
+      const now = new Date();
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      const fileStamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}`;
       const filePath = await save({
-        defaultPath: `workbuddy_accounts_${ids ? 'selected_' : ''}${new Date().toISOString().slice(0, 10)}.json`,
+        defaultPath: `workbuddy_accounts_${ids ? 'selected_' : ''}${fileStamp}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
       });
       if (!filePath) return;

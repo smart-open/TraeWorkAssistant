@@ -156,6 +156,18 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
     let empty_map = serde_json::Map::new();
     let accounts = root.get("accounts").and_then(Value::as_object).unwrap_or(&empty_map);
     let fetched_at = root.get("fetched_at").cloned().unwrap_or(Value::Null);
+    // fetched_at 回写并入主事务（审查修复）：原在 COMMIT 后单独 kv_set——写失败
+    // 时三表已换新而 fetched_at 停留旧值，看板「最后同步时间」显示失真。
+    // 注意不能调 kv_set/独立 prune 函数（内部再 with_conn，std Mutex 不可重入
+    // 必自死锁，见 codearts_usage_daily_upsert_prunes_outside_conn_lock 测试注释），
+    // 须在闭包内对 c 直接执行 SQL
+    let meta_json = serde_json::to_string(&json!({ "fetched_at": fetched_at }))
+        .map_err(|e| format!("序列化失败: {e}"))?;
+    // 365 天滚动裁剪 cutoff 也在闭包外计算（与 meta_json 同批）——闭包内仅做
+    // rusqlite 操作的纪律声明保持成立（chrono 不取锁无死锁风险，但守纪律防漂移）
+    let prune_cutoff = (chrono::Local::now().date_naive() - chrono::Duration::days(365))
+        .format("%Y-%m-%d")
+        .to_string();
     // 序列化在事务外完成（闭包内仅做 rusqlite 操作）
     let mut metas: Vec<(String, String, Option<i64>)> = Vec::with_capacity(accounts.len());
     let mut day_rows: Vec<(String, String, String)> = Vec::new();
@@ -244,24 +256,23 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
                 }
             }
         }
+        // 365 天滚动裁剪（原实现无界增长，P6 修复）并入主事务（审查修复）：裁剪
+        // 失败原会静默丢尾巴且与写入分属两事务；闭包内直接执行避免重入死锁
+        c.execute("DELETE FROM usage_history_days WHERE date < ?1", [prune_cutoff.as_str()])?;
+        c.execute("DELETE FROM usage_history_sessions WHERE date < ?1", [prune_cutoff.as_str()])?;
+        // fetched_at 回写 kv（原文件顶层字段）
+        c.execute(
+            "INSERT INTO kv(key, content, updated_at) VALUES('usage_history_meta', ?1, datetime('now','localtime'))
+             ON CONFLICT(key) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
+            rusqlite::params![meta_json],
+        )?;
         c.execute_batch("COMMIT;")?;
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
-    })?;
-    // 365 天滚动裁剪（原实现无界增长，P6 修复）
-    let cutoff = (chrono::Local::now().date_naive() - chrono::Duration::days(365))
-        .format("%Y-%m-%d")
-        .to_string();
-    s.with_conn(|c| {
-        c.execute("DELETE FROM usage_history_days WHERE date < ?1", [cutoff.as_str()])?;
-        c.execute("DELETE FROM usage_history_sessions WHERE date < ?1", [cutoff.as_str()])?;
-        Ok(())
-    })?;
-    // fetched_at 回写 kv（原文件顶层字段）
-    s.kv_set("usage_history_meta", &json!({ "fetched_at": fetched_at }))
+    })
 }
 
 // ── P6 流水迁出：会话粘性绑定（原 kv wb_sticky_sessions）─────────────────────
@@ -315,7 +326,7 @@ pub fn sticky_bindings_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -381,7 +392,7 @@ pub fn sticky_bindings_save_ns(
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -397,6 +408,41 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let s = super::super::db(&d);
         (d, s)
+    }
+
+    /// 占位主键避让（审查修复）：真实 id 恰为 "__idxN" 时整表替换不得因主键冲突
+    /// 整事务失败（旧行为：DELETE+裸 INSERT 无 ON CONFLICT，撞名即保存永久失败）
+    #[test]
+    fn wb_pool_save_placeholder_avoids_real_id_collision() {
+        use serde_json::json;
+        let (_dir, s) = tmp_store("wbpool");
+        let pool = json!({"accounts": [
+            {"id": "__idx3", "name": "真实撞名账号"},
+            {"name": "无 id 账号"}
+        ]});
+        super::wb_pool_save(&s, &pool).unwrap();
+        let reloaded = super::wb_pool_load(&s);
+        let accounts = reloaded["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2, "两行均落库");
+        assert_eq!(accounts[0]["id"], "__idx3", "真实 id 原样保留");
+        // 连续无 id 账号各自取得不冲突占位主键（占位 pk 只存行表 pk 列，
+        // 不回写 JSON payload——须查表主键列验证）
+        let pool2 = json!({"accounts": [
+            {"name": "甲"}, {"name": "乙"}, {"name": "丙"}
+        ]});
+        super::wb_pool_save(&s, &pool2).unwrap();
+        let pks: Vec<String> = s
+            .with_conn(|c| {
+                let mut stmt = c.prepare("SELECT pk FROM wb_accounts")?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        assert_eq!(pks.len(), 3);
+        let unique = pks.iter().cloned().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), 3, "占位主键互不冲突: {pks:?}");
     }
 
     /// 审查修复（M7）：rows_replace_with_kv 单事务原语回环——行表替换与 kv 元数据
@@ -904,10 +950,28 @@ pub fn accounts_load(s: &Store) -> AccountsFile {
             Ok(rows)
         })
         .unwrap_or_default();
+    let mut damaged = 0usize;
     let accounts = rows
         .into_iter()
-        .filter_map(|(_, data)| serde_json::from_str::<RawAccount>(&data).ok())
+        .filter_map(|(_, data)| match serde_json::from_str::<RawAccount>(&data) {
+            Ok(a) => Some(a),
+            Err(_) => {
+                damaged += 1;
+                None
+            }
+        })
         .collect();
+    // 损坏行留痕（审查修复）：本函数为全库唯一账号读取通道且保持宽松（严格版会让
+    // 单行损坏击穿全部账号功能），但 accounts_save 为整删全写——损坏行会随下一次
+    // 凭据写回静默丢失，无留痕则无从发现，请人工修复对应行
+    if damaged > 0 {
+        // once 去重（第六轮审查）：全库最热读取通道，行存续期间每次调用都会触发
+        crate::fs_utils::app_log_once(
+            &s.data_dir,
+            "store:accounts:damaged",
+            &format!("[store] accounts 表存在 {damaged} 条损坏行（反序列化失败），宽松读取剔除留痕——任一凭据写回（整删全写）会丢失该行，请人工修复"),
+        );
+    }
     AccountsFile { accounts }
 }
 
@@ -935,7 +999,7 @@ pub fn accounts_save(s: &Store, f: &AccountsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -994,7 +1058,7 @@ pub fn accounts_save_raw(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1024,6 +1088,21 @@ pub fn device_map_save(s: &Store, map: &DeviceMap) -> Result<(), String> {
     s.rows_replace("device_map", &rows)
 }
 
+/// 严格版设备映射读取（审查修复，对齐 qoder 池 checked 范式）：读库失败或存在
+/// 损坏行（解析失败/Null）一律显式上抛。凡「读基线参与整表覆写」的写点必须用
+/// 本版本——宽松版折空表会让空基线覆盖整表（设备映射整表丢失 → 指纹漂移）；
+/// 纯展示/只读点用宽松版 `device_map_load` 即可。
+pub fn device_map_load_checked(s: &Store) -> Result<DeviceMap, String> {
+    s.rows_all("device_map")?
+        .into_iter()
+        .map(|(uid, data)| {
+            serde_json::from_value::<DeviceEntry>(data)
+                .map(|e| (uid.clone(), e))
+                .map_err(|e| format!("device_map 损坏行 uid={uid}: {e}"))
+        })
+        .collect()
+}
+
 // ── 分组（groups.json → groups + group_members 表）───────────────────────────
 
 pub fn groups_load(s: &Store) -> GroupsFile {
@@ -1045,6 +1124,46 @@ pub fn groups_load(s: &Store) -> GroupsFile {
         .into_iter()
         .collect();
     GroupsFile { groups, membership }
+}
+
+/// 严格版分组读取（审查修复，对齐 device_map_load_checked 范式）：读库失败或存在
+/// 损坏分组定义行一律显式上抛。凡「读基线参与整删全写」的写点
+/// （account_add_manual / account_delete / group_move / accounts_import /
+/// oauth_login 的 membership RMW）必须用本版本——groups_save 为 groups+
+/// group_members 两表整删全写，宽松版读失败折空 Default 或损坏行静默丢弃后，
+/// 写回会把分组定义与成员关系整体清空。纯展示/只读点（groups_list /
+/// build_account_views / accounts_import_preview）用宽松版 groups_load 即可。
+pub fn groups_load_checked(s: &Store) -> Result<GroupsFile, String> {
+    let rows = s.rows_all("groups")?;
+    let mut damaged = 0usize;
+    let groups: Vec<crate::models::Group> = rows
+        .into_iter()
+        .filter_map(|(_, data)| match serde_json::from_value(data) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                damaged += 1;
+                crate::fs_utils::app_log(
+                    &s.data_dir,
+                    &format!("[store] groups 损坏行（解析失败: {e}），checked 读取留痕"),
+                );
+                None
+            }
+        })
+        .collect();
+    let membership = s
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT uid, group_id FROM group_members")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })?
+        .into_iter()
+        .collect();
+    if damaged > 0 {
+        return Err(format!("groups 存在 {damaged} 条损坏行（解析失败，已留痕），拒绝以部分基线参与整删全写"));
+    }
+    Ok(GroupsFile { groups, membership })
 }
 
 /// 组织定义类行文档表（groups / group_members / tags / account_tags）统一写互斥
@@ -1086,7 +1205,7 @@ pub fn groups_save(s: &Store, f: &GroupsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1132,7 +1251,7 @@ pub(crate) fn group_defs_save_unlocked(s: &Store, defs: &[crate::models::Group])
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1169,7 +1288,7 @@ pub fn tags_save(s: &Store, defs: &[crate::models::Tag]) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -1238,32 +1357,45 @@ pub fn rekey_uid_bindings(s: &Store, old_uid: &str, new_uid: &str) -> Result<(),
             )
             .ok();
         if let Some(data) = old_tags {
-            let ids: Vec<String> = serde_json::from_str(&data).unwrap_or_default();
-            if !ids.is_empty() {
-                let new_tags: Vec<String> = tx
-                    .query_row(
-                        "SELECT data FROM account_tags WHERE pk = ?1",
-                        [new_uid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .ok()
-                    .and_then(|d| serde_json::from_str(&d).ok())
-                    .unwrap_or_default();
-                let mut merged = new_tags;
-                for id in ids {
-                    if !merged.contains(&id) {
-                        merged.push(id);
+            match serde_json::from_str::<Vec<String>>(&data) {
+                Ok(ids) => {
+                    if !ids.is_empty() {
+                        let new_tags: Vec<String> = tx
+                            .query_row(
+                                "SELECT data FROM account_tags WHERE pk = ?1",
+                                [new_uid],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                            .and_then(|d| serde_json::from_str(&d).ok())
+                            .unwrap_or_default();
+                        let mut merged = new_tags;
+                        for id in ids {
+                            if !merged.contains(&id) {
+                                merged.push(id);
+                            }
+                        }
+                        let data2 = serde_json::to_string(&merged)
+                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                        tx.execute(
+                            "INSERT INTO account_tags(pk, data, updated_at) VALUES(?1, ?2, datetime('now','localtime'))
+                             ON CONFLICT(pk) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+                            rusqlite::params![new_uid, data2],
+                        )?;
                     }
+                    tx.execute("DELETE FROM account_tags WHERE pk = ?1", [old_uid])?;
                 }
-                let data2 = serde_json::to_string(&merged)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-                tx.execute(
-                    "INSERT INTO account_tags(pk, data, updated_at) VALUES(?1, ?2, datetime('now','localtime'))
-                     ON CONFLICT(pk) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
-                    rusqlite::params![new_uid, data2],
-                )?;
+                Err(e) => {
+                    // 审查修复：损坏行保留现场不删除——原实现 unwrap_or_default 折空
+                    // 数组后仍无条件 DELETE，旧 uid 标签绑定被静默清掉且无任何留痕
+                    crate::fs_utils::app_log(
+                        &s.data_dir,
+                        &format!(
+                            "[store] account_tags 旧键 {old_uid} 行损坏（{e}），保留现场跳过标签迁移"
+                        ),
+                    );
+                }
             }
-            tx.execute("DELETE FROM account_tags WHERE pk = ?1", [old_uid])?;
         }
         // ── 分组成员：group_members（uid 主键，单账号至多一行）。
         let groups: Vec<String> = {
@@ -1364,6 +1496,68 @@ pub fn remaining_credits_load(s: &Store) -> RemainingCreditsFile {
     f
 }
 
+/// 严格版积分缓存读取（审查修复，对齐 device_map_load_checked 范式）：
+/// fetch_remaining_credits / refresh_remaining_credits_impl 均为「load→改单账号→
+/// save 整表替换」RMW——宽松版 rows_all 读失败（lock_conn 超时/IO 故障）折空表
+/// 后整表覆写，会清空其他全部账号的积分缓存与到期表（网关调度 reserve / 到期
+/// 判定随之失效），与 credits.rs 基线解析放弃落盘防的是同一类事故。
+/// 损坏行（非 JSON 对象）容错保留现场并留痕不中断：积分缓存可由上游刷新重建，
+/// 单行损坏 fail-closed 反而阻断全部账号刷新（缓存语义与冷却/设备映射不同）。
+pub fn remaining_credits_load_checked(s: &Store) -> Result<RemainingCreditsFile, String> {
+    let rows = s.rows_all("remaining_credits")?;
+    let mut f = RemainingCreditsFile::default();
+    let mut damaged = 0usize;
+    for (uid, data) in rows {
+        if !data.is_object() {
+            damaged += 1;
+            continue;
+        }
+        let get_f = |k: &str| data.get(k).and_then(Value::as_f64);
+        let get_i = |k: &str| data.get(k).and_then(Value::as_i64);
+        if let Some(v) = get_f("credits") {
+            f.credits.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("expire_time") {
+            f.expire_times.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("general_expire_time") {
+            f.general_expire_times.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("general") {
+            f.general.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("work") {
+            f.work.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("total_limit") {
+            f.total_limit.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("membership_expire") {
+            f.membership_expire.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("membership_next_billing") {
+            f.membership_next_billing.insert(uid.clone(), v);
+        }
+        if let Some(arr) = data.get("packs").and_then(Value::as_array) {
+            let packs: Vec<crate::models::CreditPackDetail> = arr
+                .iter()
+                .filter_map(|p| serde_json::from_value(p.clone()).ok())
+                .collect();
+            f.packs.insert(uid.clone(), packs);
+        }
+    }
+    if damaged > 0 {
+        // once 去重（第六轮审查）：热读取通道留痕不刷屏，挤掉排查日志
+        crate::fs_utils::app_log_once(
+            &s.data_dir,
+            "store:remaining_credits:damaged",
+            &format!("[store] remaining_credits 存在 {damaged} 条损坏行（非 JSON 对象），checked 读取剔除留痕"),
+        );
+    }
+    f.updated_at = s.kv_get::<Option<String>>("remaining_credits_updated_at");
+    Ok(f)
+}
+
 pub fn remaining_credits_save(s: &Store, f: &RemainingCreditsFile) -> Result<(), String> {
     // 并集 of 8 map 的键；每账号一行，仅写入存在的字段（缺省语义由 load 侧空值兜底）
     let maps_f: [&std::collections::HashMap<String, f64>; 4] =
@@ -1457,6 +1651,25 @@ pub fn account_cooldowns_save(s: &Store, f: &AccountCooldownsFile) -> Result<(),
     // M4/M7：行表 + updated_at 元数据同事务落库
     let kv = serde_json::to_string(&f.updated_at).map_err(|e| format!("序列化失败: {e}"))?;
     s.rows_replace_with_kv("account_cooldowns", &rows, "account_cooldowns_updated_at", Some(&kv))
+}
+
+/// 严格版冷却表读取（审查修复，对齐 device_map_load_checked 范式）：读库失败或
+/// 存在损坏行（解析失败/Null）一律显式上抛。凡「读基线参与整表覆写」的写点
+/// （save_cooldown / 冷却清理 / 解冻回写等）必须用本版本——宽松版折空表会让
+/// 空基线整表覆写（冷却丢失 → 已冷却账号被重新探测、对上游连打）。updated_at
+/// 元数据为纯展示面，严格读容忍（Err 折 None，不影响行数据判定）。
+pub fn account_cooldowns_load_checked(s: &Store) -> Result<AccountCooldownsFile, String> {
+    let cooldowns = s
+        .rows_all("account_cooldowns")?
+        .into_iter()
+        .map(|(uid, data)| {
+            serde_json::from_value::<CooldownEntry>(data)
+                .map(|e| (uid.clone(), e))
+                .map_err(|e| format!("account_cooldowns 损坏行 uid={uid}: {e}"))
+        })
+        .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
+    let updated_at = s.kv_get::<Option<String>>("account_cooldowns_updated_at");
+    Ok(AccountCooldownsFile { cooldowns, updated_at })
 }
 
 // ── 套餐身份（pay_status.json → pay_status 表）───────────────────────────────
@@ -1597,11 +1810,29 @@ pub fn wb_pool_load(s: &Store) -> Value {
 /// 供调度器空池早退区分「真空池」与「读失败」——后者走 Err 重试链（mark_fail
 /// 可见），不再被 unwrap_or_default 吞成空池静默 skipped_empty_pool 当日无声丢失
 pub fn wb_pool_load_checked(s: &Store) -> Result<Value, String> {
-    let accounts: Vec<Value> = s
-        .rows_all("wb_accounts")?
+    let rows = s.rows_all("wb_accounts")?;
+    let mut damaged = 0usize;
+    let accounts: Vec<Value> = rows
         .into_iter()
+        .filter(|(_, data)| {
+            // 显式拒绝 null/损坏行（审查修复）：不再依赖消费方 from_value 兜底的间接链路
+            let ok = data.is_object();
+            if !ok {
+                damaged += 1;
+            }
+            ok
+        })
         .map(|(_, data)| data)
         .collect();
+    // 损坏行剔除留痕（审查修复）：checked 范式要求可观测——整池写回消费方
+    //（shared_groups/codearts_common 读改写）会随写回丢失该行，无留痕则无从发现
+    if damaged > 0 {
+        crate::fs_utils::app_log_once(
+            &s.data_dir,
+            "store:wb_accounts:damaged",
+            &format!("[store] wb_accounts 存在 {damaged} 条损坏行（非 JSON 对象），checked 读取剔除留痕"),
+        );
+    }
     Ok(json!({ "accounts": accounts }))
 }
 
@@ -1609,14 +1840,31 @@ pub fn wb_pool_load_checked(s: &Store) -> Result<Value, String> {
 pub fn wb_pool_save(s: &Store, pool: &Value) -> Result<(), String> {
     let empty = Vec::new();
     let arr = pool.get("accounts").and_then(Value::as_array).unwrap_or(&empty);
-    let rows: Vec<(String, Value)> = arr
+    // 占位主键避让（审查修复）：rows_replace 为 DELETE+裸 INSERT（无 ON CONFLICT），
+    // 真实 id 恰为 "__idxN" 时与占位行主键冲突 → 整事务失败回滚，保存永远无法
+    // 成功（自愈 = 改账号名）。占位符在已占用主键集合内顺延取空位
+    let mut taken: std::collections::HashSet<String> = arr
         .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let id = a.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
-            (id.map(String::from).unwrap_or_else(|| format!("__idx{i}")), a.clone())
-        })
+        .filter_map(|a| a.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        .map(String::from)
         .collect();
+    let mut rows: Vec<(String, Value)> = Vec::with_capacity(arr.len());
+    for (i, a) in arr.iter().enumerate() {
+        let id = a.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let pk = match id {
+            Some(id) => id.to_string(),
+            None => {
+                let mut n = i;
+                let mut pk = format!("__idx{n}");
+                while !taken.insert(pk.clone()) {
+                    n += 1;
+                    pk = format!("__idx{n}");
+                }
+                pk
+            }
+        };
+        rows.push((pk, a.clone()));
+    }
     s.rows_replace("wb_accounts", &rows)
 }
 
@@ -1646,11 +1894,14 @@ pub fn wb_token_store_save(s: &Store, store_val: &Value) -> Result<(), String> {
     let tokens = store_val.get("tokens").and_then(Value::as_object).unwrap_or(&empty);
     let rows: Vec<(String, Value)> =
         tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    s.rows_replace("wb_tokens", &rows)?;
-    if let Some(v) = store_val.get("version").and_then(Value::as_i64) {
-        s.kv_set_raw("wb_tokens_meta", &v.to_string())?;
-    }
-    Ok(())
+    // 审查修复（对齐 api_keys_save 的 M4/M7 收口）：行表替换与 version 闸门收进
+    // 同一事务——原两独立事务间崩溃/SQLITE_BUSY 会留「token 行已换而 version 未动」
+    // 分叉，跨进程（GUI 与 --task-run）各持不同 version 视图
+    let kv = store_val
+        .get("version")
+        .and_then(Value::as_i64)
+        .map(|v| v.to_string());
+    s.rows_replace_with_kv("wb_tokens", &rows, "wb_tokens_meta", kv.as_deref())
 }
 
 /// 单账号 UPSERT（对齐 save_token_store 的 merge 增量写语义）
@@ -1836,7 +2087,7 @@ pub fn api_usage_save(s: &Store, f: &UsageFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2282,7 +2533,7 @@ pub fn credits_history_save(s: &Store, f: &CreditsFile) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2332,7 +2583,7 @@ pub fn credits_daily_save(s: &Store, f: &CreditsDailyFile) -> Result<(), String>
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2386,7 +2637,7 @@ pub fn checkin_results_save(s: &Store, f: &crate::checkin_results::ResultsFile) 
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2463,7 +2714,7 @@ pub fn doubao_checkin_results_save(
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2563,7 +2814,7 @@ pub fn wb_checkin_results_save(s: &Store, root: &Value) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2624,7 +2875,7 @@ pub fn buddy_ai_checkin_results_save(s: &Store, root: &Value) -> Result<(), Stri
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2726,7 +2977,7 @@ pub fn doubao_health_save(s: &Store, events: &[Value]) -> Result<(), String> {
         Ok(())
     })
     .or_else(|e| {
-        let _ = s.with_conn(|c| c.execute_batch("ROLLBACK;"));
+        s.rollback_cleanup();
         Err(e)
     })
 }
@@ -2746,11 +2997,27 @@ pub fn qoder_pool_load(s: &Store) -> Value {
 
 /// 可失败口径读整池（审查 M-4，同 wb_pool_load_checked）
 pub fn qoder_pool_load_checked(s: &Store) -> Result<Value, String> {
-    let accounts: Vec<Value> = s
-        .rows_all("qoder_accounts")?
+    let rows = s.rows_all("qoder_accounts")?;
+    let mut damaged = 0usize;
+    let accounts: Vec<Value> = rows
         .into_iter()
+        .filter(|(_, data)| {
+            let ok = data.is_object();
+            if !ok {
+                damaged += 1;
+            }
+            ok
+        })
         .map(|(_, data)| data)
         .collect();
+    // 损坏行剔除留痕（同 wb_pool_load_checked：整池写回消费方会随写回丢失该行）
+    if damaged > 0 {
+        crate::fs_utils::app_log_once(
+            &s.data_dir,
+            "store:qoder_accounts:damaged",
+            &format!("[store] qoder_accounts 存在 {damaged} 条损坏行（非 JSON 对象），checked 读取剔除留痕"),
+        );
+    }
     Ok(json!({ "accounts": accounts }))
 }
 
@@ -2794,11 +3061,12 @@ pub fn qoder_token_store_save(s: &Store, store_val: &Value) -> Result<(), String
     let tokens = store_val.get("tokens").and_then(Value::as_object).unwrap_or(&empty);
     let rows: Vec<(String, Value)> =
         tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    s.rows_replace("qoder_tokens", &rows)?;
-    if let Some(v) = store_val.get("version").and_then(Value::as_i64) {
-        s.kv_set_raw("qoder_tokens_meta", &v.to_string())?;
-    }
-    Ok(())
+    // 审查修复：行表替换与 version 闸门同事务（对齐 wb_token_store_save 收口）
+    let kv = store_val
+        .get("version")
+        .and_then(Value::as_i64)
+        .map(|v| v.to_string());
+    s.rows_replace_with_kv("qoder_tokens", &rows, "qoder_tokens_meta", kv.as_deref())
 }
 
 /// 单行 UPSERT（qoder_tokens 表；审查 P2 跨进程 last-writer-wins 修复）：整表
@@ -2876,8 +3144,8 @@ pub fn qoder_checkin_results_upsert(s: &Store, rec: &Value) -> Result<(), String
         }
     }
     if fail > 0 {
-        // 裁剪失败不影响本次写入，过期行留待下次；Store.data_dir 本可供 docs 层写
-        // app_log（见 store/mod.rs 字段注释），GUI 打包环境（无控制台）eprintln 不可见
+        // 裁剪失败不影响本次写入，过期行留待下次；app_log 留痕（GUI 打包环境
+        // 无控制台，eprintln 不可见）
         crate::fs_utils::app_log(
             &s.data_dir,
             &format!("[qoder] 签到结果滚动裁剪删除失败 {fail} 条（首错: {first_err}），过期行将留待下次裁剪"),
@@ -2951,11 +3219,27 @@ pub fn codearts_pool_load(s: &Store) -> Value {
 
 /// 可失败口径读整池（写路径把关，防损坏行被整池覆盖）
 pub fn codearts_pool_load_checked(s: &Store) -> Result<Value, String> {
-    let accounts: Vec<Value> = s
-        .rows_all("codearts_accounts")?
+    let rows = s.rows_all("codearts_accounts")?;
+    let mut damaged = 0usize;
+    let accounts: Vec<Value> = rows
         .into_iter()
+        .filter(|(_, data)| {
+            let ok = data.is_object();
+            if !ok {
+                damaged += 1;
+            }
+            ok
+        })
         .map(|(_, data)| data)
         .collect();
+    // 损坏行剔除留痕（同 wb_pool_load_checked：整池写回消费方会随写回丢失该行）
+    if damaged > 0 {
+        crate::fs_utils::app_log_once(
+            &s.data_dir,
+            "store:codearts_accounts:damaged",
+            &format!("[store] codearts_accounts 存在 {damaged} 条损坏行（非 JSON 对象），checked 读取剔除留痕"),
+        );
+    }
     Ok(json!({ "accounts": accounts }))
 }
 
@@ -2996,11 +3280,12 @@ pub fn codearts_token_store_save(s: &Store, store_val: &Value) -> Result<(), Str
     let empty = serde_json::Map::new();
     let tokens = store_val.get("tokens").and_then(Value::as_object).unwrap_or(&empty);
     let rows: Vec<(String, Value)> = tokens.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    s.rows_replace("codearts_tokens", &rows)?;
-    if let Some(v) = store_val.get("version").and_then(Value::as_i64) {
-        s.kv_set_raw("codearts_tokens_meta", &v.to_string())?;
-    }
-    Ok(())
+    // 审查修复：行表替换与 version 闸门同事务（对齐 wb_token_store_save 收口）
+    let kv = store_val
+        .get("version")
+        .and_then(Value::as_i64)
+        .map(|v| v.to_string());
+    s.rows_replace_with_kv("codearts_tokens", &rows, "codearts_tokens_meta", kv.as_deref())
 }
 
 /// 读签到结果（返回行数组 Vec<Value>，按 rowid 追加序；pk = date|user_id|time_ms）

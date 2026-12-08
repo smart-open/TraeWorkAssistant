@@ -62,7 +62,10 @@ pub struct QoderAccount {
 }
 
 /// Qoder 设置（kv `qoder_settings`；对照 WorkBuddySettings 裁剪）
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+///
+/// 手写 Default（审查修复）：退役 derive(Default)——derive 会让 `auto_checkin`
+/// 得 false，与「默认开」相悖（kv 键整体缺失时走 Default 而非 serde 字段默认值）。
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct QoderSettings {
     /// 启动自动补签 + 应用内调度器 qoder-checkin 启用判定（默认开，§5.7）
     #[serde(default = "default_true")]
@@ -70,6 +73,12 @@ pub struct QoderSettings {
     /// 每日签到随机时刻开关（默认关 = 固定时刻调度；tasks/random_checkin.rs）
     #[serde(default)]
     pub checkin_random: bool,
+}
+
+impl Default for QoderSettings {
+    fn default() -> Self {
+        Self { auto_checkin: true, checkin_random: false }
+    }
 }
 
 fn default_true() -> bool {

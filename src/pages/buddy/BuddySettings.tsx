@@ -815,8 +815,15 @@ export default function BuddySettings() {
   const save = async () => {
     if (!settings) return;
     setSaving(true);
+    // 审查修复：wb 侧与 misc 侧顺序双写、逐侧 try/catch 收集明细——任一侧失败
+    // 不再把另一侧已成功的写入一并报「保存失败」；部分失败精确提示已保存侧
+    const failed: string[] = [];
     try {
       await withMinDelay(api.workbuddy.settingsSet(settings), 800);
+    } catch (err) {
+      failed.push(`wb 侧保存失败：${String(err)}`);
+    }
+    try {
       // 路径配置随「保存配置」一并提交：settings_set 真 patch 语义，只写本页维护的字段——
       // 不 spread appSettings 快照（挂载时旧快照会把系统设置弹框等外部通道刚保存的值回滚）
       await api.misc.settingsSet({
@@ -832,13 +839,30 @@ export default function BuddySettings() {
         wb_checkin_random: checkinRandom,
         wb_checkin_gap_secs: checkinGap,
       });
-      pushToast('success', '配置已保存');
-      await refresh();
     } catch (err) {
-      pushToast('error', `保存失败：${String(err)}`);
-    } finally {
-      setSaving(false);
+      failed.push(`misc 侧保存失败：${String(err)}`);
     }
+    if (failed.length === 0) {
+      pushToast('success', '配置已保存');
+    } else if (failed.length === 1) {
+      const other = failed[0].startsWith('wb') ? 'misc' : 'wb';
+      pushToast('error', `${failed[0]}（${other} 侧已保存）`);
+    } else {
+      pushToast('error', `${failed[0]}；${failed[1]}`);
+    }
+    // wb 侧失败时跳过 refresh（审查修复）：refresh 用服务端快照覆盖本地 settings，
+    // 会把未保存的 wb 侧编辑静默回滚成服务端旧值；misc 侧表单为独立 useState，
+    // 不受 refresh 影响，misc 侧失败仍可安全刷新
+    const wbFailed = failed.some((f) => f.startsWith('wb'));
+    if (!wbFailed) {
+      try {
+        // 刷新失败不影响保存结果上报（原实现 refresh 失败会误报「保存失败」）
+        await refresh();
+      } catch {
+        /* 刷新失败静默，保存结果已按写入侧上报 */
+      }
+    }
+    setSaving(false);
   };
 
   const patch = (p: Partial<WorkBuddySettings>) => {

@@ -452,6 +452,7 @@ export default function CodeArtsSettings() {
                     type="time"
                     className="input h-9 !w-32 pl-8 text-sm"
                     disabled={settingsErr}
+                    aria-label="官方数据同步每日触发时刻"
                     value={usageHhmm}
                     onChange={(e) =>
                       setCodeartsSettings((s) =>

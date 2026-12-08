@@ -376,7 +376,11 @@ export default function Accounts() {
       // 已被他端删除时后端按 ids 过滤，请求时快照数会高估；载荷形态异常回退请求数
       const count = Array.isArray(payload?.accounts) ? payload.accounts.length : requestedCount;
       const content = JSON.stringify(payload, null, 2);
-      const fileStamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+      // 本地时间戳（审查修复，对齐 CodeArtsAccounts 口径）：toISOString 是 UTC，
+      // 北京时间晚上导出文件名会「早一天」
+      const now = new Date();
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      const fileStamp = `${now.getFullYear()}${p2(now.getMonth() + 1)}${p2(now.getDate())}-${p2(now.getHours())}${p2(now.getMinutes())}${p2(now.getSeconds())}`;
       const filePath = await save({
         defaultPath: `trae-accounts${ids ? '-selected' : ''}-${fileStamp}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],

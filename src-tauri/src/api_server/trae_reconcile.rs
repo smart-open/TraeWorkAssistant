@@ -18,7 +18,8 @@
 //!   + stats 侧 baseline / reconcile（差值异常）/ gone（账号不在池）/ kv（状态
 //!   写失败）/ skip_full（并发闸满）观测标签；`empty`（账单未落账，input_token
 //!   缺失或 ≤ 0）是常态非故障。
-//! - **判据 4（桶键一次算定）**：复用记账层「调用方定日」语义；判据 7（只认 > 0）
+//! - **判据 4（桶键一次算定）**：复用记账层入账（记账函数内部以 today_key() 取当日，
+//!   写入与标脏落盘共用同一日期键，跨零点不分裂）；判据 7（只认 > 0）
 //!   ：0 值不入账（`record_usage_reconciled` 双 0 早退 + `parse_billing` 正值过滤）。
 //! - 回查结果入 `DayStats.reconciled_cached_tokens` **独立维度**（不与 SSE 转发口径
 //!   `cached_tokens` 混算，杜绝报告者指出的「SSE 侧 + 回查侧」双计减半问题）。
@@ -118,6 +119,18 @@ impl SniffingLines {
     }
 }
 
+impl Drop for SniffingLines {
+    fn drop(&mut self) {
+        // Drop 兜底 flush（审查加固）：断连早停（客户端中断消费迭代器等）不会把
+        // 迭代器驱动到 EOF，末行 data 后无空行终结的待决事件也需在此收束；
+        // flush 幂等，EOF 路径已 flush 过的重复调用无副作用
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush();
+    }
+}
+
 impl Iterator for SniffingLines {
     type Item = String;
     fn next(&mut self) -> Option<String> {
@@ -177,8 +190,25 @@ impl SniffingReader {
     }
 }
 
+impl Drop for SniffingReader {
+    fn drop(&mut self) {
+        // Drop 兜底 flush（审查加固）：对齐 SniffingLines——读取中断（上游断连、
+        // 调用方早停）不走 EOF 分支，待决事件在此收束；flush 幂等无副作用
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush();
+    }
+}
+
 impl Read for SniffingReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        // 空缓冲守卫（审查修复）：Read 契约规定空 buf 时 Ok(0) 不代表 EOF——
+        // 尾部 buf 耗尽分支对空 out 也返回 Ok(0)，遇到把 Ok(0) 当 EOF 的调用方
+        // 会在流中途提前收束；空 buf 即刻返回可避免歧义
+        if out.is_empty() {
+            return Ok(0);
+        }
         if self.pos >= self.buf.len() && !self.eof {
             let mut chunk = [0u8; 8192];
             let n = self.inner.read(&mut chunk)?;
@@ -300,31 +330,41 @@ fn fetch_session_usage(
     session_id: &str,
 ) -> Result<Billing, RecFail> {
     let url = format!("{}{}", AGENT_HOST, EP_SESSION_USAGE);
-    let resp = billing_agent()
-        .post(&url)
-        .set("content-type", "application/json")
-        .set("accept", "*/*")
-        .set("user-agent", "TraeClient/TTNet")
-        // IDE 侧指纹头（与 llm_utils_chat 同族口径）。账单挂上游真实 session，
-        // 必须用服务该 session 的账号凭证（reconcile_once 按生效 uid 解析）
-        .set("x-ide-token", jwt)
-        .set("x-app-id", APP_ID)
-        .set("x-app-version", "default")
-        .set("x-app-version-code", IDE_VERSION_CODE)
-        .set("x-ide-version", IDE_VERSION)
-        .set("x-ide-version-code", IDE_VERSION_CODE)
-        .set("x-device-type", "windows")
-        .set("x-device-id", device_id)
-        .set("x-machine-id", machine_id)
-        .set("request-traffic-type", "prod")
-        .send_string(&json!({ "session_id": session_id }).to_string())
-        .map_err(|e| match e {
-            ureq::Error::Status(code, r) => {
-                let body = r.into_string().unwrap_or_default();
-                RecFail::Status(code, body_slice(&body, 160))
-            }
-            other => RecFail::Network(body_slice(&other.to_string(), 160)),
-        })?;
+    let send = || {
+        billing_agent()
+            .post(&url)
+            .set("content-type", "application/json")
+            .set("accept", "*/*")
+            .set("user-agent", "TraeClient/TTNet")
+            // IDE 侧指纹头（与 llm_utils_chat 同族口径）。账单挂上游真实 session，
+            // 必须用服务该 session 的账号凭证（reconcile_once 按生效 uid 解析）
+            .set("x-ide-token", jwt)
+            .set("x-app-id", APP_ID)
+            .set("x-app-version", "default")
+            .set("x-app-version-code", IDE_VERSION_CODE)
+            .set("x-ide-version", IDE_VERSION)
+            .set("x-ide-version-code", IDE_VERSION_CODE)
+            .set("x-device-type", "windows")
+            .set("x-device-id", device_id)
+            .set("x-machine-id", machine_id)
+            .set("request-traffic-type", "prod")
+            .send_string(&json!({ "session_id": session_id }).to_string())
+            .map_err(|e| match e {
+                ureq::Error::Status(code, r) => {
+                    let body = r.into_string().unwrap_or_default();
+                    RecFail::Status(code, body_slice(&body, 160))
+                }
+                other => RecFail::Network(body_slice(&other.to_string(), 160)),
+            })
+    };
+    // 传输类瞬时失败单次重试（审查加固）：仅 Network 类（连接超时/重置等抖动）
+    // 重试一次；HTTP 状态响应（Status）与解析失败（Parse/Empty）不重试——语义性
+    // 失败重试同结果且放大请求面。回查是旁路观测（失败静默不影响主链路），
+    // 单次重试已足够吸收抖动
+    let resp = send().or_else(|e| match e {
+        RecFail::Network(_) => send(),
+        other => Err(other),
+    })?;
     let text = resp
         .into_string()
         .map_err(|e| RecFail::Parse(body_slice(&e.to_string(), 160)))?;
@@ -386,14 +426,21 @@ pub fn spawn_reconcile(
         let _permit = match rec_permits().try_acquire() {
             Ok(p) => p,
             Err(_) => {
-                bump_stat(&state, "skip_full");
+                // spawn_blocking（审查修复）：bump_stat 内部 kv_update 是同步 SQLite
+                // 写事务，直接在 tokio worker 上执行会阻塞运行时
+                let _ = tokio::task::spawn_blocking(move || bump_stat(&state, "skip_full")).await;
                 return;
             }
         };
+        let log_state = state.clone();
         let joined =
             tokio::task::spawn_blocking(move || reconcile_once(&state, &uid, &session_id)).await;
         if let Err(e) = joined {
-            eprintln!("[trae_reconcile] task join error: {e}");
+            // 统一日志通道（审查修复）：GUI 发布版 stderr 不可见，join panic 零留痕
+            log_state.logger.log_sched_event(&format!(
+                "rec_fail kind=join note=task_panic detail={}",
+                body_slice(&e.to_string(), 120)
+            ));
         }
     });
 }
@@ -463,10 +510,18 @@ fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
         let (d_in, d, tag) = compute_delta(prev, cur);
         delta_input = d_in;
         delta_cache = d;
+        // 回退轮保留 prev 基线（审查修复）：原实现无条件用回退后的低值覆写基线，
+        // 账单侧瞬时抖动（最终一致性回读旧快照）恢复后，差分 = 原水位 − 低基线，
+        // 已入账增量会被重复计入——回退只「不采信差值」，不同步降低基线
+        let (snap_in, snap_cr) = if tag == "reconcile" {
+            prev.unwrap_or(cur)
+        } else {
+            cur
+        };
         if let Some(m) = sessions.as_object_mut() {
             m.insert(
                 sid.clone(),
-                json!({ "in": cur.0, "cr": cur.1, "day": today }),
+                json!({ "in": snap_in, "cr": snap_cr, "day": today }),
             );
         }
         let stats = obj.entry("stats").or_insert_with(|| json!({}));
@@ -651,6 +706,20 @@ mod tests {
         let mut got = Vec::new();
         sn.read_to_end(&mut got).unwrap();
         assert_eq!(sn.take_session_id().as_deref(), Some("eof-1"), "EOF flush 兜底");
+    }
+
+    #[test]
+    fn sniffing_reader_empty_buf_ok0_is_not_eof() {
+        // 空缓冲守卫（审查修复）：Read 契约——空 buf 时 Ok(0) 不代表 EOF，
+        // 守卫后流不得被误判耗尽，后续仍可读出全部数据
+        let payload = b"event: metadata\ndata: {\"session_id\":\"eb-1\"}\n\n";
+        let (mut sn, _shared) = SniffingReader::new(Box::new(std::io::Cursor::new(payload.to_vec())));
+        let mut empty = [];
+        assert_eq!(sn.read(&mut empty).unwrap(), 0);
+        let mut got = Vec::new();
+        sn.read_to_end(&mut got).unwrap();
+        assert_eq!(got.as_slice(), payload, "流未因空 buf Ok(0) 提前收束");
+        assert_eq!(sn.take_session_id().as_deref(), Some("eb-1"));
     }
 
     // ---- parse_billing / 差值 ----

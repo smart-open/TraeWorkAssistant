@@ -1197,7 +1197,9 @@ pub fn run_checkin_round(
         emit(&done);
         return done;
     };
-    // 花名册经 buddy_ai.rs 公开 helper
+    // 花名册经 buddy_ai.rs 公开 helper（WbPool 字段不对 tasks 暴露）；
+    // P3-11 审查修复（保 mac）：不取 main 共享 agent——按账号 acct_agent
+    // 独立出口代理，共享 agent 会破坏 proxy 口径且产生未用变量警告
     // 仅含凭证账号参与（无凭证跳过——手工导入无 rt 也打不了卡）
     let store = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir);
     let tokens = store.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();

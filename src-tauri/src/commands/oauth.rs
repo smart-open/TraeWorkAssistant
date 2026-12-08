@@ -648,7 +648,19 @@ fn writeback_oauth_device(state: &AppState, uid: &str, device_id: &str) {
     let _g = crate::store::docs::DEVICE_MAP_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut map = crate::store::docs::device_map_load(&store);
+    let mut map = match crate::store::docs::device_map_load_checked(&store) {
+        Ok(m) => m,
+        Err(e) => {
+            // 严格版 fail-closed（审查修复）：读库失败/损坏行放弃本次写——宽松版
+            // 折空表会让空基线整表覆写（设备映射整表丢失 → 指纹漂移）。下次登录
+            // 重写，仅损失一次指纹同源
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("[OAuth登录] device_map 读取失败（{e}），放弃本次 device_id 回写"),
+            );
+            return;
+        }
+    };
     let entry = map.entry(uid.to_string()).or_insert_with(|| {
         let d = crate::commands::accounts::derive_device(uid);
         DeviceEntry {
@@ -2129,8 +2141,10 @@ pub fn oauth_login(
     // invalidate 在锁 drop 后执行
     if let Some(g) = group_id {
         let _defs = state.group_defs_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // 严格版（审查修复）：groups_save 为两表整删全写，宽松版读失败折空 Default
+        // 后写回会把分组定义与成员关系整体清空——Err 上抛放弃本次写
         let mut groups: crate::models::GroupsFile =
-            crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
+            crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?;
         groups.membership.insert(user_id.clone(), g);
         crate::store::docs::groups_save(&crate::store::db(&state.data_dir), &groups)?;
         drop(_defs);

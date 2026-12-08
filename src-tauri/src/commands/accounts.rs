@@ -330,7 +330,10 @@ pub fn accounts_import(
     let (accounts_arr, groups_arr) = parse_import_file(&content)?;
 
     let mut accounts = crate::vault::load_accounts(&state);
-    let mut groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
+    // 严格版（审查修复）：导入后经 groups_save 整删全写回，宽松版读失败折空 Default
+    // 会把空基线当导入结果写回清空全部分组——Err 上抛放弃本次导入
+    let mut groups: GroupsFile =
+        crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?;
 
     // 已有 uid 集合（user_id 字段 + JWT 解析），与自动发现共用同一去重口径
     let mut known: std::collections::HashSet<String> = build_known_uids(&accounts);
@@ -661,7 +664,10 @@ pub fn account_add_manual(
         // 互斥防丢更新（groups_save 为 groups+group_members 整删全写）；
         // invalidate 在锁 drop 后执行
         let _defs = state.group_defs_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
+        // 严格版（审查修复）：groups_save 为两表整删全写，宽松版读失败折空 Default
+        // 或损坏行丢弃后写回会把分组定义与成员关系整体清空——Err 上抛放弃本次写
+        let mut groups: GroupsFile =
+            crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?;
         groups.membership.insert(uid, g);
         crate::store::docs::groups_save(&crate::store::db(&state.data_dir), &groups)?;
         drop(_defs);
@@ -698,15 +704,31 @@ pub fn account_delete(
         let _g = crate::store::docs::DEVICE_MAP_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut map = crate::store::docs::device_map_load(&store);
-        if map.remove(&user_id).is_some() {
-            // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
-            // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
-            if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+        let map = match crate::store::docs::device_map_load_checked(&store) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                // 严格版 fail-closed（审查修复）：读失败放弃「设备指纹清理」这一步
+                //（不回退宽松读——宽松版对损坏行返回部分基线，remove 命中后整表
+                // save 会把损坏行静默覆写丢失），留痕便于人工修复。
+                // 注意：仅跳过本清理块，后续 synthetic 身份/分组/标签/池清理照常执行
+                //（账号本体已在上方 vault 步骤删除，提前 return 会残留成员关系）
                 fs_utils::app_log(
                     &state.data_dir,
-                    &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                    &format!("账号 {user_id} 设备指纹清理前 device_map 读取失败（{e}），本次跳过设备条目清理"),
                 );
+                None
+            }
+        };
+        if let Some(mut map) = map {
+            if map.remove(&user_id).is_some() {
+                // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
+                // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
+                if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                    );
+                }
             }
         }
     }
@@ -718,7 +740,11 @@ pub fn account_delete(
     // 互斥防丢更新；invalidate 在锁 drop 后执行
     {
         let _defs = state.group_defs_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
+        // 严格版（审查修复）：读失败/损坏行 Err 上抛放弃成员清理（防空基线整删全写
+        // 清空全部分组），Err 中断账号删除流程——账号本体已删但分组绑定保留为
+        // 孤儿绑定（良性：重新导入同 uid 会被覆盖，删除可重试）
+        let mut groups: GroupsFile =
+            crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?;
         groups.membership.remove(&user_id);
         crate::store::docs::groups_save(&crate::store::db(&state.data_dir), &groups)?;
     }
@@ -899,7 +925,9 @@ pub fn group_move(
             return Err(format!("目标分组不存在: {gid}"));
         }
     }
-    let mut groups: GroupsFile = crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
+    // 严格版（审查修复）：防读失败折空基线整删全写清空全部分组
+    let mut groups: GroupsFile =
+        crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?;
     match group_id {
         Some(g) => {
             groups.membership.insert(user_id, g);
@@ -1350,8 +1378,10 @@ pub fn fetch_remaining_credits(state: State<AppState>, user_id: String) -> Resul
     let jwt = &account.jwt;
     let dev = resolve_device(&state, &user_id);
     let stats = calc_remaining_credits(jwt, &dev)?;
-    // 写入缓存
-    let mut rc: RemainingCreditsFile = crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
+    // 写入缓存——严格版（审查修复）：本函数为「load→改单账号→save 整表替换」RMW，
+    // 宽松版读失败折空表后整表覆写会清空其他全部账号的积分缓存/到期表
+    let mut rc: RemainingCreditsFile =
+        crate::store::docs::remaining_credits_load_checked(&crate::store::db(&state.data_dir))?;
     rc.credits.insert(user_id.clone(), stats.total);
     rc.general.insert(user_id.clone(), stats.general);
     rc.work.insert(user_id.clone(), stats.work);
@@ -1414,7 +1444,9 @@ pub fn refresh_remaining_credits_impl(
     runtime: Option<&std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>,
 ) -> Result<usize, String> {
     let accounts = crate::vault::load_accounts(state);
-    let mut rc: RemainingCreditsFile = crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
+    // 严格版（审查修复）：同 fetch_remaining_credits——整表替换写回消费方不得折空基线
+    let mut rc: RemainingCreditsFile =
+        crate::store::docs::remaining_credits_load_checked(&crate::store::db(&state.data_dir))?;
     // C4（审查）：本快照仅作解冻判定只读源（不持锁、不回写）；解冻回写改两阶段，
     // 落库前锁内重读最新表（见函数尾部），防查询窗口内他方写入的冷却条目被覆盖
     let cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
@@ -1538,7 +1570,10 @@ pub fn refresh_remaining_credits_impl(
         let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // 严格版（审查修复）：读失败上抛放弃回写——宽松版空基线覆写会整表
+        // 丢失冷却条目（已冷却账号被重新探测、对上游连打）
+        let mut cd = crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))
+            .map_err(|e| format!("解冻回写前 account_cooldowns 读取失败: {e}"))?;
         for (uid, snap) in &thawed_uids {
             // 竞态防护：扫描窗口内调度签到/手动操作重写的新冷却（until/计数等已变化）
             // 不得误清——仅移除与快照完全一致的条目；条目已消失（他方已清）则跳过
@@ -1723,7 +1758,9 @@ pub fn cooldown_clear(state: State<AppState>, user_id: String) -> Result<(), Str
     let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+    // 严格版（审查修复）：读失败上抛放弃写——宽松版空基线覆写会整表丢失冷却条目
+    let mut cd: AccountCooldownsFile =
+        crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
     if cd.cooldowns.remove(&user_id).is_some() {
         cd.updated_at = Some(fs_utils::now_iso());
         crate::store::docs::account_cooldowns_save(&crate::store::db(&state.data_dir), &cd)?;
@@ -1744,7 +1781,10 @@ pub fn cooldown_clear_all(
         let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        // 严格版（审查修复）：读失败上抛放弃清空——防空基线整表覆写形态外的
+        // 误清空（读失败时无法区分空表与损坏表，宁可失败留待重试）
+        let mut cd: AccountCooldownsFile =
+            crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
         let n = cd.cooldowns.len();
         if n > 0 {
             cd.cooldowns.clear();
@@ -2192,13 +2232,25 @@ pub fn refresh_jwt_impl(state: &AppState, user_id: &str, force: bool) -> Result<
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(user_id.to_string(), std::time::Instant::now());
-        // 冷却自动解冻：同完整刷新路径（持 ACCOUNT_COOLDOWNS_LOCK 叶子锁，app_log 在锁外）
+        // 冷却自动解冻：同完整刷新路径（持 ACCOUNT_COOLDOWNS_LOCK 叶子锁；
+        // 失败留痕 app_log 持锁执行——纯文件 IO 不取共享锁，无锁序风险）
         let thaw_entry = {
             let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut cd: AccountCooldownsFile =
-                crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+                match crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir)) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // 严格版 fail-closed（审查修复）：读失败放弃解冻写（宽松版
+                        // 空基线覆写会整表丢失冷却条目），仅留痕
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("预对齐: adopted 冷却解冻前读取失败（{e}），本次跳过"),
+                        );
+                        return Ok(adopted);
+                    }
+                };
             let removed = cd.cooldowns.remove(user_id);
             if removed.is_some() {
                 cd.updated_at = Some(fs_utils::now_iso());
@@ -2403,8 +2455,10 @@ pub fn refresh_jwt_impl(state: &AppState, user_id: &str, force: bool) -> Result<
         let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
-        // DeviceSigned 不解冻（审查修复 M3）：设备级当日去重与凭证无关（换发仍用
+        // 严格版（审查修复，采 main）：读失败上抛放弃解冻写——宽松版空基线覆写会整表丢失冷却
+        let mut cd: AccountCooldownsFile =
+            crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
+        // DeviceSigned 不解冻（审查修复 M3，保 mac）：设备级当日去重与凭证无关（换发仍用
         // 同一 bound_device），解冻只会形成「解冻→重试→再冷却」横跳，等次日
         // 00:05 自然到期；SessionDead/AuthRejected 为凭证级，续期正是恢复路径
         let is_device_signed = cd

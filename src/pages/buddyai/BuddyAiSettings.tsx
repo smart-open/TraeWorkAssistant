@@ -30,6 +30,9 @@ function TaskRow({
   form,
   onChange,
   showRandom = false,
+  timeAriaLabel,
+  disabledHint = '签到已停用，启用后可编辑',
+  defaultHhmm,
 }: {
   title: string;
   desc: string;
@@ -37,6 +40,13 @@ function TaskRow({
   onChange: (f: TaskForm) => void;
   /** 显示「随机签到」勾选框（仅每日打卡卡）：开启后每天为每账号规划随机时刻 */
   showRandom?: boolean;
+  /** 时刻输入 aria-label（读屏语义；不传回落 `${title}时刻`） */
+  timeAriaLabel?: string;
+  /** 开关关闭时的禁用提示语（打卡卡默认「签到已停用…」；续期行语义不同需覆写） */
+  disabledHint?: string;
+  /** 时刻清空回退值（必填：必须与任务真实默认时刻挂钩，防止静默落到不存在
+   *  的「默认时刻」；审查修复——曾默认 '09:00' 与任何任务都不对应） */
+  defaultHhmm: string;
 }) {
   return (
     <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">
@@ -54,17 +64,17 @@ function TaskRow({
           <span className="text-xs font-medium text-slate-500">每日时刻</span>
           <input
             type="time"
-            aria-label="每日打卡时刻"
             value={form.hhmm}
-            onChange={(e) => onChange({ ...form, hhmm: e.target.value || '00:00' })}
+            onChange={(e) => onChange({ ...form, hhmm: e.target.value || defaultHhmm })}
             disabled={!form.enabled || form.random === true}
             title={
               form.random === true
-                ? '随机签到开启期间固定时刻不生效'
+                ? '已启用随机签到，签到时刻由系统随机规划'
                 : !form.enabled
-                  ? '每日打卡已关闭，启用后可配置触发时刻'
+                  ? disabledHint
                   : undefined
             }
+            aria-label={timeAriaLabel ?? `${title}时刻`}
             className="input h-8 !w-28 text-sm"
           />
           {showRandom && (
@@ -322,6 +332,8 @@ export default function BuddyAiSettings() {
               desc="每日定时巡检，token 到期前 48h 内自动走 workbuddy.ai 刷新端点轮换（lazy 48h，未临期空转不计失败）；网关 401 亦会触发即时续期。"
               form={renewForm}
               onChange={setRenewForm}
+              disabledHint="续期任务已停用，启用后可编辑"
+              defaultHhmm="10:35"
             />
             <TaskRow
               title="每日自动打卡"
@@ -329,6 +341,8 @@ export default function BuddyAiSettings() {
               form={checkinForm}
               onChange={setCheckinForm}
               showRandom
+              defaultHhmm="09:20"
+              timeAriaLabel="Buddy AI 签到时刻"
             />
             {/* 积分数据同步（五模式对齐国内：每小时/每N小时/每N天/每日定时/关闭，随「保存配置」生效） */}
             <div className="rounded-lg border border-slate-100 p-3 dark:border-zinc-800">

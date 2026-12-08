@@ -98,15 +98,25 @@ async fn do_start_inner(
 
     // 读取账号数据、冷却状态、剩余积分（账号经 vault 解密还原明文 jwt）
     let accounts = crate::vault::load_accounts(state);
-    // SQLite 化（P2）：api_pool.json → kv `api_pool`（含 Buddy 旧共享值迁移）
-    let pool_file = load_pool_file(&state.data_dir);
-    // SQLite 化（P3）：groups/cooldowns/remaining_credits/device_map 经 store 读取
-    let groups_file: crate::models::GroupsFile =
-        crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
-    let cooldowns_file: AccountCooldownsFile =
-        crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
-    let credits_file: RemainingCreditsFile =
-        crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
+    // 严格版（第六轮审查修复）：pool_file 与 groups/cooldowns/credits 同批 checked——
+    // pool_file 折 Default 而 DB 读恢复后其余按真实配置装配，会出现「池内容真实、
+    // strategy 等策略字段按 Default 解析」的口径分裂；四读任一失败统一留痕后拒绝
+    // 启动（auto-start 前端路径 catch 静默吞错，此处是唯一可观测点）
+    let (pool_file, groups_file, cooldowns_file, credits_file) = (|| {
+        Ok::<_, String>((
+            load_pool_file_checked(&state.data_dir)?,
+            crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?,
+            crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?,
+            crate::store::docs::remaining_credits_load_checked(&crate::store::db(&state.data_dir))?,
+        ))
+    })()
+    .map_err(|e| {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("API 服务启动中止：装配数据读取失败（fail-closed，拒绝以损坏/空基线装配池）: {e}"),
+        );
+        e
+    })?;
 
     // 调度策略（T10）：api_pool.json.strategy，空/未知值回退 expire_first
     let strategy = crate::api_server::pool::PoolStrategy::parse(&pool_file.strategy);
@@ -239,7 +249,17 @@ async fn do_start_inner(
     buddy_ai_pool.set_reserve_credits(reserve_credits);
     codearts_pool.set_reserve_credits(reserve_credits);
     let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
-        apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool);
+        match apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool) {
+            Ok(t) => t,
+            Err(e) => {
+                // 启动期唯一存留降级口径：以空池启动（巡检热重载/凭据变更重载自愈）
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("[api_pool] 启动装配读失败，以空池启动（重载自愈）: {e}"),
+                );
+                (0, 0, 0, 0, 0)
+            }
+        };
 
     let healthy_count = pool.diagnose().iter().filter(|d| d.reason.starts_with("healthy")).count();
     fs_utils::app_log(
@@ -897,6 +917,7 @@ async fn do_start_inner(
     Ok(status)
 }
 
+
 #[tauri::command]
 pub async fn api_server_start(
     app: tauri::AppHandle,
@@ -1114,6 +1135,10 @@ fn merge_pool_expire_times(rc: &RemainingCreditsFile) -> std::collections::HashM
 /// 池装配公共逻辑（do_start 构建 / 凭据变更热重载共用）：
 /// 读取 vault 账号 + 池配置 + 分组 + 冷却 + 积分 + 设备映射，全量重建三池内条目。
 /// 返回 (trae 池条目数, wb 白名单长度, wb 账号总数, qoder 池条目数, codearts 池条目数) 供调用方记日志。
+/// 读失败返 Err（审查修复 fail-closed）：api_pool 读失败折 Default 重建会
+/// 空白名单 fail-open 全量入池 + sync_from_* 全量重建清零账号冷却/熔断计数 +
+/// 运行态配置被默认值整份覆盖——调用方据此跳过本次装配、保留现有池态
+///（下次重载自愈）；启动期调用方以空池降级（唯一存留降级口径，巡检可自愈）。
 fn apply_pool_snapshot(
     state: &AppState,
     pool: &ApiPool,
@@ -1121,16 +1146,26 @@ fn apply_pool_snapshot(
     qoder_pool: &ApiPool,
     buddy_ai_pool: &ApiPool,
     codearts_pool: &ApiPool,
-) -> (usize, usize, usize, usize, usize) {
+) -> Result<(usize, usize, usize, usize, usize), String> {
     let accounts = crate::vault::load_accounts(state);
-    let pool_file = load_pool_file(&state.data_dir);
+    let pool_file = load_pool_file_checked(&state.data_dir)?;
+    // 严格版（审查修复）：groups/credits 与 cooldowns/device_map 同为池装配读基线——
+    // 宽松版读失败折空 Default 参与池重建（分组过滤失效/积分缓存清空语义），Err 上抛
+    // 保留运行池（调用方有 Err 通道）
     let groups_file: crate::models::GroupsFile =
-        crate::store::docs::groups_load(&crate::store::db(&state.data_dir));
+        crate::store::docs::groups_load_checked(&crate::store::db(&state.data_dir))?;
     let cooldowns_file: AccountCooldownsFile =
-        crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
+        crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&state.data_dir))?;
     let credits_file: RemainingCreditsFile =
-        crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
-    let device_map: DeviceMap = crate::store::docs::device_map_load(&crate::store::db(&state.data_dir));
+        crate::store::docs::remaining_credits_load_checked(&crate::store::db(&state.data_dir))?;
+    let device_map: DeviceMap =
+        crate::store::docs::device_map_load_checked(&crate::store::db(&state.data_dir))?;
+    // CodeArts 池读基线前置（第六轮审查修复）：原在 trae/wb/qoder/buddy_ai 四池
+    // sync 完成后才读，Err 上抛时四池已原地重建、仅 codearts 留旧态——混合代际
+    // 且巡检指纹只覆盖 wb 池（已重建即判收敛），codearts 滞留旧态不自愈。前置到
+    // 其他 checked 读同批，Err 落在「零变更」点，调用方真正保留完整现有池态
+    let codearts_accounts_raw =
+        crate::store::docs::codearts_pool_load_checked(&crate::store::db(&state.data_dir))?;
     // 池积分语义 = 通用积分（product_id 208，llm_utils_chat 实际扣减的类别）：
     // 优先取 general 表，账号未重新刷新过缓存时回退旧的总积分表（与 do_start 原装配一致）
     let pool_credits: std::collections::HashMap<String, f64> = credits_file
@@ -1288,8 +1323,7 @@ fn apply_pool_snapshot(
     // CodeArts 池装配（阶段2）：账号池行 + token store（凭证存在徽标）→
     // CodeartsSyncAccount。AK/SK 明文不入池，池内 jwt 槽位恒空；真凭证由
     // codearts_identity 回调按次从 vault 解析。分组/标签筛选与其余池同构。
-    let codearts_accounts_raw =
-        crate::store::docs::codearts_pool_load(&crate::store::db(&state.data_dir));
+    // 读基线已前置到本函数头部 checked 批（Err 零变更语义，见彼处注释）
     let codearts_tokens =
         crate::store::docs::codearts_token_store_load(&crate::store::db(&state.data_dir));
     let codearts_group_filter: Option<std::collections::HashSet<&str>> =
@@ -1342,7 +1376,7 @@ fn apply_pool_snapshot(
         pool_file.codearts_enabled_uids.clone()
     };
     codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
-    (pool.count(), wb_uids.len(), wb_accounts.len(), qoder_pool.count(), codearts_pool.count())
+    Ok((pool.count(), wb_uids.len(), wb_accounts.len(), qoder_pool.count(), codearts_pool.count()))
 }
 
 /// 网关运行中热重载两池（凭据/成员变更联动）：OAuth 重登、refresh_token 刷新、
@@ -1361,14 +1395,24 @@ pub fn reload_pools_if_running(
     // dispatch_policy_set 等）交叉成 ABBA 死锁
     let shared = safe_lock(runtime).as_ref().map(|rt| rt.shared.clone());
     let Some(shared) = shared else { return };
-    let (trae, wb_uids, wb_total, qoder, codearts) = apply_pool_snapshot(
+    let (trae, wb_uids, wb_total, qoder, codearts) = match apply_pool_snapshot(
         state,
         &shared.pool,
         &shared.wb_pool,
         &shared.qoder_pool,
         &shared.buddy_ai_pool,
         &shared.codearts_pool,
-    );
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            // 审查修复 fail-closed：读失败跳过本次装配、保留现有池态（下次重载自愈）
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("[api_pool] 凭据/成员变更联动热重载读失败，保留现有池态: {e}"),
+            );
+            return;
+        }
+    };
     fs_utils::app_log(
         &state.data_dir,
         &format!(
@@ -1383,9 +1427,12 @@ pub fn reload_pools_if_running(
 /// `uid | disabled | refresh_invalid | credits_expire_at` 排序后 SHA256 前 8 字节。
 /// 刻意不含积分余额——余额随请求高频变动，纳入会让巡检每 60s 误判重载，
 /// 反而把刚回写的运行期余额覆盖回旧库值。
-fn wb_pool_fingerprint(state: &AppState) -> u64 {
+/// 读失败显式上抛（审查修复）：宽松版折 Default 后 db_fp 必 ≠ rt_fp，会把
+/// 「DB 读失败」误报成「口径漂移」触发无效热重载并烧熔断计数——调用方（巡检
+/// tick）收到 Err 跳过本轮比对。
+fn wb_pool_fingerprint(state: &AppState) -> Result<u64, String> {
     use sha2::{Digest, Sha256};
-    let pool_file = load_pool_file(&state.data_dir);
+    let pool_file = load_pool_file_checked(&state.data_dir)?;
     let db = crate::store::db(&state.data_dir);
     let tag_map = crate::store::docs::account_tags_map(&db);
     let accounts_all = crate::commands::workbuddy::wb_upstream_accounts(state);
@@ -1421,7 +1468,7 @@ fn wb_pool_fingerprint(state: &AppState) -> u64 {
         h.update(b"\n");
     }
     let d = h.finalize();
-    u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+    Ok(u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]))
 }
 
 /// 巡检线程代际号（2026-11-05 审查 M-1）：每次网关启动递增，线程每个 tick
@@ -1468,6 +1515,8 @@ fn spawn_pool_reconciler(app: tauri::AppHandle) {
             let unconverged = std::cell::Cell::new(0u32);
             // 熔断日志只记一次的标志（收敛复位时清零，使下一轮熔断仍能留痕）
             let unconverged_logged = std::cell::Cell::new(false);
+            // 池文件读失败仅首次留痕（第六轮审查）：与 unconverged_logged 同款 Cell 模式
+            let read_fail_logged = std::cell::Cell::new(false);
             while let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| loop {
                 std::thread::sleep(std::time::Duration::from_secs(RECONCILE_INTERVAL_SECS));
                 // 被新启动取代（代际变化）→ 旧线程退出，新线程接管巡检
@@ -1489,7 +1538,29 @@ fn spawn_pool_reconciler(app: tauri::AppHandle) {
                     }
                 };
                 let Some(rt_fp) = rt_fp else { break };
-                let db_fp = wb_pool_fingerprint(state.inner());
+                let db_fp = match wb_pool_fingerprint(state.inner()) {
+                    Ok(fp) => {
+                        // 读恢复：复位留痕位，下次再失败重新留痕（首次即报，恢复即报）
+                        if read_fail_logged.get() {
+                            read_fail_logged.set(false);
+                            fs_utils::app_log(&state.data_dir, "池一致性巡检: 池文件读取恢复，恢复比对");
+                        }
+                        fp
+                    }
+                    Err(e) => {
+                        // 读库失败跳过本轮比对（审查修复）：不误报口径漂移、不触发
+                        // 无效热重载、不烧熔断计数；仅首次留痕（第六轮审查：DB 长期
+                        // 不可用时每 60s 一条会刷屏挤掉排查日志）
+                        if !read_fail_logged.get() {
+                            read_fail_logged.set(true);
+                            fs_utils::app_log(
+                                &state.data_dir,
+                                &format!("池一致性巡检: 池文件读取失败，跳过本轮比对（不触发重载）: {e}"),
+                            );
+                        }
+                        continue;
+                    }
+                };
                 if db_fp == rt_fp {
                     // 一致（绝大多数 tick 命中）：顺带复位熔断/退避计数——口径重新
                     // 对齐后恢复重载能力，否则一次熔断会让巡检永久失效

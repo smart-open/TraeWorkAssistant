@@ -18,14 +18,15 @@ pub const INVITE_LINK: &str =
 
 #[tauri::command]
 pub fn device_reset(state: State<AppState>, user_id: String) -> Result<(), String> {
-    // SQLite 化（P3）：device_map.json → device_map 表
+    // SQLite 化（P3）：device_map.json → device_map 表（严格版：读失败上抛，
+    // 防空基线整表覆写丢失其余设备映射）
     // C3（审查）：整表 load→save 持 DEVICE_MAP_LOCK（叶子锁）——与签到写回/
     // OAuth 登录回写并发时防整表覆盖丢条目（删除被并发回写复活）
     let _g = crate::store::docs::DEVICE_MAP_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let store = crate::store::db(&state.data_dir);
-    let mut map: DeviceMap = crate::store::docs::device_map_load(&store);
+    let mut map: DeviceMap = crate::store::docs::device_map_load_checked(&store)?;
     map.remove(&user_id);
     crate::store::docs::device_map_save(&store, &map)?;
     Ok(())
@@ -766,11 +767,28 @@ pub fn open_log_dir(state: State<AppState>) -> Result<(), String> {
 #[tauri::command]
 pub fn startup_notice_take(state: State<AppState>) -> Option<String> {
     let store = crate::store::db(&state.data_dir);
-    let msg: Option<String> = store.kv_get("startup_notice");
-    if msg.is_some() {
-        let _ = store.kv_delete("startup_notice");
-    }
-    msg
+    // 原子取走（审查修复）：原 get→delete 两步非原子，双窗口并发 init 可各自读到
+    // Some 致通知重复弹出。with_conn 持连接锁内 SELECT+DELETE 原子完成。
+    // kv 值为 JSON 字符串（kv_set 序列化落库），不能用 kv_update（其只支持对象文档，
+    // 非对象值会被重置为 {} 毁掉原值）
+    let raw: Option<String> = store
+        .with_conn(|c| {
+            use rusqlite::OptionalExtension;
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT content FROM kv WHERE key = 'startup_notice'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if raw.is_some() {
+                c.execute("DELETE FROM kv WHERE key = 'startup_notice'", [])?;
+            }
+            Ok(raw)
+        })
+        .ok()
+        .flatten();
+    raw.and_then(|s| serde_json::from_str::<String>(&s).ok())
 }
 
 // ---------------- TraeWork 合并迁移升级引导 ----------------

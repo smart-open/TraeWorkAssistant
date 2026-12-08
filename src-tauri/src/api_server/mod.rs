@@ -551,7 +551,8 @@ impl ApiSharedState {
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // 本函数内一次取日：写入与标脏落盘共用同一日期键（跨零点不分裂）。
+        // 内部定日语义（注释修正，审查核对）：函数不接收日期参数，写入与标脏
+        // 落盘共用本次调用经 today_key() 取得的同一日期键（跨零点不分裂）。
         // 已知边界：与 trae_reconcile::apply_delta 的 kv 快照 day 键为两次独立取日，
         // 跨零点瞬间可能出现单轮快照/用量分日（量级可忽略，不修）
         let day = usage::today_key();

@@ -286,8 +286,9 @@ fn process_account(
                     continue;
                 }
                 if cs == 429 {
-                    // 接口限流（对齐活动列表 429 口径，审查修复）：blocked 归因——
-                    // 随机模式当日停手、固定模式 failed_blocked 分类（仍按退避重试）
+                    // 与活动列表 429 口径对齐（审查修复）：此前落通用业务分支
+                    //（空 fail_kind，归因随响应体文案漂移）；fail_kind=blocked +
+                    // 「限流」词使随机模式按风控终态停手，固定模式仍退避重试
                     last_fail = Some((
                         format!("{TRANSIENT_ERR_TAG} 上游限流（claim HTTP 429），稍后自动重试"),
                         FAIL_BLOCKED.into(),

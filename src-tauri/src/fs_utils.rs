@@ -245,6 +245,24 @@ pub fn app_log(data_dir: &Path, msg: &str) {
     }
 }
 
+/// 进程级一次留痕（第六轮审查修复）：同 key 只落第一条日志。损坏行留痕类
+/// 日志挂在热读取通道上（accounts_load 被几乎所有命令调用、池 checked 读取
+/// 被调度器每 tick 调用），行存续期间每次读取都会触发——不去重会随 10MB
+/// 轮转把真正需要的排查日志挤掉。重启后重置：修复后重新验证时首条必现。
+pub fn app_log_once(data_dir: &Path, key: &str, msg: &str) {
+    static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let set = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if !set
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_string())
+    {
+        return;
+    }
+    app_log(data_dir, msg);
+}
+
 // ── F-49：响应宽容解析（信封解包 + 递归键查找）────────────────────────────
 // 官方接口字段可能被 data/result/resp/response 等包裹键任意一层包裹
 // （参考 oss-ecosystem-research.md §5.5 dig() 规范），解析层统一采用以抗字段变动。

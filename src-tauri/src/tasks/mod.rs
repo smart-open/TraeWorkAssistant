@@ -258,30 +258,30 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
             }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集——此前全量
             // 执行会在 GUI 关闭时段按固定时刻整池连签，静默击穿随机化。花名册空
-            // fail-open 保持全量（轮次自身 skipped_empty_pool 豁免）
+            // fail-open 保持全量（轮次自身 skipped_empty_pool 豁免）；读取/序列化
+            // 失败落 app_log 留痕（审查修复：静默 fail-open 无回查线索）
             let roster: Vec<String> = {
-                let pool: serde_json::Value =
-                    match serde_json::to_value(crate::commands::doubao::load_pool(state)) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            // fail-open 有意取舍（见下注释），但须留痕：退化全量连签
-                            // 正是随机化要防的场景，无日志则无回查线索
-                            crate::fs_utils::app_log(
-                                &state.data_dir,
-                                &format!("[CLI] 豆包池序列化失败，随机规划退化为全量连签: {e}"),
-                            );
-                            serde_json::json!({})
-                        }
-                    };
-                pool.get("accounts")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .map(|x| x.get("user_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                match serde_json::to_value(crate::commands::doubao::load_pool(state)) {
+                    Ok(pool) => pool
+                        .get("accounts")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| x.get("user_id").and_then(serde_json::Value::as_str).unwrap_or("").to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    Err(e) => {
+                        // fail-open 有意取舍（读失败退化全量连签），但须留痕：
+                        // 退化全量连签正是随机化要防的场景，无日志则无回查线索
+                        crate::fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("[CLI doubao-checkin] 豆包池序列化失败，随机规划退化全量: {e}"),
+                        );
+                        Vec::new()
+                    }
+                }
             };
             let mut uids_filter: Option<Vec<String>> = None;
             let mut skip: Option<serde_json::Value> = None;
@@ -326,7 +326,8 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 return 0;
             }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
-            // scheduler wb-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            // scheduler wb-checkin 分支）；花名册空 fail-open 保持全量（轮次自身
+            // skipped_empty_pool 豁免），池读取失败落 app_log 留痕
             let mut opts = wb_checkin::CheckinOpts::daily();
             let mut skip: Option<serde_json::Value> = None;
             let pool = match crate::store::docs::wb_pool_load_checked(&crate::store::db(&state.data_dir)) {
@@ -336,7 +337,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     // 退化全量连签正是随机化要防的场景，无日志则无回查线索
                     crate::fs_utils::app_log(
                         &state.data_dir,
-                        &format!("[CLI] WB 池读取失败，随机规划退化为全量连签: {e}"),
+                        &format!("[CLI wb-checkin] WorkBuddy 池读取失败，随机规划退化全量: {e}"),
                     );
                     Default::default()
                 }
@@ -403,7 +404,8 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 return 0;
             }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
-            // scheduler qoder-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            // scheduler qoder-checkin 分支）；花名册空 fail-open 保持全量（轮次自身
+            // skipped_empty_pool 豁免），池读取失败落 app_log 留痕
             let mut opts = qoder_checkin::QoderCheckinOpts::daily();
             let mut skip: Option<serde_json::Value> = None;
             let pool = match crate::store::docs::qoder_pool_load_checked(&crate::store::db(&state.data_dir)) {
@@ -411,7 +413,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 Err(e) => {
                     crate::fs_utils::app_log(
                         &state.data_dir,
-                        &format!("[CLI] Qoder 池读取失败，随机规划退化为全量连签: {e}"),
+                        &format!("[CLI qoder-checkin] Qoder 池读取失败，随机规划退化全量: {e}"),
                     );
                     Default::default()
                 }
@@ -486,7 +488,8 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 return 0;
             }
             // 随机签到模式（审查修复）：schtasks 直调同样只跑到期子集（口径同
-            // scheduler codearts-checkin 分支）；花名册空/池读取失败 fail-open 保持全量
+            // scheduler codearts-checkin 分支）；花名册空 fail-open 保持全量（轮次自身
+            // skipped_empty_pool 豁免），池读取失败落 app_log 留痕
             let mut opts = codearts_checkin::CodeartsCheckinOpts::daily();
             let mut skip: Option<serde_json::Value> = None;
             let pool = match crate::store::docs::codearts_pool_load_checked(&crate::store::db(&state.data_dir)) {
@@ -494,7 +497,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 Err(e) => {
                     crate::fs_utils::app_log(
                         &state.data_dir,
-                        &format!("[CLI] CodeArts 池读取失败，随机规划退化为全量连签: {e}"),
+                        &format!("[CLI codearts-checkin] CodeArts 池读取失败，随机规划退化全量: {e}"),
                     );
                     Default::default()
                 }
@@ -672,9 +675,23 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     } else {
                         let due: std::collections::HashSet<&str> =
                             plan.due.iter().map(|s| s.as_str()).collect();
+                        // 空 uid 账号剔除留痕（审查修复，对齐调度器 log_empty_uid_defect
+                        // 口径）：CLI 触发时段（GUI 关闭）恰是唯一排障窗口。只统计空
+                        // uid——retain 剔除的未到期账号是随机模式常态，混入计数会以
+                        // 每次触发频率误报「空 uid 缺陷」
+                        let empty_uid = round_accounts
+                            .iter()
+                            .filter(|a| a.user_id.as_deref().map(str::is_empty).unwrap_or(true))
+                            .count();
                         round_accounts.retain(|a| {
                             a.user_id.as_deref().map(|u| due.contains(u)).unwrap_or(false)
                         });
+                        if empty_uid > 0 {
+                            crate::fs_utils::app_log(
+                                &state.data_dir,
+                                &format!("[CLI] trae-checkin 随机模式剔除 {empty_uid} 个空 uid 账号（无法参与到期筛选）"),
+                            );
+                        }
                     }
                 }
             }

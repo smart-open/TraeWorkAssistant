@@ -573,9 +573,10 @@ export default function Settings() {
               <li>② storage.json telemetry</li>
               <li>③ storage.json aha.device</li>
               <li>④ TinyStorage</li>
-              {/* ⑤ MachineGuid 为 Windows 注册表层（mac 自动跳过该层，不误导） */}
+              {/* ⑤ MachineGuid 为 Windows 注册表层（mac 自动跳过该层，不误导；
+                  mac 侧第 5 层编号顺延为 ⑤，与标题「mac 5 层」计数一致） */}
               {platform === 'windows' && <li>⑤ 注册表 MachineGuid</li>}
-              <li>⑥ webview 追踪数据</li>
+              <li>{platform === 'windows' ? '⑥' : '⑤'} webview 追踪数据</li>
             </ul>
             <p className="mt-2 text-xs text-amber-500">建议先关闭 TRAE 再执行。</p>
           </div>

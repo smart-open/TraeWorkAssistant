@@ -728,9 +728,39 @@ fn save_account_session_rows_batch(
     const KEY: &str = "workbuddy_usage_sessions_cache";
     let _guard = sessions_kv_lock().lock().unwrap_or_else(|e| e.into_inner());
     let db = crate::store::db(&state.data_dir);
-    let mut cache: Value = db.kv_get(KEY);
+    // 严格版读基线（审查修复，对齐 lock_conn 超时兜底后的 fail-closed 纪律）：
+    // 读库失败折空对象起步再整键覆写会清掉其他账号全部会话桶——读失败放弃本次
+    // 落盘（31 天窗口下次刷新自愈，旧缓存完好）；键缺失（None）才按空对象起步
+    let mut cache: Value = match db.kv_get_raw_checked(KEY) {
+        Ok(Some(raw)) => match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v,
+            // 基线 JSON 损坏（审查修复，对齐读失败分支）：折空基线整键覆写会清掉
+            // 其他账号全部会话桶——放弃本次落盘（31 天窗口下次刷新自愈）
+            Err(e) => {
+                crate::fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("[workbuddy] 会话明细批量落盘前基线 JSON 损坏（放弃本次，旧缓存保留）: {e}"),
+                );
+                return;
+            }
+        },
+        Ok(None) => serde_json::json!({ "fetched_at": 0, "accounts": {} }),
+        Err(e) => {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!("[workbuddy] 会话明细批量落盘前读基线失败（放弃本次，旧缓存保留）: {e}"),
+            );
+            return;
+        }
+    };
     if !cache.is_object() {
-        cache = serde_json::json!({ "fetched_at": 0, "accounts": {} });
+        // 审查修复（第六轮）：合法 JSON 但非对象（如 []/"x"）折空起步再整键覆写，
+        // 同样清掉其他账号全部会话桶——对齐上方 JSON 损坏/读失败分支放弃落盘
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            "[workbuddy] 会话明细批量落盘前基线非 JSON 对象（放弃本次，旧缓存保留）",
+        );
+        return;
     }
     if !cache.get("accounts").map(Value::is_object).unwrap_or(false) {
         cache["accounts"] = serde_json::json!({});
@@ -836,7 +866,10 @@ pub(crate) fn workbuddy_usage_official_impl(
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
-    let _ = crate::store::db(&state.data_dir).kv_set(cache_path, &payload);
+    if let Err(e) = crate::store::db(&state.data_dir).kv_set(cache_path, &payload) {
+        // 审查修复：失败留痕（覆盖写失败 = 旧缓存完好，下次刷新自愈）
+        fs_utils::app_log(&state.data_dir, &format!("workbuddy: 官方用量缓存落盘失败: {e}"));
+    }
     // 行级明细落盘（issue #82 Buddy 会话明细 Tab；31 天窗口全量替换该账号桶）
     let acct_name = pool
         .accounts
@@ -1229,7 +1262,9 @@ pub(crate) fn workbuddy_usage_official_all_impl(
         "daily": daily_out,
         "models": models_out,
     });
-    let _ = crate::store::db(&state.data_dir).kv_set(cache_path, &payload);
+    if let Err(e) = crate::store::db(&state.data_dir).kv_set(cache_path, &payload) {
+        fs_utils::app_log(&state.data_dir, &format!("workbuddy: 全账号聚合缓存落盘失败: {e}"));
+    }
     fs_utils::app_log(
         &state.data_dir,
         &format!("workbuddy: 全账号官方用量聚合（{ok}/{} 账号，{} 行）", list.len(), req_total),
@@ -1531,7 +1566,9 @@ pub fn workbuddy_activity_info(
         "errors": errors,
         "fetched_at_ms": chrono::Utc::now().timestamp_millis(),
     });
-    let _ = crate::store::db(&state.data_dir).kv_set(cache_path, &payload);
+    if let Err(e) = crate::store::db(&state.data_dir).kv_set(cache_path, &payload) {
+        fs_utils::app_log(&state.data_dir, &format!("workbuddy: credits 缓存落盘失败: {e}"));
+    }
     Ok(payload)
 }
 

@@ -125,8 +125,11 @@ pub fn plan_today_minutes(platform: &str, uids: &[String], date: &str) -> Vec<(S
             }
         }
         if m >= DAY_END_MIN {
-            // 白天窗口排满（账号数超过 窗口/错峰 极端形态）：回卷到窗口头部
-            m = DAY_START_MIN + (m - DAY_END_MIN);
+            // 白天窗口排满（账号数超过 窗口/错峰 极端形态）：回卷到窗口头部。
+            // 取模回卷（审查修复）：原单次回卷在顺延累计超过窗口宽（>114 账号极端
+            // 分布）时产物仍越界，hhmm 产出 "28:xx" 使 filter_due 字符串比较恒
+            // 「未到时刻」，账号当日永不签到且零日志
+            m = DAY_START_MIN + (m - DAY_START_MIN) % day_len;
         }
         last = Some(m);
         out.push((uid.clone(), m));
@@ -154,9 +157,11 @@ pub struct TodayStatus {
     pub message: String,
     /// qoder/codearts 结构化失败归因（其余平台空串）
     pub fail_kind: String,
-    /// 结果行更新时间（"YYYY-MM-DD HH:MM:SS"）：各平台结果行文档均带 now_ts()
-    /// 时间戳字段（trae=updated_at、wb/buddy-ai/qoder/codearts=time、豆包=updated_at），
-    /// 统一接入供随机模式失败重试节流（failed_recently）使用
+    /// 结果行更新时间（"YYYY-MM-DD HH:MM:SS"）。全平台接入（审查修复：此前仅
+    /// trae 填充，其余平台空串使 failed_recently 恒 false、随机窗口内每 60s
+    /// 真实重签）：trae/doubao 取自带时间戳字段，wb/qoder/codearts 取结果行
+    /// time 字段（now_ts 全格式），buddy-ai 行 time 仅 "%H:%M:%S" 由读取侧
+    /// 拼当日日期补全（行已按 date==today 过滤，拼接恒正确）
     pub updated_at: String,
 }
 
@@ -211,21 +216,13 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                             status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                             message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
                             fail_kind: String::new(),
-                            // 失败重试节流（failed_recently）依赖 updated_at（审查修复，
-                            // 同豆包口径）：wb 行 time 为完整 now_ts()（wb_checkin.rs
-                            // 写入点）；buddy-ai 行仅 "%H:%M:%S"（buddy_ai_checkin.rs
-                            // :1290），拼当日 date 补全——行已按 date==today 过滤，拼接
-                            // 恒正确。不接入会把普通失败账号节流失效
-                            updated_at: {
-                                let t = r.get("time").and_then(Value::as_str).unwrap_or("");
-                                if t.len() > 8 {
-                                    t.to_string()
-                                } else if t.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("{today} {t}")
-                                }
-                            },
+                            // wb 行 time 恒 now_ts() 全格式；buddy-ai 行 time 仅
+                            // "%H:%M:%S"（buddy_ai_checkin 落库口径）——按长度分流，
+                            // 仅时刻拼当日 date 补全（行已按 date==today 过滤）
+                            updated_at: full_ts_or_prepend_date(
+                                r.get("time").and_then(Value::as_str).unwrap_or(""),
+                                &today,
+                            ),
                         },
                     );
                 }
@@ -253,8 +250,7 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                         status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                         message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
                         fail_kind: r.get("fail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
-                        // 同 wb/buddy-ai/豆包口径：行 time=now_ts() 接入失败重试节流
-                        //（否则 FAIL_EMPTY「当前不在活动期」等普通失败每 tick 重发真实请求）
+                        // 行 time 恒 now_ts() 全格式（qoder/codearts 落库口径）
                         updated_at: r.get("time").and_then(Value::as_str).unwrap_or("").to_string(),
                     },
                 );
@@ -272,9 +268,6 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                             status: a.status.clone(),
                             message: a.message.clone().unwrap_or_default(),
                             fail_kind: String::new(),
-                            // 失败重试节流（failed_recently）依赖 updated_at：豆包结果行
-                            // 恒带 now_ts()（%Y-%m-%d %H:%M:%S，与解析格式一致）——不填会把
-                            // 普通失败账号节流失效，随机窗口内每 tick（60s）真实重签
                             updated_at: a.updated_at.clone(),
                         },
                     );
@@ -284,6 +277,19 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
         _ => {}
     }
     map
+}
+
+/// 结果行 time 归一为 "YYYY-MM-DD HH:MM:SS"：完整格式原样；仅时刻（len ≤ 8，
+/// 如 buddy-ai 的 "%H:%M:%S"）拼当日日期补全；空串保持空（failed_recently 按
+/// 缺失不节流处理，宁多勿漏）
+fn full_ts_or_prepend_date(t: &str, today: &str) -> String {
+    if t.len() > 8 {
+        t.to_string()
+    } else if !t.is_empty() {
+        format!("{today} {t}")
+    } else {
+        String::new()
+    }
 }
 
 // ── 风控类失败判定（各平台不同逻辑，集中实现）───────────────────────────────
@@ -320,21 +326,22 @@ pub fn is_risk_control_failure(platform: &str, r: &TodayStatus) -> bool {
         // Qoder：风控信任未建立（issue #190 fail_kind=blocked_need_trust）。
         // fail_kind 单源判定（落库行恒带 fail_kind，qoder_checkin 随记录写入）：
         // message 子串宽匹配会把 503 RISK_DEPENDENCY_UNAVAILABLE 暂态失败（文案含
-        // 「风控依赖暂不可用」但 fail_kind 无 blocked 标记、固定模式下走 30min
-        // 冷却自动重试）误判为当日终态——两模式口径不一致且 503 持续到当日结束
+        // 「风控依赖暂不可用」但 fail_kind 无 blocked 标记、固定模式下走调度器
+        // 退避冷却自动重试）误判为当日终态——两模式口径不一致且 503 持续到当日结束
         // 会漏签（审查修复）
         PLAT_QODER => r.fail_kind.contains("blocked"),
         // CodeArts：fail_kind 单源优先 + blocked 内按 message 二分（审查修复）。
-        // fail_kind=blocked 覆盖两类：接口端点 429 限流（风控信号，当日停手——文案含
-        // 「限流」）与活动列表/claim 5xx、凭证读取及续期暂态错（服务端瞬时故障，
-        // codearts_checkin 明确归暂态，固定模式按 mark_fail 退避 30→60→120min 自动
-        // 重试）——后者若一并判当日终态，随机模式撞上服务端故障日的账号会当日漏签
-        // （与 Qoder 503 收窄同型的两模式口径矛盾，方向相反）。注意续期端点 429
-        // （codearts_oauth「续期失败（HTTP 429）」，随凭证读取暂态臂落 blocked）是
-        // 暂态而非接口限流——不得凭「429」字样误判终态，仅以「限流」词判（三轮审查
+        // fail_kind=blocked 覆盖两类：接口端点 429 限流（风控信号，当日停手——自拟
+        // 文案恒含「上游限流」）与活动列表/claim 5xx、凭证读取及续期暂态错（服务端
+        // 瞬时故障，codearts_checkin 明确归暂态，固定模式按 mark_fail 退避 30→60→120min
+        // 自动重试）——后者若一并判当日终态，随机模式撞上服务端故障日的账号会当日漏签
+        // （与 Qoder 503 收窄同型的两模式口径矛盾，方向相反）。注意续期端点 429/5xx
+        //（codearts_oauth「续期失败（HTTP xxx）：响应体」，随凭证读取暂态臂落 blocked）
+        // 是暂态而非接口限流，且 message 内嵌上游响应体前 200 字符——不得凭「限流」
+        // 子串判定（响应体碰词会误判终态），仅以自拟文案锚「上游限流」判（四轮审查
         // 修复）。message 子串仅兜底旧版无 fail_kind 的存量行（口径与旧版一致）
         PLAT_CODEARTS => {
-            (r.fail_kind.contains("blocked") && m.contains("限流"))
+            (r.fail_kind.contains("blocked") && m.contains("上游限流"))
                 || (r.fail_kind.is_empty()
                     && (m.contains("风控") || m.contains("频率") || m.contains("too many") || m.contains("rate limit")))
         }
@@ -612,8 +619,8 @@ mod tests {
     }
 
     /// 白天窗口排满回卷（>114 账号极端形态，声明放弃错峰）：不 panic、时刻全落界内、
-    /// 无重复 uid、晚间名额仍恰 1 个（锚定回卷分支 m = DAY_START_MIN + (m - DAY_END_MIN)
-    /// 数学恒在窗口内）
+    /// 无重复 uid、晚间名额仍恰 1 个（锚定回卷分支取模公式
+    /// m = DAY_START_MIN + (m - DAY_START_MIN) % day_len 恒在窗口内）
     #[test]
     fn overflow_wrap_stays_in_bounds() {
         for n in [115usize, 130, 200] {
@@ -665,8 +672,8 @@ mod tests {
         let q = TodayStatus { status: "fail".into(), message: "被拦截".into(), fail_kind: "blocked_need_trust".into(), updated_at: String::new() };
         assert!(is_risk_control_failure(PLAT_QODER, &q));
         // Qoder：503 RISK_DEPENDENCY_UNAVAILABLE 暂态失败（文案含「风控」但
-        // fail_kind 无 blocked 标记）不是风控终态——固定模式按 mark_fail 退避
-        // 自动重试，随机模式不得当日停手（审查修复回归）
+        // fail_kind 无 blocked 标记）不是风控终态——固定模式下走调度器退避冷却
+        // 可自愈，随机模式不得当日停手（审查修复回归）
         let q503 = TodayStatus {
             status: "fail".into(),
             message: "服务端风控依赖暂不可用（503 RISK_DEPENDENCY_UNAVAILABLE），稍后将自动重试".into(),
@@ -675,10 +682,10 @@ mod tests {
         };
         assert!(!is_risk_control_failure(PLAT_QODER, &q503));
         assert!(!is_settled(PLAT_QODER, &q503));
-        // CodeArts：blocked 内二分（审查修复回归）——接口端点 429 限流=当日终态；
-        // 5xx/凭证读取及续期暂态（同 fail_kind=blocked 但属服务端瞬时故障，固定模式
-        // 按 mark_fail 退避自动重试）随机模式不得当日停手；空 fail_kind 存量行走
-        // message 回退
+        // CodeArts：blocked 内二分（审查修复回归）——接口端点 429（自拟文案锚
+        // 「上游限流」）=当日终态；5xx/凭证读取及续期暂态（同 fail_kind=blocked 但属
+        // 服务端瞬时故障，固定模式按 mark_fail 退避自动重试）随机模式不得当日停手；
+        // 空 fail_kind 存量行走 message 回退
         let c429 = TodayStatus {
             status: "fail".into(),
             message: "上游限流（HTTP 429），稍后自动重试".into(),
@@ -720,6 +727,58 @@ mod tests {
         // 非 fail 状态不判定
         let ok = TodayStatus { status: "success".into(), message: "HTTP 429".into(), fail_kind: String::new(), updated_at: String::new() };
         assert!(!is_risk_control_failure(PLAT_DOUBAO, &ok));
+    }
+
+    /// 结果行 time 归一（审查修复回归）：完整格式原样、仅时刻拼当日、空串保持空；
+    /// 拼接产物必须能被 failed_recently 的 "%Y-%m-%d %H:%M:%S" 精确解析
+    #[test]
+    fn full_ts_or_prepend_date_formats() {
+        let today = "2026-12-08";
+        assert_eq!(full_ts_or_prepend_date("2026-12-08 09:15:00", today), "2026-12-08 09:15:00");
+        assert_eq!(full_ts_or_prepend_date("09:15:00", today), "2026-12-08 09:15:00");
+        assert_eq!(full_ts_or_prepend_date("", today), "");
+        // 拼接产物可被 failed_recently 的解析格式命中（节流链路闭环）
+        assert!(chrono::NaiveDateTime::parse_from_str(
+            &full_ts_or_prepend_date("09:15:00", today),
+            "%Y-%m-%d %H:%M:%S"
+        )
+        .is_ok());
+    }
+
+    /// CodeArts blocked 二分（审查修复回归）：fail_kind=blocked 内仅「限流」词为
+    /// 终态；服务端 5xx / 凭证读取暂态错（续期 429 无「限流」词）同落 blocked 但
+    /// 可重试，随机模式不得当日停手
+    #[test]
+    fn codearts_blocked_bisection() {
+        let cs = |m: &str, fk: &str| TodayStatus {
+            status: "fail".into(),
+            message: m.into(),
+            fail_kind: fk.into(),
+            updated_at: String::new(),
+        };
+        // blocked + 限流（活动列表/claim 429 真实形态）= 风控终态
+        assert!(is_risk_control_failure(
+            PLAT_CODEARTS,
+            &cs("[codearts-transient] 上游限流（HTTP 429），稍后自动重试", "blocked")
+        ));
+        // blocked + 5xx（真实形态：活动列表/claim 服务端错误）= 可重试非终态
+        assert!(!is_risk_control_failure(
+            PLAT_CODEARTS,
+            &cs("活动列表不可用（HTTP 502）", "blocked")
+        ));
+        assert!(!is_risk_control_failure(
+            PLAT_CODEARTS,
+            &cs("claim 服务端错误（HTTP 502）", "blocked")
+        ));
+        // blocked + 凭证读取暂态错（codearts_oauth 续期端点 429，无「限流」词）= 可重试
+        assert!(!is_risk_control_failure(
+            PLAT_CODEARTS,
+            &cs("[codearts-transient] 续期请求失败（HTTP 429）", "blocked")
+        ));
+        // fail_kind 缺失（存量旧行）保留 message 宽匹配兜底
+        assert!(is_risk_control_failure(PLAT_CODEARTS, &cs("触发风控", "")));
+        assert!(is_risk_control_failure(PLAT_CODEARTS, &cs("Too Many Requests", "")));
+        assert!(!is_risk_control_failure(PLAT_CODEARTS, &cs("网络不可达（claim）", "")));
     }
 
     /// 当日永久失败按终态处理（审查修复）：qoder/codearts permanent_auth、

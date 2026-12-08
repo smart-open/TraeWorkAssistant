@@ -484,10 +484,29 @@ impl AppState {
             let migrated_webhook = legacy("notify_wechat_webhook");
             let migrated_sendkey = legacy("notify_serverchan_sendkey");
             if migrated_webhook.is_some() || migrated_sendkey.is_some() {
-                s.notify_webhook_url = migrated_webhook;
-                s.notify_serverchan_sendkey = migrated_sendkey;
+                s.notify_webhook_url = migrated_webhook.clone();
+                s.notify_serverchan_sendkey = migrated_sendkey.clone();
+                // kv_update 打点写入（审查修复）：原整文档 kv_set(&s) 基于函数开头的
+                // 读快照，并发 settings_set（kv_update 事务化 patch）落在两读之间会被
+                // 整文档覆盖丢更新——改为锁内读当前文档、仅 patch 两个通知键。
+                // 恒 Ok(true)：kv_update 已把缺失/非对象存量归一为 {}（app_settings
+                // 缺失时会创建仅含两通知键的文档，其余字段走 serde default 兜底），
+                // 若返回 Ok(false) 会被下方 is_ok() 误判成功并清掉旧键致迁移值丢失
+                let patch_ok = db
+                    .kv_update::<String>("app_settings", |cur| {
+                        if let Some(obj) = cur.as_object_mut() {
+                            if let Some(w) = &migrated_webhook {
+                                obj.insert("notify_webhook_url".into(), serde_json::json!(w));
+                            }
+                            if let Some(k) = &migrated_sendkey {
+                                obj.insert("notify_serverchan_sendkey".into(), serde_json::json!(k));
+                            }
+                        }
+                        Ok(true)
+                    })
+                    .is_ok();
                 // 写失败下次重试（与 load_models 回填同策略）；写成功后清掉旧键，迁移不可逆
-                if db.kv_set("app_settings", &s).is_ok() {
+                if patch_ok {
                     if let Some(obj) = wb.as_object() {
                         let mut cleaned = obj.clone();
                         cleaned.remove("notify_wechat_webhook");

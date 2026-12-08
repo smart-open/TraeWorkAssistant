@@ -147,8 +147,9 @@ fn post_empty(
 // ── 结果存储 ───────────────────────────────────────────────────────────────
 
 /// 签到结果 90 天滚动存储（趋势/日志数据源；SQLite 化：qoder_checkin_results 表）。
-/// 写入为逐条 UPSERT（pk = date|user_id|time_ms，time 缺失时回退 time，内容派生）：原「整表 load→save」
-/// 在计划任务与 UI 并发触发时互相覆盖丢记录（数组下标 pk 冲突）；90 天裁剪内置于
+/// 写入为逐条 UPSERT（pk = date|user_id|time_ms，内容派生；docs 层同款口径，
+/// 旧记录/旧调用方回退 time 兼容）：原「整表 load→save」在计划任务与 UI 并发
+/// 触发时互相覆盖丢记录（数组下标 pk 冲突）；90 天裁剪内置于
 /// docs::qoder_checkin_results_upsert（逐 pk DELETE，不触碰新写入）。
 fn append_results(state: &AppState, events: &[Value]) {
     let store = crate::store::db(&state.data_dir);

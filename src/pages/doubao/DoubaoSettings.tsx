@@ -131,7 +131,7 @@ export default function DoubaoSettings() {
         'success',
         v
           ? '已开启：应用内调度恢复每日自动签到'
-          : `已关闭：应用内调度与启动补签不再执行每日自动签到${platform === 'windows' ? '；已注册的 Windows 计划任务同样停用（到点自动跳过，零网络请求）' : ''}`,
+          : `已关闭：应用内调度不再执行每日自动签到${platform === 'windows' ? '；已注册的 Windows 计划任务同样停用（到点自动跳过，零网络请求）' : ''}`,
       );
     } catch (err) {
       setCheckinEnabled(!v);
@@ -387,7 +387,7 @@ export default function DoubaoSettings() {
       void refreshCheckinTaskStatus();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings?.doubao_path, settings?.doubao_renew_url, settings?.doubao_quota_url, settings?.doubao_snapshot_include_idb, settings?.doubao_keepalive_enabled, settings?.doubao_quota_enabled, settings?.doubao_checkin_enabled, settings?.doubao_checkin_hhmm, settings?.doubao_checkin_random, settings?.doubao_sync_mode, settings?.doubao_sync_hours, settings?.doubao_sync_hhmm, settings?.doubao_probe_auto_keepalive, settings?.doubao_probe_keepalive_wait_secs]);
+  }, [platform, settings?.doubao_path, settings?.doubao_renew_url, settings?.doubao_quota_url, settings?.doubao_snapshot_include_idb, settings?.doubao_keepalive_enabled, settings?.doubao_quota_enabled, settings?.doubao_checkin_enabled, settings?.doubao_checkin_hhmm, settings?.doubao_checkin_random, settings?.doubao_sync_mode, settings?.doubao_sync_hours, settings?.doubao_sync_hhmm, settings?.doubao_probe_auto_keepalive, settings?.doubao_probe_keepalive_wait_secs]);
 
   const detect = async () => {
     setDetecting(true);
@@ -1015,7 +1015,7 @@ export default function DoubaoSettings() {
           <span className="mt-0.5 block text-xs leading-relaxed text-slate-500">
             {checkinRandom
               ? `随机签到开启：每天为每个账号规划随机签到时刻（白天为主，账号 ≥5 固定 1 个晚间），固定时刻不生效。${platform === 'windows' ? '与上方「每日任务」（Windows 计划任务）相互独立。' : ''}`
-              : `关闭后应用内调度器不再执行每日自动签到${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}。`}
+              : `按右侧固定时刻自动签到${platform === 'windows' ? '；与上方「每日任务」（Windows 计划任务）相互独立' : ''}（总开关关闭时不执行）。`}
             无豆包账号时自动跳过，不记失败、不推送通知。
           </span>
 
