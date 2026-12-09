@@ -311,9 +311,10 @@ export default function CodeArtsAccounts() {
       pushToast('success', 'CodeArts 登录成功（手动粘贴）');
       void refresh();
     } catch (err) {
-      // 后端材料一次性（slot.take 先于校验消费）：失败后粘贴框内的重试必然
-      // 报「没有待粘贴的登录会话」，须引导用户重新点登录发起完整流程
-      pushToast('error', `粘贴换取失败：${String(err)}——请重新点击「登录」后再粘贴`);
+      // 换取失败：PKCE verifier 一次性，STS 已消费该 code 时材料作废；但校验类
+      // 失败（ticket_id 不匹配）不消费槽，可直接重粘正确链接。两种情况统一引导
+      // 用户重粘或重新发起，不自作判断。
+      pushToast('error', `粘贴换取失败：${String(err)}——请检查链接后重粘，或重新点击「登录」发起新流程`);
       setPasteOpen(false);
       setPasteCode('');
     } finally {
