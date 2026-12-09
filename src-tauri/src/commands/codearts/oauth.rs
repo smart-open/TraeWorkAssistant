@@ -24,10 +24,11 @@ const IDLE_CHECK_INTERVAL_SECS: u64 = 30;
 static FLOW: OnceLock<Mutex<Option<FlowHandle>>> = OnceLock::new();
 /// 手动粘贴兜底会话（ticket_id → PKCE/DPoP 材料）：回环端口绑定失败时保存，
 /// 用户在浏览器完成授权后把回调 URL（或 code）粘贴回来换取凭据。
-/// 按 ticket_id 多槽并存——后发起的登录不再整槽覆盖前一会话的材料（端口被占
-/// 兜底下可能同时存在多个待粘贴会话，各自回调可独立换取）；ticket_id 为
-/// 授权 URL 的 state 同源值，也是手动粘贴回调的 CSRF 校验键。成功消费或
-/// 回环绑定成功/取消登录时清除。
+/// 按 ticket_id 多槽并存——后发起的登录不会覆盖前一会话的材料（端口被占
+/// 兜底下可能同时存在多个待粘贴会话）。ticket_id 只存在于授权 URL 中，
+/// 华为云回调不会回传它，所以粘贴回调链接时按「仅剩一个会话」归属，
+/// 粘完整授权链接时按 ticket_id 精确取槽。成功消费、回环绑定成功或
+/// 取消登录时清除。
 static MANUAL_SESSION: OnceLock<Mutex<HashMap<String, ManualSession>>> = OnceLock::new();
 
 #[derive(Clone)]
@@ -100,6 +101,41 @@ fn done(app: &AppHandle, ok: bool, id: &str, name: &str, message: &str) {
         serde_json::json!({ "ok": ok, "id": id, "name": name, "message": message }),
         None,
     );
+}
+
+/// 回调 code 准入判定（纯函数，见单测）：回调 URL 的防串扰标记只认 `ticket_id`。
+///
+/// 华为云授权端在回调里回传的是它自己签发的 `state`（与本地 `ticket_id` 无任何
+/// 派生关系，既不等于它、也不是它的摘要），并且不会原样回传 `ticket_id`。
+/// 因此 `state` 不参与校验——把 `state` 当标记比对会让每一次真实回调都被拒。
+/// 防伪造由「PKCE 一次性 code_verifier + 127.0.0.1 回环 + code 单次消费」承担：
+/// 本机伪造的 code 在 STS 换取处必然被官方拒绝，不产生凭据风险。
+///
+/// 若回调带 `ticket_id`，则必须与本次登录一致才消费 code（挡旧授权页残留回调
+/// 与手工构造注入）；不带 `ticket_id` 时直接收 code。
+#[derive(Clone, Copy)]
+enum CallbackGate<'a> {
+    /// 准入：消费该 code
+    Accept(&'a str),
+    /// 拒绝：`ticket_id` 与本次登录不一致
+    TicketMismatch,
+    /// 无 code（授权未完成 / 上游回传错误）
+    NoCode,
+}
+
+fn callback_gate<'a>(
+    params: &'a HashMap<String, String>,
+    ticket: &str,
+) -> CallbackGate<'a> {
+    if let Some(t) = params.get("ticket_id") {
+        if t.as_str() != ticket {
+            return CallbackGate::TicketMismatch;
+        }
+    }
+    match params.get("code") {
+        Some(c) => CallbackGate::Accept(c.as_str()),
+        None => CallbackGate::NoCode,
+    }
 }
 
 /// STS 换取凭据 → 入池。返回 (id, name)。
@@ -603,24 +639,13 @@ pub async fn codearts_oauth_login(
                 }
             };
             last_active.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed);
-            // 回调 CSRF 校验：比对回调 URL 的防串扰标记与本次登录发起时生成的
-            // ticket_id。授权 URL 经 build_authorize_url 携带 `ticket_id=` 参数
-            // （华为云 portal 回调原样回传该参数）；标准 OAuth `state=` 参数若
-            // 同时存在也接受——两参数语义等价，任一匹配即放行，兼容两种回传形态。
-            // 都不匹配拒绝入池——本机任意进程都能向 127.0.0.1 回调端口发伪造 code。
-            let marker_ok = ["state", "ticket_id"].iter().any(|k| {
-                params.get(*k).map(|s| s.as_str()) == Some(ticket.as_str())
-            });
-            // 回调完全不带防串扰标记（如用户直接访问回调端口）时按旧版行为放行
-            // code——伪造 code 会在 token exchange 处被官方拒绝，不产生凭据风险
-            let has_marker = params.contains_key("state") || params.contains_key("ticket_id");
-            let code = if !has_marker || marker_ok {
-                params.get("code").cloned()
-            } else {
-                None
-            };
-            let ok = code.is_some();
-            if let Some(code) = code {
+            // 回调准入判定见 callback_gate：只认 ticket_id；state 是华为云授权端自签发
+            // 的值，与本地 ticket_id 无任何派生关系，不参与校验；不带 ticket_id 时
+            // 直接收 code，防伪造由 PKCE 一次性 verifier 承担。
+            let gate = callback_gate(&params, &ticket);
+            let ok = matches!(gate, CallbackGate::Accept(_));
+            if let CallbackGate::Accept(code) = gate {
+                let code = code.to_string();
                 let data_dir_for_log = st.data_dir.clone();
                 let st_reload = st.clone();
                 let (v, d, r) = (verifier.clone(), dpop.clone(), redirect.clone());
@@ -646,10 +671,10 @@ pub async fn codearts_oauth_login(
                         emit_done(false, "", "", &format!("后台任务失败：{e}"));
                     }
                 }
-            } else if has_marker && !marker_ok {
-                // 防串扰标记不匹配：可能旧授权页残留回调或伪造注入，不消费会话
-                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（state/ticket_id 不匹配），拒绝换取");
-                emit_done(false, "", "", "回调校验失败（state/ticket_id 不匹配），请重新发起登录");
+            } else if matches!(gate, CallbackGate::TicketMismatch) {
+                // ticket_id 与本次登录不一致：旧授权页残留回调或伪造注入，不消费会话
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（ticket_id 不匹配），拒绝换取");
+                emit_done(false, "", "", "回调校验失败（ticket_id 不匹配），请重新发起登录");
             } else {
                 let msg = params.get("error_description").cloned().unwrap_or_else(|| "授权未返回 code".into());
                 emit_done(false, "", "", &msg);
@@ -838,12 +863,12 @@ pub async fn codearts_oauth_submit_code(
     if extracted.len() < 8 {
         return Err("授权码过短，请确认粘贴的是完整回调链接或授权码".into());
     }
-    // state/ticket_id 校验（与自动回调同口径）：URL 带 state 时按 ticket 精确
-    // 取对应会话的槽（多会话并存），防本机其他进程/页面注入伪造 code。URL 不带
-    // state（用户只粘裸 code 或上游省略）时仅剩一个待粘贴会话则按它消费，多个
-    // 并存无法归属则拒绝——材料本就一次性、consumed 后失效。
-    // 先在校验中 peek 材料，校验通过后才 take 消费：粘错链接（state 不匹配）时
-    // 保留 PKCE 材料，用户可直接重粘正确链接而不必重新走完整登录流程。
+    // 取槽只看 ticket_id（与自动回调同口径）：state 是上游自签发的值，与本地
+    // ticket_id 无派生关系，不能当取槽键。真实回调链接不带 ticket_id——仅剩一个
+    // 待粘贴会话时按它消费，多个并存无法归属则拒绝（材料一次性、consumed 后失效）。
+    // 用户粘的是完整授权链接（带 ticket_id）时按 ticket_id 精确取槽，防本机其他
+    // 进程/页面注入伪造 code。校验通过后才 take 消费：粘错链接时保留 PKCE 材料，
+    // 用户可直接重粘正确链接而不必重新走完整登录流程。
     // MutexGuard 非 Send：校验/取出全部在 await 之前的独立作用域内完成，
     // session 材料按值移出，后续 spawn_blocking 不再触碰锁。
     let session = {
@@ -857,29 +882,27 @@ pub async fn codearts_oauth_submit_code(
                     .to_string(),
             );
         }
-        let marker = raw
+        let ticket_marker = raw
             .split(['?', '&'])
-            .find_map(|seg| {
-                seg.strip_prefix("state=")
-                    .or_else(|| seg.strip_prefix("ticket_id="))
-            })
-            .filter(|s| !s.is_empty());
-        let session = match marker {
-            Some(st) => slot.remove(st).ok_or_else(|| {
-                "回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接"
+            .find_map(|seg| seg.strip_prefix("ticket_id="))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let session = match &ticket_marker {
+            Some(t) => slot.remove(t.as_str()).ok_or_else(|| {
+                "回调链接校验失败（ticket_id 不匹配），请确认粘贴的是本次登录的授权链接"
                     .to_string()
             })?,
             None => {
                 if slot.len() > 1 {
                     return Err(format!(
-                        "存在 {} 个待粘贴登录会话且链接不带 state，无法归属——请粘贴完整回调链接（含 state 参数）",
+                        "存在 {} 个待粘贴登录会话且链接不带 ticket_id，无法归属——请重新发起登录",
                         slot.len()
                     ));
                 }
                 slot.values().next().expect("len==1 已检查").clone()
             }
         };
-        if marker.is_none() {
+        if ticket_marker.is_none() {
             slot.clear(); // 唯一会话已按裸 code 消费
         }
         session
@@ -905,5 +928,68 @@ pub async fn codearts_oauth_submit_code(
             done(&app, false, "", "", &format!("手动粘贴换取失败：{e}（请重新发起登录）"));
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// 上游实际回调形态：只有 code + 授权端自签的 state，不带 ticket_id。
+    /// 必须放行——否则每一次真实浏览器回调都被判失败。
+    #[test]
+    fn gate_accepts_code_without_ticket_id() {
+        let p = params(&[("code", "CODE"), ("state", "ece71ed2117d3c97")]);
+        match callback_gate(&p, "local-ticket") {
+            CallbackGate::Accept(c) => assert_eq!(c, "CODE"),
+            _ => panic!("无 ticket_id 时应放行 code"),
+        }
+    }
+
+    /// 带 ticket_id 且与本次登录一致：放行。
+    #[test]
+    fn gate_accepts_code_with_matching_ticket_id() {
+        let p = params(&[("code", "CODE"), ("ticket_id", "local-ticket")]);
+        match callback_gate(&p, "local-ticket") {
+            CallbackGate::Accept(c) => assert_eq!(c, "CODE"),
+            _ => panic!("ticket_id 匹配时应放行"),
+        }
+    }
+
+    /// 带 ticket_id 但不一致（旧授权页残留回调 / 注入）：拒绝。
+    #[test]
+    fn gate_rejects_mismatched_ticket_id() {
+        let p = params(&[("code", "CODE"), ("ticket_id", "other-ticket")]);
+        assert!(matches!(
+            callback_gate(&p, "local-ticket"),
+            CallbackGate::TicketMismatch
+        ));
+    }
+
+    /// 无 code（授权未完成 / 仅探活访问）：报 NoCode 而非拒绝。
+    #[test]
+    fn gate_reports_no_code_when_absent() {
+        let p = params(&[("state", "some-state")]);
+        assert!(matches!(callback_gate(&p, "local-ticket"), CallbackGate::NoCode));
+        let empty: HashMap<String, String> = HashMap::new();
+        assert!(matches!(callback_gate(&empty, "local-ticket"), CallbackGate::NoCode));
+    }
+
+    /// state 与 ticket_id 无关：即使 state 恰好等于 ticket 也不参与判定，
+    /// 只有 ticket_id 决定准入（这里 state=ticket 但仍应凭 ticket_id 缺失放行）。
+    #[test]
+    fn gate_ignores_state_even_if_it_equals_ticket() {
+        let p = params(&[("code", "CODE"), ("state", "local-ticket")]);
+        match callback_gate(&p, "local-ticket") {
+            CallbackGate::Accept(c) => assert_eq!(c, "CODE"),
+            _ => panic!("state 不参与判定"),
+        }
+        // state 不等于 ticket 同样放行
+        let p2 = params(&[("code", "CODE"), ("state", "unrelated")]);
+        assert!(matches!(callback_gate(&p2, "local-ticket"), CallbackGate::Accept(_)));
     }
 }
