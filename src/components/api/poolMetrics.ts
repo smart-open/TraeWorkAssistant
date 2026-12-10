@@ -295,8 +295,12 @@ export function computePoolMetrics(
       trae: summarizeHealth(traePoolAccounts.map((a) => ({
         healthy: !a.refresh_token_invalid && a.cooldown_type == null,
         credits: a.general_credits,
-        // AccountView 暂无 Trae 积分采集时间；保留未知，避免把陈旧余额当新鲜快照。
-        fetchedAt: null,
+        // 积分快照文件级采集时间（issue #261）：remaining_credits.updated_at
+        // 随账号视图下发（Unix 秒）。缺省 null = 老后端未下发 / 从未刷新过，
+        // reserve > 0 时保持未知，避免把陈旧余额当新鲜快照。
+        fetchedAt: a.credits_fetched_at != null
+          ? new Date(a.credits_fetched_at * 1000).toISOString()
+          : null,
         expiresAt: a.credits_expire_at,
       })), reserveCredits, nowMs),
       buddy: summarizeHealth(buddyPoolAccounts.map((a) => ({

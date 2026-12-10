@@ -4,6 +4,13 @@
 //   AI Work 助手_<ver>_x64-setup.exe   ← NSIS 安装包（首选，支持原地升级 + 老版迁移钩子）
 //   AI Work 助手_<ver>_x64_zh-CN.msi   ← MSI（仅作手动安装备选；应用内更新不使用，见 pick_asset）
 //
+// 回退数据源（issue #264，TUN 模式更新检查失败）：api.github.com 匿名配额为 60 次/小时/
+// 出口 IP，TUN 透明代理场景下「直连」实际从机场共享出口发出，配额被同节点用户共享极易
+// 触发 403/429。API 命中限流签名时回退直读不占 API 配额的官方页面：
+//   releases/latest（重定向最终 URL 给出最新 tag）→ expanded_assets/<tag>（资产名+直链+大小）
+// 资产直链仍同源 github.com，SHA256 校验闸（latest.json 清单 fail-closed 三道闸）不变；
+// 另配 ETag 条件请求（304 不计限额）+ 静默轮询随机抖动，把限流概率压到最低。
+//
 // 流程（下载与安装拆分，UI 两处确认）：
 //   update_check       解析最新 release 并与 CARGO_PKG_VERSION 比较；同时解析发布校验清单
 //                      latest.json（scripts/rename_release.mjs 生成随 Release 上传）取安装包 SHA256，
@@ -27,6 +34,15 @@ use tauri::{AppHandle, Emitter, State};
 const RELEASES_API: &str =
     "https://api.github.com/repos/smart-open/TraeWorkAssistant/releases?per_page=100";
 const RELEASES_PAGE: &str = "https://github.com/smart-open/TraeWorkAssistant/releases";
+
+// A（issue #264，限流回退）相关常量：releases/latest 重定向 + expanded_assets 资产片段页
+const RELEASES_LATEST_PAGE: &str =
+    "https://github.com/smart-open/TraeWorkAssistant/releases/latest";
+const RELEASES_TAG_URL_SEG: &str = "/releases/tag/";
+const RELEASES_ASSETS_PAGE_PREFIX: &str =
+    "https://github.com/smart-open/TraeWorkAssistant/releases/expanded_assets/";
+/// expanded_assets 页内资产链接的 href 相对路径前缀
+const RELEASE_DOWNLOAD_PATH: &str = "/smart-open/TraeWorkAssistant/releases/download/";
 
 // 审查修复（M-6，下载 URL 单前缀锚）：download_url 经 IPC 由前端传入，被注入的
 // webview 可传攻击者 URL + 自供 sha256 绕过域校验走完三道闸（下载并安装恶意包）。
@@ -145,30 +161,315 @@ fn attempt_agents(finish: impl Fn(ureq::AgentBuilder) -> ureq::Agent) -> Vec<(&'
     out
 }
 
-fn fetch_releases() -> Result<Vec<serde_json::Value>, String> {
-    // 检查是小请求：连接 10s + 整体 20s，逐通道尝试（系统代理 → 环境变量代理 → 直连）
-    let mut last_err = String::new();
+/// 统一的 release 候选（API 与页面回退两条数据源的中间形态）。
+struct ReleaseCandidate {
+    version: (u64, u64, u64),
+    tag: String,
+    release_page: String,
+    /// API 形态资产：{name, browser_download_url, size}（页面回退路径按同形态构造）
+    assets: Vec<serde_json::Value>,
+    body: String,
+}
+
+/// GitHub API 失败分类：RateLimited = 全部通道均失败且至少一条命中 403/429
+/// 匿名限流签名（触发页面回退）；Other = 维持原文案直接上抛。
+enum ReleasesErr {
+    RateLimited(String),
+    Other(String),
+}
+
+/// B（issue #264，限流缓解）：API 响应 ETag 进程内缓存——带 If-None-Match 命中
+/// 304 时按 GitHub 官方语义不计入匿名限额，使 2h 静默轮询在无新版本时几乎零
+/// 配额消耗。缓存 (etag, 原始 JSON)；ETag 语义保证 304 与缓存内容一致（无陈旧
+/// 风险），进程内缓存重启后首轮全量请求自然自愈。
+static API_ETAG_CACHE: std::sync::Mutex<Option<(String, Vec<serde_json::Value>)>> =
+    std::sync::Mutex::new(None);
+
+/// API JSON → 候选列表（draft/prerelease 剔除；版本优先取 tag，不合法回退资产名；
+/// 产品线 >= 3.0.0 过滤由调用方统一做）。
+fn parse_releases_json(releases: &[serde_json::Value]) -> Vec<ReleaseCandidate> {
+    let mut candidates: Vec<ReleaseCandidate> = Vec::new();
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
+            || rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            continue;
+        }
+        let tag = rel
+            .get("tag_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let html_url = rel
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(RELEASES_PAGE)
+            .to_string();
+        let body = rel
+            .get("body")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let assets = rel
+            .get("assets")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        // 版本优先取 tag（v3.0.1）；tag 不合法时从资产名推导
+        let version = parse_version(&tag)
+            .or_else(|| pick_asset(&assets).and_then(|(name, _, _)| version_from_asset(&name)));
+        if let Some(v) = version {
+            candidates.push(ReleaseCandidate {
+                version: v,
+                tag,
+                release_page: html_url,
+                assets,
+                body,
+            });
+        }
+    }
+    candidates
+}
+
+/// A（issue #264）：从 releases/latest 重定向后的最终 URL 提取 tag——
+/// "…/releases/tag/v3.9.10" → "v3.9.10"（容忍 query/fragment 尾巴，防御性 URL 解码）。
+fn tag_from_latest_url(url: &str) -> Option<String> {
+    let idx = url.find(RELEASES_TAG_URL_SEG)?;
+    let tag = &url[idx + RELEASES_TAG_URL_SEG.len()..];
+    let tag = tag.split(['?', '#']).next().unwrap_or("");
+    if tag.is_empty() {
+        return None;
+    }
+    urlencoding::decode(tag).ok().map(|c| c.into_owned())
+}
+
+/// A：解析 GitHub 页面的人类可读大小文本 → 字节数（"9.92 MB"、"704 Bytes"、"1.2 GB"）。
+/// 取片段中最早出现的单位，避免把后续资产的大小误归当前资产；找不到返回 None
+/// （大小仅展示用，实际下载大小以 Content-Length 为准，缺失不影响流程）。
+fn parse_human_size(s: &str) -> Option<u64> {
+    let units: [(&str, u64); 4] =
+        [("Bytes", 1), ("KB", 1024), ("MB", 1024 * 1024), ("GB", 1024 * 1024 * 1024)];
+    let mut best: Option<(usize, u64)> = None;
+    for (u, mult) in units {
+        if let Some(p) = s.find(u) {
+            if best.map(|(bp, _)| p < bp).unwrap_or(true) {
+                best = Some((p, mult));
+            }
+        }
+    }
+    let (p, mult) = best?;
+    // 从单位位置向前截取数字段（跳过空格），形如 "9.92 MB" → "9.92"。
+    // 字符边界安全回扫（审查 M-1）：rfind 索引 +1 可能落在多字节字符内部导致 panic，
+    // 改用 char_indices 逐字符回退。
+    let bytes = s[..p].trim_end();
+    let mut start = bytes.len();
+    for (i, c) in bytes.char_indices().rev() {
+        if c.is_ascii_digit() || c == '.' {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let num = &bytes[start..];
+    if !num.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let v: f64 = num.parse().ok()?;
+    Some((v * mult as f64) as u64)
+}
+
+/// A：解析 expanded_assets 页面 HTML → API 形态资产数组（{name, browser_download_url, size}）。
+/// 仅收录 <tag> 段下的 releases/download 链接（archive 链接与其他 tag 天然排除），同名去重
+/// 取首个；大小取链接后窗口内最近的人类可读文本（缺失落 0）。独立成纯函数便于单测
+/// （结构锚定 v3.9.10 实测页面形态）。
+fn parse_assets_from_html(html: &str, tag: &str) -> Vec<serde_json::Value> {
+    let anchor = format!("{RELEASE_DOWNLOAD_PATH}{tag}/");
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(&anchor) {
+        let after = &rest[pos + anchor.len()..];
+        // 文件名 = 锚点后到最近引号/标签开界符为止（GitHub 资产名重写后不含这些字符）
+        let end = match after.find(['"', '\'', '<']) {
+            Some(e) => e,
+            None => break,
+        };
+        let name = &after[..end];
+        // 大小窗口：get 切片避免 end+1000 落在多字节字符中间 panic（审查 M-1）；
+        // 误归仅限病态命名且仅展示用（实际大小以 Content-Length/SHA256 为准）
+        let tail = &after[end..];
+        let window = tail.get(..1000).unwrap_or(tail);
+        let size = parse_human_size(window).unwrap_or(0);
+        rest = &after[end..];
+        if !name.is_empty()
+            && !name.contains('/')
+            && out.iter().all(|a| a.get("name").and_then(|v| v.as_str()) != Some(name))
+        {
+            out.push(serde_json::json!({
+                "name": name,
+                "browser_download_url":
+                    format!("https://github.com{RELEASE_DOWNLOAD_PATH}{tag}/{name}"),
+                "size": size,
+            }));
+        }
+    }
+    out
+}
+
+/// 小文本 GET 的逐通道尝试（系统代理 → 环境变量代理 → 直连），全部失败时聚合
+/// 各通道错误（D：不再只留最后一条导致归因丢失）。
+fn fetch_text_via_agents(url: &str) -> Result<String, String> {
+    let mut errs: Vec<String> = Vec::new();
+    for (label, agent) in attempt_agents(|b| {
+        b.timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+    }) {
+        match agent.get(url).set("User-Agent", "ai-work-assistant-updater").call() {
+            Ok(resp) => {
+                let mut s = String::new();
+                match resp.into_reader().read_to_string(&mut s) {
+                    Ok(_) => return Ok(s),
+                    Err(e) => errs.push(format!("[{label}] 读取失败: {e}")),
+                }
+            }
+            Err(e) => errs.push(format!("[{label}] {e}")),
+        }
+    }
+    Err(errs.join("；"))
+}
+
+/// API 通道（检查是小请求：连接 10s + 整体 20s）：逐通道尝试（系统代理 → 环境变量
+/// 代理 → 直连），带 If-None-Match 条件请求（304 命中复用缓存，不计限额）；全部
+/// 失败时按限流签名分流，错误聚合全部通道（D）。
+fn fetch_releases_api() -> Result<Vec<ReleaseCandidate>, ReleasesErr> {
+    let cached_etag: Option<String> = API_ETAG_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(e, _)| e.clone()));
+
+    let mut errs: Vec<String> = Vec::new();
+    let mut hit_rate_limit = false;
     for (label, agent) in
         attempt_agents(|b| b.timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(20)).build())
     {
-        match agent
+        let mut req = agent
             .get(RELEASES_API)
             .set("User-Agent", "ai-work-assistant-updater")
-            .set("Accept", "application/vnd.github+json")
+            .set("Accept", "application/vnd.github+json");
+        if let Some(etag) = &cached_etag {
+            req = req.set("If-None-Match", etag);
+        }
+        match req.call() {
+            Ok(resp) => {
+                let etag = resp.header("etag").map(|s| s.to_string());
+                match resp.into_json::<Vec<serde_json::Value>>() {
+                    Ok(list) => {
+                        if let Some(etag) = etag {
+                            if let Ok(mut g) = API_ETAG_CACHE.lock() {
+                                *g = Some((etag, list.clone()));
+                            }
+                        }
+                        return Ok(parse_releases_json(&list));
+                    }
+                    Err(e) => errs.push(format!("[{label}] 解析 release 响应失败: {e}")),
+                }
+            }
+            // 304：ETag 命中，官方语义不计入匿名限额——直接复用缓存。
+            // 缓存此刻的值要么是本次 etag 对应内容、要么是并发请求刚刷新的更新内容，
+            // 两者都可用（审查 L-1：不再按旧 etag 过滤，避免并发覆盖误判缓存丢失）
+            Err(ureq::Error::Status(304, _)) => {
+                let cached = API_ETAG_CACHE
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|(_, v)| v.clone()));
+                match cached {
+                    Some(list) => return Ok(parse_releases_json(&list)),
+                    None => errs.push(format!("[{label}] 304 但无可用缓存")),
+                }
+            }
+            Err(ureq::Error::Status(code, _)) if code == 403 || code == 429 => {
+                hit_rate_limit = true;
+                errs.push(format!(
+                    "[{label}] GitHub API 匿名限流（status {code}，匿名配额 60 次/小时/出口 IP）"
+                ));
+            }
+            Err(e) => errs.push(format!("[{label}] {e}")),
+        }
+    }
+    let joined = errs.join("；");
+    if hit_rate_limit {
+        Err(ReleasesErr::RateLimited(joined))
+    } else {
+        Err(ReleasesErr::Other(format!(
+            "无法访问 GitHub Releases（{joined}）。\n请检查网络或代理后重试；也可手动打开发布页下载：{RELEASES_PAGE}"
+        )))
+    }
+}
+
+/// A（issue #264）：API 限流回退——直读不占 API 配额的官方页面：
+/// ① releases/latest（跟随重定向，最终 URL 给出最新 tag）→ ② expanded_assets/<tag>。
+/// 资产直链仍同源 github.com，SHA256 校验闸（latest.json 清单 fail-closed）不变；
+/// 页面路径无 release 正文，旧式「正文约定行」回退自然不可达（清单缺失即拒绝，符合 fail-closed）。
+/// 已知局限（审查 M-2）：只回退 latest 一个 tag——若 GitHub latest release 恰为 2.x
+/// 旧产品线，候选会被产品线过滤清空并报「发布页上没有找到本产品线」（文案仍正确引导
+/// 手动下载）；当前仓库 latest 恒为 3.x，不触发。
+fn fetch_latest_via_pages() -> Result<ReleaseCandidate, String> {
+    // ① 最新 tag
+    let mut errs: Vec<String> = Vec::new();
+    let mut final_url: Option<String> = None;
+    for (label, agent) in attempt_agents(|b| {
+        b.timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+    }) {
+        match agent
+            .get(RELEASES_LATEST_PAGE)
+            .set("User-Agent", "ai-work-assistant-updater")
             .call()
         {
             Ok(resp) => {
-                return resp
-                    .into_json::<Vec<serde_json::Value>>()
-                    .map_err(|e| format!("解析 release 响应失败: {e}"));
+                final_url = Some(resp.get_url().to_string());
+                break;
             }
-            Err(e) => last_err = format!("[{label}] {e}"),
+            Err(e) => errs.push(format!("[{label}] {e}")),
         }
     }
-    Err(format!(
-        "无法访问 GitHub Releases（{last_err}）。\n请检查网络或代理后重试；也可手动打开发布页下载：{}",
-        RELEASES_PAGE
-    ))
+    let final_url =
+        final_url.ok_or_else(|| format!("releases/latest 访问失败（{}）", errs.join("；")))?;
+    let tag = tag_from_latest_url(&final_url)
+        .ok_or_else(|| format!("无法从发布页重定向地址解析最新 tag（{final_url}）"))?;
+    let version = parse_version(&tag).ok_or_else(|| format!("发布页最新 tag 不合法（{tag}）"))?;
+
+    // ② 资产列表（latest.json 清单资产也在其中，fetch_manifest_hash 原样复用）
+    let assets_url = format!("{RELEASES_ASSETS_PAGE_PREFIX}{tag}");
+    let html = fetch_text_via_agents(&assets_url)?;
+    let assets = parse_assets_from_html(&html, &tag);
+    if assets.is_empty() {
+        return Err(format!("发布页（{tag}）未解析到任何资产"));
+    }
+    Ok(ReleaseCandidate {
+        version,
+        // 精确到具体 release 页（审查 L-4）：tag 已知，不必回落列表页
+        release_page: format!("{RELEASES_PAGE}/tag/{tag}"),
+        tag,
+        assets,
+        body: String::new(),
+    })
+}
+
+/// 检查数据源编排：API 优先；命中限流签名（403/429）时回退页面直读；
+/// 回退也失败才报错（文案含 TUN/共享出口场景指引，D）。
+fn fetch_releases() -> Result<Vec<ReleaseCandidate>, String> {
+    match fetch_releases_api() {
+        Ok(v) => Ok(v),
+        Err(ReleasesErr::Other(msg)) => Err(msg),
+        Err(ReleasesErr::RateLimited(api_errs)) => match fetch_latest_via_pages() {
+            Ok(candidate) => Ok(vec![candidate]),
+            Err(page_err) => Err(format!(
+                "无法访问 GitHub Releases API（{api_errs}）。\n常见于 TUN/共享代理场景：出口 IP 触发 GitHub 匿名限流（403/429），可切换代理节点后重试；\n回退直读发布页也失败：{page_err}。也可手动打开发布页下载：{RELEASES_PAGE}"
+            )),
+        },
+    }
 }
 
 /// 在 release 资产中挑选安装包：仅接受 NSIS（x64-setup.exe）。
@@ -265,34 +566,10 @@ fn fetch_manifest_hash(
         return Ok(None);
     };
 
-    // 小文件：连接 10s + 整体 20s，逐通道尝试（系统代理 → 环境变量代理 → 直连）
-    let mut text: Option<String> = None;
-    let mut last_err = String::new();
-    for (label, agent) in attempt_agents(|b| {
-        b.timeout_connect(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
-    }) {
-        match agent
-            .get(url)
-            .set("User-Agent", "ai-work-assistant-updater")
-            .call()
-        {
-            Ok(resp) => {
-                let mut s = String::new();
-                match resp.into_reader().read_to_string(&mut s) {
-                    Ok(_) => {
-                        text = Some(s);
-                        break;
-                    }
-                    Err(e) => last_err = format!("[{label}] 读取失败: {e}"),
-                }
-            }
-            Err(e) => last_err = format!("[{label}] {e}"),
-        }
-    }
-    let text = text.ok_or_else(|| {
-        format!("下载校验清单失败（{last_err}），已阻止自动更新。请重试或手动下载：{RELEASES_PAGE}")
+    // 小文件：连接 10s + 整体 20s，逐通道尝试（系统代理 → 环境变量代理 → 直连），
+    // 全部失败时聚合各通道错误（D，同 fetch_text_via_agents）
+    let text = fetch_text_via_agents(url).map_err(|errs| {
+        format!("下载校验清单失败（{errs}），已阻止自动更新。请重试或手动下载：{RELEASES_PAGE}")
     })?;
 
     let manifest: UpdateManifest = serde_json::from_str(&text).map_err(|e| {
@@ -316,56 +593,23 @@ fn fetch_manifest_hash(
 const PRODUCT_MIN_VERSION: (u64, u64, u64) = (3, 0, 0);
 
 /// 检查 GitHub Releases 上本产品线（>= 3.0.0）的最新版本，与当前应用版本比较。
-/// async 派发：网络请求最坏 90s（3 通道 × 30s），同步命令默认跑主线程会冻住 UI，必须异步执行。
+/// async 派发：网络请求最坏 ≈180s（API 3 通道 × 20s + 限流回退两页各 3 通道 × 20s），
+/// 同步命令默认跑主线程会冻住 UI，必须异步执行。
 #[tauri::command(async)]
 pub fn update_check() -> Result<UpdateCheckResult, String> {
     let current = parse_version(env!("CARGO_PKG_VERSION"))
         .ok_or("内置版本号解析失败")?;
     let releases = fetch_releases()?;
 
-    // 收集本产品线候选 release：(版本, tag, html_url, assets, 正文)
-    let mut candidates: Vec<((u64, u64, u64), String, String, Vec<serde_json::Value>, String)> =
-        Vec::new();
-    for rel in &releases {
-        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false)
-            || rel.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false)
-        {
-            continue;
-        }
-        let tag = rel
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let html_url = rel
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or(RELEASES_PAGE)
-            .to_string();
-        let body = rel
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let assets = rel
-            .get("assets")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        // 版本优先取 tag（v3.0.1）；tag 不合法时从资产名推导
-        let version = parse_version(&tag)
-            .or_else(|| pick_asset(&assets).and_then(|(name, _, _)| version_from_asset(&name)));
-        if let Some(v) = version {
-            if v >= PRODUCT_MIN_VERSION {
-                candidates.push((v, tag, html_url, assets, body));
-            }
-        }
-    }
-    // 本产品线内取版本最高者
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    // 收集本产品线候选（版本 >= 3.0.0），取版本最高者
+    let mut candidates: Vec<ReleaseCandidate> = releases
+        .into_iter()
+        .filter(|c| c.version >= PRODUCT_MIN_VERSION)
+        .collect();
+    candidates.sort_by(|a, b| b.version.cmp(&a.version));
     let min_ver =
         format!("{}.{}.{}", PRODUCT_MIN_VERSION.0, PRODUCT_MIN_VERSION.1, PRODUCT_MIN_VERSION.2);
-    let (latest, tag, release_page, assets, body) = candidates
+    let ReleaseCandidate { version: latest, tag, release_page, assets, body } = candidates
         .into_iter()
         .next()
         .ok_or_else(|| format!("发布页上没有找到本产品线（v{min_ver} 起）的 release。可手动查看：{RELEASES_PAGE}"))?;
@@ -908,6 +1152,15 @@ pub fn update_auto_tick(
         }
         Err(_) => { /* 状态锁中毒：按空闲继续（安装即退出，无中断面） */ }
     }
+    // B（issue #264，限流缓解）：静默轮询前加 0–180s 随机抖动，错开同出口 IP 用户的
+    // 定时检查（配合 ETag 缓存把无新版本轮询的配额消耗降到≈0）。仅静默路径延迟，
+    // 手动「检查更新」不受影响。
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+        % 180;
+    std::thread::sleep(Duration::from_secs(jitter));
     // ① 检查（网络失败归 error，不 Err——避免前端定时器持续报未捕获错误）
     let chk = match update_check() {
         Ok(c) => c,
@@ -1130,5 +1383,80 @@ mod tests {
         assert!(verify_release_identity(&format!("{base}v3.8.2/a/b.exe"), "3.8.2", "b.exe").is_err());
         // 前缀不命中（独立调用时的兜底）
         assert!(verify_release_identity("https://evil.com/x", "3.8.2", "x").is_err());
+    }
+
+    /// A（issue #264）：expanded_assets 页面资产解析——结构锚定 v3.9.10 实测形态
+    #[test]
+    fn parse_assets_from_expanded_assets_html() {
+        let html = concat!(
+            r#"<div><a href="/smart-open/TraeWorkAssistant/releases/download/v3.9.10/AI.Work._3.9.10_x64-setup.exe" rel="nofollow"><span>AI.Work._3.9.10_x64-setup.exe</span></a> "#,
+            r#"<span>9.92 MB</span>"#,
+            r#"<a href="/smart-open/TraeWorkAssistant/releases/download/v3.9.10/AI.Work._3.9.10_x64_zh-CN.msi"><span>msi</span></a><span>14.1 MB</span>"#,
+            r#"<a href="/smart-open/TraeWorkAssistant/releases/download/v3.9.10/latest.json"><span>latest.json</span></a><span>704 Bytes</span>"#,
+            // 重复出现同名链接 → 去重
+            r#"<a href="/smart-open/TraeWorkAssistant/releases/download/v3.9.10/AI.Work._3.9.10_x64-setup.exe">dup</a>"#,
+            // 其他 tag 与 archive 链接 → 剔除
+            r#"<a href="/smart-open/TraeWorkAssistant/releases/download/v3.8.2/old.exe">old</a>"#,
+            r#"<a href="https://github.com/smart-open/TraeWorkAssistant/archive/refs/tags/v3.9.10.zip">Source code (zip)</a></div>"#,
+        );
+        let assets = parse_assets_from_html(html, "v3.9.10");
+        assert_eq!(assets.len(), 3);
+        let setup = &assets[0];
+        assert_eq!(setup.get("name").unwrap(), "AI.Work._3.9.10_x64-setup.exe");
+        assert_eq!(
+            setup.get("browser_download_url").unwrap(),
+            "https://github.com/smart-open/TraeWorkAssistant/releases/download/v3.9.10/AI.Work._3.9.10_x64-setup.exe"
+        );
+        assert_eq!(setup.get("size").unwrap(), &serde_json::json!(10401873u64));
+        // msi 也收录（pick_asset 只挑 NSIS，与 API 路径口径一致）
+        assert_eq!(assets[1].get("size").unwrap(), &serde_json::json!(14784921u64));
+        // latest.json 收录（回退路径的清单闸依赖它）
+        assert_eq!(assets[2].get("name").unwrap(), "latest.json");
+        assert_eq!(assets[2].get("size").unwrap(), &serde_json::json!(704u64));
+        // 无资产 → 空数组
+        assert!(parse_assets_from_html("<div>none</div>", "v3.9.10").is_empty());
+    }
+
+    /// A：人类可读大小解析
+    #[test]
+    fn human_size_parse() {
+        assert_eq!(parse_human_size("9.92 MB"), Some(10401873));
+        assert_eq!(parse_human_size("704 Bytes"), Some(704));
+        assert_eq!(parse_human_size("1.2 GB"), Some(1288490188));
+        assert_eq!(parse_human_size("16 KB"), Some(16384));
+        assert_eq!(parse_human_size("no size here"), None);
+        assert_eq!(parse_human_size(""), None);
+    }
+
+    /// A：releases/latest 重定向最终 URL 提取 tag
+    #[test]
+    fn latest_redirect_tag_extraction() {
+        assert_eq!(
+            tag_from_latest_url(
+                "https://github.com/smart-open/TraeWorkAssistant/releases/tag/v3.9.10"
+            ),
+            Some("v3.9.10".to_string())
+        );
+        // query / fragment 尾巴
+        assert_eq!(
+            tag_from_latest_url(
+                "https://github.com/smart-open/TraeWorkAssistant/releases/tag/v3.9.10?x=1#a"
+            ),
+            Some("v3.9.10".to_string())
+        );
+        // 非 tag 形态
+        assert_eq!(
+            tag_from_latest_url("https://github.com/smart-open/TraeWorkAssistant/releases"),
+            None
+        );
+    }
+
+    /// A：回退候选能走完 pick_asset/版本一致性检查（AI.Work._ 形态版本推导）
+    #[test]
+    fn fallback_candidate_asset_version() {
+        assert_eq!(
+            version_from_asset("AI.Work._3.9.10_x64-setup.exe"),
+            Some((3, 9, 10))
+        );
     }
 }

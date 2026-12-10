@@ -95,6 +95,11 @@ export interface AccountView {
   general_credits: number | null;
   /** Work 积分（product_id == 209）剩余 */
   work_credits: number | null;
+  /** 积分快照文件级采集时间（remaining_credits.json updated_at，Unix 秒——注意与
+   *  Buddy/Qoder/BuddyAI/CodeArts 视图同名字段（RFC3339 字符串）形态不同，勿直接
+   *  互传；一次刷新全量写入。调度中心 reserve 新鲜度判定数据源，issue #261；
+   *  缺省 undefined = 老后端未下发，按快照未知处理） */
+  credits_fetched_at?: number | null;
   /** 本周期积分包总额度（credits_limit 合计；到期日历「剩余 X / 总 Y」口径） */
   total_credits?: number | null;
   /** 套餐身份（Free / Lite / Pro ...，来自 ide_user_pay_status 缓存） */

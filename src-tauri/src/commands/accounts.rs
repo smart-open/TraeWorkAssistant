@@ -2584,6 +2584,10 @@ pub fn build_account_views(state: &AppState) -> Vec<AccountView> {
     )
     .profiles_dir;
     let tag_map = crate::store::docs::account_tags_map(&crate::store::db(&state.data_dir));
+    // 积分快照文件级采集时间（issue #261）：文件级对全体账号生效且循环内不变，
+    // 提升到循环外只解析一次（与池装配同一 parse_ts_loose 宽容解析，
+    // 历史无偏移裸串也可解析）；None = 从未刷新过积分快照
+    let credits_fetched_at = rc.updated_at.as_deref().and_then(fs_utils::parse_ts_loose);
     let mut out = Vec::new();
     for a in &accounts.accounts {
         let uid = a
@@ -2703,6 +2707,7 @@ pub fn build_account_views(state: &AppState) -> Vec<AccountView> {
             jwt_uid,
             // 共享标签（account_tags 表联表填充，不落账号持久化结构，D3）
             tags: tag_map.get(&uid).cloned().unwrap_or_default(),
+            credits_fetched_at,
         });
     }
     out

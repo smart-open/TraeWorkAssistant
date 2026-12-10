@@ -7,7 +7,7 @@ import { SOURCE_LABELS, SOURCES, type BoardSource } from '../../components/Chart
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
-import { fmtCredits, dateStrToEndTs } from '../../lib/format';
+import { fmtCredits, dateStrToEndTs, UNPACKED_DIFF_EPS } from '../../lib/format';
 import KpiRow, { type PlatformKpi, type PlatformScope } from './KpiRow';
 // D2/D3（审查修复清单 v1.4.9）：KPI「今日新增」按账号筛选推导
 import { qoderEarnedByDateFiltered, traeEarnedByDateFiltered, wbEarnedByDateFiltered } from './adapters';
@@ -728,7 +728,11 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
     let expiring = 0;
     for (const a of accs) {
       totalCredits += a.balance ?? 0;
+      let sumPkgs = 0;
       for (const p of a.packages ?? []) {
+        // 差额求和与后端 packages_remaining_sum / 到期日历同口径：全部包计入
+        //（remaining 缺失按 0，负值不剔除），仅包计数/即将到期跳过剩余 ≤ 0
+        sumPkgs += p.remaining ?? 0;
         // 包计数与到期日历对齐：remaining > 0 才计
         if (p.remaining <= 0) continue;
         packages += 1;
@@ -736,6 +740,9 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
           expiring += p.remaining;
         }
       }
+      // issue #260：余额与包明细合计差额 > 1 时，明细行/到期日历会补一条「未随包
+      // 下发的积分」汇总条目 → KPI 同步 +1，三处口径一致
+      if ((a.balance ?? 0) - sumPkgs > UNPACKED_DIFF_EPS) packages += 1;
     }
     // 今日新增（D3）：有筛选时改走按账号推导（wbEarnedByDateFiltered，快照全局
     // earned 无账号维度不可拆 → 前端逐账号差分），无筛选维持原口径

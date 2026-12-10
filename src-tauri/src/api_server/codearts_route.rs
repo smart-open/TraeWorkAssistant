@@ -2446,16 +2446,30 @@ mod tests {
         let m = "__test_busy_then_server__";
         clear_model_failure(m);
 
-        // 先落一条繁忙条目（fails=0）
-        note_model_busy(m, 1);
-        // 等它过期，让 note_model_failure 视为新失败片段
-        std::thread::sleep(Duration::from_millis(1100));
-        assert!(model_cooling_remaining_secs(m).is_none(), "1s 窗口应已过期");
+        // 先落一条繁忙条目（fails=0），直接注入「已过期」截止时刻——
+        // 不用真实 sleep 等窗口过期（全量并行高负载下墙钟断言会偶发越界）
+        let before = Instant::now();
+        codearts_cooldown_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(m.to_string(), (before - Duration::from_secs(1), 0));
+        assert!(
+            model_cooling_remaining_secs(m).is_none(),
+            "已过期条目应无冷却"
+        );
 
-        // 再走 Server 渐进：fails=0 → 递增到 1，不得下溢 panic
+        // 再走 Server 渐进：过期繁忙条目 fails=0 → 递增到 1，不得下溢 panic，
+        // 且按新失败片段设满 10s 基准窗口（用单调时钟差值断言，不受读侧停顿影响）
         note_model_failure(m);
-        let left = model_cooling_remaining_secs(m).expect("应进冷却");
-        assert!((1..=10).contains(&left), "首次 Server 退避 10s，实际 {left}");
+        {
+            let map = codearts_cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+            let (until, fails) = map.get(m).expect("Server 失败应写入冷却条目");
+            assert_eq!(*fails, 1, "繁忙条目 fails=0 应递增到 1（不下溢、不复用 0）");
+            assert!(
+                until.duration_since(before) >= Duration::from_secs(9),
+                "过期片段应设新窗口 ≈10s，实际剩 {until:?}"
+            );
+        }
 
         clear_model_failure(m);
     }

@@ -38,3 +38,10 @@ export function dateStrToEndTs(s: string | null | undefined): number | null {
   if (!m) return null;
   return new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59).getTime() / 1000;
 }
+
+/**
+ * 余额与包明细合计的差额判定阈值（issue #260）：低于 1 积分视为浮点/舍入噪声，
+ * 不补「未随包下发的积分」汇总条目。与后端 wb_credits.rs UNPACKED_DIFF_EPS 对齐，
+ * 修改时须同步（KPI/明细行/到期日历三处口径共用）。
+ */
+export const UNPACKED_DIFF_EPS = 1;
