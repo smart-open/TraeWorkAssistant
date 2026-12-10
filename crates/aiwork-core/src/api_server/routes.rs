@@ -1057,6 +1057,11 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
 }
 
 pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoResponse {
+    // 金额两位归一：本平台空池 f64 求和产出 -0.0，直接序列化 "-0.0"（前端
+    // 显示 "-0.00"）；+0.0 归一负零为 +0.0（IEEE -0.0 + 0.0 = +0.0）
+    fn round2(v: f64) -> f64 {
+        (v * 100.0).round() / 100.0 + 0.0
+    }
     let pool = state.pool.status_list();
     let now: i64 = now_ts() as i64;
     let total = state.total_requests.load(std::sync::atomic::Ordering::Relaxed);
@@ -1069,7 +1074,7 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let cooling = pool.iter().filter(|p| p.cooling).count();
     let disabled = pool.iter().filter(|p| p.disabled).count();
     let total_credits: f64 = pool.iter().filter_map(|p| p.credits).sum();
-    let total_credits = (total_credits * 100.0).round() / 100.0;
+    let total_credits = round2(total_credits);
 
     // 账号明细（inflight 为 F-77 账号级实时并发）
     let accounts: Vec<Value> = pool.iter().map(|p| {
@@ -1169,6 +1174,62 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             }))
             .collect()
     };
+    // buddy-ai 聚合补齐（gw-status KPI 分区用，与 wb 块同口径）
+    let buddy_ai_available = buddy_ai_pool_status.iter().filter(|p| !p.disabled && !p.cooling).count();
+    let buddy_ai_cooling = buddy_ai_pool_status.iter().filter(|p| p.cooling).count();
+    let buddy_ai_disabled = buddy_ai_pool_status.iter().filter(|p| p.disabled).count();
+    let buddy_ai_total_credits: f64 = buddy_ai_pool_status.iter().filter_map(|p| p.credits).sum();
+
+    // ── gw-status 状态页扩容：Qoder / CodeArts 池画像（与 wb/buddy_ai 同口径
+    // 聚合；Qoder 无积分余额概念，不汇总 credits）
+    let qoder_pool_status = state.qoder_pool.status_list();
+    let qoder_enabled = state.qoder_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let qoder_accounts: Vec<Value> = qoder_pool_status.iter().map(|p| {
+        json!({
+            "uid": p.uid, "name": p.name, "cooling": p.cooling,
+            "cooldown_until": p.cooldown_until, "cooldown_reason": p.cooldown_reason,
+            "disabled": p.disabled, "err_count": p.err_count,
+            "state": p.state, "inflight": p.inflight,
+        })
+    }).collect();
+    let codearts_pool_status = state.codearts_pool.status_list();
+    let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let codearts_accounts: Vec<Value> = codearts_pool_status.iter().map(|p| {
+        json!({
+            "uid": p.uid, "name": p.name, "credits": p.credits, "cooling": p.cooling,
+            "cooldown_until": p.cooldown_until, "cooldown_reason": p.cooldown_reason,
+            "disabled": p.disabled, "err_count": p.err_count,
+            "state": p.state, "inflight": p.inflight,
+        })
+    }).collect();
+    let codearts_total_credits: f64 = codearts_pool_status.iter().filter_map(|p| p.credits).sum();
+
+    // 应用显示（系统设置-应用显示）可见性：gw-status 各池分区随管理面设置收敛。
+    // 读 app_settings kv（缺失/解析失败回退默认 = 全显示 + opt-in 关）；
+    // pinned 固定应用与侧边栏 appVisibility::getPinnedApp 同口径——仅 trae/buddy/
+    // qoder 可固定（opt-in 应用不参与固定，脏值回落 trae；state.rs 归一只重置
+    // buddy-ai，此处对齐前端兜底），固定应用列入 hidden 也强制显示；
+    // buddy-ai / CodeArts 为独立 opt-in 开关（默认隐藏，勾选显示），不走 hidden_apps
+    let app_visibility = {
+        let raw = crate::store::db(&state.data_dir).kv_get_raw("app_settings");
+        let s: crate::models::Settings = raw
+            .as_deref()
+            .and_then(|r| serde_json::from_str(r).ok())
+            .unwrap_or_default();
+        let pinned = match s.pinned_app.as_str() {
+            "trae" | "buddy" | "qoder" => s.pinned_app.as_str(),
+            _ => "trae",
+        };
+        let vis = |k: &str| pinned == k || !s.hidden_apps.iter().any(|h| h == k);
+        json!({
+            "trae": vis("trae"),
+            "buddy": vis("buddy"),
+            "qoder": vis("qoder"),
+            "buddy_ai": s.buddy_ai_visible,
+            "codearts": s.codearts_visible,
+        })
+    };
+
     // buddy-ai 活跃账号并入 busy 画像（同一网关出口，并发可视性对齐三池）
     let active_accounts: Vec<Value> = pool
         .iter()
@@ -1199,13 +1260,34 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             "total_credits": total_credits,
         },
         "accounts": accounts,
+        // gw-status 状态页分区可见性（系统设置-应用显示收敛，见上方 app_visibility）
+        "app_visibility": app_visibility,
+        // Trae 池参与调度开关（关闭时 Trae 池分区在状态页隐藏，与其他池 enabled 同族）
+        "trae_enabled": state.trae_enabled.load(std::sync::atomic::Ordering::Relaxed),
+        "qoder": {
+            "enabled": qoder_enabled,
+            "total_accounts": qoder_pool_status.len(),
+            "available": qoder_pool_status.iter().filter(|p| !p.disabled && !p.cooling).count(),
+            "cooling": qoder_pool_status.iter().filter(|p| p.cooling).count(),
+            "disabled": qoder_pool_status.iter().filter(|p| p.disabled).count(),
+            "accounts": qoder_accounts,
+        },
+        "codearts": {
+            "enabled": codearts_enabled,
+            "total_accounts": codearts_pool_status.len(),
+            "available": codearts_pool_status.iter().filter(|p| !p.disabled && !p.cooling).count(),
+            "cooling": codearts_pool_status.iter().filter(|p| p.cooling).count(),
+            "disabled": codearts_pool_status.iter().filter(|p| p.disabled).count(),
+            "total_credits": round2(codearts_total_credits),
+            "accounts": codearts_accounts,
+        },
         "wb": {
             "enabled": wb_enabled,
             "total_accounts": wb_pool.len(),
             "available": wb_available,
             "cooling": wb_cooling,
             "disabled": wb_disabled,
-            "total_credits": (wb_total_credits * 100.0).round() / 100.0,
+            "total_credits": round2(wb_total_credits),
             "accounts": wb_accounts,
             "model_cooldowns": model_cooldowns,
             "sticky_sessions": state.wb_sticky.len(),
@@ -1216,6 +1298,11 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
         "buddy_ai": {
             "enabled": buddy_ai_enabled,
             "total_accounts": buddy_ai_pool_status.len(),
+            // 聚合补齐（gw-status BuddyAI 池 KPI 分区，与 wb 块同口径）
+            "available": buddy_ai_available,
+            "cooling": buddy_ai_cooling,
+            "disabled": buddy_ai_disabled,
+            "total_credits": round2(buddy_ai_total_credits),
             "accounts": buddy_ai_accounts,
             "model_cooldowns": buddy_ai_model_cooldowns,
             "sticky_sessions": state.buddy_ai_sticky.len(),
@@ -4718,6 +4805,89 @@ mod tests {
         let bytes = axum::body::to_bytes(denied.into_body(), usize::MAX).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["error"]["code"], "model_not_found");
+    }
+
+    /// gw-status 扩容回归（状态页全池分区 + 应用显示收敛）：/status 携带
+    /// qoder / codearts 池画像与 buddy_ai 聚合；app_visibility 按系统设置-
+    /// 应用显示收敛——hidden_apps 剔除非固定应用、pinned_app 固定应用列入
+    /// hidden 也强制显示（与侧边栏 state.rs 归一同口径）、buddy-ai / codearts
+    /// 独立 opt-in（默认隐藏，勾选显示）
+    #[tokio::test]
+    async fn status_pool_sections_and_app_visibility() {
+        let dir = std::env::temp_dir().join(format!("twa_status_pools_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = std::sync::Arc::new(super::super::test_shared_state(dir.clone()));
+        // 应用显示：隐藏 qoder（非固定应用）、buddy-ai / codearts opt-in 关
+        crate::store::db(&dir)
+            .kv_set(
+                "app_settings",
+                &json!({ "pinned_app": "trae", "hidden_apps": ["qoder"], "buddy_ai_visible": false, "codearts_visible": false }),
+            )
+            .unwrap();
+        state.qoder_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        state.codearts_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        state.buddy_ai_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+        state.qoder_pool.sync_from_qoder(
+            &[super::super::pool::QoderSyncAccount {
+                uid: "q1".into(), name: "QoderOne".into(), access_token: "t".into(),
+                machine_id: "m".into(), needs_relogin: false, group_id: String::new(),
+                credits: None, credits_expire_at: None, credits_fetched_at: None,
+            }],
+            &["q1".to_string()],
+        );
+        state.codearts_pool.sync_from_codearts(
+            &[super::super::pool::CodeartsSyncAccount {
+                uid: "c1".into(), name: "CodeArtsOne".into(), enabled: true,
+                credits: Some(88.5), credits_expire_at: None, credits_fetched_at: None,
+            }],
+            &["c1".to_string()],
+        );
+        state.buddy_ai_pool.sync_from_wb(
+            &[super::super::pool::WbSyncAccount {
+                uid: "b1".into(), name: "BaiOne".into(), token: "t".into(),
+                domain: "d".into(), enterprise_id: String::new(), global_region: true,
+                credits: Some(12.0), credits_expire_at: None, credits_fetched_at: None,
+                needs_relogin: false, group_id: String::new(),
+            }],
+            &["b1".to_string()],
+        );
+
+        let resp = status(State(state.clone())).await.into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // 池画像到位（Qoder 无积分概念不出 total_credits；CodeArts / buddy-ai 聚合口径与 wb 一致）
+        assert_eq!(v["qoder"]["enabled"], true);
+        assert_eq!(v["qoder"]["total_accounts"], 1);
+        assert_eq!(v["qoder"]["available"], 1);
+        assert!(v["qoder"].get("total_credits").is_none());
+        assert_eq!(v["codearts"]["enabled"], true);
+        assert_eq!(v["codearts"]["total_credits"], 88.5);
+        assert_eq!(v["buddy_ai"]["available"], 1);
+        assert_eq!(v["buddy_ai"]["total_credits"], 12.0);
+        // 应用显示收敛：qoder 被 hidden 剔除；buddy-ai / codearts opt-in 关；trae/buddy 默认显示
+        assert_eq!(v["app_visibility"]["trae"], true);
+        assert_eq!(v["app_visibility"]["buddy"], true);
+        assert_eq!(v["app_visibility"]["qoder"], false);
+        assert_eq!(v["app_visibility"]["buddy_ai"], false);
+        assert_eq!(v["app_visibility"]["codearts"], false);
+        // pinned 固定应用覆盖 hidden：固定 qoder 后即使列入 hidden 也强制显示
+        crate::store::db(&dir)
+            .kv_set("app_settings", &json!({ "pinned_app": "qoder", "hidden_apps": ["qoder"] }))
+            .unwrap();
+        let resp = status(State(state.clone())).await.into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["app_visibility"]["qoder"], true);
+        // pinned 脏值归一：codearts / buddy-ai 不参与固定（前端 getPinnedApp 同口径
+        // 回落 trae），codearts 可见性仍走独立 opt-in 不被 pinned 放大
+        crate::store::db(&dir)
+            .kv_set("app_settings", &json!({ "pinned_app": "codearts", "codearts_visible": false }))
+            .unwrap();
+        let resp = status(State(state.clone())).await.into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["app_visibility"]["codearts"], false);
+        assert_eq!(v["app_visibility"]["trae"], true);
     }
 
     /// 统一错误帧出口（审查 #2 收敛后锁定行为）：Responses 臂复用 responses_object

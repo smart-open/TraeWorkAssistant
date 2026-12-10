@@ -77,14 +77,20 @@ th { color:var(--mut); font-weight:500; }
 <div id="keyerr"></div>
 
 <section class="sec"><h2>概览</h2><div class="grid" id="kpis-ov"></div></section>
-<section class="sec"><h2>Trae 池</h2><div class="grid" id="kpis-trae"></div></section>
+<section class="sec" id="sec-trae" style="display:none"><h2>Trae 池</h2><div class="grid" id="kpis-trae"></div></section>
 <section class="sec" id="sec-wb" style="display:none"><h2>Buddy 池</h2><div class="grid" id="kpis-wb"></div></section>
+<section class="sec" id="sec-buddyai" style="display:none"><h2>BuddyAI 池</h2><div class="grid" id="kpis-buddyai"></div></section>
+<section class="sec" id="sec-qoder" style="display:none"><h2>Qoder 池</h2><div class="grid" id="kpis-qoder"></div></section>
+<section class="sec" id="sec-codearts" style="display:none"><h2>CodeArts 池</h2><div class="grid" id="kpis-codearts"></div></section>
 
 <div class="panel" id="sec-err" style="display:none"><h2>最近错误</h2><div class="err" id="lasterr"></div></div>
 
 <div class="panel" id="sec-acc" style="display:none">
-  <h2>Trae 池账号</h2><div class="scroll"><table id="tbl-acc"></table></div>
-  <h2 style="margin-top:14px">Buddy 池账号</h2><div class="scroll"><table id="tbl-wb"></table></div>
+  <div id="acc-trae"><h2>Trae 池账号</h2><div class="scroll"><table id="tbl-acc"></table></div></div>
+  <div id="acc-wb" style="display:none"><h2 style="margin-top:14px">Buddy 池账号</h2><div class="scroll"><table id="tbl-wb"></table></div></div>
+  <div id="acc-buddyai" style="display:none"><h2 style="margin-top:14px">BuddyAI 池账号</h2><div class="scroll"><table id="tbl-buddyai"></table></div></div>
+  <div id="acc-qoder" style="display:none"><h2 style="margin-top:14px">Qoder 池账号</h2><div class="scroll"><table id="tbl-qoder"></table></div></div>
+  <div id="acc-codearts" style="display:none"><h2 style="margin-top:14px">CodeArts 池账号</h2><div class="scroll"><table id="tbl-codearts"></table></div></div>
 </div>
 
 <div class="panel" id="sec-models" style="display:none">
@@ -110,6 +116,14 @@ const kpi = (lbl, val, cls='', title='') =>
 const tag = (st) => ({available:'ok', ok:'ok'}[st] ? `<span class="tag ok">${esc(st)}</span>`
   : st==='cooling' ? '<span class="tag cooling">cooling</span>'
   : `<span class="tag bad">${esc(st)}</span>`);
+// 池分区 KPI 卡（与 wb 块同口径）：可用 / 冷却禁用 / 池总积分（Qoder 无积分余额概念不展示）
+const poolKpis = (blk, credits) =>
+  kpi('可用账号', `${blk.available ?? 0} / ${blk.total_accounts ?? 0}`, (blk.available ?? 0) > 0 ? 'ok' : 'bad') +
+  kpi('冷却 / 禁用', `${blk.cooling ?? 0} / ${blk.disabled ?? 0}`, (blk.cooling ?? 0) + (blk.disabled ?? 0) > 0 ? 'warn' : '') +
+  (credits ? kpi('池总积分', fmtC(blk.total_credits)) : '');
+// 应用显示（系统设置-应用显示）收敛：hidden 列表类应用默认显示、显式 false 隐藏；
+// buddy-ai / codearts 为独立 opt-in 开关（默认隐藏，管理面勾选后才显示）
+const visOk = (vis, k) => (k === 'buddy_ai' || k === 'codearts') ? vis[k] === true : vis[k] !== false;
 
 async function j(url) {
   const r = await fetch(url, { headers: hdr() });
@@ -136,8 +150,11 @@ async function loadHealth() {
   } catch (e) {
     $('dot').classList.remove('on');
     $('kpis-ov').innerHTML = kpi('网关状态', '不可达', 'bad');
-    $('kpis-trae').innerHTML = '';
+    $('sec-trae').style.display = 'none';
     $('sec-wb').style.display = 'none';
+    $('sec-buddyai').style.display = 'none';
+    $('sec-qoder').style.display = 'none';
+    $('sec-codearts').style.display = 'none';
     $('sec-err').style.display = 'none';
     return;
   }
@@ -151,29 +168,43 @@ async function loadHealth() {
       kpi('可用账号', '—', '', '填入网关 API Key 查看统计') +
       kpi('冷却 / 禁用', '—', '', '填入网关 API Key 查看统计') +
       kpi('通用积分合计', '—', '', '填入网关 API Key 查看统计');
+    $('sec-trae').style.display = '';
     $('sec-wb').style.display = 'none';
+    $('sec-buddyai').style.display = 'none';
+    $('sec-qoder').style.display = 'none';
+    $('sec-codearts').style.display = 'none';
     $('sec-err').style.display = 'none';
     return;
   }
   try {
     const s = await j('/status');
     authMsg(null);
-    const p = s.summary || {}, w = s.wb || {}, t = s.tokens_today || {};
+    const p = s.summary || {}, w = s.wb || {}, t = s.tokens_today || {},
+          b = s.buddy_ai || {}, q = s.qoder || {}, c = s.codearts || {},
+          vis = s.app_visibility || {};
     $('kpis-ov').innerHTML =
       kpi('总请求', fmtN(s.total_requests ?? 0), '', s.total_requests ?? 0) +
       kpi('今日输入 token', fmtN(t.prompt ?? 0), '', t.prompt ?? 0) +
       kpi('今日输出 token', fmtN(t.completion ?? 0), '', t.completion ?? 0);
-    $('kpis-trae').innerHTML =
+    // 各池分区：池 enabled 开关 + 系统设置-应用显示 共同收敛
+    const traeOn = s.trae_enabled !== false && visOk(vis, 'trae');
+    $('sec-trae').style.display = traeOn ? '' : 'none';
+    if (traeOn) $('kpis-trae').innerHTML =
       kpi('可用账号', `${p.available ?? 0} / ${p.total_accounts ?? 0}`, (p.available ?? 0) > 0 ? 'ok' : 'bad') +
       kpi('冷却 / 禁用', `${p.cooling ?? 0} / ${p.disabled ?? 0}`, (p.cooling ?? 0) + (p.disabled ?? 0) > 0 ? 'warn' : '') +
       kpi('通用积分合计', fmtC(p.total_credits));
-    if (w.enabled) {
-      $('sec-wb').style.display = '';
-      $('kpis-wb').innerHTML =
-        kpi('可用账号', `${w.available ?? 0} / ${w.total_accounts ?? 0}`, (w.available ?? 0) > 0 ? 'ok' : 'bad') +
-        kpi('冷却 / 禁用', `${w.cooling ?? 0} / ${w.disabled ?? 0}`, (w.cooling ?? 0) + (w.disabled ?? 0) > 0 ? 'warn' : '') +
-        kpi('池总积分', fmtC(w.total_credits));
-    } else $('sec-wb').style.display = 'none';
+    const wbOn = !!w.enabled && visOk(vis, 'buddy');
+    $('sec-wb').style.display = wbOn ? '' : 'none';
+    if (wbOn) $('kpis-wb').innerHTML = poolKpis(w, true);
+    const baiOn = !!b.enabled && visOk(vis, 'buddy_ai');
+    $('sec-buddyai').style.display = baiOn ? '' : 'none';
+    if (baiOn) $('kpis-buddyai').innerHTML = poolKpis(b, true);
+    const qOn = !!q.enabled && visOk(vis, 'qoder');
+    $('sec-qoder').style.display = qOn ? '' : 'none';
+    if (qOn) $('kpis-qoder').innerHTML = poolKpis(q, false);
+    const caOn = !!c.enabled && visOk(vis, 'codearts');
+    $('sec-codearts').style.display = caOn ? '' : 'none';
+    if (caOn) $('kpis-codearts').innerHTML = poolKpis(c, true);
     $('sec-err').style.display = s.last_error ? '' : 'none';
     if (s.last_error) $('lasterr').textContent = s.last_error;
   } catch (e) {
@@ -183,8 +214,11 @@ async function loadHealth() {
       authMsg('统计数据加载失败：' + e.message);
     }
     $('kpis-ov').innerHTML = kpi('总请求', '—') + kpi('今日输入 token', '—') + kpi('今日输出 token', '—');
-    $('kpis-trae').innerHTML = '';
+    $('sec-trae').style.display = 'none';
     $('sec-wb').style.display = 'none';
+    $('sec-buddyai').style.display = 'none';
+    $('sec-qoder').style.display = 'none';
+    $('sec-codearts').style.display = 'none';
     $('sec-err').style.display = 'none';
   }
 }
@@ -201,9 +235,23 @@ async function loadDetail() {
     authMsg(null);
     const row = (a) => `<tr><td>${esc(a.name)}</td><td>${tag(a.status || (a.disabled ? 'disabled' : a.cooling ? 'cooling' : 'available'))}</td><td>${a.credits ?? '—'}</td><td>${a.inflight ?? 0}</td><td>${a.err_count ?? 0}</td></tr>`;
     const tbl = (list) => `<tr><th>账号</th><th>状态</th><th>积分</th><th>并发</th><th>错误</th></tr>` + (list || []).map(row).join('');
-    $('tbl-acc').innerHTML = tbl(s.accounts);
-    $('tbl-wb').innerHTML = s.wb?.enabled ? tbl(s.wb.accounts) : '<tr><td class="mut">Buddy 池未启用</td></tr>';
-    $('sec-acc').style.display = '';
+    // 账号明细分区随池 enabled + 应用显示收敛；全隐藏时整个面板收起
+    const vis = s.app_visibility || {};
+    const accSec = (wrapId, tableId, on, list) => {
+      $(wrapId).style.display = on ? '' : 'none';
+      if (on) $(tableId).innerHTML = tbl(list);
+    };
+    const onTrae = s.trae_enabled !== false && visOk(vis, 'trae');
+    const onWb = !!s.wb?.enabled && visOk(vis, 'buddy');
+    const onBai = !!s.buddy_ai?.enabled && visOk(vis, 'buddy_ai');
+    const onQ = !!s.qoder?.enabled && visOk(vis, 'qoder');
+    const onCa = !!s.codearts?.enabled && visOk(vis, 'codearts');
+    accSec('acc-trae', 'tbl-acc', onTrae, s.accounts);
+    accSec('acc-wb', 'tbl-wb', onWb, s.wb?.accounts);
+    accSec('acc-buddyai', 'tbl-buddyai', onBai, s.buddy_ai?.accounts);
+    accSec('acc-qoder', 'tbl-qoder', onQ, s.qoder?.accounts);
+    accSec('acc-codearts', 'tbl-codearts', onCa, s.codearts?.accounts);
+    $('sec-acc').style.display = (onTrae || onWb || onBai || onQ || onCa) ? '' : 'none';
     try {
       const m = await j('/v1/models');
       const mr = (x) => `<tr><td>${esc(x.id)}</td><td class="mut">${esc((x.sources || []).map(y => y.pool).join(', '))}</td></tr>`;
@@ -222,6 +270,8 @@ async function loadDetail() {
 }
 
 function loadAll() { saveKey(); loadHealth(); loadDetail(); }
+// Key 输入框回车即加载（此前仅按钮可触发，输入后直接按回车毫无反馈）
+$('apikey').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadAll(); });
 loadAll();
 setInterval(loadAll, 5000);
 </script>
