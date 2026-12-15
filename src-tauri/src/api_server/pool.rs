@@ -1590,7 +1590,35 @@ impl ApiPool {
                         if unfreeze.is_some() { "上游解冻时刻" } else { "下个04:00" }
                     ));
                 }
-                ErrKind::PlanLimit | ErrKind::SoftRate | ErrKind::NotFound => {
+                ErrKind::PlanLimit => {
+                    // 套餐额度按自然日重置（Free 档每日额度）：冷却取「固定 12h」与
+                    // 「次日 04:00」的较早者——额度次日恢复时账号不必空等满 12h
+                    // （22:39 命中 → 原口径锁到次日 10:39，白锁约 6.5h），同时
+                    // 永不比原口径更长（10:00 命中时 12h 更早，仍取 12h）。
+                    // 只影响命中账号本身，其余账号照常参与调度。
+                    let until = match unfreeze {
+                        Some(u) => {
+                            if clamp {
+                                clamp_unfreeze(u, now)
+                            } else {
+                                u
+                            }
+                        }
+                        None => (now + kind.cooldown_duration().as_secs() as i64).min(next_0400(now)),
+                    };
+                    e.until = until;
+                    e.reason = kind.as_str().to_string();
+                    e.err_count = 0;
+                    action = Some(format!(
+                        "action=cooldown secs={} until={} ({})",
+                        until - now,
+                        fmt_local_ts(until),
+                        if unfreeze.is_some() { "上游解冻时刻" } else { "固定时长与次日重置取早" }
+                    ));
+                    // P2 修复10：不重置 cb_trips——熔断记忆只应在 note_success 重置，
+                    // 否则 Server 熔断记忆被非 Server 错误意外清零
+                }
+                ErrKind::SoftRate | ErrKind::NotFound => {
                     let until = match unfreeze {
                         Some(u) => {
                             if clamp {
@@ -3513,12 +3541,66 @@ mod tests {
         pool.note_error_retry_after("uid_a", ErrKind::SoftRate, Some(0));
         let clamped = pool.status_list()[0].cooldown_until.unwrap() - now_ts();
         assert!((59..=61).contains(&clamped), "0s 退避应钳制到 ~60s，实际 {}s", clamped);
-        // 非 SoftRate 忽略 retry_after：用 PlanLimit 验证（单次失败即冷却 12h；
+        // 非 SoftRate 忽略 retry_after：用 PlanLimit 验证（单次失败即冷却，
+        // 取「12h」与「次日 04:00」的较早者——额度按自然日重置，不必空等满 12h；
         // Server 单次不冷却——熔断需连续 3 次，cooldown_until 为 None 断言不了）
         pool.clear_cooldowns();
+        let cap_before = next_0400(now_ts()) - now_ts();
         pool.note_error_retry_after("uid_a", ErrKind::PlanLimit, Some(5));
         let plan_secs = pool.status_list()[0].cooldown_until.unwrap() - now_ts();
-        assert!(plan_secs > 1000, "PlanLimit 不应采用 5s Retry-After（应 12h 固定时长），实际 {}s", plan_secs);
+        let cap_after = next_0400(now_ts()) - now_ts();
+        // 命中值应等于 min(12h, 次日04:00)；04:00 边界前后 cap 会在调用间翻转，
+        // 故对前后两次 cap 都算一遍容差，避免时刻依赖型偶发失败
+        let target = (12 * 3600)
+            .min(cap_before)
+            .min(cap_after);
+        assert!(
+            (plan_secs - target).abs() <= 70,
+            "PlanLimit 应取 min(12h, 次日04:00)={}s 且不采用 5s Retry-After，实际 {}s",
+            target,
+            plan_secs
+        );
+        assert!(
+            plan_secs <= 12 * 3600 + 5,
+            "PlanLimit 冷却不得超原 12h 口径，实际 {}s",
+            plan_secs
+        );
+    }
+
+    /// PlanLimit 冷却永不长于原 12h 口径，且额度自然日重置后即可恢复
+    /// （历史事故：22:39 命中后锁到次日 10:39，额度凌晨已恢复，白锁约 6.5h）
+    #[test]
+    fn plan_limit_cooldown_capped_at_next_reset() {
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::PlanLimit);
+        let secs = pool.status_list()[0].cooldown_until.unwrap() - now_ts();
+        // 上限：原 12h 口径（不得因新规则变长）
+        assert!(secs <= 12 * 3600 + 5, "PlanLimit 冷却不得超 12h，实际 {}s", secs);
+        // 上限：不跨过次日 04:00 重置点（+70s 容忍 04:00 边界翻转与执行耗时）
+        let cap = next_0400(now_ts()) - now_ts();
+        assert!(
+            secs <= cap + 70,
+            "PlanLimit 冷却不得跨过次日重置点（cap={}s），实际 {}s",
+            cap,
+            secs
+        );
+        assert_eq!(
+            pool.status_list()[0].cooldown_reason.as_deref(),
+            Some("PlanLimit")
+        );
+    }
+
+    /// 一个账号 PlanLimit 冷却不影响其余账号（独立冷却，非整池连坐）
+    #[test]
+    fn plan_limit_on_one_account_leaves_others_schedulable() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::PlanLimit);
+        let statuses = pool.status_list();
+        let a = statuses.iter().find(|s| s.uid == "uid_a").unwrap();
+        let b = statuses.iter().find(|s| s.uid == "uid_b").unwrap();
+        assert!(a.cooling, "命中账号应冷却");
+        assert!(!b.cooling, "另一账号不得被连带冷却");
+        assert!(pool.has_selectable(), "仍有健康账号时必须可调度");
     }
 
     #[test]
@@ -3566,7 +3648,7 @@ mod tests {
         }
         // 三类非 Server 错误均不应清掉 cb_trips（各自冷却时长照常生效）
         pool.note_error("uid_a", ErrKind::PlanLimit);
-        assert!(pool.status_list()[0].cooling, "PlanLimit 应进入 12h 冷却");
+        assert!(pool.status_list()[0].cooling, "PlanLimit 应进入冷却");
         {
             let entries = safe_lock(&pool.entries);
             assert_eq!(
