@@ -558,6 +558,7 @@ fn main() {
             commands::oauth::oauth_get_login_url,
             commands::oauth::oauth_parse_callback,
             commands::oauth::oauth_login,
+            commands::oauth::device_binding_stats,
             commands::oauth_loopback::oauth_start_loopback,
             commands::oauth_loopback::oauth_stop_loopback,
             commands::trae_apps::apps_accounts_discover,

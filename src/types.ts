@@ -654,6 +654,18 @@ export interface DeviceConflictGroup {
   accounts: DeviceConflictAccount[];
 }
 
+/** 设备绑定分布（issue #270 账号页预警数据源）：按真实凭证 / 合成身份 / 伪设备归组 */
+export interface DeviceBindingStat {
+  device_id: string;
+  /** real=本机真实客户端凭证 / synthetic=per-uid 合成身份 / derived=派生或捕获伪设备 */
+  source: 'real' | 'synthetic' | 'derived';
+  bound_accounts: number;
+  account_names: string[];
+  /** 服务端确认绑定超限（负面标记，轮转跳过） */
+  saturated: boolean;
+  saturated_since: string | null;
+}
+
 export interface CreditRecord {
   date: string;
   user_id: string;

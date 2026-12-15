@@ -425,6 +425,7 @@ pub fn profile_backup(
         include_indexeddb: include_idb,
         expected_current_uid,
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let app2 = app.clone();
@@ -471,11 +472,17 @@ pub fn profile_restore(
     );
     // C4：豆包快照可选纳入 IndexedDB（恢复侧对快照内含 IndexedDB 一律回写，此开关主要影响备份）
     let include_idb = target == "Doubao" && state.settings().doubao_snapshot_include_idb;
-    // F-80 §5.10.2：Qoder 恢复取账号绑定 machine_id（须在 user_id 被 move 前计算）
-    let machine_id_override = if target == "Qoder" {
-        crate::commands::qoder::machine_id_of(&state, user_id.trim())
+    // F-80 §5.10.2 + issue #270：Qoder 恢复取账号绑定 machine_id；Trae 恢复取登录
+    // 设备身份 (machine_id, device_id)（须在 user_id 被 move 前计算）
+    let (machine_id_override, device_id_override) = if target == "Qoder" {
+        (crate::commands::qoder::machine_id_of(&state, user_id.trim()), None)
+    } else if target == "Trae" {
+        match crate::commands::oauth::trae_account_device_identity(&state, user_id.trim()) {
+            Some((m, d)) => (Some(m), Some(d)),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     let args = RunArgs {
         action: Action::RestoreOnly,
@@ -485,6 +492,7 @@ pub fn profile_restore(
         include_indexeddb: include_idb,
         expected_current_uid: String::new(),
         machine_id_override,
+        device_id_override,
         data_dir: state.data_dir.clone(),
     };
     let app2 = app.clone();

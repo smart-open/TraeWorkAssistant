@@ -124,9 +124,12 @@ pub struct RunArgs {
     pub include_indexeddb: bool,
     /// -ExpectedCurrentUid（防误覆盖守卫：桌面端关闭前检测到的当前登录 uid）
     pub expected_current_uid: String,
-    /// F-80 §5.10.2 Qoder 专用：账号绑定 machine_id（切换/恢复成功后对本地存储
+    /// F-80 §5.10.2 + issue #270：账号绑定 machine_id（切换/恢复成功后对本地存储
     /// 三层覆写）；None = 不覆写（其余应用恒 None）
     pub machine_id_override: Option<String>,
+    /// issue #270：账号绑定 15 位 device_id（Trae 切换/恢复后覆写 storage.json
+    /// aha.device.device_id，与 icube-dc / x-device-id 同域）；None = 不覆写
+    pub device_id_override: Option<String>,
     /// AIWORKDATA_DIR 等价物（进程内直传；CLI 模式来自 AppState）
     pub data_dir: PathBuf,
 }
@@ -145,8 +148,10 @@ pub struct Session {
     /// PS $Script:LaunchProxyPort（>0 启动注入 --proxy-server）
     pub launch_proxy_port: Option<u16>,
     pub include_indexeddb: bool,
-    /// F-80 §5.10.2：账号绑定 machine_id（Qoder 切换/恢复后本地指纹覆写取值）
+    /// F-80 §5.10.2：账号绑定 machine_id（Qoder/Trae 切换、恢复后本地指纹覆写取值）
     pub machine_id_override: Option<String>,
+    /// issue #270：账号绑定 15 位 device_id（Trae 切换/恢复后覆写 aha.device.device_id）
+    pub device_id_override: Option<String>,
     /// authfile 布局：共享 auth 文件目录与文件（$Script:WbAuthDir/WbAuthFile；
     /// 独立字段便于测试注入临时路径）
     pub auth_dir: PathBuf,
@@ -181,6 +186,7 @@ impl Session {
             launch_proxy_port: args.proxy_port,
             include_indexeddb: args.include_indexeddb,
             machine_id_override: args.machine_id_override.clone(),
+            device_id_override: args.device_id_override.clone(),
             auth_dir: authfile::wb_auth_dir(),
             // 国际版 WorkBuddy AI：同目录异名 auth 文件（workbuddy-desktop-ai.info），
             // 与国内 WorkBuddy 的 workbuddy-desktop.info 共存互不干扰
@@ -798,10 +804,11 @@ pub fn run_action(args: RunArgs, sink: &dyn ProgressSink) -> Result<String, Stri
     r
 }
 
-/// F-80 §5.10.2：Qoder 本地存储设备指纹覆写挂点（切号/恢复成功后、启动前）。
+/// F-80 §5.10.2 + issue #270：本地存储设备指纹覆写挂点（切号/恢复成功后、启动前）。
 /// 仅 icube 布局且 Session 携带 machine_id_override 时执行：machineid 文件 +
-/// storage.json 遥测三键 + state.vscdb storage.serviceMachineId 三层统一覆写为
-/// 账号绑定值。失败仅 Warn 不阻断切换（API 请求侧指纹由 tasks::qoder_common 独立
+/// storage.json 遥测键（Trae 另覆写 aha.device.device_id）+ state.vscdb
+/// storage.serviceMachineId 统一覆写为账号绑定值——IDE 本地身份与登录绑定设备同源。
+/// 失败仅 Warn 不阻断切换（API 请求侧指纹由 tasks::qoder_common / device_map 独立
 /// 生效）；快照无效回滚路径在挂点之前 return，不会污染切换前现场。
 fn apply_fingerprint_override(sess: &Session, sink: &dyn ProgressSink) {
     if sess.prof.layout != Layout::Icube {
@@ -810,7 +817,8 @@ fn apply_fingerprint_override(sess: &Session, sink: &dyn ProgressSink) {
     let Some(mid) = sess.machine_id_override.as_deref() else {
         return;
     };
-    match machine::apply_qoder_fingerprint(&sess.prof.data_dir, mid) {
+    let dev_id = sess.device_id_override.as_deref();
+    match machine::apply_account_fingerprint(&sess.prof.data_dir, mid, dev_id) {
         Ok(n) => sink.step(
             "fingerprint",
             StepStatus::Ok,
@@ -818,7 +826,7 @@ fn apply_fingerprint_override(sess: &Session, sink: &dyn ProgressSink) {
             // 信任分桶，指纹刚同步时服务端尚未见过该指纹，首次盲发签到会被 BLOCKED
             // 拦截；打开客户端正常使用一次即可建立信任
             &format!(
-                "本地设备指纹已按账号绑定覆写（{n} 处）——首次签到前请打开 Qoder 客户端正常使用一次，以建立服务端信任（否则盲发签到会被风控拦截）"
+                "本地设备指纹已按账号绑定覆写（{n} 处）——首次签到前请打开客户端正常使用一次，以建立服务端信任（否则盲发签到会被风控拦截）"
             ),
         ),
         Err(e) => sink.step(
@@ -1401,6 +1409,7 @@ mod tests {
             include_indexeddb: false,
             expected_current_uid: "qd-x".into(),
             machine_id_override: None,
+            device_id_override: None,
             data_dir: base.clone(),
         };
         // 一致：Ok + detected_live_uid 记录（backup 流随后据此回写来源标记）
@@ -1511,6 +1520,7 @@ mod tests {
             include_indexeddb: false,
             expected_current_uid: String::new(),
             machine_id_override: None,
+            device_id_override: None,
             data_dir: dir.clone(),
         };
         args.target_app = TargetApp::Trae;
@@ -1540,6 +1550,7 @@ mod tests {
                 include_indexeddb: false,
                 expected_current_uid: String::new(),
                 machine_id_override: None,
+                device_id_override: None,
                 data_dir: std::env::temp_dir(),
             },
             &sink,
@@ -1564,6 +1575,7 @@ mod tests {
                 include_indexeddb: false,
                 expected_current_uid: String::new(),
                 machine_id_override: None,
+                device_id_override: None,
                 data_dir: std::env::temp_dir(),
             },
             &sink,
@@ -1649,6 +1661,7 @@ mod tests {
             include_indexeddb: false,
             expected_current_uid: String::new(),
             machine_id_override: None,
+            device_id_override: None,
             data_dir: base.clone(),
         };
         let mut sess = Session::new(&args);

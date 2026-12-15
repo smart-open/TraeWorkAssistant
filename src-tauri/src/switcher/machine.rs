@@ -285,18 +285,23 @@ fn edit_storage_device_ids(
     Ok(changed)
 }
 
-/// F-80 §5.10.2（M3）：Qoder 每账号稳定指纹 → 本地存储覆写。切换/恢复成功后由
+/// F-80 §5.10.2（M3）+ issue #270：账号稳定指纹 → 本地存储覆写。切换/恢复成功后由
 /// switcher 挂点调用（回滚路径不调用，防 last 回滚后残留目标账号指纹）：
 /// ① machineid 文件 ← machine_id（32-hex 无 BOM；不存在则创建）；
 /// ② storage.json 点号键 telemetry.machineId / sqmId / devDeviceId ← machine_id
-///    （仅替换已存在键，对齐 edit_storage_device_ids 语义；sqmId/devDeviceId 同值
-///    绑定 = 单标识域模型，与 QoderPatcher 伪造口径一致，不引入第二标识源）；
+///    （仅替换已存在键）；device_id 提供时 aha.device.device_id ← device_id
+///    （Qoder 单标识域模型传 None；Trae 传登录绑定设备的 15 位 deviceId，
+///    与 icube-dc / x-device-id 同域）；
 /// ③ state.vscdb ItemTable storage.serviceMachineId ← machine_id（upsert）。
 /// 返回成功层数；任何一层失败 → Err 汇总（调用侧降级 warn 不阻断切换）
 /// macOS 适配预留（2026-10-03）：三层写入全部为「文件 + SQLite」操作，跨平台
 /// 无需改动（machineid 无 BOM 写、storage.json 点号键、vscdb upsert 均平台无关）；
 /// 仅 6 层重置里的第 5 层注册表（reset_device_ids_only）为 Windows 专属，见其注释
-pub fn apply_qoder_fingerprint(data_dir: &Path, machine_id: &str) -> Result<usize, String> {
+pub fn apply_account_fingerprint(
+    data_dir: &Path,
+    machine_id: &str,
+    device_id: Option<&str>,
+) -> Result<usize, String> {
     let mut ok = 0usize;
     let mut errs: Vec<String> = Vec::new();
 
@@ -309,9 +314,9 @@ pub fn apply_qoder_fingerprint(data_dir: &Path, machine_id: &str) -> Result<usiz
     // ② storage.json（User\globalStorage\ 下；文件不存在 = 首次使用，跳过）
     let storage_file = data_dir.join("User").join("globalStorage").join("storage.json");
     if storage_file.exists() {
-        match edit_qoder_storage_ids(&storage_file, machine_id) {
+        match edit_account_storage_ids(&storage_file, machine_id, device_id) {
             Ok(true) => ok += 1,
-            Ok(false) => {} // 三个键均不存在（该版本布局未写遥测键），无需改
+            Ok(false) => {} // 所有键均不存在（该版本布局未写遥测键），无需改
             Err(e) => errs.push(format!("storage.json 覆写失败: {e}")),
         }
     }
@@ -334,8 +339,10 @@ pub fn apply_qoder_fingerprint(data_dir: &Path, machine_id: &str) -> Result<usiz
     }
 }
 
-/// storage.json Qoder 设备键覆写：点号键名整体替换（仅已存在键）。返回 false = 无键可改。
-fn edit_qoder_storage_ids(path: &Path, machine_id: &str) -> Result<bool, String> {
+/// storage.json 账号指纹键覆写：点号键名整体替换（仅已存在键）。
+/// machine_id 覆写遥测三键；device_id 提供时覆写 aha.device.device_id（Trae）。
+/// 返回 false = 无键可改。
+fn edit_account_storage_ids(path: &Path, machine_id: &str, device_id: Option<&str>) -> Result<bool, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|e| e.to_string())?;
@@ -343,11 +350,17 @@ fn edit_qoder_storage_ids(path: &Path, machine_id: &str) -> Result<bool, String>
         return Err("storage.json 非对象".to_string());
     };
     let mut changed = false;
-    for k in ["telemetry.machineId", "telemetry.sqmId", "telemetry.devDeviceId"] {
+    let mut put = |obj: &mut serde_json::Map<String, serde_json::Value>, k: &str, val: &str| {
         if obj.contains_key(k) {
-            obj.insert(k.to_string(), serde_json::Value::String(machine_id.to_string()));
+            obj.insert(k.to_string(), serde_json::Value::String(val.to_string()));
             changed = true;
         }
+    };
+    for k in ["telemetry.machineId", "telemetry.sqmId", "telemetry.devDeviceId"] {
+        put(obj, k, machine_id);
+    }
+    if let Some(d) = device_id {
+        put(obj, "aha.device.device_id", d);
     }
     if changed {
         // 原子写（temp+rename，对齐同文件 edit_storage_device_ids 口径）：
@@ -395,6 +408,35 @@ mod tests {
         // 全部键缺失 → false
         std::fs::write(&p, "{\"other\":1}").unwrap();
         assert!(!edit_storage_device_ids(&p, "m3", "g3", "d3").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// issue #270：账号指纹编辑——machine_id 覆写遥测三键 + device_id 覆写
+    /// aha.device.device_id（仅已存在键）；device_id=None 时 aha 键不动（Qoder 单标识域）
+    #[test]
+    fn storage_json_账号指纹编辑_含aha_device_id() {
+        let dir = std::env::temp_dir().join(format!("sw-acct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("storage.json");
+        std::fs::write(
+            &p,
+            "{\"telemetry.machineId\":\"old\",\"aha.device.device_id\":\"111\",\"keep\":1}",
+        )
+        .unwrap();
+        // device_id=Some：遥测键 + aha 键均覆写
+        assert!(edit_account_storage_ids(&p, "m32", Some("222")).unwrap());
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["telemetry.machineId"], "m32");
+        assert_eq!(v["aha.device.device_id"], "222");
+        assert_eq!(v["keep"], 1);
+        // device_id=None：遥测键覆写、aha 键保持
+        assert!(edit_account_storage_ids(&p, "m33", None).unwrap());
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["telemetry.machineId"], "m33");
+        assert_eq!(v["aha.device.device_id"], "222");
+        // 全部键缺失 → false
+        std::fs::write(&p, "{\"other\":1}").unwrap();
+        assert!(!edit_account_storage_ids(&p, "m34", Some("333")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

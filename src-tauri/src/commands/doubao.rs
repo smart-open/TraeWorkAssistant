@@ -951,6 +951,7 @@ pub fn doubao_keepalive_run(app: AppHandle, state: State<AppState>) -> Result<()
         include_indexeddb: false,
         expected_current_uid: String::new(),
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let app2 = app.clone();
@@ -1876,6 +1877,7 @@ pub fn doubao_open_as_account(
         include_indexeddb: include_idb,
         expected_current_uid: expected_uid,
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let app2 = app.clone();

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Download,
   Eye,
@@ -33,7 +34,7 @@ import { api } from '../lib/tauri';
 import { withMinDelay } from '../lib/delay';
 import { runBatch } from '../lib/batch';
 import { copyText } from '../lib/clipboard';
-import type { AccountView, DiscoveredAccount, ImportPreview, TagView } from '../types';
+import type { AccountView, DeviceBindingStat, DiscoveredAccount, ImportPreview, TagView } from '../types';
 import { AddAccountModal } from './accounts/AddAccountModal';
 import { CooldownBadge } from './accounts/CooldownBadge';
 import { PoolStatusBadge } from './accounts/PoolStatusBadge';
@@ -273,6 +274,28 @@ export default function Accounts() {
     void refreshTags();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshAccounts, refreshGroups, refreshLocalEntitlement]);
+
+  // 设备绑定分布预警（issue #270）：真实凭证绑定数达阈值或已被服务端标记超限时横幅提示。
+  // 随账号列表变化重拉（OAuth 登录/删除账号后回到本页即可见最新分布）
+  const [deviceBindings, setDeviceBindings] = useState<DeviceBindingStat[]>([]);
+  useEffect(() => {
+    api.accounts
+      .deviceBindingStats()
+      .then(setDeviceBindings)
+      .catch(() => {
+        /* 绑定统计失败静默：不影响账号管理主流程 */
+      });
+  }, [accounts]);
+
+  /** 服务端绑定上限未知（用户反馈 15 个账号触发），10 起预警 */
+  const DEVICE_BINDING_WARN_THRESHOLD = 10;
+  const riskyBindings = useMemo(
+    () =>
+      deviceBindings.filter(
+        (d) => d.saturated || (d.source === 'real' && d.bound_accounts >= DEVICE_BINDING_WARN_THRESHOLD),
+      ),
+    [deviceBindings],
+  );
 
   const onDelete = async (a: AccountView) => {
     setDeleteTarget(a);
@@ -530,6 +553,29 @@ export default function Accounts() {
 
       {/* 切换/保存进度面板（issue #44 遗留项：含「续期 JWT」内的切换流程） */}
       <SwitchProgressPanel />
+
+      {riskyBindings.length > 0 && (
+        <div className="mb-5 flex items-start gap-3 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm dark:border-amber-700 dark:bg-amber-900/20">
+          <AlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-500" />
+          <div className="text-amber-700 dark:text-amber-300">
+            <div className="font-medium">
+              检测到 {riskyBindings.length} 台设备的账号绑定数接近或达到服务端上限
+            </div>
+            <div className="mt-0.5 text-xs">
+              服务端按设备统计账号绑定数，超限后该设备上的全部账号将无法使用（报错「该设备绑定的账户数量已达上限」），且删除本地账号不会解除绑定：
+              {riskyBindings.map((d) => (
+                <div key={d.device_id}>
+                  · 设备 {d.device_id.slice(0, 6)}…{d.device_id.slice(-4)}
+                  （{d.source === 'real' ? '本机凭证' : d.source === 'synthetic' ? '虚拟设备' : '派生设备'}）绑定 {d.bound_accounts} 个账号
+                  {d.saturated ? `，已被服务端标记超限（${d.saturated_since ?? ''}）` : ''}
+                  ：{d.account_names.join('、')}
+                </div>
+              ))}
+              解决：对相关账号重新执行一次 OAuth 登录（自动轮换到未绑定设备或独立虚拟设备身份），并在 Trae 客户端解绑不再使用的账号以释放配额。
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
         <button

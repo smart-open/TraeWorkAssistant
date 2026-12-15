@@ -213,6 +213,7 @@ mod tests {
             include_indexeddb: false,
             expected_current_uid: String::new(),
             machine_id_override: None,
+            device_id_override: None,
             data_dir: base.clone(),
         };
         args.include_indexeddb = false;

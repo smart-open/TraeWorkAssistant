@@ -92,6 +92,7 @@ fn build_args(
     include_indexeddb: bool,
     expected_current_uid: String,
     machine_id_override: Option<String>,
+    device_id_override: Option<String>,
     data_dir: std::path::PathBuf,
 ) -> Result<RunArgs, String> {
     Ok(RunArgs {
@@ -102,6 +103,7 @@ fn build_args(
         include_indexeddb,
         expected_current_uid,
         machine_id_override,
+        device_id_override,
         data_dir,
     })
 }
@@ -399,11 +401,18 @@ pub fn switch_account(
         None
     };
 
-    // F-80 §5.10.2：Qoder 切号取账号绑定 machine_id（池内 device_profile；无档案 → None 跳过覆写）
-    let machine_id = if is_qoder {
-        crate::commands::qoder::machine_id_of(&state, user_id.trim())
+    // F-80 §5.10.2：Qoder 切号取账号绑定 machine_id（池内 device_profile；无档案 → None 跳过覆写）。
+    // issue #270：Trae 切号取账号登录设备身份 (machine_id, device_id)（synthetic 凭证
+    // 或真实凭证匹配），切号后 IDE 本地指纹与登录绑定设备同源
+    let (machine_id, device_id_override) = if is_qoder {
+        (crate::commands::qoder::machine_id_of(&state, user_id.trim()), None)
+    } else if is_trae {
+        match crate::commands::oauth::trae_account_device_identity(&state, user_id.trim()) {
+            Some((m, d)) => (Some(m), Some(d)),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     let args = build_args(
         Action::Switch,
@@ -413,6 +422,7 @@ pub fn switch_account(
         include_idb,
         expected_uid,
         machine_id,
+        device_id_override,
         state.data_dir.clone(),
     )?;
     // 后台线程执行（流程含最长 ~45s 等待：优雅关闭 8s + auth 静默 10s + verify 30s，
@@ -636,6 +646,7 @@ pub fn save_current_login(
         include_idb,
         String::new(),
         None,
+        None,
         state.data_dir.clone(),
     )?;
     let is_doubao = target_app.as_deref() == Some("Doubao");
@@ -674,6 +685,7 @@ pub fn reset_device_ids(
         None,
         false,
         String::new(),
+        None,
         None,
         state.data_dir.clone(),
     )?;
