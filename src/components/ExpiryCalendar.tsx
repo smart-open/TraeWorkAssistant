@@ -39,11 +39,12 @@ function toneOf(days: number): 'red' | 'amber' | 'slate' {
 const PERPETUAL_TS = 4102444800;
 
 export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem[]; emptyHint?: string }) {
+  // expire_ts=null（上游无到期数据，issue #260）不再静默过滤——排序置末尾，
+  // 以「到期未知」段位展示（此前过滤会让「余额有值、明细缺失」完全不可见）
   const sorted = useMemo(
     () =>
-      items
-        .filter((i) => i.expire_ts != null)
-        .sort((a, b) => (a.expire_ts ?? 0) - (b.expire_ts ?? 0))
+      [...items]
+        .sort((a, b) => (a.expire_ts ?? Number.POSITIVE_INFINITY) - (b.expire_ts ?? Number.POSITIVE_INFINITY))
         .slice(0, 30),
     [items],
   );
@@ -59,9 +60,10 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
   return (
     <div className="space-y-2">
       {sorted.map((it) => {
-        const perpetual = it.expire_ts! >= PERPETUAL_TS;
-        const days = daysUntil(it.expire_ts!);
-        const expired = !perpetual && days <= 0;
+        const unknown = it.expire_ts == null;
+        const perpetual = it.expire_ts != null && it.expire_ts >= PERPETUAL_TS;
+        const days = it.expire_ts != null ? daysUntil(it.expire_ts) : Number.POSITIVE_INFINITY;
+        const expired = !unknown && !perpetual && days <= 0;
         return (
           <div
             key={it.key}
@@ -72,7 +74,7 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
               className={
                 expired
                   ? 'shrink-0 text-rose-500'
-                  : !perpetual && days <= 7
+                  : !unknown && !perpetual && days <= 7
                     ? 'shrink-0 text-amber-500'
                     : 'shrink-0 text-slate-400'
               }
@@ -83,10 +85,10 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
             </div>
             <Badge tone="slate">{it.kind}</Badge>
             <span className={expired ? 'text-xs font-medium text-rose-500' : 'text-xs text-slate-500'}>
-              {perpetual ? '长期' : fmtDate(it.expire_ts!)}
+              {unknown ? '—' : perpetual ? '长期' : fmtDate(it.expire_ts!)}
             </span>
-            <Badge tone={perpetual ? 'slate' : toneOf(days)}>
-              {perpetual ? '长期有效' : expired ? '已过期' : days <= 7 ? `即将到期 ${days} 天` : `剩 ${days} 天`}
+            <Badge tone={unknown || perpetual ? 'slate' : toneOf(days)}>
+              {unknown ? '到期未知' : perpetual ? '长期有效' : expired ? '已过期' : days <= 7 ? `即将到期 ${days} 天` : `剩 ${days} 天`}
             </Badge>
           </div>
         );

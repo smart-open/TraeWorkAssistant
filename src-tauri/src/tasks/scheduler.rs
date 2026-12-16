@@ -450,7 +450,7 @@ fn tick(
         };
         // 失败冷却：退避窗口内静默等待重试，不重复执行也不刷日志
         if let Some(ts) = last_fail_ts(st, t.key) {
-            if chrono::Utc::now().timestamp_millis() - ts < retry_cooldown_ms(st, t.key) {
+            if chrono::Utc::now().timestamp_millis() - ts < fail_cooldown_ms(st, t.key) {
                 continue;
             }
         }
@@ -618,8 +618,9 @@ fn tick(
                 mark_fail(st, t.key, &summary);
                 // Err 路径已回归退避链（重试按 30→60→120min 冷却）——瞬时补打计数复位
                 transient_skip_streak_reset(t.key);
-                // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶）
-                let cooldown_min = (retry_cooldown_ms(st, t.key) / 60_000).max(1);
+                // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶；
+                // 随机签到模式固定 30 分钟不指数化，见 fail_cooldown_ms）
+                let cooldown_min = (fail_cooldown_ms(st, t.key) / 60_000).max(1);
                 fs_utils::app_log(&st.data_dir, &format!("[调度器] {}（{}）失败，{cooldown_min} 分钟后重试：{}", t.name, trigger, summary));
                 // 调度任务失败通知（通知渠道面板）：推 Bark/Webhook/Server酱（无 AppHandle，仅渠道；
                 // 渠道失败静默，绝不影响调度循环）
@@ -844,9 +845,22 @@ fn run_task(
             const LONG_COOLDOWN_TYPES: [&str; 6] =
                 ["SessionDead", "AuthRejected", "DeviceSigned", "PlanLimit", "NoJwt", "BadJwt"];
             let now_ts = chrono::Utc::now().timestamp();
+            // 冷却表读取（三审对齐 random_checkin 同口径）：严格版 Err（读库失败/
+            // 损坏行）落日志后降级宽松读——宽松读会静默折掉损坏行的永久冷却账号，
+            // 本轮被真实重签一次（失败后写回冷却自愈，代价是多打一次真实请求）；
+            // 只读判定点不写回，降级不破坏写链，一次瞬态读失败不停止整轮调度
             let cooled: std::collections::HashMap<String, crate::models::CooldownEntry> =
-                crate::store::docs::account_cooldowns_load(&crate::store::db(&st.data_dir))
-                    .cooldowns;
+                match crate::store::docs::account_cooldowns_load_checked(&crate::store::db(&st.data_dir)) {
+                    Ok(f) => f.cooldowns,
+                    Err(e) => {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("[调度器] Trae 冷却表严格读取失败（降级宽松读，损坏行将被丢弃）: {e}"),
+                        );
+                        crate::store::docs::account_cooldowns_load(&crate::store::db(&st.data_dir))
+                            .cooldowns
+                    }
+                };
             let mut skipped_cooldown = 0usize;
             let mut skipped_transient = 0usize;
             let active: Vec<_> = round_accounts
@@ -873,6 +887,23 @@ fn run_task(
                 super::trae_checkin::run_round(st, &active, retry, &mut |ev| events.push(ev.clone()));
             // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
             attach_random_pending(&mut done, random_pending, "Trae");
+            // 签到后刷新积分快照并回写运行池：签到成功当天新增 100 积分包，其到期
+            // 时间（次日 08:40）晚于旧快照的 credits_expire_at——不刷新的话，旧快照
+            // 到期后 selectable() 会按「积分过期」把全池账号过滤掉（账号余额明明 >0），
+            // 调度归因 credit_blocked/credit_reserve 恒 503（2026-12-14 故障）。
+            // 此前只有每天 23:40 的 trae-credits-snapshot 才会回写，白天白等。
+            if done.get("ok").and_then(Value::as_i64).unwrap_or(0) > 0
+                || done.get("already").and_then(Value::as_i64).unwrap_or(0) > 0
+            {
+                if let Err(e) =
+                    crate::commands::accounts::refresh_remaining_credits_impl(st, runtime)
+                {
+                    fs_utils::app_log(
+                        &st.data_dir,
+                        &format!("Trae 签到后积分快照刷新失败: {e}"),
+                    );
+                }
+            }
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
             let failed_permanent = events
                 .iter()
@@ -1493,6 +1524,7 @@ fn run_task(
                     include_indexeddb: false,
                     expected_current_uid: String::new(),
                     machine_id_override: None,
+                    device_id_override: None,
                     data_dir: st.data_dir.clone(),
                 },
                 &sink,
@@ -1663,6 +1695,20 @@ fn retry_cooldown_ms(st: &AppState, key: &str) -> i64 {
     let streak = if streak < 0 { 0 } else { streak };
     let shift: u32 = if streak <= 1 { 0 } else if streak >= 3 { 2 } else { 1 };
     RETRY_COOLDOWN_MS << shift
+}
+
+/// 失败冷却的统一入口（tick 触发判定与失败日志共用，二者必须同口径）：
+/// 随机签到模式固定 30 分钟不指数化——随机模式的整轮失败通常是部分账号个体
+/// 故障（风控/登录失效），不代表任务级故障；指数退避会把后续健康账号的随机
+/// 窗口整体推迟 60/120 分钟，破坏当日随机时间线（且随机模式本就靠
+/// skipped_pending_random 在 tick 间持续推进，30 分钟粒度足够防抖）。
+/// 普通任务维持 retry_cooldown_ms 的 30→60→120 分钟指数退避。
+fn fail_cooldown_ms(st: &AppState, key: &str) -> i64 {
+    if crate::tasks::random_checkin::random_enabled(st, key) {
+        RETRY_COOLDOWN_MS
+    } else {
+        retry_cooldown_ms(st, key)
+    }
 }
 
 // ── 审查修复（第6项）+ #14/#16：buddy-ai 打卡/续期失败连击 ──────────────────

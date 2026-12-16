@@ -350,10 +350,26 @@ impl AppState {
         }
         // Trae 每日签到时刻零值回填（默认 09:00）：开关 trae_checkin_enabled
         //（issue #255，默认开）同款回填——kv 完全缺失走派生 Default（bool=false）
-        // 会漏开；kv 存在时由 serde default_true 兜底，用户显式关闭后 hhmm 保持
-        // 非空，不会被此处重新打开
+        // 会漏开。回填开前必须核实 kv 是否显式携带该键：用户显式关闭但从未配置
+        // 时刻的场景（kv 有 trae_checkin_enabled=false、无 trae_checkin_hhmm），
+        // hhmm 为空但开关必须保持关闭，不得被此处重新打开
         if s.trae_checkin_hhmm.trim().is_empty() {
-            s.trae_checkin_enabled = true;
+            // 严格版读取（三审修复）：kv_get_raw 的 .ok() 会把「读库失败」与「无键」
+            // 合并为 None——读库瞬时失败（busy/锁超时）被误判为未配置，把用户显式
+            // 关闭的签到开关重新打开。fail-closed：Err 保守跳过回填（维持 s 现值，
+            // 下次启动重试），None 才视为未配置
+            let kv_read = crate::store::db(&self.data_dir).kv_get_raw_checked("app_settings");
+            let explicit_enabled_in_kv = match &kv_read {
+                Err(_) => false,
+                Ok(None) => false,
+                Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("trae_checkin_enabled").cloned())
+                    .is_some(),
+            };
+            if kv_read.is_ok() && !explicit_enabled_in_kv {
+                s.trae_checkin_enabled = true;
+            }
             s.trae_checkin_hhmm = "09:00".into();
         }
         // Qoder 调度零值回填（F-80 §5.7）：时刻为空视为从未配置，回填默认开（教训对照 wb_growth_hhmm）

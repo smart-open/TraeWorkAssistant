@@ -24,6 +24,7 @@ import PageHeader from '../../components/PageHeader';
 import SwitchProgressPanel from '../../components/SwitchProgressPanel';
 import { Badge, Modal } from '../../components/ui';
 import { api } from '../../lib/tauri';
+import { DOUBAO_RENEW_STATUS_LABELS } from '../../lib/doubaoRenewStatus';
 import { withMinDelay } from '../../lib/delay';
 import { useAppStore } from '../../store';
 import { GroupSelect } from '../accounts/GroupSelect';
@@ -55,6 +56,9 @@ type DialogState =
 /** 对话数据备份/恢复/导出的确认弹框目标（禁 window.confirm，红线） */
 type ChatConfirm = { kind: 'backup' | 'restore' | 'export'; account: DoubaoAccountView } | null;
 
+/** 续期巡检状态中文映射（共享口径见 lib/doubaoRenewStatus.ts） */
+const RENEW_STATUS_LABEL = DOUBAO_RENEW_STATUS_LABELS;
+
 export default function DoubaoAccounts() {
   const pushToast = useAppStore((s) => s.pushToast);
   const switchTo = useAppStore((s) => s.switchTo);
@@ -77,6 +81,8 @@ export default function DoubaoAccounts() {
   // D1/D2 操作进行中的账号（备份/恢复/导出共用一个忙碌标记）
   const [chatBusyFor, setChatBusyFor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  // 读取失败标记（2026-12 三轮审查 P3）：读失败时不渲染误导性「暂无账号」引导空态
+  const [loadFailed, setLoadFailed] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
   const [renewRunning, setRenewRunning] = useState(false);
   const [renewSummary, setRenewSummary] = useState<DoubaoRenewSummary | null>(null);
@@ -185,6 +191,7 @@ export default function DoubaoAccounts() {
       const list = await api.doubao.accountsList();
       if (seq !== reloadSeqRef.current) return;
       setAccounts(list);
+      setLoadFailed(false);
       if (notifyExpiry) checkExpiry(list);
       // C3：加载快照版本元数据（有快照的账号并行读取本地 JSON，供快照列悬停展示）
       const withSnapshot = list.filter((a) => a.has_snapshot);
@@ -217,6 +224,7 @@ export default function DoubaoAccounts() {
       setChatdataInfos(Object.fromEntries(chatEntries));
     } catch (err) {
       if (seq !== reloadSeqRef.current) return;
+      setLoadFailed(true);
       pushToast('error', `读取豆包账号失败：${String(err)}`);
     } finally {
       // 过期请求不回落 loading：loading 归属最新一次 reload
@@ -456,11 +464,13 @@ export default function DoubaoAccounts() {
       );
       // 凭证读取失败时跳过凭证保存（防误清空），别名/备注/分组仍按上方 accountSave 路径照常保存
       if (!credLoadFailed) {
-        // 凭证字段已回填现有值：修改即覆盖，清空后保存即删除凭证（ttwid 仅非空时更新，清空不影响）
+        // 凭证字段已回填现有值：修改即覆盖，清空后保存即删除凭证（ttwid 仅非空时更新，清空不影响）。
+        // sid_guard 传空串（非 undefined）：后端 None=保留、Some("")=清除——undefined 会被
+        // tauri 层转 null 折成 None，「清空 sid_guard 保存即删除凭证」的弹框承诺落空
         await api.doubao.accountSetCredential(
           dialog.userId,
           editSessionId.trim() || undefined,
-          editSidGuard.trim() || undefined,
+          editSidGuard.trim(),
           editTtwid.trim() || undefined,
         );
       }
@@ -483,13 +493,21 @@ export default function DoubaoAccounts() {
     setRemoving(true);
     try {
       const hasSnapshot = accounts.find((a) => a.user_id === uid)?.has_snapshot;
+      // 两步分别 try/catch（2026-12 审查 P3）：账号池删除成功而快照删除失败时，
+      // 账号实际已移出池——部分成功此前被整体报「删除失败」，误导用户重删
       await withMinDelay((async () => {
         await api.doubao.accountRemove(uid);
         if (hasSnapshot) {
-          await api.profiles.delete(uid, 'Doubao');
+          try {
+            await api.profiles.delete(uid, 'Doubao');
+            pushToast('info', `账号 ${uid} 已删除（含快照）`);
+          } catch (snapErr) {
+            pushToast('warn', `账号 ${uid} 已移出账号池，但快照文件删除失败：${String(snapErr)}`);
+          }
+        } else {
+          pushToast('info', `账号 ${uid} 已删除`);
         }
       })());
-      pushToast('info', `账号 ${uid} 已删除（含快照）`);
       await reload();
     } catch (err) {
       pushToast('error', `删除失败：${String(err)}`);
@@ -706,7 +724,7 @@ export default function DoubaoAccounts() {
     ].join('\n');
   };
 
-  /** 解析 sid_guard（格式 sid|创建毫秒|有效期秒|…）→ 到期时间；无法解析返回 null。
+  /** 解析 sid_guard（格式 sid|创建秒|有效期秒|…）→ 到期时间；无法解析返回 null。
    *  池内存储为 Set-Cookie 下发的 URL 编码原样（| 为 %7C），解析前先解码。 */
   const sidGuardExpiry = (sidGuard: string | null): Date | null => {
     if (!sidGuard) return null;
@@ -850,7 +868,7 @@ export default function DoubaoAccounts() {
             <div className="max-h-40 space-y-0.5 overflow-auto font-mono">
               {renewSummary.accounts.map((a) => (
                 <div key={a.user_id}>
-                  {a.user_id}: {a.status}
+                  {a.user_id}: {RENEW_STATUS_LABEL[a.status] ?? a.status}
                   {a.detail ? `（${a.detail}）` : ''}
                   {a.renewed ? ' · 已续期' : ''}
                 </div>
@@ -891,7 +909,13 @@ export default function DoubaoAccounts() {
           </div>
         )}
 
-        {accounts.length === 0 ? (
+        {loading && accounts.length === 0 ? (
+          // 首屏加载中（2026-12 审查 P3）：不闪「暂无账号」误导性空态
+          <div className="py-8 text-center text-xs text-slate-400">加载中…</div>
+        ) : loadFailed && accounts.length === 0 ? (
+          // 读失败 ≠ 暂无账号（2026-12 三轮审查 P3）
+          <div className="py-8 text-center text-xs text-slate-400">账号列表读取失败，请点击右上角刷新重试。</div>
+        ) : accounts.length === 0 ? (
           <div className="py-8 text-center text-xs text-slate-400">
             暂无账号。登录豆包后点击右上角「保存当前登录态」建立首个快照。
           </div>
@@ -967,6 +991,14 @@ export default function DoubaoAccounts() {
                           title={`对话数据已独立备份（${chatdataInfos[a.user_id]?.backed_at ?? '—'}，${chatdataInfos[a.user_id]?.files} 文件），可用「恢复对话数据」回写本机`}
                         >
                           对话已备份
+                        </div>
+                      )}
+                      {chatdataInfos[a.user_id]?.interrupted_backup && (
+                        <div
+                          className="mt-1 text-amber-600 dark:text-amber-400"
+                          title="上次对话备份在落盘换名窗口内被中断（如应用退出/断电），唯一备份残留于 <uid>.bak 目录——重新执行一次「备份对话数据」即可自动收敛，或联系恢复入口的指路文案手动改回"
+                        >
+                          备份中断残留
                         </div>
                       )}
                     </td>

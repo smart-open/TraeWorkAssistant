@@ -1250,8 +1250,64 @@ pub enum VerifyResult {
 /// **2026-10-30 修复**：旧实现只读后三者，现版本一个都读不到 → 信号①恒不命中；
 /// 而信号②要求客户端重写 auth 文件，实测客户端从不回写（auth mtime 停在旧日期），
 /// 于是 WorkBuddy 切换「实际成功」也必然走到 30 秒超时。`primary` 优先、旧键兜底。
+/// **2026-12-13（issue #267）**：verify 侧另见 [`verify_snapshot_uid`]（深度兜底，唯一
+/// 命中才采纳）兼容客户端再次漂移快照结构；本函数保持严格键序——备份链路不得采用
+/// 猜测值，防非登录语义深键污染槽位身份。
 fn snapshot_uid_of(j: &serde_json::Value) -> Option<String> {
     snapshot_field(j, "uid", &["uid", "accountId"])
+}
+
+/// verify 专用（issue #267）：严格键序取不到时再走**深度兜底猜测**。仅用于
+/// confirm_switch_inner 信号①与超时证据行——备份链路（live_login_uid→backup_authfile）
+/// 保持 [`snapshot_uid_of`] 严格语义：唯一深键未必是登录身份（租户 id/设备 id 等），
+/// 猜测值污染槽位守卫/L2 前缀匹配/meta.uid 的代价，比 verify 多等一个 30 秒窗口更高。
+fn verify_snapshot_uid(j: &serde_json::Value) -> Option<String> {
+    snapshot_uid_of(j).or_else(|| deep_uid_of(j))
+}
+
+/// 深度优先收集键名为 uid/userId/accountId 的字符串值及其键路径（按值去重，保留
+/// 首个路径）：[`deep_uid_of`] 消费唯一性判定；verify 超时证据行消费键路径供人工
+/// 核对——嵌套漂移是多值歧义的主形态，只报顶层键不够定位（issue #267）。
+fn deep_uid_hits(j: &serde_json::Value) -> Vec<(String, String)> {
+    const UID_KEYS: [&str; 3] = ["uid", "userId", "accountId"];
+    fn walk(v: &serde_json::Value, path: &str, hits: &mut Vec<(String, String)>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map {
+                    let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                    if UID_KEYS.iter().any(|key| key.eq_ignore_ascii_case(k)) {
+                        if let Some(s) = val.as_str() {
+                            let s = s.trim();
+                            if !s.is_empty() && !hits.iter().any(|(_, h)| h == s) {
+                                hits.push((p.clone(), s.to_string()));
+                            }
+                        }
+                    }
+                    walk(val, &p, hits);
+                }
+            }
+            // 数组元素路径拼 [i] 索引：多值歧义时键路径才能唯一定位到具体元素
+            serde_json::Value::Array(items) => items.iter().enumerate().for_each(|(i, it)| {
+                let ip = format!("{path}[{i}]");
+                walk(it, &ip, hits);
+            }),
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    walk(j, "", &mut hits);
+    hits
+}
+
+/// 结构漂移兜底（issue #267）：仅当命中值**唯一**时采纳——出现多个不同值
+/// 说明存在非登录语义的同名键，宁可不猜，由 verify 超时证据行输出键路径供人工核对。
+fn deep_uid_of(j: &serde_json::Value) -> Option<String> {
+    let mut hits = deep_uid_hits(j);
+    if hits.len() == 1 {
+        Some(hits.pop().unwrap_or_default().1)
+    } else {
+        None
+    }
 }
 
 /// 登录快照字段取值（`primary` 优先，旧平铺键兜底）。
@@ -1306,9 +1362,15 @@ fn confirm_switch_inner(
     // 期望 uid 回退链：CodeBuddy 系优先取**槽内** vscdb/storage.json 的 genie.userId
     //（恢复会把它原样拷进 live，是「恢复后应当登录谁」的权威答案；历史槽位 meta.uid
     // 曾被 WorkBuddy 共享 auth 文件的 uid 污染，用 meta 会误判「回退到其他账号」）
-    // → meta.json → 会话暂存 bootstrap_uid（合成快照真实 uid，与 meta 同源；meta.json
-    // 写失败不阻塞合成时的回退依据）→ slot 名（wb-<hash> 池 id ≠ uuid 体系真实 uid，
-    // 仅作最后兜底——回退到它会让三信号确认恒不命中）
+    // → meta.json → 槽内 auth 快照 uid（仅 WorkBuddy 系，issue #267 补强：meta.json
+    // 缺失/uid 为 null 时旧链直接跌落 slot 名 wb-<hash>（池 id ≠ uuid 真实 uid），
+    // 三信号确认恒不命中、切换必然 30s 超时——槽内 auth 快照就是恢复时回写 live 的
+    // 内容，其 uid 即目标账号真实 uuid）→ 会话暂存 bootstrap_uid（合成快照真实 uid，
+    // 与 meta 同源；meta.json 写失败不阻塞合成时的回退依据）→ slot 名（仅作最后
+    // 兜底——回退到它仍会让三信号确认恒不命中）。expect_src 记录实际命中层级，
+    // verify 超时证据行（issue #267）据此直接归因。
+    // 初始值不可达：回退链各层命中即覆写，末位 slot 兜底保证恒有值（防御占位）
+    let mut expect_src = "";
     let mut expect_uid: Option<String> =
         if matches!(sess.prof.app_name, "CodeBuddy" | "CodeBuddy AI") {
             let raw = crate::fs_utils::read_json::<serde_json::Value>(
@@ -1321,6 +1383,9 @@ fn confirm_switch_inner(
         } else {
             None
         };
+    if expect_uid.is_some() {
+        expect_src = "槽内 vscdb genie.userId";
+    }
     if expect_uid.is_none() {
         // trim + 空串过滤对齐 read_slot_meta_uid：外部编辑/半截写入的 "uid":""
         // 若不过滤会变成 Some("")，短路 bootstrap_uid/槽名兜底 → 三信号比对恒
@@ -1334,12 +1399,34 @@ fn confirm_switch_inner(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             });
+        if expect_uid.is_some() {
+            expect_src = "槽位 meta.json";
+        }
+    }
+    if expect_uid.is_none() && !matches!(sess.prof.app_name, "CodeBuddy" | "CodeBuddy AI") {
+        // CodeBuddy 系不消费共享 auth 文件（槽内 auth 快照属 WorkBuddy 登录），
+        // 用它会误指他端账号——沿用 genie.userId fail-closed 语义，不参与兜底
+        expect_uid = auth_file_uid(
+            &sess
+                .prof
+                .profiles_dir
+                .join(slot)
+                .join("auth")
+                .join(slot_auth_name(sess)),
+        );
+        if expect_uid.is_some() {
+            expect_src = "槽内 auth 快照";
+        }
     }
     if expect_uid.is_none() {
         expect_uid = sess.bootstrap_uid.clone();
+        if expect_uid.is_some() {
+            expect_src = "会话 bootstrap_uid";
+        }
     }
     if expect_uid.is_none() {
         expect_uid = Some(slot.to_string());
+        expect_src = "slot 名（池 id，非真实 uid——三信号确认恒不命中）";
     }
     let expect_uid = expect_uid.unwrap_or_default();
     let has_snap_dir = snap_file.parent().map(|p| p.exists()).unwrap_or(false);
@@ -1485,7 +1572,7 @@ fn confirm_switch_inner(
                 if let Ok(j) = serde_json::from_str::<serde_json::Value>(
                     raw.trim_start_matches('\u{feff}'),
                 ) {
-                    if snapshot_uid_of(&j).as_deref() == Some(expect_uid.as_str()) {
+                    if verify_snapshot_uid(&j).as_deref() == Some(expect_uid.as_str()) {
                         return confirm_ok(sess, slot, &expect_uid, sink);
                     }
                 }
@@ -1520,6 +1607,124 @@ fn confirm_switch_inner(
             StepStatus::Warn,
             "30 秒内未确认到目标 uid（客户端可能未启动/未联网），请打开客户端核实",
         );
+    }
+    // 超时归因证据（issue #267）：如实落盘本轮轮询观测到的信号状态——一次运行即可
+    // 区分「客户端结构漂移（skeleton 解析不到 uid，顶层键已变）」「客户端未接受恢复的
+    // 登录态（auth/skeleton 全无更新，停在登录页）」「期望 uid 链兜底失真（落到 slot 名）」
+    // 三类根因；放负责人性提示之后，不打断既有指引文案
+    {
+        let mut ev = format!("verify 超时观测：期望 uid={expect_uid}（来源：{expect_src}）");
+        match std::fs::read_to_string(&snap_file) {
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(
+                raw.trim_start_matches('\u{feff}'),
+            ) {
+                Ok(j) => {
+                    // 区分「严格键序命中」与「深度兜底猜测」：猜测值未必是登录身份，
+                    // 不得以同等置信度指控「客户端已回退」（审查修复 2026-12-14）
+                    let strict_uid = snapshot_uid_of(&j);
+                    let from_deep = strict_uid.is_none();
+                    match strict_uid.or_else(|| deep_uid_of(&j)) {
+                        Some(u) => {
+                            let src = if from_deep {
+                                "（深度兜底猜测，未必是登录身份）"
+                            } else {
+                                ""
+                            };
+                            ev.push_str(&format!(
+                                "；skeleton 快照解析 uid={u}{src}（与期望{}）",
+                                if u == expect_uid {
+                                    "一致"
+                                } else {
+                                    "不一致——客户端可能已回退到其他账号"
+                                }
+                            ));
+                        }
+                        None => {
+                            let hits = deep_uid_hits(&j);
+                            if hits.is_empty() && !j.is_object() {
+                                // 合法 JSON 但顶层非对象（结构漂移极端形态）：如实报类型，
+                                // 不能按对象语义误报「顶层键：<空对象>」
+                                let ty = match j {
+                                    serde_json::Value::Array(_) => "array",
+                                    serde_json::Value::String(_) => "string",
+                                    serde_json::Value::Number(_) => "number",
+                                    serde_json::Value::Bool(_) => "bool",
+                                    _ => "null",
+                                };
+                                ev.push_str(&format!(
+                                    "；skeleton 快照不是 JSON 对象（类型：{ty}），无法按结构解析 uid"
+                                ));
+                            } else if hits.is_empty() {
+                                let mut keys: Vec<String> = j
+                                    .as_object()
+                                    .map(|m| m.keys().cloned().collect())
+                                    .unwrap_or_default();
+                                if let Some(p) = j.get("primary").and_then(|p| p.as_object()) {
+                                    keys.push(format!(
+                                        "primary{{{}}}",
+                                        p.keys().cloned().collect::<Vec<_>>().join(",")
+                                    ));
+                                }
+                                ev.push_str(&format!(
+                                    "；skeleton 快照存在但解析不到 uid（顶层键：{}）",
+                                    if keys.is_empty() {
+                                        "<空对象>".to_string()
+                                    } else {
+                                        keys.join(", ")
+                                    }
+                                ));
+                            } else {
+                                // 多值歧义：报出全部命中键路径（而非仅顶层键），人工可直接定位
+                                let list = hits
+                                    .iter()
+                                    .map(|(p, u)| format!("{p}={u}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                ev.push_str(&format!(
+                                    "；skeleton 快照存在但 uid 键不在已知位置，深度命中 {} 处且值不唯一（未采纳）：{list}",
+                                    hits.len()
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(_) => ev.push_str("；skeleton 快照存在但不是合法 JSON"),
+            },
+            Err(e) if has_snap_dir => {
+                // 按 ErrorKind 区分：只有 NotFound 才能定性「客户端未写/已清理」；
+                // 占用/权限等错误如实报读取失败，否则归因误导人工排查方向
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ev.push_str("；skeleton 快照文件不存在（客户端未写/已清理）");
+                } else {
+                    ev.push_str(&format!(
+                        "；skeleton 快照读取失败（文件可能被客户端占用或权限不足）: {e}"
+                    ));
+                }
+            }
+            Err(_) => ev.push_str("；数据目录无 skeleton 快照目录"),
+        }
+        if check_auth {
+            // 「未知」不得定性为「未重写/已重写」：metadata 或恢复锚点任一读取失败
+            // 都只能如实报未知（审查修复 2026-12-14，双向失真一并消除）
+            let auth_mtime_now = std::fs::metadata(auth_file).and_then(|m| m.modified()).ok();
+            let rewritten = match (auth_mtime_now, restore_mtime) {
+                (Some(t), Some(anchor)) => {
+                    if t != anchor {
+                        "已重写过"
+                    } else {
+                        "未重写过"
+                    }
+                }
+                _ => "重写状态未知（auth mtime 当前值或恢复锚点读取失败）",
+            };
+            ev.push_str(&format!(
+                "；auth 文件 uid={}、客户端{rewritten}",
+                auth_file_uid(auth_file).as_deref().unwrap_or("<缺失/解析失败>")
+            ));
+        } else {
+            ev.push_str("；auth 文件不参与 CodeBuddy 确认（登录真源在槽内 vscdb），未检查");
+        }
+        sink.step("verify", StepStatus::Warn, &ev);
     }
     // 归因（2026-10-30）：客户端日志里出现 invalid_grant / Offline user session /
     // Auth logout marker found → 服务端会话已被注销，本地怎么修都没用，只能重新登录。
@@ -1786,6 +1991,7 @@ mod tests {
             include_indexeddb: false,
             expected_current_uid: String::new(),
             machine_id_override: None,
+            device_id_override: None,
             data_dir: data.clone(),
         };
         args.include_indexeddb = false;
@@ -2407,5 +2613,96 @@ mod tests {
             t0.elapsed()
         );
         let _ = std::fs::remove_dir_all(&sess.data_dir);
+    }
+
+    /// issue #267 回归：槽位 meta.json 缺失/uid 为 null 时，期望 uid 旧链跌落 slot 名
+    /// （wb-<池id> ≠ uuid），三信号恒不命中、切换必然 30s 超时。补强后应取槽内 auth
+    /// 快照的 uid 作为期望，客户端写 skeleton 快照即首轮确认。
+    #[test]
+    fn 确认期望uid_槽内auth快照兜底() {
+        let _guard = test_io_lock();
+        let sess = session(TargetApp::WorkBuddy, "confirm-slotauth");
+        let sink = QuietSink;
+        let target = "a5e7e8f5-0000-4000-8000-000000000002";
+        let slot = "wb-target";
+        let slot_dir = sess.prof.profiles_dir.join(slot);
+        // 槽位只有 auth 快照（meta.json 缺失——旧链会跌落 slot 名 wb-target）
+        std::fs::create_dir_all(slot_dir.join("auth")).unwrap();
+        std::fs::write(
+            slot_dir.join("auth").join(WB_AUTH_FILE_NAME),
+            format!(r#"{{"account":{{"uid":"{target}"}}}}"#),
+        )
+        .unwrap();
+        // 恢复落盘的 auth 文件（uid 已是目标；客户端不会再写它 → mtime 不变）
+        std::fs::create_dir_all(&sess.auth_dir).unwrap();
+        std::fs::write(
+            &sess.auth_file,
+            format!(r#"{{"account":{{"uid":"{target}"}}}}"#),
+        )
+        .unwrap();
+        // 客户端接受恢复的登录态后重写 skeleton 快照
+        let snap = sess
+            .prof
+            .data_dir
+            .join("storage")
+            .join("skeleton")
+            .join("account-snapshot.json");
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap,
+            format!(r#"{{"primary":{{"uid":"{target}","savedAt":1793303935381}}}}"#),
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let r = confirm_switch(&sess, slot, &sink, std::time::SystemTime::now());
+        assert!(
+            matches!(r, VerifyResult::Ok),
+            "槽内 auth 快照 uid 兜底后应首轮确认（修复前期望 uid=slot 名，恒 30s 超时）"
+        );
+        assert!(
+            t0.elapsed().as_secs() < 10,
+            "应在第一个轮询周期内确认，实际 {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&sess.data_dir);
+    }
+
+    /// issue #267 回归：skeleton 结构漂移（uid 不在 primary/顶层旧键）时 verify 侧深度
+    /// 兜底——唯一命中才采纳，多值歧义拒绝；primary/旧键（含 envelope）命中时不走
+    /// 深度兜底；备份链路的 `snapshot_uid_of` 保持严格语义不采用猜测值。
+    #[test]
+    fn 快照uid_深度兜底唯一命中() {
+        let one: serde_json::Value =
+            serde_json::from_str(r#"{"profile":{"user":{"userId":"u-111"}},"extra":1}"#).unwrap();
+        assert_eq!(
+            snapshot_uid_of(&one),
+            None,
+            "严格键序不认非信封嵌套键（备份链路不采用猜测值）"
+        );
+        assert_eq!(verify_snapshot_uid(&one).as_deref(), Some("u-111"));
+        let many: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"uid":"u-1"},"b":{"userId":"u-2"}}"#).unwrap();
+        assert_eq!(verify_snapshot_uid(&many), None, "多值歧义宁可不猜");
+        let primary: serde_json::Value = serde_json::from_str(
+            r#"{"primary":{"uid":"u-main"},"other":{"uid":"u-x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_snapshot_uid(&primary).as_deref(),
+            Some("u-main"),
+            "primary/旧键命中时不得受深度兜底干扰"
+        );
+        // 大小写变体键同属 uid 语义（仅 verify 侧深度兜底）
+        let case: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"UID":"u-case"}}"#).unwrap();
+        assert_eq!(verify_snapshot_uid(&case).as_deref(), Some("u-case"));
+        // 同值多键按值去重后仍视为唯一命中
+        let dup: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"uid":"u-same"},"b":{"userId":"u-same"}}"#).unwrap();
+        assert_eq!(verify_snapshot_uid(&dup).as_deref(), Some("u-same"));
+        // 旧键（auth 信封）优先于深度兜底
+        let legacy: serde_json::Value =
+            serde_json::from_str(r#"{"auth":{"uid":"u-old"},"deep":{"uid":"u-deep"}}"#).unwrap();
+        assert_eq!(verify_snapshot_uid(&legacy).as_deref(), Some("u-old"));
     }
 }

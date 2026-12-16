@@ -3,8 +3,12 @@ import { FolderSearch, Save, Clock3, MapPin, ShieldCheck, RefreshCw, Timer, Coin
 import PageHeader from '../../components/PageHeader';
 import { Badge } from '../../components/ui';
 import { api } from '../../lib/tauri';
+import { DOUBAO_RENEW_STATUS_LABELS } from '../../lib/doubaoRenewStatus';
 import { useAppStore } from '../../store';
 import type { AppLocate, DoubaoRenewSummary } from '../../types';
+
+/** 续期巡检状态中文映射（共享口径见 lib/doubaoRenewStatus.ts） */
+const RENEW_STATUS_LABEL = DOUBAO_RENEW_STATUS_LABELS;
 
 /** 豆包环境配置：应用位置配置 + 会话保活 + 会员额度接口 */
 export default function DoubaoSettings() {
@@ -742,7 +746,7 @@ export default function DoubaoSettings() {
                 <div className="max-h-40 space-y-0.5 overflow-auto font-mono text-xs text-slate-500 dark:text-zinc-400">
                   {summary.accounts.map((a) => (
                     <div key={a.user_id}>
-                      {a.user_id}: {a.status}
+                      {a.user_id}: {RENEW_STATUS_LABEL[a.status] ?? a.status}
                       {a.detail ? `（${a.detail}）` : ''}
                       {a.renewed ? ' · 已续期' : ''}
                     </div>

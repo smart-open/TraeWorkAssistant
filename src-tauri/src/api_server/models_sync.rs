@@ -234,6 +234,70 @@ fn normalize_order(mut fetched: Vec<ModelOption>) -> Vec<ModelOption> {
     fetched
 }
 
+/// 单账号原始拉取（fetch_official 与探针 probe_trae_model_list_full 共用）：
+/// 重放 batch_get_detail_param，返回原始响应文本；失败 Err 含状态码与截断 body。
+/// 项目未启用 ureq 的 proxy-from-env feature：Agent 默认直连，
+/// 不读环境变量/系统代理，不会被本地 MITM 代理拦截形成循环
+fn fetch_raw_text(jwt_clean: &str, device_id: &str, machine_id: &str) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(30))
+        .build();
+    // 请求形态 = 客户端 Agent 聊天选择器的真实请求（2026-09-19 抓包固化）：
+    // 7 函数 + access_type=0。经验证 config_name="" 与客户端原样（带当前模型名）
+    // 返回完全相同的模型集合；旧 9 函数/access_type=1 形态返回的是另一视图
+    // （缺 kimi-k2.8-preview/qwen3.8-flash，且 invis 标志按错误语境计算）
+    let body = json!({
+        "functions": [
+            "builder", "builder_v3", "chat_v3", "code_reviewer",
+            "code_review_summary", "refactor", "solo_agent"
+        ],
+        "agent_type": "solo_agent",
+        "current_config_info": { "config_name": "", "is_custom_model": false },
+        "mode_type": 0,
+        "access_type": 0,
+        "ab_force_vids": "",
+        "ab_autotest_advanced_mode": 0,
+        "show_custom_model": true,
+    });
+
+    let resp = agent
+        .post("https://api5-normal.mchost.guru/api/ide/v1/batch_get_detail_param")
+        .set("Content-Type", "application/json")
+        .set("Request-Traffic-Type", "prod")
+        .set("User-Agent", "TraeClient/TTNet")
+        .set("x-app-id", super::APP_ID)
+        .set("x-app-version", "default")
+        .set("x-app-version-code", &super::IDE_VERSION_CODE.to_string())
+        .set("x-bridge-transport", "aha")
+        .set("x-device-brand", "CREFG-XX")
+        .set("x-device-cpu", "Intel")
+        .set("x-device-id", device_id)
+        .set("x-device-type", "windows")
+        .set("x-ide-token", jwt_clean)
+        .set("x-ide-version", &super::IDE_VERSION)
+        .set("x-ide-version-code", &super::IDE_VERSION_CODE.to_string())
+        .set("x-ide-version-type", "stable")
+        .set("x-lgw-req-sdk-type", "3")
+        .set("x-machine-id", machine_id)
+        .set("x-os-version", "Windows 11 Home China")
+        .set("package-type", "stable_cn")
+        .set("x-lscbd-aid", "787976")
+        .set("x-lscbd-platform", "windows")
+        .set("app-version", &super::IDE_VERSION)
+        .set("x-ss-dp", "787976")
+        .send_json(body);
+
+    match resp {
+        Ok(r) => into_string(r),
+        Err(ureq::Error::Status(code, r)) => {
+            // 401 等：交由调用方换账号重试
+            let detail = into_string(r).unwrap_or_default();
+            Err(format!("HTTP {code}: {}", detail.chars().take(160).collect::<String>()))
+        }
+        Err(e) => Err(format!("请求失败: {e}")),
+    }
+}
+
 /// 重放 batch_get_detail_param 拉取官网最新模型列表并落盘
 /// `accounts` 由调用方预先经 vault 解密（含明文 jwt）
 pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<ModelOption>, String> {
@@ -259,31 +323,10 @@ pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<Mod
         return Err("没有可用账号（缺少 JWT），请先在账号管理中添加账号".into());
     }
 
-    // 项目未启用 ureq 的 proxy-from-env feature：Agent 默认直连，
-    // 不读环境变量/系统代理，不会被本地 MITM 代理拦截形成循环
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(30))
-        .build();
-    // 请求形态 = 客户端 Agent 聊天选择器的真实请求（2026-09-19 抓包固化）：
-    // 7 函数 + access_type=0。经验证 config_name="" 与客户端原样（带当前模型名）
-    // 返回完全相同的模型集合；旧 9 函数/access_type=1 形态返回的是另一视图
-    // （缺 kimi-k2.8-preview/qwen3.8-flash，且 invis 标志按错误语境计算）
-    let body = json!({
-        "functions": [
-            "builder", "builder_v3", "chat_v3", "code_reviewer",
-            "code_review_summary", "refactor", "solo_agent"
-        ],
-        "agent_type": "solo_agent",
-        "current_config_info": { "config_name": "", "is_custom_model": false },
-        "mode_type": 0,
-        "access_type": 0,
-        "ab_force_vids": "",
-        "ab_autotest_advanced_mode": 0,
-        "show_custom_model": true,
-    });
-
     let mut last_err = String::new();
     let mut parsed: Option<Vec<ModelOption>> = None;
+    let mut accepted_diag: Option<FilterDiag> = None;
+    let mut empty_diag: Option<FilterDiag> = None;
     for (account, device_id, machine_id) in &candidates {
         // 存储惯例：jwt 可能带 `Cloud-IDE-JWT ` 前缀（自动捕获/本地抓取/刷新链路均
         // 规范化为带前缀写入）。mchost.guru 网关的 x-ide-token 只接受裸 JWT，
@@ -292,51 +335,26 @@ pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<Mod
         // 时的 strip_prefix 行为。
         let jwt_raw = account.jwt.trim();
         let jwt_clean = jwt_raw.strip_prefix("Cloud-IDE-JWT ").unwrap_or(jwt_raw).trim();
-        let resp = agent
-            .post("https://api5-normal.mchost.guru/api/ide/v1/batch_get_detail_param")
-            .set("Content-Type", "application/json")
-            .set("Request-Traffic-Type", "prod")
-            .set("User-Agent", "TraeClient/TTNet")
-            .set("x-app-id", super::APP_ID)
-            .set("x-app-version", "default")
-            .set("x-app-version-code", &super::IDE_VERSION_CODE.to_string())
-            .set("x-bridge-transport", "aha")
-            .set("x-device-brand", "CREFG-XX")
-            .set("x-device-cpu", "Intel")
-            .set("x-device-id", device_id)
-            .set("x-device-type", "windows")
-            .set("x-ide-token", jwt_clean)
-            .set("x-ide-version", &super::IDE_VERSION)
-            .set("x-ide-version-code", &super::IDE_VERSION_CODE.to_string())
-            .set("x-ide-version-type", "stable")
-            .set("x-lgw-req-sdk-type", "3")
-            .set("x-machine-id", machine_id)
-            .set("x-os-version", "Windows 11 Home China")
-            .set("package-type", "stable_cn")
-            .set("x-lscbd-aid", "787976")
-            .set("x-lscbd-platform", "windows")
-            .set("app-version", &super::IDE_VERSION)
-            .set("x-ss-dp", "787976")
-            .send_json(body.clone());
-
-        match resp {
-            Ok(r) => match into_string(r) {
-                Ok(text) => match parse_official(&text) {
-                    Ok(list) if !list.is_empty() => {
+        match fetch_raw_text(jwt_clean, device_id, machine_id) {
+            Ok(text) => match parse_official_diag(&text) {
+                Ok((list, diag)) => {
+                    if !list.is_empty() {
                         parsed = Some(list);
+                        accepted_diag = Some(diag);
                         break;
                     }
-                    Ok(_) => last_err = "官网返回模型列表为空".into(),
-                    Err(e) => last_err = e,
-                },
+                    // 全部被过滤也留诊断：区分「服务端未下发」与「本地过滤全杀」（issue #262）
+                    empty_diag.get_or_insert(diag);
+                    last_err = "官网返回模型列表为空".into();
+                }
                 Err(e) => last_err = e,
             },
-            Err(ureq::Error::Status(code, r)) => {
-                // 401 等：换下一个账号重试
-                let detail = into_string(r).unwrap_or_default();
-                last_err = format!("HTTP {code}: {}", detail.chars().take(160).collect::<String>());
-            }
-            Err(e) => last_err = format!("请求失败: {e}"),
+            Err(e) => last_err = e,
+        }
+    }
+    if parsed.is_none() {
+        if let Some(d) = empty_diag {
+            crate::fs_utils::app_log(data_dir, &format!("官网模型同步解析为空：{}", d.summary()));
         }
     }
 
@@ -357,9 +375,12 @@ pub fn fetch_official(data_dir: &Path, accounts: AccountsFile) -> Result<Vec<Mod
     crate::store::db(data_dir).kv_set("api_models", &list)?;
     // 写路径显式失效（批次 A）：官网同步结果即时生效
     super::config_cache::invalidate(data_dir, "api_models");
-    fs_utils::app_log(
+    let diag_line = accepted_diag
+        .map(|d| d.summary())
+        .unwrap_or_else(|| "无过滤诊断".into());
+    crate::fs_utils::app_log(
         data_dir,
-        &format!("官网模型列表同步成功: {} 个模型", list.len()),
+        &format!("官网模型列表同步成功: {} 个模型；{}", list.len(), diag_line),
     );
     Ok(list)
 }
@@ -474,11 +495,71 @@ const PRIMARY_FUNCTIONS: [&str; 4] = ["solo_agent", "chat_v3", "builder", "build
 /// 实测覆盖 98 模型 × 4 视图与客户端两张选择器截图零误差。
 const CONTEXT_MAX_MIN: u64 = 250_000;
 
+/// 过滤诊断（issue #262）：按剔除原因计数，「同步不全」类问题可直接对照
+/// 服务端原始返回定位丢在哪一层（探针与 fetch_official 成功/为空日志共用）。
+/// 代际与 invis 两类附样例 id（代际样例含 max 值），其余计数即可定位
+#[derive(Default)]
+struct FilterDiag {
+    accepted: usize,
+    internal: usize,
+    custom_echo: usize,
+    invisible: usize,
+    switch_off: usize,
+    label_empty: usize,
+    /// 代际阈值剔除总数（与样例解耦：样例封顶 16 条，计数不失真）
+    gen_count: usize,
+    /// "id(max=200000)" / "id(max=缺失)" 形态样例（封顶 16 条）
+    gen_filtered: Vec<String>,
+    invisible_ids: Vec<String>,
+}
+
+impl FilterDiag {
+    fn summary(&self) -> String {
+        let samples = |v: &[String], total: usize| -> String {
+            if v.is_empty() {
+                return String::new();
+            }
+            let mut s = format!(" [{}]", v.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
+            if total > 8 {
+                s.push_str(&format!(" 等{total}个"));
+            }
+            s
+        };
+        let mut s = format!(
+            "过滤诊断: 收录 {} | internal={} custom={} invis={} switch={} label空={} 代际阈值={}",
+            self.accepted,
+            self.internal,
+            self.custom_echo,
+            self.invisible,
+            self.switch_off,
+            self.label_empty,
+            self.gen_count
+        );
+        let g = samples(&self.gen_filtered, self.gen_count);
+        if !g.is_empty() {
+            s.push_str(" 代际剔除样本");
+            s.push_str(&g);
+        }
+        let i = samples(&self.invisible_ids, self.invisible);
+        if !i.is_empty() {
+            s.push_str(" invis样本");
+            s.push_str(&i);
+        }
+        s
+    }
+}
+
+/// 旧签名兼容包装（现仅测试使用，标注 cfg(test) 避免 dead_code），诊断版见 parse_official_diag
+#[cfg(test)]
+fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
+    parse_official_diag(text).map(|(list, _)| list)
+}
+
 /// 解析 batch_get_detail_param 响应：跨 function 合并、按客户端可见性过滤、去重。
 /// 合并时按 PRIMARY_FUNCTIONS 优先级记录来源视图到 `function` 字段（该 function 名
 /// 即上游 llm_utils_chat 接受的请求值）——官方新上架模型路由免改代码的数据来源；
 /// 带 __dev 内部名的条目视为「可调用实证」，替换分支以提供最终胜出条目的视图为准
-fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
+fn parse_official_diag(text: &str) -> Result<(Vec<ModelOption>, FilterDiag), String> {
     let root: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("解析失败: {e}"))?;
     let fcs = root
         .get("function_configs")
@@ -497,6 +578,7 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
 
     let mut result: Vec<ModelOption> = Vec::new();
     let mut seen: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut diag = FilterDiag::default();
     for fc in ordered_fns {
         let Some(items) = fc.get("config_info_list").and_then(|v| v.as_array()) else {
             continue;
@@ -505,6 +587,7 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
         for ci in items {
             let id = ci.get("config_name").and_then(|v| v.as_str()).unwrap_or("").trim();
             if id.is_empty() || is_internal(id) {
+                diag.internal += 1;
                 continue;
             }
             // 自定义模型回显剔除：用户自建（custom_* 前缀）与服务端自定义预设
@@ -518,12 +601,18 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
                     .and_then(|v| v.as_array())
                     .map_or(false, |a| !a.is_empty())
             {
+                diag.custom_echo += 1;
                 continue;
             }
             if ci.get("is_invisible_to_user").and_then(|v| v.as_bool()).unwrap_or(false) {
+                diag.invisible += 1;
+                if diag.invisible_ids.len() < 16 {
+                    diag.invisible_ids.push(id.to_string());
+                }
                 continue;
             }
             if ci.get("config_switch").and_then(|v| v.as_bool()) == Some(false) {
+                diag.switch_off += 1;
                 continue;
             }
             let label = ci
@@ -533,6 +622,7 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
                 .unwrap_or("")
                 .trim();
             if label.is_empty() {
+                diag.label_empty += 1;
                 continue;
             }
             // 当代代际判定（客户端可见性核心规则，见 CONTEXT_MAX_MIN 注释）
@@ -541,6 +631,13 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
                 .and_then(|c| c.get("max"))
                 .and_then(|v| v.as_u64());
             if ctx_max.map_or(true, |m| m < CONTEXT_MAX_MIN) {
+                diag.gen_count += 1;
+                if diag.gen_filtered.len() < 16 {
+                    let max = ctx_max
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "缺失".into());
+                    diag.gen_filtered.push(format!("{id}(max={max})"));
+                }
                 continue;
             }
             let has_dev = ci
@@ -595,7 +692,8 @@ fn parse_official(text: &str) -> Result<Vec<ModelOption>, String> {
             }
         }
     }
-    Ok(result)
+    diag.accepted = result.len();
+    Ok((result, diag))
 }
 
 #[cfg(test)]
@@ -957,5 +1055,128 @@ mod tests {
         let (_, ctx2, ctx_max2, _, _) = extract_meta(&ci_max_only);
         assert_eq!(ctx2, None, "仅 max 时 dev 槽为 None，不回落声明值");
         assert_eq!(ctx_max2, Some(1_000_000));
+    }
+
+    // ==================== 探针（ignored，需真实凭证） ====================
+
+    /// 过滤诊断计数与样例封顶（issue #262）：gen_count 计数不受样例 16 条封顶影响，
+    /// summary 的「等N个」反映真实总数而非样例数
+    #[test]
+    fn parse_official_diag_counts_and_sample_cap() {
+        let mut items = Vec::new();
+        for i in 0..20 {
+            items.push(serde_json::json!({
+                "config_name": format!("legacy-{i}"),
+                "display_config": { "display_name": format!("Legacy-{i}") },
+                "context_window_tokens": { "max": 100000 }
+            }));
+        }
+        items.push(serde_json::json!({
+            "config_name": "hidden-one",
+            "is_invisible_to_user": true,
+            "display_config": { "display_name": "Hidden" }
+        }));
+        items.push(serde_json::json!({
+            "config_name": "glm-5.3",
+            "display_config": { "display_name": "GLM-5.3" },
+            "context_window_tokens": { "dev": 200000, "max": 1000000 },
+            "model_detail_list": [{ "model_name": "glm-5.3__dev" }]
+        }));
+        let text = serde_json::json!({
+            "function_configs": [{ "function": "solo_agent", "config_info_list": items }]
+        })
+        .to_string();
+        let (list, diag) = parse_official_diag(&text).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(diag.gen_count, 20, "计数不受样例封顶影响");
+        assert_eq!(diag.gen_filtered.len(), 16, "样例封顶 16 条");
+        assert_eq!(diag.invisible, 1);
+        let s = diag.summary();
+        assert!(s.contains("代际阈值=20"), "{s}");
+        assert!(s.contains("等20个"), "{s}");
+        assert!(s.contains("invis样本 [hidden-one]"), "{s}");
+    }
+
+    /// 探针（issue #262）：batch_get_detail_param 原始响应全量落盘
+    /// `<仓库根>/temp/trae_model_list_full.json` + 过滤诊断打印 + FlashX 条目检索。
+    /// 背景：GLM-5.3-FlashX 在 Trae Work 选择器可见但「同步官网模型」不收录，
+    /// 需原始 JSON 判定丢在服务端未下发 / invis / 代际阈值（CONTEXT_MAX_MIN）哪一层。
+    /// 运行：cargo test probe_trae_model_list_full -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn probe_trae_model_list_full() {
+        let state = crate::state::AppState::new().expect("构造 AppState 失败");
+        let accounts = crate::vault::load_accounts(&state);
+        let device_map: DeviceMap =
+            crate::store::docs::device_map_load(&crate::store::db(&state.data_dir));
+        let (jwt, device_id, machine_id) = accounts
+            .accounts
+            .iter()
+            .filter(|a| !a.jwt.trim().is_empty())
+            .find_map(|a| {
+                let uid = a.user_id.as_deref()?.to_string();
+                Some((
+                    a.jwt.trim().to_string(),
+                    device_map
+                        .get(&uid)
+                        .map(|d| d.device_id.clone())
+                        .unwrap_or_default(),
+                    super::super::pool::seeded_hex(64, &uid, "mach"),
+                ))
+            })
+            .expect("无可用 Trae 账号（vault 被锁或池空）");
+        let jwt_clean = jwt
+            .strip_prefix("Cloud-IDE-JWT ")
+            .unwrap_or(&jwt)
+            .trim()
+            .to_string();
+        let text = fetch_raw_text(&jwt_clean, &device_id, &machine_id).expect("拉取失败");
+        println!("原始响应 bytes={}", text.len());
+
+        let out_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../temp/trae_model_list_full.json");
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&out_path, text.as_bytes()).expect("写盘失败");
+        println!("全量 JSON 已落盘: {}", out_path.display());
+
+        let (list, diag) = parse_official_diag(&text).expect("解析失败");
+        println!("收录 {} 个；{}", list.len(), diag.summary());
+
+        // FlashX 检索（大小写不敏感）：命中则打印该条目关键字段，判定丢弃层
+        let root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut hits = 0usize;
+        if let Some(fcs) = root.get("function_configs").and_then(|v| v.as_array()) {
+            for fc in fcs {
+                let fname = fc.get("function").and_then(|f| f.as_str()).unwrap_or("");
+                if let Some(items) = fc.get("config_info_list").and_then(|v| v.as_array()) {
+                    for ci in items {
+                        let id = ci.get("config_name").and_then(|v| v.as_str()).unwrap_or("");
+                        let label = ci
+                            .pointer("/display_config/display_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if id.to_lowercase().contains("flashx")
+                            || label.to_lowercase().contains("flashx")
+                        {
+                            hits += 1;
+                            println!(
+                                "\n[flashx 命中] function={fname} config_name={id} label={label}\n{}",
+                                serde_json::to_string_pretty(ci).unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if hits == 0 {
+            println!(
+                "\n原始响应中不含 flashx（config_name/display_name 均无）——\
+                 该模型未被本请求视图下发，或服务端对该账号未开放"
+            );
+        } else {
+            println!("\nflashx 命中 {hits} 处（详情见上方）");
+        }
     }
 }

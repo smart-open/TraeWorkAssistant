@@ -3,7 +3,8 @@
 //! 实测结论（2026-09-08，Doubao Chromium 147）：桌面客户端的 cookie 值在 Chromium os_crypt
 //! 之下还有一层客户端级加密——v10/DPAPI + AES-256-GCM 解出的明文仍为二进制密文（非 ASCII），
 //! 无法离线得到明文 sessionid。因此：
-//! - 续期主路径 = PS 桥 KeepAlive（启动豆包让客户端自己联网滑动续期）；
+//! - 续期主路径 = KeepAlive（启动豆包让客户端自己联网滑动续期；PS 桥已随 switcher
+//!   Rust 化退役，现为进程内直调）；
 //! - 巡检对池内**明文 sessionid 凭证**生效（手动录入 / 代理抓包自动回写，两者同为明文）；
 //! - cookie 解密能力保留为**诊断**用途（校验 User Data / 快照 Local State+Cookies 是否完整可解）。
 //!
@@ -639,7 +640,9 @@ fn merge_diffs_into_pool(latest: &mut Value, changes: &[(String, Vec<(String, Va
 // ── 主入口 ─────────────────────────────────────────────────────────────────
 
 /// 续期巡检主入口（对齐 python main）：诊断 + （可选）网络续期巡检，
-/// 结果写 data/doubao_renew_result.json，返回 summary JSON（前端/CLI 消费契约同款）。
+/// 结果落 SQLite kv `doubao_renew_result`（2026-12 审查 P3-8 文档漂移修正：
+/// 原 data/doubao_renew_result.json 文件已随 SQLite 化退役），返回 summary JSON
+/// （前端/CLI 消费契约同款）。
 pub fn run(state: &AppState, sync_only: bool, url_override: Option<&str>) -> Result<Value, String> {
     let mut logs: Vec<String> = Vec::new();
     // 保活端点：命令行 > settings.doubao_renew_url > 默认首页

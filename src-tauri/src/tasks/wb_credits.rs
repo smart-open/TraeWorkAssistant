@@ -549,6 +549,93 @@ fn empty_packages_message(source: &str, top_level_balance: bool) -> String {
     }
 }
 
+/// 余额与包明细合计的差额判定阈值（issue #260）：低于 1 积分视为浮点/舍入噪声，
+/// 不触发旧接口补明细与差额标注。
+const UNPACKED_DIFF_EPS: f64 = 1.0;
+
+/// 包明细剩余合计（issue #260 差额诊断用；remaining 缺失按 0 计）。
+fn packages_remaining_sum(pkgs: &[Value]) -> f64 {
+    pkgs.iter()
+        .filter_map(|p| p.get("remaining").and_then(Value::as_f64))
+        .sum()
+}
+
+/// 补充包去重（纯函数，单测锁定）：code 相同跳过；code 缺失按 (name, remaining)
+/// 兜底去重；剩余 ≤ 0 不补。两遍处理（编码身份优先）：先收全部带 code 候选，
+/// 再收无 code 候选——旧接口响应内部也可能同包出现两次（一次带 code 一次不带），
+/// 候选自身必须相互去重，否则同一真实包重复补充、Σ包明细虚高误报差额。
+fn dedup_supplement_candidates(existing: &[Value], candidates: Vec<Value>) -> Vec<Value> {
+    fn code_of(p: &Value) -> Option<&str> {
+        p.get("code").and_then(Value::as_str).filter(|c| !c.is_empty())
+    }
+    fn name_key(p: &Value) -> String {
+        format!(
+            "{}|{:.2}",
+            p.get("name").and_then(Value::as_str).unwrap_or(""),
+            p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0)
+        )
+    }
+    fn usable(p: &Value) -> bool {
+        p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+    }
+    let mut seen_codes: std::collections::HashSet<String> = existing
+        .iter()
+        .filter_map(|p| code_of(p).map(String::from))
+        .collect();
+    let mut seen_named: std::collections::HashSet<String> =
+        existing.iter().map(name_key).collect();
+    let mut out = Vec::new();
+    // 第一遍：带 code 候选（与 existing 同 code 跳过；与 existing/已收候选同
+    // (name,remaining) 也跳过——同一真实包已在表内，补入即重复计数）
+    for p in candidates.iter() {
+        if !usable(p) {
+            continue;
+        }
+        if let Some(c) = code_of(p) {
+            if seen_codes.contains(c) || seen_named.contains(&name_key(p)) {
+                continue;
+            }
+            seen_codes.insert(c.to_string());
+            seen_named.insert(name_key(p));
+            out.push(p.clone());
+        }
+    }
+    // 第二遍：无 code 候选按 (name,remaining) 兜底去重（带 code 的已在第一遍处理）
+    for p in candidates.into_iter() {
+        if !usable(&p) || code_of(&p).is_some() {
+            continue;
+        }
+        let key = name_key(&p);
+        if seen_named.contains(&key) {
+            continue;
+        }
+        seen_named.insert(key);
+        out.push(p);
+    }
+    out
+}
+
+/// issue #260 差额补充：余额 > Σ包明细（上游只给部分包打 PackageCode，其余积分只
+/// 存在于 summary 分类汇总行/聚合容量，paid/free 回查又不覆盖）时，用旧接口
+/// （v2 get-user-resource）再解析一轮——旧接口在无 coded 明细时保留无 code 真实包，
+/// 可补齐 paid/free 未覆盖的包。剩余 ≤ 0 的包不补（已用完无到期提醒价值，与主链路
+/// 同口径）；失败静默——差额另由 message/日志透出，此处失败不新增噪声。
+fn supplement_from_legacy(
+    agent: &ureq::Agent,
+    headers: &[(String, String)],
+    old_url: &str,
+    existing: &[Value],
+) -> Vec<Value> {
+    let (status, body) = wb_common::post_json(agent, old_url, headers, &old_body());
+    if status != 200 {
+        return vec![];
+    }
+    let Some(b) = body.filter(|b| b.is_object()) else {
+        return vec![];
+    };
+    dedup_supplement_candidates(existing, packages_from(&b))
+}
+
 /// 旧接口参数（F-20 回退路径）
 fn old_body() -> Value {
     json!({
@@ -878,7 +965,7 @@ fn fetch_account(state: &AppState, agent: &ureq::Agent, acct: &Value) -> Value {
             "packages": [], "source": "none",
         });
     }
-    let (pkgs, balance, source, _new_creds, diag) = fetch_credits_once(state, agent, &aid, &creds);
+    let (pkgs, balance, source, new_creds, diag) = fetch_credits_once(state, agent, &aid, &creds);
     // new_creds 已由 refresh_token_once_locked 内部落库（H-1），此处无须再 save
     if pkgs.is_empty() && balance.is_none() {
         return json!({
@@ -895,19 +982,12 @@ fn fetch_account(state: &AppState, agent: &ureq::Agent, acct: &Value) -> Value {
         );
     }
     // ok=true 但包明细为空 → message 诚实标注（前端状态列透出；正常账号恒 null）
-    let empty_msg = if pkgs.is_empty() && balance.is_some() {
-        json!(
-            empty_packages_message(
-                source,
-                diag.as_ref()
-                    .and_then(|d| d.get("top_level_balance"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            )
-        )
-    } else {
-        Value::Null
-    };
+    let empty_packages = pkgs.is_empty() && balance.is_some();
+    let empty_diag_top_level = diag
+        .as_ref()
+        .and_then(|d| d.get("top_level_balance"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut pkgs = pkgs;
     let balance = balance.unwrap_or_else(|| {
         pkgs.iter()
@@ -916,9 +996,48 @@ fn fetch_account(state: &AppState, agent: &ureq::Agent, acct: &Value) -> Value {
     });
     // 明细收尾：体验版到期按自然月重算 → 按到期升序 → expire_soon（顺序即语义）
     finalize_packages(&mut pkgs, now_secs() as i64);
+    // issue #260 差额兜底：余额 > Σ包明细（上游只给部分包打 PackageCode，其余积分只
+    // 存在于 summary 分类汇总行/聚合容量）→ 旧接口补一轮明细；仍有差额时 message
+    // 诚实标注（前端状态列透出 + 到期日历补汇总条目），不再静默少显。
+    // 频控权衡：差额账号每轮实时刷新都会多发一次 legacy 请求（CACHE_TTL ≥10min +
+    // 后台节流兜底）；上游稳定不打 code 时该请求恒空——「已知补不齐」的短周期记忆
+    // 收益有限，暂不做。
+    let mut diff_msg: Option<String> = None;
+    if balance - packages_remaining_sum(&pkgs) > UNPACKED_DIFF_EPS {
+        // 优先用主链路刷新后的凭证（new_creds）：中途刷新过 token 时旧凭证已失效，
+        // 用它补明细只会 401 静默失败、误报差额
+        let supp_creds = new_creds.as_ref().unwrap_or(&creds);
+        let headers = wb_common::build_auth_headers(supp_creds, true);
+        let old_url = billing_urls(&supp_creds.domain).3;
+        let extra = supplement_from_legacy(agent, &headers, &old_url, &pkgs);
+        let supplemented = !extra.is_empty();
+        if supplemented {
+            pkgs.extend(extra);
+            // 追加包同样要过收尾三步（体验版重算/到期升序/expire_soon）
+            finalize_packages(&mut pkgs, now_secs() as i64);
+        }
+        let diff = balance - packages_remaining_sum(&pkgs);
+        // 包全空且补充无果时保留 issue #179 的专用 message（local_quota 降级/形状
+        // 变化文案更具体），其余差额形态（含补充后仍有残余）用 #260 差额文案
+        if diff > UNPACKED_DIFF_EPS && (!empty_packages || supplemented) {
+            let msg = format!(
+                "余额 {balance:.2} 与积分包明细合计 {sum:.2} 存在 {diff:.2} 差额（上游未下发对应逐包明细，到期日历以汇总条目兜底）",
+                sum = balance - diff,
+            );
+            fs_utils::app_log(&state.data_dir, &format!("[wb-credits] {name}({aid}) {msg}"));
+            diff_msg = Some(msg);
+        }
+    }
+    let message = match diff_msg {
+        Some(m) => json!(m),
+        // 按补充后的实际状态判定（empty_packages 是补充前的旧值：补充成功补齐差额
+        // 时包明细已非空，不能再报「包明细为空」文案）；balance 此处恒为 Some
+        None if pkgs.is_empty() => json!(empty_packages_message(source, empty_diag_top_level)),
+        None => Value::Null,
+    };
     json!({
         "user_id": aid, "name": name, "ok": true, "balance": balance,
-        "message": empty_msg, // 正常账号 null；包明细空时诚实标注（issue #179）
+        "message": message, // 正常账号 null；包明细空（issue #179）/不全（issue #260）时诚实标注
         "packages": pkgs, "source": source, "fetched_at": fs_utils::now_ts(),
     })
 }
@@ -1563,6 +1682,60 @@ mod wb_credits_tests {
         assert!(empty_packages_message("local_quota", false).contains("本机客户端兜底"));
         assert!(empty_packages_message("cloud", true).contains("上游响应形状可能变化"));
         assert!(empty_packages_message("cloud", false).contains("app.log"));
+    }
+
+    // ── issue #260 差额兜底：剩余合计 / 补充包去重 ─────────────────────
+
+    #[test]
+    fn packages_remaining_sum_sums_remaining_and_treats_missing_as_zero() {
+        let pkgs = vec![
+            json!({"name": "a", "remaining": 500.0}),
+            json!({"name": "b", "remaining": 60.25}),
+            json!({"name": "c"}), // remaining 缺失按 0
+        ];
+        assert!((packages_remaining_sum(&pkgs) - 560.25).abs() < 1e-9);
+        assert_eq!(packages_remaining_sum(&[]), 0.0);
+    }
+
+    #[test]
+    fn dedup_supplement_candidates_skips_dup_and_drained() {
+        let existing = vec![
+            json!({"name": "CodeBuddy个人体验版", "code": "p_free", "remaining": 500.0}),
+        ];
+        let candidates = vec![
+            // 同 code：跳过（上游两接口同包）
+            json!({"name": "体验版", "code": "p_free", "remaining": 500.0}),
+            // 同 (name, remaining) 且无 code：兜底去重跳过
+            json!({"name": "CodeBuddy个人体验版", "remaining": 500.0}),
+            // 已用完：不补
+            json!({"name": "旧包", "remaining": 0.0}),
+            // 新包：保留
+            json!({"name": "裂变包", "remaining": 1200.0}),
+            // 同名不同剩余：视为新包保留（弱键允许的误放行，宁多勿少显）
+            json!({"name": "CodeBuddy个人体验版", "remaining": 186.5}),
+        ];
+        let out = dedup_supplement_candidates(&existing, candidates);
+        assert_eq!(out.len(), 2, "只保留 裂变包 与 同名不同剩余 两条");
+        assert_eq!(out[0]["name"], json!("裂变包"));
+        assert_eq!(out[1]["remaining"], json!(186.5));
+    }
+
+    #[test]
+    fn dedup_supplement_candidates_dedupes_within_candidates() {
+        // 旧接口响应内部同包出现两次（一次带 code 一次不带）→ 只保留编码版一条；
+        // 无 code 候选相互去重；编码候选优于命名冲突（先收带 code 版）
+        let existing = vec![json!({"name": "A", "code": "c1", "remaining": 100.0})];
+        let candidates = vec![
+            json!({"name": "B", "code": "c2", "remaining": 50.0}),
+            json!({"name": "B", "remaining": 50.0}),
+            json!({"name": "B", "code": "c2", "remaining": 50.0}),
+            json!({"name": "C", "remaining": 7.0}),
+            json!({"name": "C", "remaining": 7.0}),
+        ];
+        let out = dedup_supplement_candidates(&existing, candidates);
+        assert_eq!(out.len(), 2, "只保留编码版 B 与 C");
+        assert_eq!(out[0]["code"], json!("c2"));
+        assert_eq!(out[1]["name"], json!("C"));
     }
 
     // ── 并发取数 / SWR 缓存三态（2026-10-08 提速修订）────────────────────

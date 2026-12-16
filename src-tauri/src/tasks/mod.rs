@@ -193,6 +193,7 @@ pub fn doubao_keepalive_skip_reason(state: &AppState) -> Option<String> {
         include_indexeddb: false,
         expected_current_uid: String::new(),
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let mut sess = crate::switcher::Session::new(&args);
@@ -723,6 +724,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                         include_indexeddb: false,
                         expected_current_uid: String::new(),
                         machine_id_override: None,
+                        device_id_override: None,
                         data_dir: state.data_dir.clone(),
                     },
                     &sink,

@@ -97,6 +97,7 @@ fn keepalive_one(
         // switcher 内置的 current_account.txt 基础守卫仍生效）
         expected_current_uid: String::new(),
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let sink = LogSink::new(&state.data_dir);

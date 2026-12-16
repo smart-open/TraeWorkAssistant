@@ -75,6 +75,12 @@ pub struct AccountView {
     /// 共享标签 tag id 列表（从 account_tags 表联表填充，不落账号持久化结构，D3）
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// 积分快照文件级采集时间（remaining_credits.json updated_at，Unix 秒；
+    /// 一次刷新全量写入，对全体条目生效。调度中心 reserve 新鲜度判定数据源，
+    /// 与后端池装配同源（issue #261：此前前端拿不到该字段，reserve > 0 时
+    /// Trae 节点可用账号恒显示「快照未知」）
+    #[serde(default)]
+    pub credits_fetched_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]

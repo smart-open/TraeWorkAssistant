@@ -909,6 +909,15 @@ pub fn refresh_token_once_ex(
     (Some(out), RefreshFail::NoRefreshToken, None)
 }
 
+/// refresh 4xx 错误细节是否为「服务端主动吊销 RT」形态（issue #271）：
+/// `invalid_grant` + `revoked`（如 `12153:refresh token failed, idsvc token:
+/// invalid_grant: refresh token revoked`）。吊销常因 RT 轮换挤兑——桌面客户端
+/// 持有的旧 RT 被上游轮换吊销，而客户端可能刚在 auth 文件留下更新的凭证。
+fn is_revoked_detail(detail: &str) -> bool {
+    let d = detail.to_ascii_lowercase();
+    d.contains("invalid_grant") && (d.contains("revoked") || d.contains("rotated"))
+}
+
 /// 标记账号需重新登录（审查 P1-4：刷新凭证失效时回写账号池，
 /// 网关池同步（sync_from_wb disabled=needs_relogin）与调度跳过随之生效）
 pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
@@ -1192,6 +1201,48 @@ pub fn refresh_token_once_locked(
         return (Some(store_cur), None, None);
     }
     let (new, fail, detail) = refresh_token_once_ex(agent, stale);
+    // issue #271：RT 被服务端吊销（invalid_grant/revoked）≠ 双源皆死——上游 RT
+    // 轮换挤兑场景下，桌面客户端可能刚在 auth 文件留下更新的一代凭证（旧一代
+    // 已被轮换吊销，新一代仍有效）。判死前换 auth 文件源重试一次（与 stale 的
+    // RT 不同才值得试；归属守卫用 stale.uid，避免把他人账号的凭证刷进本账号）。
+    // 成功即自愈落库，不误标 needs_relogin；失败保持原 Auth 结论。
+    if matches!(fail, RefreshFail::Auth)
+        && detail.as_deref().map(is_revoked_detail).unwrap_or(false)
+    {
+        // 归属守卫 fail-closed（2026-12 审查复核）：stale.uid 为空时不再以 auth
+        // 文件当前账号兜底归属——兜底值与 alt 同源恒相等，守卫被自身构造绕过，
+        // auth 文件若属他账号会把他人凭证刷进本账号 store 记录。空 uid = store
+        // 记录无法证伪归属，放弃换源重试（维持原 Auth 结论，提示重登）
+        if stale.uid.is_empty() {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "wb: 账号 {acct_id} refresh token 被上游吊销，但 store 记录无 uid 无法确认 auth 文件归属，跳过换源重试（保持需重登结论）"
+                ),
+            );
+        } else {
+            let acct_uid = stale.uid.clone();
+            let alt = read_auth_file(state);
+            let alt_usable = !alt.refresh_token.is_empty()
+                && alt.refresh_token != stale.refresh_token
+                && (alt.uid.is_empty() || alt.uid == acct_uid);
+            if alt_usable {
+                let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
+                if let Some(n2) = &new2 {
+                    let _ = save_token_store(state, acct_id, n2);
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "wb: 账号 {acct_id} refresh token 被上游吊销，已换 auth 文件源重试成功（客户端侧新一代凭证仍有效，免重登）"
+                        ),
+                    );
+                    return (new2, None, None);
+                }
+                // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
+                let _ = fail2;
+            }
+        }
+    }
     if let Some(n) = &new {
         let _ = save_token_store(state, acct_id, n);
     }
@@ -1339,5 +1390,27 @@ mod tests {
         assert!(!env_flag_on(Some("yes")));
         assert!(!env_flag_on(Some("10")));
         assert!(!env_flag_on(Some("enabled")));
+    }
+
+    // ==================== issue #271：吊销形态识别（换源重试的触发门） ====================
+
+    #[test]
+    fn revoked_detail_detection() {
+        // issue #271 实测报文形态：invalid_grant + revoked
+        assert!(is_revoked_detail(
+            "12153:refresh token failed, idsvc token: invalid_grant: refresh token revoked"
+        ));
+        // 大小写不敏感
+        assert!(is_revoked_detail("Invalid_Grant: Refresh Token REVOKED"));
+        // 轮换挤兑变体（revoked/rotated 同族）
+        assert!(is_revoked_detail("invalid_grant: token has been rotated"));
+        // invalid_grant 但非吊销（会话失效类）：不触发换源重试
+        assert!(!is_revoked_detail(
+            "invalid_grant: Session doesn't have required client"
+        ));
+        // 吊销词但非 invalid_grant（其他 4xx）：不触发
+        assert!(!is_revoked_detail("token expired, please revoke again"));
+        // 空串
+        assert!(!is_revoked_detail(""));
     }
 }

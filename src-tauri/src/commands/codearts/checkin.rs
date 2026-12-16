@@ -15,7 +15,7 @@ fn emit_event(app: &AppHandle, data_dir: &std::path::Path, ev: &serde_json::Valu
     let _ = crate::events::emit_logged(app, "codearts-checkin-progress", json!(line), Some(data_dir));
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_start(
     app: AppHandle,
     state: State<AppState>,
@@ -60,7 +60,7 @@ pub fn codearts_checkin_start(
 }
 
 /// 签到结果（近 N 天，默认 30）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_results(state: State<AppState>, days: Option<i64>) -> Vec<serde_json::Value> {
     let days = days.unwrap_or(30).clamp(1, 365);
     let cutoff = (chrono::Local::now().date_naive() - chrono::Duration::days(days))
@@ -114,7 +114,7 @@ fn delete_task_checked(name: &str) -> Result<(), String> {
 }
 
 /// 注册每日签到计划任务（任务名 `AIWorkAssistant_CodeArtsCheckin_<HHMM>`，先建后删）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_register(state: State<AppState>, times: Vec<String>) -> Result<(), String> {
     // macOS 兼容（F-75 命令级门控，对齐 doubao/qoder/workbuddy 同类三命令）：
     // mac 恒 Err 明示文案——mac 定时主路径 = 内置调度器 codearts-checkin 任务，
@@ -149,7 +149,7 @@ pub fn codearts_checkin_task_register(state: State<AppState>, times: Vec<String>
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_status() -> Result<Vec<String>, String> {
     // macOS 兼容：同上，mac 恒 Err（前端按平台门控不发起）
     crate::commands::misc::schtasks_gate()?;
@@ -165,7 +165,7 @@ pub fn codearts_checkin_task_status() -> Result<Vec<String>, String> {
         .collect())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_unregister(state: State<AppState>) -> Result<(), String> {
     // macOS 兼容：同上，mac 恒 Err（前端按平台门控不发起）
     crate::commands::misc::schtasks_gate()?;

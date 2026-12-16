@@ -157,18 +157,22 @@ fn get_device_for(state: &AppState, uid: &str) -> DeviceEntry {
 
 // ── status 预检 / claim（对齐 python status_check / _signin_request）────────
 
+/// 「设备绑定数已达上限」类服务端错误特征（issue #76 转译 / issue #270 负面标记共用）：
+/// 特征词必须是设备绑定上限消息的完整短语——「已达上限」「账户数量」单独出现
+/// 是「使用额度已达上限」等非设备绑定类错误的子串，过宽会误判。
+pub(crate) fn is_device_limit_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    message.contains("绑定的账户数量已达上限")
+        || lower.contains("device limit")
+        || lower.contains("bound to this device")
+}
+
 /// 识别「设备绑定数已达上限」类服务端错误并转译为可操作引导（issue #76）：
 /// 服务端按 device_id 统计账号绑定数，超限后该设备上新登录的账号能换到 token
 /// 但使用类接口（签到/积分查询）全拒。命中特征词时在原文后追加解决路径，
 /// 否则原样透传。未识别（上游改文案）时不影响原始错误可见性。
 pub fn humanize_device_limit(message: &str) -> String {
-    let lower = message.to_lowercase();
-    // 特征词必须是设备绑定上限消息的完整短语：「已达上限」「账户数量」单独出现
-    // 是「使用额度已达上限」等非设备绑定类错误的子串，过宽会误追加重新登录引导
-    let hit = message.contains("绑定的账户数量已达上限")
-        || lower.contains("device limit")
-        || lower.contains("bound to this device");
-    if !hit {
+    if !is_device_limit_message(message) {
         return message.to_string();
     }
     format!(
@@ -290,6 +294,8 @@ fn status_check(
     let credits = find_payload_field(&data, "credits").and_then(as_int_tolerant);
     let msg = data.get("message").and_then(Value::as_str).unwrap_or("").to_string();
     if code != Some(0) {
+        // issue #270：命中设备绑定上限时把本次请求设备记入负面标记，OAuth 轮转跳过
+        crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, &msg);
         return StatusOutcome {
             ok: false,
             checked_in,
@@ -323,11 +329,14 @@ fn signin_request(
     match body.filter(|b| b.is_object()) {
         Some(data) => {
             let code = data.get("code").and_then(Value::as_i64);
-            let msg = data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(humanize_checkin_error)
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let raw_msg = data.get("message").and_then(Value::as_str).unwrap_or("");
+            // issue #270：命中设备绑定上限时把本次请求设备记入负面标记，OAuth 轮转跳过
+            crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, raw_msg);
+            let msg = if raw_msg.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                humanize_checkin_error(raw_msg)
+            };
             (code == Some(0), msg, code, status, Some(data))
         }
         None => {
@@ -362,7 +371,10 @@ fn signin_with_retry(
 // ── 错误分类 / 冷却（对齐 python classify_error / save_cooldown）───────────
 
 /// 根据 HTTP 状态码和业务码分类签到错误，返回 (error_type, cooldown_seconds)。
-/// cooldown_seconds: -1=永久, 0=不冷却(仅记录错误计数), >0=冷却秒数
+/// cooldown_seconds: -1=永久, 0=不冷却(仅记录错误计数), >0=冷却秒数。
+/// PlanLimit 的 12h 只是冷却上限——save_cooldown 落库时对齐 api 池（pool.rs）
+/// 取早语义：min(now+12h, 次日北京时 04:00 额度翻牌点)，深夜命中的账号不再
+/// 锁过翻牌点后长达 8-12h 的当日可签窗口（2026-12 二审 L-1 对齐修复）
 fn classify_error(http_status: i32, code: Option<i64>) -> (&'static str, i64) {
     if http_status == 200 && code == Some(1005) {
         return ("PlanLimit", 43_200);
@@ -438,9 +450,17 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
             }
         }
     } else {
+        // PlanLimit 取早（2026-12 二审 L-1）：与 api 池同口径，冷却不超过次日北京时
+        // 04:00 额度翻牌点——12h 上限只在翻牌点更远时生效（白天命中）
+        let until = if error_type == "PlanLimit" {
+            let now = chrono::Utc::now().timestamp();
+            (now + cooldown_seconds).min(crate::api_server::pool::next_0400(now))
+        } else {
+            chrono::Utc::now().timestamp() + cooldown_seconds
+        };
         CooldownEntry {
             error_type: error_type.into(),
-            until: chrono::Utc::now().timestamp() + cooldown_seconds,
+            until,
             reason: reason.into(),
             error_count: 0,
         }

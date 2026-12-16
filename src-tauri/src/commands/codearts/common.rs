@@ -195,12 +195,12 @@ pub fn load_settings(state: &AppState) -> CodeartsSettings {
     crate::store::db(&state.data_dir).kv_get("codearts_settings")
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_settings_get(state: State<AppState>) -> CodeartsSettings {
     load_settings(&state)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_settings_set(state: State<AppState>, patch: CodeartsSettings) -> Result<(), String> {
     // 入口校验（审查修复 2026-12-01 L3）：调度器直接消费这些字段（消费侧已有
     // 回退兜底，但脏值静默回退会让用户设置的调度时刻无声失效）；hhmm 仅

@@ -465,8 +465,30 @@ fn run_checkin_worker(
         crate::checkin_results::record_today(&state.data_dir, entries);
     }
     emit_final_done(app, ok, already, failed, total_all, notify_done);
-    // _held 持有到全部轮次结束，线程退出自动释放
-    let _held = held;
+    // _held 作用域收窄（三审 P3）：刷新块放在 guard 释放之后——积分快照刷新是
+    // 逐账号网络查询（账号多时数十秒），在 guard 持有期内执行会令期间用户再次
+    // 点签到被「已有签到任务运行中」误拒。先显式 drop 再刷新（只读池状态、与
+    // CheckinGuard 无锁序环），签到互斥语义保持「仅覆盖真实签到轮次」
+    drop(held);
+    // 签到后刷新积分快照并回写运行池（与调度器 trae-checkin 分支同口径）：
+    // 签到成功当天新增 100 积分包，其到期时间（次日 08:40）晚于旧快照的
+    // credits_expire_at；不刷新的话旧快照到期后 selectable() 会按「积分过期」把
+    // 全池账号过滤掉（余额明明 >0），调度归因 credit_blocked/credit_reserve 恒 503。
+    // 此前只有每天 23:40 的 trae-credits-snapshot 才会回写，白天白等。
+    if ok > 0 || already > 0 {
+        if let Some(rt) = app
+            .try_state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>()
+        {
+            if let Err(e) =
+                crate::commands::accounts::refresh_remaining_credits_impl(state, Some(rt.inner()))
+            {
+                crate::fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("签到后积分快照刷新失败: {e}"),
+                );
+            }
+        }
+    }
 }
 
 /// 查询近 N 天签到结果趋势（按日期升序），供 Dashboard 堆叠图使用

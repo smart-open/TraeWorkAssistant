@@ -23,6 +23,7 @@ import type {
   CheckinOpts,
   CheckinTrendPoint,
   DeviceConflictGroup,
+  DeviceBindingStat,
   CodeBuddyEnvCheck,
   CodeartsAccountView,
   CodeartsCheckinLine,
@@ -243,6 +244,9 @@ export const api = {
   },
   accounts: {
     list: () => invoke<AccountView[]>('accounts_list'),
+    /** 设备绑定分布统计（issue #270 账号页预警数据源） */
+    deviceBindingStats: () =>
+      invoke<DeviceBindingStat[]>('device_binding_stats', {}),
     addManual: (name: string, jwt: string, groupId?: string) =>
       invoke('account_add_manual', { name, jwt, groupId }),
     delete: (userId: string, deleteProfile: boolean) =>
@@ -484,7 +488,8 @@ export const api = {
       invoke('doubao_account_set_credential', {
         userId,
         sessionId: sessionId ?? null,
-        sidGuard: sidGuard ?? null,
+        // sidGuard 空串原样透传（= 后端 Some("") 清除）；undefined 才折 null（None=保留）
+        sidGuard: sidGuard === undefined ? null : sidGuard,
         ttwid: ttwid ?? null,
       }),
     // ---- D1 对话数据（客户端状态）独立备份/恢复 ----
@@ -896,7 +901,7 @@ export const api = {
         note: note ?? null,
         // undefined = 保持不变（null）；null/'' = 清空为未分组（''，后端 group_id="" 即未分组）
         // 此前 null 直接透传，后端 if let Some 语义保留原值——选「未分组」永远无效还假成功
-        groupId: groupId === undefined ? null : groupId || '',
+        group_id: groupId === undefined ? null : groupId || '',
       }),
     accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
     /** 导出账号（ids 省略=全部；含 vault 明文 AK/SK，调用前必须二次确认） */

@@ -13,8 +13,8 @@
 //! ② 否则注入 device_profile.machine_id + 现场随机 machine_token；
 //! ③ 全无 → 不带设备头（build_auth_headers 缺失即不带）。
 //!
-//! §5.10.2 本地存储覆写已实现：switcher/machine.rs apply_qoder_fingerprint 在切换/恢复
-//! 成功后覆写本地 machineid 文件 + storage.json 遥测三键 + state.vscdb 服务端机器码
+//! §5.10.2 本地存储覆写已实现：switcher/machine.rs apply_account_fingerprint 在切换/恢复
+//! 成功后覆写本地 machineid 文件 + storage.json 遥测键 + state.vscdb 服务端机器码
 //! （挂点 switcher::apply_fingerprint_override）；本模块仍负责 API 请求侧指纹。
 
 use sha2::{Digest, Sha256};

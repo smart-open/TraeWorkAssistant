@@ -190,6 +190,13 @@ pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
 /// DB 中未收敛的明文凭证当场清空销毁）——不落库直接返回 Err，凭据仅存内存，
 /// 重新录入会话可恢复。
 pub(crate) fn save_pool(state: &AppState, pool: &DoubaoAccountPool) -> Result<(), String> {
+    // vault 同键 RMW 互斥（2026-12 三轮审查 P3）：本函数对 vault ns "doubao"/<uid>
+    // 做 ns_get→改→ns_set，与代理 campaign 回写（handler.rs 持 DOUBAO_VAULT_LOCK）
+    // 写同一键——此前只有代理侧持锁，save_pool 侧裸奔丢更新。锁序 pool→vault 单向，
+    // 与 handler 的 vault-only 链无环
+    let _vault_guard = crate::device_proxy::handler::doubao_vault_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut secured = pool.clone();
     for a in secured.accounts.iter_mut() {
         let mut entry = crate::vault::ns_get(&state.data_dir, "doubao", &a.user_id)
@@ -200,9 +207,21 @@ pub(crate) fn save_pool(state: &AppState, pool: &DoubaoAccountPool) -> Result<()
             ("sid_guard", &a.sid_guard),
             ("ttwid", &a.ttwid),
         ] {
-            if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) {
-                entry[field] = serde_json::json!(v);
-                dirty = true;
+            match val.as_deref().filter(|s| !s.is_empty()) {
+                Some(v) => {
+                    entry[field] = serde_json::json!(v);
+                    dirty = true;
+                }
+                // 清除语义贯穿 vault（2026-12 审查 M-1）：DB 值为空而 vault 仍存
+                // 该字段时同步删除 vault 键——否则 load_pool 的「仅填空值」回填
+                // 会让用户在编辑弹框清空的凭证复活（清不掉）
+                None if entry.get(field).map(|v| !v.as_str().unwrap_or_default().is_empty()).unwrap_or(false) => {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.remove(field);
+                        dirty = true;
+                    }
+                }
+                None => {}
             }
         }
         if dirty {
@@ -941,6 +960,7 @@ pub fn doubao_keepalive_run(app: AppHandle, state: State<AppState>) -> Result<()
         include_indexeddb: false,
         expected_current_uid: String::new(),
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let app2 = app.clone();
@@ -1090,7 +1110,7 @@ fn update_quota_cache(state: &State<AppState>, uid: &str, parsed: &serde_json::V
 
 const HISTORY_MAX: usize = 400;
 
-/// 追加一条运维历史事件（data_dir 为应用数据根目录；写入失败静默，不影响主流程）
+/// 追加一条运维历史事件（data_dir 为应用数据根目录）
 fn append_history_event(data_dir: &std::path::Path, event: serde_json::Value) {
     // SQLite 化（P3）：doubao_health_events 表（HISTORY_MAX 上限裁剪保留）
     let store = crate::store::db(data_dir);
@@ -1099,7 +1119,14 @@ fn append_history_event(data_dir: &std::path::Path, event: serde_json::Value) {
     if events.len() > HISTORY_MAX {
         events.drain(0..events.len() - HISTORY_MAX);
     }
-    let _ = crate::store::docs::doubao_health_save(&store, &events);
+    // 写失败落 app_log（2026-12 审查 P3-4，对齐 tasks/doubao_checkin 同函数口径）：
+    // 运维历史是健康度卡唯一数据源，静默丢失难排查
+    if let Err(e) = crate::store::docs::doubao_health_save(&store, &events) {
+        fs_utils::app_log(
+            data_dir,
+            &format!("[doubao] 运维历史写入失败（本次事件可能丢失）: {e}"),
+        );
+    }
 }
 
 fn append_history(state: &AppState, event: serde_json::Value) {
@@ -1188,7 +1215,11 @@ pub fn doubao_captured_credential(state: State<AppState>) -> Result<Option<Douba
 }
 
 /// 写入账号会话凭证的公共实现（session_source 标记来源）。
-/// session_id / sid_guard 传 None 或空串 = 清除该字段；ttwid 仅在传 Some 时更新（None = 保留）。
+/// session_id 传 None 或空串 = 清除该字段；sid_guard 传 Some（含空串）= 更新（空串清除）、
+/// None = 保留旧值；ttwid 仅在传 Some 时更新（None = 保留）。
+/// sid_guard/ttwid 的 None=保留语义（2026-12 三轮审查 P2 修正）：代理抓包缺该字段
+/// 时传 None 不再抹掉账号已存值——此前 None 与空串同为无条件清除，auto_apply
+/// 传 None 的「不覆盖旧值」修复实为 no-op。
 /// auto_create=false（代理抓包路径）：账号不存在时直接报错不建号——抓包流量可能来自
 /// 浏览器网页版/其他字节系应用（实测曾把网页版账号 232 自动建进池里），用户要求
 /// 代理只"识别 sessionid 信息"回写已知账号，新账号一律走「保存当前登录态」手动收录。
@@ -1237,8 +1268,12 @@ fn apply_credential(
         .iter_mut()
         .find(|a| a.user_id == user_id)
         .ok_or_else(|| format!("账号 {user_id} 入池失败"))?;
+    let pool_snapshot_session_id = acc.session_id.clone();
     acc.session_id = session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    acc.sid_guard = sid_guard.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // sid_guard：None=保留旧值（代理抓包缺字段不覆盖）；Some 含空串=清除（手动编辑清空）
+    if let Some(sg) = sid_guard {
+        acc.sid_guard = Some(sg.trim().to_string()).filter(|s| !s.is_empty());
+    }
     if let Some(t) = ttwid {
         acc.ttwid = Some(t.trim().to_string()).filter(|s| !s.is_empty());
     }
@@ -1248,9 +1283,19 @@ fn apply_credential(
     } else {
         acc.session_expire_at.clone()
     };
-    acc.expired = None;
+    // expired 重置收敛（2026-12 审查 M-3）：仅 session_id 真实变化时清除「需重登」标记——
+    // ttwid 轮换等不携带新会话的抓包路径不得抹掉 checkin/quota 刚置的登录失效标记
+    // （710012001 置位后会话并未恢复，标记消失会让前端「需重登」徽标闪断）
+    let session_changed = acc.session_id.is_some() && pool_snapshot_session_id != acc.session_id;
+    if session_changed {
+        acc.expired = None;
+    }
     if acc.session_id.is_some() {
         acc.session_source = Some(source.to_string());
+    } else {
+        // 会话已清除（手动清空/抓包未携带 sessionid）：来源标记同步清空，
+        // 避免前端在 session_state=none 的账号上仍显示陈旧的「live/snapshot」来源
+        acc.session_source = None;
     }
     save_pool(state, pool)
 }
@@ -1357,17 +1402,23 @@ pub fn doubao_credential_auto_apply(state: State<AppState>) -> Result<Option<Str
         );
         return Ok(None);
     }
-    // 幂等：sessionid / sid_guard / ttwid 均未变化则跳过（sid_guard 会随滑动续期变化，需一并比对）
+    // 幂等：sessionid / sid_guard / ttwid 均未变化则跳过（sid_guard 会随滑动续期变化，需一并比对）。
+    // 2026-12 三轮审查：抓包缺 sid_guard/ttwid = 本次未捕获该字段，视为未变——此前空串
+    // 参与比对恒不等 → 每 20s 轮询误判「有变化」→ 反复 apply_credential + save_pool
     if let Some(acc) = pool.accounts.iter().find(|a| a.user_id == uid) {
         if acc.session_id.as_deref() == Some(session_id.as_str())
-            && acc.sid_guard.as_deref() == Some(sid_guard.as_str())
-            && acc.ttwid.as_deref().unwrap_or("") == ttwid
+            && (sid_guard.is_empty() || acc.sid_guard.as_deref() == Some(sid_guard.as_str()))
+            && (ttwid.is_empty() || acc.ttwid.as_deref().unwrap_or("") == ttwid)
         {
             return Ok(None);
         }
     }
     let ttwid_opt = if ttwid.is_empty() { None } else { Some(ttwid) };
-    apply_credential(&state, &mut pool, &uid, Some(session_id), Some(sid_guard), ttwid_opt, "proxy", false)?;
+    // 2026-12 审查 P3-5：抓包缺 sid_guard（部分 Cookie 形态）传 Some("") 会在
+    // apply_credential 被过滤成 None，抹掉账号已存的 sid_guard 并重置 expired——
+    // 「新值为空」= 本次未捕获，与 ttwid 同口径不覆盖旧值
+    let sid_guard_opt = if sid_guard.is_empty() { None } else { Some(sid_guard) };
+    apply_credential(&state, &mut pool, &uid, Some(session_id), sid_guard_opt, ttwid_opt, "proxy", false)?;
     Ok(Some(format!("{uid}（{captured_at} 抓到）")))
 }
 
@@ -1576,9 +1627,9 @@ pub fn doubao_quota_task_unregister(state: State<AppState>) -> Result<(), String
 /// 13:08:18 才轮到执行（5 分钟），期间保活闸门占死、后续账号全部跳过；（b）占满
 /// 全部 worker 后其他命令连带排队。独立线程彻底脱离运行时上下文。
 #[tauri::command(async)]
-pub fn doubao_checkin_run(
+pub async fn doubao_checkin_run(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     user_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let uid = user_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1591,7 +1642,12 @@ pub fn doubao_checkin_run(
         };
         let _ = tx.send(r);
     });
-    rx.recv().unwrap_or_else(|_| Err("签到线程异常退出".to_string()))
+    // 2026-12 审查 P3-2：rx.recv() 同步阻塞会占死一个 tokio async worker——批量签到
+    // 含 probe 保活（单账号等待上限 600s × N 账号）期间整个时长占死 worker，部分
+    // 抵消了执行体挪独立线程的初衷。接收挪到 spawn_blocking 线程池，不占 async worker
+    tokio::task::spawn_blocking(move || rx.recv().unwrap_or_else(|_| Err("签到线程异常退出".to_string())))
+        .await
+        .unwrap_or_else(|_| Err("签到等待任务失败".to_string()))
 }
 
 /// 额度看板统计（需求④，参考 Trae 积分看板）：账号数 / 总额度 / 今日新增额度 / 趋势
@@ -1608,7 +1664,8 @@ pub struct DoubaoDashboardStats {
     pub today_ok: u64,
     pub today_already: u64,
     pub today_failed: u64,
-    /// 今日确定性跳过（未投放/无任务；3.9.4 起 skip 独立落库，不计失败）
+    /// 今日确定性跳过数（未投放/不可签）——单列不计失败，与 trend_from 口径对齐
+    ///（2026-12 审查 P2-6）
     pub today_skip: u64,
     /// 最高连续签到天数（展示用）
     pub max_continuous_days: Option<i64>,
@@ -1643,14 +1700,14 @@ pub fn doubao_dashboard_stats(state: State<AppState>) -> Result<DoubaoDashboardS
     // 改用 trend_from 直接复用已加载结构，打开卡顿修复的减半项）
     let results = crate::doubao_checkin_results::load(&state.data_dir);
     let today = crate::doubao_checkin_results::today_key();
-    let (today_ok, today_already, today_skip, today_failed, today_reward) = results
+    let (today_ok, today_already, today_failed, today_skip, today_reward) = results
         .days
         .get(&today)
         .map(|day| {
             let mut ok = 0u64;
             let mut already = 0u64;
-            let mut skipped = 0u64;
             let mut failed = 0u64;
+            let mut skip_n = 0u64;
             let mut reward = 0i64;
             for st in day.accounts.values() {
                 match st.status.as_str() {
@@ -1659,13 +1716,14 @@ pub fn doubao_dashboard_stats(state: State<AppState>) -> Result<DoubaoDashboardS
                         reward += st.reward.unwrap_or(0);
                     }
                     "already" => already += 1,
-                    // skip（未投放/无任务）单列，不计失败（与 trend_from 口径一致；
-                    // 审查修复：落进 failed 会虚增今日失败率、与趋势图灰柱矛盾）
-                    "skip" => skipped += 1,
+                    // 2026-12 审查 P2-6：skip（未投放/确定性不可签）单列——此前 `_` 兜底
+                    // 把 skip 计入失败，与 trend_from 口径（skip 单列不计失败）冲突，
+                    // 同一 API 的 today_failed 与 trend[].failed 对不上
+                    "skip" => skip_n += 1,
                     _ => failed += 1,
                 }
             }
-            (ok, already, skipped, failed, reward)
+            (ok, already, failed, skip_n, reward)
         })
         .unwrap_or((0, 0, 0, 0, 0));
     let trend = crate::doubao_checkin_results::trend_from(&results, 30);
@@ -1882,6 +1940,7 @@ pub fn doubao_open_as_account(
         include_indexeddb: include_idb,
         expected_current_uid: expected_uid,
         machine_id_override: None,
+        device_id_override: None,
         data_dir: state.data_dir.clone(),
     };
     let app2 = app.clone();
@@ -2005,12 +2064,21 @@ fn chat_source_dirs(user_data: &std::path::Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// 备份/恢复互斥（2026-12 三轮审查 P3）：两命令都整目录换名/删除备份目录，并发
+/// （UI 双击/多窗口）会互相销毁 staging/.bak 中间产物。进程内锁足够（GUI 命令，
+/// CLI 不经此路径）
+static CHATDATA_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 /// 备份当前豆包本地对话数据（自动先关闭豆包：leveldb 运行中复制易损坏）。
 /// 覆盖式备份（保留最新一份），结果 {ok, files, path}。
 #[tauri::command(async)]
 pub fn doubao_chatdata_backup(state: State<AppState>, user_id: String) -> Result<serde_json::Value, String> {
     // uid 直接拼进备份根目录且本命令会整目录删除（remove_dir_all），必须先校验
     fs_utils::ensure_uid_safe(user_id.trim())?;
+    let _chatdata_guard = CHATDATA_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let user_data = doubao_user_data_dir();
     if !user_data.is_dir() {
         return Err("未找到豆包数据目录，请先安装并登录豆包".into());
@@ -2022,23 +2090,69 @@ pub fn doubao_chatdata_backup(state: State<AppState>, user_id: String) -> Result
     crate::commands::process::graceful_kill_app("Doubao")?;
 
     let dest_root = chat_backup_dir(&state, &user_id);
-    let _ = std::fs::remove_dir_all(&dest_root);
+    // 2026-12 审查 P2-2：先拷到同级临时目录、全部成功后原子换名——此前先删旧备份
+    // 再拷，任一文件复制失败（leveldb 被锁/IO 错误）即同时丢掉唯一旧备份 + 新备份残缺。
+    // staging/bak 显式拼名（不用 with_extension：uid 含点号时扩展名歧义——uid "123.456"
+    // 的 with_extension("staging") 得 "123.staging" 截断 uid，且不同 uid 碰撞到同一
+    // 目录互相覆盖；对齐 switcher/copy.rs 既有先例），ensure_uid_safe 放行单点故拼接
+    // 后仍为合法 uid 形态
+    let staging = chat_backup_dir(&state, &format!("{user_id}.staging"));
+    let _ = std::fs::remove_dir_all(&staging);
     let mut files = 0usize;
     for (profile, src) in &sources {
-        // 备份内保留 profile 名，恢复时按名回写
-        let rel = src.strip_prefix(&user_data).unwrap_or(src);
-        let dst = dest_root.join(profile).join(rel);
+        // 备份内保留 profile 名，恢复时按名回写。rel 相对 **Profile 目录**（不含
+        // Profile 段）：备份布局 dest/<profile>/IndexedDB/...；此前 rel 相对 User Data
+        // （已含 Profile 段）又再拼一次 profile → 双重嵌套 dest/<profile>/<profile>/...，
+        // 恢复时数据落到 User Data/<profile>/<profile>/IndexedDB 错误路径但报成功
+        //（2026-12 审查 P2-1）
+        let prof = user_data.join(profile);
+        let rel = src.strip_prefix(&prof).unwrap_or(src);
+        let dst = staging.join(profile).join(rel);
         files += copy_dir_recursive(src, &dst, &[])?;
     }
     if files == 0 {
-        let _ = std::fs::remove_dir_all(&dest_root);
+        let _ = std::fs::remove_dir_all(&staging);
         return Err("复制对话数据失败（0 个文件）".into());
     }
     let meta = serde_json::json!({
         "schemaVersion": 1, "user_id": user_id, "files": files,
         "backedAt": fs_utils::now_ts(),
     });
-    let _ = std::fs::write(dest_root.join("chat_backup_meta.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
+    let _ = std::fs::write(staging.join("chat_backup_meta.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
+    // 原子换名：旧备份先挪到 .bak（瞬时），staging 换名成功后清理；换名失败回滚
+    // .bak，旧备份不丢
+    let bak = chat_backup_dir(&state, &format!("{user_id}.bak"));
+    let _ = std::fs::remove_dir_all(&bak);
+    let old_existed = dest_root.is_dir();
+    if old_existed {
+        std::fs::rename(&dest_root, &bak).map_err(|e| format!("备份准备失败（旧备份保留，可重试）: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&staging, &dest_root) {
+        // 回滚失败如实透出（2026-12 三轮审查 P3）：旧备份滞留 .bak 路径，
+        // 提示不实会误导用户以为数据安全
+        let mut rolled_back = true;
+        if old_existed {
+            rolled_back = std::fs::rename(&bak, &dest_root).is_ok();
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(if rolled_back {
+            format!("备份落盘失败（旧备份已回滚，可重试）: {e}")
+        } else {
+            format!(
+                "备份落盘失败且旧备份自动回滚失败：旧备份完好保留在 {}，请手动改名为 {} 后重试",
+                bak.display(),
+                dest_root.display()
+            )
+        });
+    }
+    // .bak 清理失败落日志可观测（审查 D-L11）：滞留的旧备份会占磁盘且下次备份
+    // 的「备份准备」rename 会因目标已存在而失败
+    if let Err(e) = std::fs::remove_dir_all(&bak) {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("doubao: 旧备份清理失败（滞留 {}）: {e}", bak.display()),
+        );
+    }
     fs_utils::app_log(&state.data_dir, &format!("doubao: 对话数据已备份 {user_id}（{files} 文件）"));
     append_history(&state, serde_json::json!({
         "ts": fs_utils::now_ts(), "kind": "chats", "ok": true,
@@ -2052,8 +2166,26 @@ pub fn doubao_chatdata_backup(state: State<AppState>, user_id: String) -> Result
 pub fn doubao_chatdata_restore(state: State<AppState>, user_id: String) -> Result<serde_json::Value, String> {
     // uid 直接拼进备份目录路径，先做防路径注入校验
     fs_utils::ensure_uid_safe(user_id.trim())?;
+    // 备份/恢复互斥（2026-12 三轮审查 M-1）：restore 同样整目录读备份、并发 backup
+    // 的 staging/bak 换名窗口内会读到半成品或读失败——与 backup 共用 CHATDATA_LOCK
+    let _chatdata_guard = CHATDATA_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let backup = chat_backup_dir(&state, &user_id);
     if !backup.is_dir() {
+        // 崩溃窗口探测（三审 P3）：backup 的 staging/bak 原子换名方案中，进程在
+        // rename(dest→bak) 与 rename(staging→dest) 之间被杀会留下 dest 缺失、唯一
+        // 数据在 <uid>.bak 的状态——无指向提示时用户只看到「没有备份」，数据看似
+        // 丢失。命中残留时如实指路（不自动恢复：meta 未经验证，交用户决策）
+        let bak = chat_backup_dir(&state, &format!("{user_id}.bak"));
+        if bak.is_dir() {
+            return Err(format!(
+                "该账号没有对话数据备份，但发现上次中断的备份残留：{}——可手动将该目录改名为 {} 后重试恢复",
+                bak.display(),
+                backup.display()
+            ));
+        }
         return Err(format!("该账号没有对话数据备份：{}", backup.display()));
     }
     // 会话备份 schemaVersion 兼容门禁（审查 P1-5，语义对齐 chromium.rs 快照校验）：
@@ -2080,7 +2212,12 @@ pub fn doubao_chatdata_restore(state: State<AppState>, user_id: String) -> Resul
         if profile == "chat_backup_meta.json" || !entry.path().is_dir() {
             continue;
         }
-        let files2 = copy_dir_recursive(&entry.path(), &user_data.join(&profile), &[])?;
+        // 2026-12 审查 P2-1：旧版备份（修复前生成）为双重嵌套布局
+        // <backup>/<profile>/<profile>/IndexedDB——检测到同名嵌套目录按旧布局兼容恢复；
+        // 新布局（<backup>/<profile>/IndexedDB）直接镜像
+        let legacy = entry.path().join(&profile);
+        let src_root = if legacy.is_dir() { legacy } else { entry.path().to_path_buf() };
+        let files2 = copy_dir_recursive(&src_root, &user_data.join(&profile), &[])?;
         files += files2;
     }
     if files == 0 {
@@ -2107,7 +2244,14 @@ pub fn doubao_chatdata_info(state: State<AppState>, user_id: String) -> Result<s
     fs_utils::ensure_uid_safe(user_id.trim())?;
     let dir = chat_backup_dir(&state, &user_id);
     if !dir.is_dir() {
-        return Ok(serde_json::json!({ "backed": false }));
+        // 崩溃窗口探测（三审 P3）：dest 缺失而 <uid>.bak 残留 = 上次备份在换名窗口
+        // 内被中断——backed=false 之外附加 honest_bak 残留标记，前端/用户可知数据
+        // 在 .bak 而非丢失（恢复入口同样有此指路文案）
+        let bak = chat_backup_dir(&state, &format!("{user_id}.bak"));
+        return Ok(serde_json::json!({
+            "backed": false,
+            "interrupted_backup": bak.is_dir(),
+        }));
     }
     let (size, files) = crate::commands::profile::dir_stats_cached(&dir, &state.data_dir);
     let meta_raw = std::fs::read_to_string(dir.join("chat_backup_meta.json")).unwrap_or_default();

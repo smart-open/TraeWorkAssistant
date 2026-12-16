@@ -1,10 +1,10 @@
 /**
  * 豆包签到档期日历数据适配（CheckinCalendarCard 的数据源转换）。
  * 纯函数：doubao_checkin_results_detail（按日逐账号明细）→ CheckinCalendarDay[]。
- * 口径：success / already 均计 ok（已签 = 之前已成功，标记成功）；fail 计 fail；
- * skip（未投放/无任务）不计 ok/fail——中性灰点 + 原因进 note（与 WB/Qoder
- * 日历口径一致，审查修复：skip 落入 ok 会渲染绿点「已领」误导用户）；
- * 当日奖励合计 = 各账号 reward 之和（success 时非空）。
+ * 口径（2026-12 审查修正，与一键签到页/额度看板对齐）：success / already 计 ok
+ * （已签 = 之前已成功，标记成功）；skip = 未投放/确定性不可签，**不计 ok 不计 fail**
+ * （此前落入 ok 分支被日历渲染成绿色「已领」，与后端 trend_from 口径矛盾）；
+ * fail 计 fail；当日奖励合计 = 各账号 reward 之和（success 时非空）。
  */
 import type { CheckinCalendarDay, CheckinCalendarEntry } from './checkinCalendarModel';
 import type { DoubaoDayDetail } from '../types';
@@ -23,9 +23,9 @@ export function daysFromDoubaoDetail(detail: DoubaoDayDetail[]): CheckinCalendar
         return { name: r.name, status: 'fail', note: reason || undefined };
       }
       if (r.status === 'skip') {
-        // skip：中性灰点 + 原因进 note，不计 ok/fail（审查修复）
+        // 未投放/确定性不可签：中性展示，不计成功不计失败（跳过原因透出）
         const reason = (r.message ?? '').trim();
-        return { name: r.name, status: 'skip', note: reason || undefined };
+        return { name: r.name, status: 'skip', note: reason || '未加入当前签到活动' };
       }
       ok += 1;
       const rw = r.reward ?? 0;

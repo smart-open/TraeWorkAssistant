@@ -1069,8 +1069,15 @@ pub fn migrate_ns_on_startup(state: &AppState) {
     {
         // 读-改-写互斥：load→save 持池锁，防启动迁移与并发写方互踩
         let _guard = state.doubao_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let pool = crate::store::docs::doubao_pool_load(&crate::store::db(&state.data_dir));
-        let plain = pool
+        // 必须 load_pool（vault 回填版）而非 doubao_pool_load 原始读：save_pool 的
+        // 清除分支（2026-12 审查 M-1）会把「DB 值为空而 vault 仍存」的字段从 vault
+        // 删除——原始读的 DB 占位（None）会让已收敛账号的 vault 凭证被误删且随后
+        // 整表落库固化（凭证不可恢复）。回填版把 vault 凭证填回内存，清除分支不触发。
+        // 三审修正：明文计数用 doubao_pool_load 原始读（DB 明文残留才算待迁移），
+        // 保存用回填版——若计数也用回填口径（vault 有 session_id 即非空），只要
+        // vault 里有凭证每次启动都会全池 save_pool（vault 逐账号重写 + DB 整表
+        // 替换），写放大且偏离「仅明文残留时迁移」原语义
+        let plain = crate::store::docs::doubao_pool_load(&crate::store::db(&state.data_dir))
             .accounts
             .iter()
             .filter(|a| {
@@ -1079,6 +1086,7 @@ pub fn migrate_ns_on_startup(state: &AppState) {
                     .any(|v| v.map_or(false, |s| !s.is_empty()))
             })
             .count();
+        let pool = crate::commands::doubao::load_pool(state);
         if plain > 0 {
             match crate::commands::doubao::save_pool(state, &pool) {
                 Ok(()) => fs_utils::app_log(

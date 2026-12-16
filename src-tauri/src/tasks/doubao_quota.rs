@@ -536,7 +536,14 @@ fn append_history(state: &AppState, event: Value) {
     if events.len() > HISTORY_MAX {
         events.drain(0..events.len() - HISTORY_MAX);
     }
-    let _ = crate::store::docs::doubao_health_save(&store, &events);
+    // 写失败落 app_log（2026-12 审查 M-2）：对齐 commands/doubao.rs 与
+    // tasks/doubao_checkin.rs 的同函数口径——健康事件静默丢失难排查
+    if let Err(e) = crate::store::docs::doubao_health_save(&store, &events) {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("[doubao] 运维历史写入失败（本次事件可能丢失）: {e}"),
+        );
+    }
 }
 
 /// 批量巡检（`--task-run doubao-quota`，对齐 python --all）：遍历池内有凭证账号 →
@@ -590,8 +597,20 @@ pub fn run_batch(state: &AppState) -> Result<Value, String> {
     let mut quota_updates: Vec<(String, Value, Option<String>, String)> = Vec::new();
     // detail 探针结果（uid, quota_total, continuous_days, last_checkin_date）
     let mut detail_updates: Vec<(String, Option<i64>, Option<i64>, Option<String>)> = Vec::new();
+    // 会话失效收集（2026-12 审查 P2-3）：710012001 登录态失效 → 回写置 expired=true
+    let mut expired_uids: Vec<String> = Vec::new();
 
-    for (uid, sid, sg, name) in targets {
+    for (i, (uid, sid, sg, name)) in targets.into_iter().enumerate() {
+        if i > 0 {
+            // 2026-12 审查 P3-1：账号间隔 1.5s 基准 + 0~1.5s 抖动（对齐 checkin 的
+            // 账号间隔思路，只读巡检取一半基准）——同 IP 固定节拍批量读同样是可画像
+            // 信号，doubao-sync 默认 2h × 12 轮/日放大
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0);
+            std::thread::sleep(std::time::Duration::from_millis(1500 + nanos % 1500));
+        }
         let now = fs_utils::now_ts();
         // detail 只读探针（2026-10-28 解耦）：查累计获得额度 + 签到状态快照回写——
         // 额度数值与签到动作无关，会话有效即可查（签到失败/未配也能回写 quota_total）
@@ -662,6 +681,11 @@ pub fn run_batch(state: &AppState) -> Result<Value, String> {
             Err(e) => {
                 fail_n += 1;
                 errors.push(json!({"user_id": uid, "error": e}));
+                // 2026-12 审查 P2-3：登录态失效（710012001）→ 池回写置 expired=true，
+                // 前端 session_state 显示「需重登」，不再恒 unknown/ok
+                if crate::tasks::doubao_checkin::is_session_expired_signal(&e) {
+                    expired_uids.push(uid.clone());
+                }
                 append_history(
                     state,
                     json!({
@@ -674,8 +698,11 @@ pub fn run_batch(state: &AppState) -> Result<Value, String> {
     }
 
     // detail 探针/额度查询任一有产出即回写（detail 可能独立成功：quota_url 未配时
-    // 探针仍能回写 quota_total——额度数值与签到/会员接口解耦的关键路径）
-    if !quota_updates.is_empty() || !detail_updates.is_empty() {
+    // 探针仍能回写 quota_total——额度数值与签到/会员接口解耦的关键路径）。
+    // expired_uids 也作门禁条件（2026-12 三轮审查 P2）：全池会话失效时 quota/detail
+    // 探针双双失败、两列表皆空，此前门禁把 expired 回写一并吞掉——「需重登」恰在
+    // 其最主要场景下失效
+    if !quota_updates.is_empty() || !detail_updates.is_empty() || !expired_uids.is_empty() {
         // 读-改-写互斥：短临界区重读最新池按 uid 合并额度字段——巡检期间被删账号
         // 跳过不复活、新入池账号保留；quota_checked_at 沿用查询时刻。
         // 账号池含全部账号会话凭证（等同密码），事务内整表替换
@@ -684,6 +711,9 @@ pub fn run_batch(state: &AppState) -> Result<Value, String> {
             serde_json::to_value(crate::commands::doubao::load_pool(state)).unwrap_or(json!({}));
         let mut merged = merge_quota_updates_into_pool(&mut latest, &quota_updates);
         merged += merge_detail_updates_into_pool(&mut latest, &detail_updates);
+        // 会话失效回写（2026-12 审查 P2-3）：复用 checkin 的纯函数（二轮审查去重，
+        // 被删账号不复活、已标记不重复计数）
+        merged += crate::tasks::doubao_checkin::mark_accounts_expired(&mut latest, &expired_uids);
         if merged > 0 {
             let file = serde_json::from_value::<crate::commands::doubao::DoubaoAccountPool>(latest)
                 .map_err(|e| e.to_string())?;
