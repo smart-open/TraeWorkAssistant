@@ -35,6 +35,11 @@ const MAX_HEAD: usize = 10 * 1024 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 /// 非流式响应体缓冲上限（Python 无显式上限，此处防御性；流式路径逐块转发不整体缓冲）
 pub(crate) const MAX_RESP_BODY: usize = 256 * 1024 * 1024;
+/// campaign 捕获 JSON 解析上限（2026-12 审查 P3-7 回归修正）：body 本身限幅
+/// MAX_RESP_BODY（256MB），但全量 Value 解析内存为原文 2~5 倍——campaign/detail
+/// 响应实际 KB 级，8MB 上限既修复旧 64KB 截断导致的「大响应永不落库」，又给解析
+/// 成本设界（超限不落库，与截断失败语义一致）
+const CAMPAIGN_PARSE_CAP: usize = 8 * 1024 * 1024;
 /// 流式响应日志缓冲上限（对齐 Python MAX_LOG_BODY）
 const MAX_LOG_BODY: usize = 10 * 1024 * 1024;
 
@@ -72,6 +77,15 @@ const HOP_BY_HOP_RESP: &[&str] = &["transfer-encoding", "connection", "keep-aliv
 static ACCOUNTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 /// 豆包凭证进程内去重缓存 + 落盘锁（对齐 Python _doubao_captured_cache/_capture_lock）
 static DOUBAO_LOCK: OnceLock<Mutex<Option<serde_json::Value>>> = OnceLock::new();
+/// 豆包 uid vault 条目读改写互斥（2026-12 审查 P3-9）：campaign 命中后
+/// ns_get→改→ns_set 为跨调用非原子段，与全仓 RMW 一律持锁的约定对齐。
+/// pub(crate)（2026-12 三轮审查）：commands/doubao.rs 的 save_pool 对同一 vault
+/// 键做同款 RMW，须共用此锁（锁序 pool→vault 单向，无环）
+static DOUBAO_VAULT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+pub(crate) fn doubao_vault_lock() -> &'static Mutex<()> {
+    DOUBAO_VAULT_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub(crate) fn accounts_lock() -> &'static Mutex<()> {
     ACCOUNTS_LOCK.get_or_init(|| Mutex::new(()))
@@ -698,7 +712,9 @@ fn doubao_uid_from_multi_sids(cookie: &str, session_id: &str) -> String {
 fn try_capture_doubao_credentials(ctx: &ProxyCtx, host: &str, req_headers: &[(String, String)], resp_headers: &[(String, String)]) {
     const CRED_COOKIES: &[&str] = &["sessionid", "sid_guard", "ttwid"];
     let host_l = host.to_ascii_lowercase();
-    if !host_l.ends_with(".doubao.com") {
+    // 2026-12 审查 P3-4：统一域匹配口径（含裸域 doubao.com）——此前仅 .doubao.com
+    // 后缀，裸域请求会命中 campaign 捕获却漏掉凭证捕获
+    if host_l != "doubao.com" && !host_l.ends_with(".doubao.com") {
         return;
     }
     let cookie = req_headers
@@ -752,9 +768,12 @@ fn try_capture_doubao_credentials(ctx: &ProxyCtx, host: &str, req_headers: &[(St
     }
     *cache = Some(captured.clone());
     // 凭证收敛（审查 P1-7）：抓包凭证 → vault（ns "doubao"/"captured"），明文禁入
-    // SQLite；vault 失败仅记日志（内存缓存保当次会话可用，下次抓包重试写入）
+    // SQLite。vault 失败回退缓存（2026-12 审查 P2-1）——缓存若保留新值，后续相同
+    // 凭证命中 unchanged 提前 return，identical 凭证永不重试写 vault；一次瞬时故障
+    // 会让 vault 停留旧会话、自动回写持续拿旧 sessionid。回退后下一次抓包重新尝试
     if let Err(e) = crate::vault::ns_set(&ctx.data_dir, "doubao", "captured", &captured) {
-        ctx.log.log(&format!("  [doubao] 抓包凭证入 vault 失败（仅本次内存缓存可用）: {e}"));
+        *cache = None;
+        ctx.log.log(&format!("  [doubao] 抓包凭证入 vault 失败（缓存已回退，下次抓包重试写入）: {e}"));
     }
     ctx.log.log(&format!(
         "  [doubao] 抓到会话凭证: sessionid={} 字符{}{}{}",
@@ -766,8 +785,10 @@ fn try_capture_doubao_credentials(ctx: &ProxyCtx, host: &str, req_headers: &[(St
 }
 
 /// 豆包 campaign 请求形态捕获（排障专用）：命中 `/alice/ug/campaign/` 的请求记录
-/// 方法 + 路径 + 查询参数名（msToken/a_bogus 一次性 token 只记前缀长度）+ Cookie
-/// 键名清单 + POST body + 响应状态/前 500 字符，落 proxy 日志与 app_log。
+/// 方法 + 路径 + 查询参数名（msToken 会话级复用值 / a_bogus 一次性 token 均只记
+/// 长度不记前缀——2026-12 审查 P3-8：前缀会经 proxy-log 事件到前端，与「凭证不落
+/// 日志」红线对齐）+ Cookie 键名清单 + POST body + 响应状态/前 500 字符，落
+/// proxy 日志与 app_log。
 /// 同时把**完整 query 参数（剔除一次性 a_bogus）+ msToken** 存入 vault（ns "doubao"/"campaign_probe"，
 /// 本地加密存储、凭证同红线），供 doubao_checkin 复用客户端真实参数对齐请求形态
 /// （修复 CLI 签到 710010702 system error：客户端参数集含 device_id/web_id/fp 等
@@ -784,7 +805,9 @@ fn try_capture_doubao_campaign(
     resp_headers: &[(String, String)],
 ) {
     let host_l = host.to_ascii_lowercase();
-    if !host_l.ends_with("doubao.com") || !path.contains("/alice/ug/campaign/") {
+    // 2026-12 审查 P3-4：统一域匹配口径——此前 ends_with("doubao.com") 会被
+    // notdoubao.com/xdoubao.com 命中（当前靠 MITM 白名单挡住，属脆弱依赖）
+    if (host_l != "doubao.com" && !host_l.ends_with(".doubao.com")) || !path.contains("/alice/ug/campaign/") {
         return;
     }
     let (p, q) = path.split_once('?').unwrap_or((path, ""));
@@ -807,11 +830,9 @@ fn try_capture_doubao_campaign(
             params.insert(k.to_string(), serde_json::Value::String(decoded));
         }
         if k == "msToken" || k == "a_bogus" {
-            qdesc_parts.push(format!(
-                "{k}={}…({}字符)",
-                v.chars().take(6).collect::<String>(),
-                v.len()
-            ));
+            // 只记长度不记前缀（2026-12 审查 P3-8）：qdesc 会写入 proxy.log 并经
+            // proxy-log 事件到前端，前缀泄漏量虽小，仍对齐「凭证不落日志」红线
+            qdesc_parts.push(format!("{k}=…({}字符)", v.len()));
         } else {
             qdesc_parts.push(format!("{k}=…"));
         }
@@ -862,8 +883,11 @@ fn try_capture_doubao_campaign(
     // landing/checkin 保留——客户端手动签到仍走旧端点，捕获链路兜底落库依赖它。
     // 审查修复（2026-10-28）：仅当上游信封 code==0 才落库——客户端自己被风控拒绝的
     // 请求参数不得覆盖可用参数集（响应体非 JSON/解析失败也视为不可信，跳过）
+    // 2026-12 审查 P3-7：去掉 64KB 截断——resp_plain 本已整体缓冲（上限
+    // MAX_RESP_BODY），截断后大响应 JSON 解析必失败 → resp_ok=false → 参数永不
+    // 入库、CLI 永远回退旧参数（与「probe 永不落库」同症状换诱因）
     let resp_ok = status == 200
-        && serde_json::from_slice::<serde_json::Value>(&resp_plain[..resp_plain.len().min(65536)])
+        && serde_json::from_slice::<serde_json::Value>(&resp_plain[..resp_plain.len().min(CAMPAIGN_PARSE_CAP)])
             .map(|v| {
                 v.get("code")
                     .map(|c| c.as_i64() == Some(0) || c.as_str() == Some("0"))
@@ -920,9 +944,13 @@ fn try_capture_doubao_campaign(
         let is_checkin_submit =
             p.ends_with("/landing/checkin") || p.contains("/item/reward/claim/");
         if is_checkin_submit {
-            let parsed = serde_json::from_slice::<serde_json::Value>(&resp_plain[..resp_plain.len().min(65536)])
-                .ok()
-                .and_then(|v| v.get("data").cloned());
+            // 2026-12 审查 P3-7：64KB 截断去除（大响应永不落库），解析上限见
+            // CAMPAIGN_PARSE_CAP 注释
+            let parsed = serde_json::from_slice::<serde_json::Value>(
+                &resp_plain[..resp_plain.len().min(CAMPAIGN_PARSE_CAP)],
+            )
+            .ok()
+            .and_then(|v| v.get("data").cloned());
             let checked = parsed
                 .as_ref()
                 .and_then(|d| d.get("checked_in"))
@@ -993,7 +1021,12 @@ fn try_capture_doubao_campaign(
                             false,
                         );
                         // 客户端当前会话回写该账号 vault：豆包会话轮换，回写后 CLI 凭证
-                        // 始终与客户端一致（fresh），避免 CLI 会话过期类失败
+                        // 始终与客户端一致（fresh），避免 CLI 会话过期类失败。
+                        // RMW 互斥（2026-12 审查 P3-9）：ns_get→改→ns_set 为跨调用
+                        // 非原子段，并发 campaign 命中同 uid 会丢字段更新
+                        let _vault_guard = doubao_vault_lock()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         if let Some(mut v) = crate::vault::ns_get(&ctx.data_dir, "doubao", &uid) {
                             if let Some(obj) = v.as_object_mut() {
                                 if let Some(sid) = sessionid.as_deref().filter(|s| !s.is_empty()) {
@@ -1100,9 +1133,21 @@ async fn forward_upstream<S: AsyncRead + AsyncWrite + Unpin>(
     }
     // Python：GET 请求不带 body
     let body_bytes = if method.eq_ignore_ascii_case("GET") { Bytes::new() } else { req.body.clone() };
-    let request = builder
-        .body(Full::new(body_bytes))
-        .expect("upstream request build");
+    // 2026-12 审查 P2-3：http Builder 的 method/uri 校验延迟到 body() 返回 Err——
+    // method/path 来自客户端请求行（未做合法性校验），畸形请求（非法 method token /
+    // path 含非法 URI 字符）此前被 expect 引爆：连接任务终止、客户端收不到任何响应
+    // 直接断连（轻量 DoS + panic 只进 stderr 不进 proxy.log）。改回 400
+    let request = match builder.body(Full::new(body_bytes)) {
+        Ok(r) => r,
+        Err(e) => {
+            ctx.log.log(&format!(
+                "  [forward] 上游请求构造失败（客户端请求非法）: {e} {host}{}",
+                req.path
+            ));
+            let _ = send_response(io, 400, "Bad Request", &[], b"Bad Request").await;
+            return false;
+        }
+    };
 
     let timeout_dur = if is_stream { STREAM_TIMEOUT } else { PLAIN_TIMEOUT };
     let resp = match timeout(timeout_dur, client.request(request)).await {
@@ -1129,6 +1174,26 @@ async fn forward_upstream<S: AsyncRead + AsyncWrite + Unpin>(
         .collect();
     let reason = reason_phrase(status);
 
+    // 豆包凭证捕获（2026-12 审查 P2-2）：只依赖请求/响应头，必须在流式早退分支
+    // **之前**执行——此前挂在非流式路径，SSE 对话请求（同样携带 sessionid Cookie）
+    // 全部跳过捕获，流量以 SSE 为主时凭证采样停摆。依赖响应体的 refresh_token/
+    // campaign 捕获维持原位（流式响应无整体 body）。
+    // spawn 前内联 host 预检（2026-12 二轮审查 P3）：本捕获是唯一挂在流式早退前、
+    // 对全量响应（含非 doubao 域高频流量）派发的点，先过滤再 spawn 避免无谓的
+    // 任务派发 + headers 克隆（函数内部 703 行的检查保留作纵深防御）
+    if {
+        let host_l = host.to_ascii_lowercase();
+        host_l == "doubao.com" || host_l.ends_with(".doubao.com")
+    } {
+        let ctx2 = Arc::clone(ctx);
+        let host2 = host.to_string();
+        let req_h = req.headers.clone();
+        let resp_h = resp_pairs.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            try_capture_doubao_credentials(&ctx2, &host2, &req_h, &resp_h);
+        });
+    }
+
     if is_stream {
         return stream_response(io, ctx, host, req, resp).await;
     }
@@ -1142,23 +1207,15 @@ async fn forward_upstream<S: AsyncRead + AsyncWrite + Unpin>(
             if send_response(io, status, reason, &resp_pairs, &resp_body).await.is_err() {
                 return false;
             }
-            // 凭据抓取：refresh_token / 豆包 cookie 命中时涉及 SQLite 全量账号读写 +
+            // 凭据抓取：refresh_token 命中时涉及 SQLite 全量账号读写 +
             // vault 加密写盘，移出 tokio worker 防风暴期阻塞 accept/上游转发
+            //（豆包凭证捕获已前置到流式分支之前，见上方注释）
             {
                 let ctx2 = Arc::clone(ctx);
                 let path2 = req.path.clone();
                 let body2 = resp_body.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     try_capture_refresh_token(&ctx2, &path2, &body2);
-                });
-            }
-            {
-                let ctx2 = Arc::clone(ctx);
-                let host2 = host.to_string();
-                let req_h = req.headers.clone();
-                let resp_h = resp_pairs.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    try_capture_doubao_credentials(&ctx2, &host2, &req_h, &resp_h);
                 });
             }
             // campaign 请求形态捕获（2026-10-28 排障：CLI 签到 710010702 system error、

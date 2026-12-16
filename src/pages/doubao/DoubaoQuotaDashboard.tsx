@@ -126,8 +126,12 @@ export default function DoubaoQuotaDashboard() {
           `${failedNames.join('、')}读取失败${anyRetained ? '，已保留上次数据' : '，暂无数据'}`,
         );
       }
-      // 刷新可见反馈：数据无变化时也明确「已刷新到几点几分」（修复点击无反馈的观感问题）
-      setRefreshedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+      // 刷新可见反馈：数据无变化时也明确「已刷新到几点几分」（修复点击无反馈的观感问题）。
+      // 有失败源时不更新（2026-12 审查 P3）：否则错误 toast 与「刷新于 HH:MM:SS」
+      // 成功反馈同屏出现，成功语义失真
+      if (failedNames.length === 0) {
+        setRefreshedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
+      }
     } catch (err) {
       if (seq !== seqRef.current) return;
       pushToast('error', `读取额度看板失败：${String(err)}`);
@@ -259,8 +263,8 @@ export default function DoubaoQuotaDashboard() {
             hint={
               uidSel
                 ? `已按 ${uidSel.size} 个账号筛选（聚合口径未筛选时以池统计为准）`
-                : stats.today_ok + stats.today_already + stats.today_failed > 0
-                  ? `签到成功 ${stats.today_ok + stats.today_already} · 失败 ${stats.today_failed}`
+                : stats.today_ok + stats.today_already + stats.today_failed + stats.today_skip > 0
+                  ? `签到成功 ${stats.today_ok + stats.today_already}${stats.today_skip > 0 ? ` · 跳过 ${stats.today_skip}` : ''} · 失败 ${stats.today_failed}`
                   : '今日尚未签到'
             }
             tone="green"
@@ -332,7 +336,11 @@ export default function DoubaoQuotaDashboard() {
 
         {series.length === 0 ? (
           <div className="py-16 text-center text-xs text-slate-400">
-            暂无签到数据：完成一次签到或注册「每日签到」任务后生成趋势（额度巡检结果见下方快照）。
+            {detail.length > 0
+              ? // 区分两种空态（2026-12 审查 P3）：数据存在但不在当前筛选/时间段内，
+                // 与「从未产生签到数据」的引导文案语义不同
+                '当前时间段/账号筛选条件下无签到数据——可切换时间段或清空筛选查看。'
+              : '暂无签到数据：完成一次签到或注册「每日签到」任务后生成趋势（额度巡检结果见下方快照）。'}
           </div>
         ) : (
           <div className="h-64 w-full">

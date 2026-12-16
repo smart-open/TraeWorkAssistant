@@ -406,6 +406,19 @@ fn reconcile_disabled() -> bool {
 
 /// 回查入口（routes.rs 记账点调用）：判据 1 三条同判后异步旁路执行。
 /// 不阻塞主链路——名额满/禁用/参数缺失直接返回。
+///
+/// 同 session 节流（2026-12 审查 C-M3）：判据 1 的 `sse_cached == 0` 在 #169
+///（SSE 缓存字段恒 0）前提下恒真，即每条成功且 pt>0 的 Trae 请求都会触发一次
+/// 账单接口真实查询——16 槽并发闸只限瞬时并发、不降总频率，高负载下账单端点
+/// 请求量与对话请求量 1:1（叠加单次重试翻倍），属可观测的异常流量形态。会话
+/// 增量由快照差分天然补齐，跳过节流窗口内的轮次不丢增量。
+const RECONCILE_MIN_INTERVAL_SECS: u64 = 60;
+/// 节流表裁剪阈值（条目数）：超过即 retain 逐出节流窗外的陈旧 session 键
+const LAST_QUERY_TRIM_THRESHOLD: usize = 4096;
+static LAST_QUERY_AT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
 pub fn spawn_reconcile(
     state: Arc<super::ApiSharedState>,
     uid: String,
@@ -413,6 +426,34 @@ pub fn spawn_reconcile(
     prompt_tokens: u64,
 ) {
     if reconcile_disabled() || session_id.trim().is_empty() || prompt_tokens == 0 {
+        return;
+    }
+    // 节流判定（同步段，O(1)）：同 session 60s 内已发起过 → 跳过本轮。
+    // 表裁剪（2026-12 四轮审查）：HashMap 每 session 一键且无清理，长跑进程下
+    // 陈旧会话累积无上界（Instant 超过 60s 节流窗即永久失效）——表超阈值时
+    // retain 逐出过期项，表规模有界（阈值远大于长跑会话数的合理量级，
+    // 正常路径几乎不触发裁剪、O(n) 摊销可忽略）
+    let throttled = {
+        let mut m = LAST_QUERY_AT
+            .get_or_init(|| std::sync::Mutex::new(Default::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if m.len() > LAST_QUERY_TRIM_THRESHOLD {
+            m.retain(|_, t| now.duration_since(*t).as_secs() < RECONCILE_MIN_INTERVAL_SECS);
+        }
+        match m.get(&session_id) {
+            Some(t) if now.duration_since(*t).as_secs() < RECONCILE_MIN_INTERVAL_SECS => true,
+            _ => {
+                m.insert(session_id.clone(), now);
+                false
+            }
+        }
+    };
+    if throttled {
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || bump_stat(&state, "skip_throttle")).await;
+        });
         return;
     }
     tokio::spawn(async move {
@@ -426,10 +467,12 @@ pub fn spawn_reconcile(
                 return;
             }
         };
+        let data_dir = state.data_dir.clone();
         let joined =
             tokio::task::spawn_blocking(move || reconcile_once(&state, &uid, &session_id)).await;
         if let Err(e) = joined {
-            eprintln!("[trae_reconcile] task join error: {e}");
+            // app_log（2026-12 审查 L-3）：打包 GUI 无 stderr，eprintln 不可见
+            crate::fs_utils::app_log(&data_dir, &format!("[trae_reconcile] task join error: {e}"));
         }
     });
 }
@@ -439,7 +482,9 @@ fn reconcile_once(state: &super::ApiSharedState, uid: &str, session_id: &str) {
         // 独立 gone 标签：账号已被移除/换号重建 ≠ 网络故障，混记 network 会误导排障
         bump_stat(state, "gone");
         state.logger.log_sched_event(&format!(
-            "rec_fail kind=gone note=account_gone uid={uid} sid={}",
+            // uid 掩码（2026-12 审查 L-10）：与同函数其余分支 sid 截 8 的脱敏风格对齐
+            "rec_fail kind=gone note=account_gone uid={} sid={}",
+            body_slice(uid, 8),
             body_slice(session_id, 8)
         ));
         return;
@@ -470,12 +515,14 @@ fn reconcile_once(state: &super::ApiSharedState, uid: &str, session_id: &str) {
 /// 差值对账 + 入账：kv 单键原子读改写（并发回查同 session 序列化，
 /// 后到者基于前者快照差分为 0，天然防双计）
 fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
-    let today = super::usage::today_key();
     let mut delta_input: u64 = 0;
     let mut delta_cache: u64 = 0;
     let db = crate::store::db(&state.data_dir);
     let sid = session_id.to_string();
     let result: Result<(), String> = db.kv_update::<String>(KV_KEY, |v| {
+        // today 取值移入事务闭包（2026-12 审查 L-2）：与 retain/落键同一取值点，
+        // 消除「闭包外取 today → 跨零点写事务 → 计数落昨日键被 retain 清掉」的竞态
+        let today = super::usage::today_key();
         let obj = v.as_object_mut().ok_or_else(|| "kv doc not object".to_string())?;
         // 裁剪：session 快照保留今昨两日；stats 仅保留今日（边界有界）
         let yesterday = (chrono::Local::now().date_naive() - chrono::Duration::days(1))
@@ -500,10 +547,15 @@ fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
         delta_input = d_in;
         delta_cache = d;
         if let Some(m) = sessions.as_object_mut() {
-            m.insert(
-                sid.clone(),
-                json!({ "in": cur.0, "cr": cur.1, "day": today }),
-            );
+            // 降级回执不覆盖快照（2026-12 审查 L-1）：cur < prev 的「reconcile」
+            // 不采信分支此前仍无条件 insert——基线被覆盖为回退值后，账单恢复到
+            // 原值时 (原值 - 回退值) 会被误记为新增量双计。保留 prev 快照不写
+            if tag != "reconcile" {
+                m.insert(
+                    sid.clone(),
+                    json!({ "in": cur.0, "cr": cur.1, "day": today }),
+                );
+            }
         }
         let stats = obj.entry("stats").or_insert_with(|| json!({}));
         if let Some(m) = stats.as_object_mut() {

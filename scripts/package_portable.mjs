@@ -168,9 +168,10 @@ function crc32(buf) {
   return (crc ^ -1) >>> 0;
 }
 
-/** 递归收集待打包文件：[{ name: zip 内相对路径(正斜杠), abs }] */
+/** 递归收集待打包文件：[{ name: zip 内相对路径(正斜杠), abs }]。
+ * 目录项按名称排序遍历——产物 zip 条目顺序确定，配合固定时间戳实现可复现构建。 */
 function collectFiles(dir, rel, out) {
-  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+  for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
     if (SKIP_DIRS.has(ent.name)) continue;
     const abs = join(dir, ent.name);
     const name = rel ? `${rel}/${ent.name}` : ent.name;

@@ -53,6 +53,11 @@ fn read_varint(b: &[u8], mut i: usize) -> Result<(u64, usize), String> {
     loop {
         let c = *b.get(i).ok_or("varint out of range")?;
         i += 1;
+        // 2026-12 审查 P3-6：损坏的 leveldb WAL/SST 若有 ≥10 个连续高位字节，s≥70
+        // 左移溢出——debug 构建 panic（release 掩码不崩），输入属外部数据路径须守卫
+        if s >= 64 {
+            return Err("varint too long（数据损坏）".into());
+        }
         r |= ((c & 0x7F) as u64) << s;
         if c & 0x80 == 0 {
             return Ok((r, i));
@@ -70,11 +75,21 @@ fn snappy_decompress(src: &[u8]) -> Result<Vec<u8>, String> {
     loop {
         let c = *src.get(i).ok_or("snappy truncated")?;
         i += 1;
+        // 同 read_varint：损坏数据防位移溢出 panic（debug 构建）
+        if shift >= 64 {
+            return Err("snappy 首部 varint too long（数据损坏）".into());
+        }
         ulen |= ((c & 0x7F) as u64) << shift;
         shift += 7;
         if c & 0x80 == 0 {
             break;
         }
+    }
+    // 2026-12 三轮审查：损坏数据防分配炸弹——ulen 为损坏数据可解出 2^63 量级，
+    // with_capacity 直接巨量分配（OOM/abort）。snappy 合法解压输出不超过输入的
+    // 数十倍，超出即判定数据损坏
+    if ulen > (src.len() as u64) * 64 + 1024 {
+        return Err("snappy 解压长度异常（数据损坏）".into());
     }
     let mut out: Vec<u8> = Vec::with_capacity(ulen as usize);
     let n = src.len();
@@ -692,6 +707,9 @@ pub fn check_login_cookie(profile_dir: &Path) -> Value {
 //   POST https://www.doubao.com/im/chain/single?…       cmd=3100  单会话消息
 // 正文：content_block[].content.text_block.text；兜底 brief / tts_content
 
+// 非 UUID v4 规范的随机源（2026-12 审查 P3-7 有意识取舍）：sha256(纳秒‖pid‖自增计数)
+// 非密码学随机——仅用作 IM 请求 sequence_id 去重（双进程同纳秒+同 pid 不可能，
+// 碰撞概率可忽略），不承担任何安全属性，无需引入 rand crate
 fn uuid_v4() -> String {
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -1193,11 +1193,25 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
                     // 策略；指纹含策略（resolve_wb 口径），绕过 pool_set 直写 kv 改
                     // 策略时热重载不重设则指纹永不收敛 → 每 3 tick 空转整池重载。
                     // 口径对齐 pool_set 热应用段（Qoder/buddy-ai 空 = 跟随 Trae 池；
-                    // WB 空 = fair_rotation 专属默认，resolve_wb 各自解析）
-                    let pool_file = load_pool_file(&state.data_dir);
+                    // WB 空 = fair_rotation 专属默认，resolve_wb 各自解析）。
+                    // 严格版读取（2026-12 审查 M-1）：此处是运行态写入面（set_strategy），
+                    // 宽松版读失败折 Default 会把五池策略静默重置成默认值——fail-closed
+                    // 放弃本 tick 热应用，进退避下轮重试
+                    let pool_file = load_pool_file_checked(&state.data_dir);
+                    if let Err(e) = &pool_file {
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!(
+                                "池一致性巡检: 策略热应用前读取失败（{e}），本 tick 跳过策略热重设"
+                            ),
+                        );
+                    }
                     // 收敛复验（审查修复）：重载后重算运行池指纹比对 DB 侧口径，
-                    // 未收敛视为疑似口径漂移 → 进入退避，下轮重试
-                    let converged = {
+                    // 未收敛视为疑似口径漂移 → 进入退避，下轮重试。
+                    // 读取失败时收敛判定恒 false：进入既有退避链路
+                    let converged = match &pool_file {
+                        Err(_) => false,
+                        Ok(pool_file) => {
                         let guard = safe_lock(&runtime_state);
                         match guard.as_ref() {
                             Some(rt) => {
@@ -1232,8 +1246,9 @@ fn spawn_pool_reconciler(app: tauri::AppHandle, data_dir: std::path::PathBuf) {
                             }
                             None => false, // 与停止竞态：下轮巡检自然退出
                         }
-                    };
-                    if converged {
+                    }
+                };
+                if converged {
                         reload_backoff.set(0);
                         unconverged.set(0);
                     } else {
@@ -3102,20 +3117,16 @@ pub fn api_keys_org_preview(
                 &idx,
             ));
         }
-        // 与运行时 pool_constraints 分池语义对齐（issue #30）：
-        // - 混合白名单（组/标签已配置 → 展开条目必带前缀；或精确白名单含前缀条目）
-        //   → 裸 uid 防御性归属 buddy（旧数据混入兜底，与运行时一致）
-        // - 非混合（全裸 uid 旧语义）→ 白名单整体作用于 bind_pool 所指池
-        //   （未绑定 = buddy，F-35 旧语义；bind=trae/buddy 各归其池）
-        let mixed = !k.allowed_groups.is_empty()
-            || !k.allowed_tags.is_empty()
-            || k.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some());
+        // 与运行时 pool_constraints 分池语义对齐（issue #30 + 2026-12 审查 H-1）：
+        // 裸 uid 归属 = 绑定池（缺失归 buddy），混合/非混合统一口径——运行时
+        // pool_constraints 的 mixed 分支裸条目同样归 bind_pool；非混合时白名单
+        // 整体作用于 bind_pool 所指池（未绑定 = buddy，F-35 旧语义）
         let legacy_pool = parse_bind_pool(&k.bind_pool).unwrap_or("buddy");
         let mut counts: HashMap<String, usize> = HashMap::new();
         for u in &allowed {
             let pool = match split_pool_tagged(u) {
                 (Some(p), _) => p,
-                (None, _) => if mixed { "buddy" } else { legacy_pool },
+                (None, _) => legacy_pool,
             };
             *counts.entry(pool.to_string()).or_default() += 1;
         }

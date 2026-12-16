@@ -1209,6 +1209,8 @@ export interface DoubaoDashboardStats {
   today_ok: number;
   today_already: number;
   today_failed: number;
+  /** 今日确定性跳过数（未投放/不可签）——单列不计失败，与后端 trend_from 口径对齐 */
+  today_skip: number;
   max_continuous_days: number | null;
   trend: DoubaoCheckinTrendPoint[];
 }
@@ -1217,8 +1219,8 @@ export interface DoubaoDashboardStats {
 export interface DoubaoDayAccountResult {
   user_id: string;
   name: string;
-  /** success | already | fail */
-  status: string;
+  /** success | already | skip | fail（skip = 未投放/确定性不可签，2026-11-17 起落库） */
+  status: 'success' | 'already' | 'skip' | 'fail';
   /** 签到奖励额度（success 时非空） */
   reward: number | null;
   /** 失败原因（仅 fail 时非空；旧数据/存量行为 null——失败原因落库后重开仍可排障） */

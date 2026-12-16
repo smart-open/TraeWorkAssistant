@@ -772,7 +772,26 @@ fn device_binding_stats_impl(state: &AppState) -> Vec<DeviceBindingStat> {
             saturated_since: sat.get(&dev_id).cloned(),
         });
         slot.bound_accounts += 1;
-        slot.account_names.push(name);
+        slot.account_names.push(name.clone());
+        // derived 条目（签到路径 get_device_for 落盘的派生设备）同时计入首个真实
+        // 凭证的绑定数——服务端真实绑定就在首凭证（与 credential_binding_counts
+        // 轮转估计口径一致，2026-12 审查 H1）。此前统计只停留在派生设备行上，
+        // 首凭证 bound_accounts≈0，账号页预警横幅阈值判定（source=real && >=10）
+        // 在 issue #270 的实际受害场景下永不触发
+        if source == "derived" {
+            if let Some(c) = first_cred {
+                let est = by_device.entry(c.device_id.clone()).or_insert_with(|| DeviceBindingStat {
+                    device_id: c.device_id.clone(),
+                    source: "real".to_string(),
+                    bound_accounts: 0,
+                    account_names: Vec::new(),
+                    saturated: sat.contains_key(&c.device_id),
+                    saturated_since: sat.get(&c.device_id).cloned(),
+                });
+                est.bound_accounts += 1;
+                est.account_names.push(format!("{name}（派生）"));
+            }
+        }
     }
     let mut out: Vec<DeviceBindingStat> = by_device.into_values().collect();
     out.sort_by(|a, b| {

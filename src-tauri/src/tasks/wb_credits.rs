@@ -549,39 +549,58 @@ fn packages_remaining_sum(pkgs: &[Value]) -> f64 {
 }
 
 /// 补充包去重（纯函数，单测锁定）：code 相同跳过；code 缺失按 (name, remaining)
-/// 兜底去重；剩余 ≤ 0 不补。
+/// 兜底去重；剩余 ≤ 0 不补。两遍处理（编码身份优先）：先收全部带 code 候选，
+/// 再收无 code 候选——旧接口响应内部也可能同包出现两次（一次带 code 一次不带），
+/// 候选自身必须相互去重，否则同一真实包重复补充、Σ包明细虚高误报差额。
 fn dedup_supplement_candidates(existing: &[Value], candidates: Vec<Value>) -> Vec<Value> {
-    let codes: std::collections::HashSet<&str> = existing
+    fn code_of(p: &Value) -> Option<&str> {
+        p.get("code").and_then(Value::as_str).filter(|c| !c.is_empty())
+    }
+    fn name_key(p: &Value) -> String {
+        format!(
+            "{}|{:.2}",
+            p.get("name").and_then(Value::as_str).unwrap_or(""),
+            p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0)
+        )
+    }
+    fn usable(p: &Value) -> bool {
+        p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+    }
+    let mut seen_codes: std::collections::HashSet<String> = existing
         .iter()
-        .filter_map(|p| p.get("code").and_then(Value::as_str))
-        .filter(|c| !c.is_empty())
+        .filter_map(|p| code_of(p).map(String::from))
         .collect();
-    let named: std::collections::HashSet<String> = existing
-        .iter()
-        .map(|p| {
-            format!(
-                "{}|{:.2}",
-                p.get("name").and_then(Value::as_str).unwrap_or(""),
-                p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0)
-            )
-        })
-        .collect();
-    candidates
-        .into_iter()
-        .filter(|p| {
-            let rem = p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0);
-            if rem <= 0.0 {
-                return false;
+    let mut seen_named: std::collections::HashSet<String> =
+        existing.iter().map(name_key).collect();
+    let mut out = Vec::new();
+    // 第一遍：带 code 候选（与 existing 同 code 跳过；与 existing/已收候选同
+    // (name,remaining) 也跳过——同一真实包已在表内，补入即重复计数）
+    for p in candidates.iter() {
+        if !usable(p) {
+            continue;
+        }
+        if let Some(c) = code_of(p) {
+            if seen_codes.contains(c) || seen_named.contains(&name_key(p)) {
+                continue;
             }
-            if let Some(c) = p.get("code").and_then(Value::as_str) {
-                if !c.is_empty() && codes.contains(c) {
-                    return false;
-                }
-            }
-            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
-            !named.contains(&format!("{name}|{rem:.2}"))
-        })
-        .collect()
+            seen_codes.insert(c.to_string());
+            seen_named.insert(name_key(p));
+            out.push(p.clone());
+        }
+    }
+    // 第二遍：无 code 候选按 (name,remaining) 兜底去重（带 code 的已在第一遍处理）
+    for p in candidates.into_iter() {
+        if !usable(&p) || code_of(&p).is_some() {
+            continue;
+        }
+        let key = name_key(&p);
+        if seen_named.contains(&key) {
+            continue;
+        }
+        seen_named.insert(key);
+        out.push(p);
+    }
+    out
 }
 
 /// issue #260 差额补充：余额 > Σ包明细（上游只给部分包打 PackageCode，其余积分只
@@ -1588,6 +1607,24 @@ mod wb_credits_tests {
         assert_eq!(out.len(), 2, "只保留 裂变包 与 同名不同剩余 两条");
         assert_eq!(out[0]["name"], json!("裂变包"));
         assert_eq!(out[1]["remaining"], json!(186.5));
+    }
+
+    #[test]
+    fn dedup_supplement_candidates_dedupes_within_candidates() {
+        // 旧接口响应内部同包出现两次（一次带 code 一次不带）→ 只保留编码版一条；
+        // 无 code 候选相互去重；编码候选优于命名冲突（先收带 code 版）
+        let existing = vec![json!({"name": "A", "code": "c1", "remaining": 100.0})];
+        let candidates = vec![
+            json!({"name": "B", "code": "c2", "remaining": 50.0}),
+            json!({"name": "B", "remaining": 50.0}),
+            json!({"name": "B", "code": "c2", "remaining": 50.0}),
+            json!({"name": "C", "remaining": 7.0}),
+            json!({"name": "C", "remaining": 7.0}),
+        ];
+        let out = dedup_supplement_candidates(&existing, candidates);
+        assert_eq!(out.len(), 2, "只保留编码版 B 与 C");
+        assert_eq!(out[0]["code"], json!("c2"));
+        assert_eq!(out[1]["name"], json!("C"));
     }
 
     // ── 并发取数 / SWR 缓存三态（2026-10-08 提速修订）────────────────────

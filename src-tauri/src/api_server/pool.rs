@@ -2272,7 +2272,9 @@ fn clamp_unfreeze(unfreeze: i64, now: i64) -> i64 {
     unfreeze.clamp(now + 60, now + 7 * 24 * 3600)
 }
 
-/// 次日 04:00（本地东八区，与代码库其它处 local_ts 约定一致）的 Unix 秒
+/// 次日 04:00 的 Unix 秒——注意是「固定北京时（UTC+8）04:00」而非宿主机本地
+/// 时区的 04:00（now+8h 平移后再取整，与上游积分重置时区对齐；宿主机处于其他
+/// 时区时同样是北京时间 04:00 翻牌）。返回值换算回 UTC 秒。
 pub fn next_0400(now: i64) -> i64 {
     let local = now + 8 * 3600;
     let day_start = local - (local % 86400);

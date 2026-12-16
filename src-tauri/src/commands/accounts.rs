@@ -695,28 +695,31 @@ pub fn account_delete(
         let _g = crate::store::docs::DEVICE_MAP_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut map = match crate::store::docs::device_map_load_checked(&store) {
-            Ok(m) => m,
-            Err(e) => {
-                // 严格版 fail-closed（审查修复）：读失败放弃「设备指纹清理」这一步
-                // （宽松版空基线覆写会丢失其余设备映射），留痕便于人工修复。
-                // 注意：仅跳过本清理块，后续 synthetic 身份/分组/标签/池清理照常执行
-                //（账号本体已在上方 vault 步骤删除，提前 return 会残留成员关系）
+        // 严格版 fail-closed（2026-12 审查 M-2）：读失败真正跳过「设备指纹清理」
+        // 这一步——此前 Err 分支落日志后又宽松回退继续读改写，单行损坏形态下
+        // 会基于「部分基线」整表覆写（坏行静默丢弃），与日志宣称的「跳过清理」
+        // 相悖。仅跳过本清理块，后续 synthetic 身份/分组/标签/池清理照常执行
+        //（账号本体已在上方 vault 步骤删除，提前 return 会残留成员关系）
+        match crate::store::docs::device_map_load_checked(&store) {
+            Err(_) => {
                 fs_utils::app_log(
                     &state.data_dir,
-                    &format!("账号 {user_id} 设备指纹清理前 device_map 读取失败（{e}），本次跳过设备条目清理"),
+                    &format!(
+                        "账号 {user_id} 设备指纹清理前 device_map 读取失败，本次跳过设备条目清理（其余账号条目不受影响，留待人工修复）"
+                    ),
                 );
-                crate::store::docs::device_map_load(&store)
             }
-        };
-        if map.remove(&user_id).is_some() {
-            // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
-            // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
-            if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
-                fs_utils::app_log(
-                    &state.data_dir,
-                    &format!("账号 {user_id} 设备指纹清理失败: {e}"),
-                );
+            Ok(mut map) => {
+                if map.remove(&user_id).is_some() {
+                    // 保存失败仅落日志不阻断删除（数据卫生问题，对齐下方标签清理口径；
+                    // 孤儿条目影响兜底设备基准，留痕便于人工修复 device_map.json）
+                    if let Err(e) = crate::store::docs::device_map_save(&store, &map) {
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!("账号 {user_id} 设备指纹清理失败: {e}"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -1402,6 +1405,12 @@ pub fn refresh_remaining_credits(
     refresh_remaining_credits_impl(&state, Some(runtime.inner()))
 }
 
+/// 快照刷新互斥（2026-12 审查 C-M3）：本函数为「整表 load → 逐账号分钟级扫描 →
+/// 整表 save」，调度器定时任务 / 签到后刷新（3.9.12 新增）/ UI 刷新可并发——
+/// 后写者用旧基线整表覆盖会丢窗口内他方写入（账号增删、他方 per-uid 更新），
+/// 并对上游重复全量扫描。进程内互斥（跨进程写本表现无入口，GUI 单实例内三调用面）
+static REFRESH_CREDITS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 /// 刷新实现（供 Tauri 命令与 `--task-run refresh-credits` CLI 任务共用）：
 /// 逐账号查询积分包 → 回写 remaining_credits.json → 按 CycleStartTime 归日口径
 /// 重算 credits_daily.json 快照（今日 earned + API 可见历史修正）。
@@ -1411,6 +1420,10 @@ pub fn refresh_remaining_credits_impl(
     state: &AppState,
     runtime: Option<&std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>,
 ) -> Result<usize, String> {
+    let _refresh_guard = REFRESH_CREDITS_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let accounts = crate::vault::load_accounts(state);
     let mut rc: RemainingCreditsFile = crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
     // C4（审查）：本快照仅作解冻判定只读源（不持锁、不回写）；解冻回写改两阶段，
@@ -1503,6 +1516,13 @@ pub fn refresh_remaining_credits_impl(
                 }
             }
             Err(e) => {
+                // 设备绑定超限负面标记接线（2026-12 审查 C-M1）：积分查询是设备
+                // 超限最先暴露的路径（23:40 快照/UI 刷新/签到后刷新），此前仅签到
+                // 流程标记——超限后轮转继续误选已满凭证直到下次签到。与 trae_checkin
+                // 同口径：原始 message 判定（humanize 之前），命中即标记该请求设备
+                if crate::tasks::trae_checkin::is_device_limit_message(&e) {
+                    crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, &e);
+                }
                 crate::fs_utils::app_log(
                     &state.data_dir,
                     &format!("获取剩余积分失败 [{}]: {}", a.name, e),
@@ -1510,7 +1530,13 @@ pub fn refresh_remaining_credits_impl(
             }
         }
     }
-    rc.updated_at = Some(fs_utils::now_iso());
+    // 快照新鲜度信号收敛（2026-12 审查 B-M1）：仅本轮至少一个账号采集成功才刷新
+    // updated_at——全失败刷新会给陈旧余额「续命」24h，reserve 过滤与前端新鲜度
+    // 判定（credits_fetched_at 同源）共受污染信号，设备/网络故障期间快照陈旧
+    // 却被判新鲜，保留积分防线形同虚设
+    if ok_count > 0 {
+        rc.updated_at = Some(fs_utils::now_iso());
+    }
     crate::store::docs::remaining_credits_save(&crate::store::db(&state.data_dir), &rc)?;
 
     // issue #67：网关运行中把新积分快照回写池内条目（expire_first 等策略

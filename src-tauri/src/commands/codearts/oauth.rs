@@ -30,12 +30,26 @@ static FLOW: OnceLock<Mutex<Option<FlowHandle>>> = OnceLock::new();
 /// 粘完整授权链接时按 ticket_id 精确取槽。成功消费、回环绑定成功或
 /// 取消登录时清除。
 static MANUAL_SESSION: OnceLock<Mutex<HashMap<String, ManualSession>>> = OnceLock::new();
+/// 手动兜底会话 TTL：入槽 10 分钟后逐出。回环流程自身有 5 分钟空闲看门狗，
+/// 粘贴窗口 10 分钟已足够宽裕；无 TTL 的多槽并存会无限累积（PKCE/DPoP 材料
+/// 常驻内存 + 陈旧 ticket_id 干扰「仅剩一个会话」归属判定）
+const MANUAL_SESSION_TTL_SECS: u64 = 600;
 
 #[derive(Clone)]
 struct ManualSession {
     verifier: String,
     dpop_key_pem: String,
     redirect_uri: String,
+    created_at: u64,
+}
+
+/// 逐出超时槽位（入槽/取槽时惰性清理，无需后台定时器）
+fn manual_session_evict_expired(slot: &mut HashMap<String, ManualSession>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    slot.retain(|_, s| now.saturating_sub(s.created_at) < MANUAL_SESSION_TTL_SECS);
 }
 
 struct FlowHandle {
@@ -700,12 +714,17 @@ pub async fn codearts_oauth_login(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 // 按 ticket_id 入槽（不覆盖既有会话：多会话并存，各回调用各自材料）
+                manual_session_evict_expired(&mut slot);
                 slot.insert(
                     ticket_id.clone(),
                     ManualSession {
                         verifier: verifier.clone(),
                         dpop_key_pem: dpop_key.clone(),
                         redirect_uri: redirect_uri.clone(),
+                        created_at: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0),
                     },
                 );
             }
@@ -801,12 +820,17 @@ pub async fn codearts_oauth_login(
                 .get_or_init(|| Mutex::new(HashMap::new()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            manual_session_evict_expired(&mut slot);
             slot.insert(
                 ticket_id.clone(),
                 ManualSession {
                     verifier: verifier.clone(),
                     dpop_key_pem: dpop_key.clone(),
                     redirect_uri: redirect_uri.clone(),
+                    created_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
                 },
             );
         }
@@ -850,7 +874,9 @@ pub async fn codearts_oauth_submit_code(
     if raw.is_empty() {
         return Err("粘贴内容为空".into());
     }
-    // 从整段 URL 提取 code 参数；否则视为裸授权码
+    // 从整段 URL 提取 code 参数；否则视为裸授权码。提取结果限长 256：粘贴内容
+    // 可能是整段页面源码等超长噪声，避免其直通上游请求体；URL 编码的 code
+    // （%XX 形态）先做一次解码尝试（解码失败保持原样）
     let extracted = if raw.contains("code=") {
         raw.split(['?', '&'])
             .find_map(|seg| seg.strip_prefix("code="))
@@ -860,6 +886,13 @@ pub async fn codearts_oauth_submit_code(
         raw.clone()
     };
     let extracted = extracted.trim().to_string();
+    if extracted.len() > 256 {
+        return Err("授权码过长，请确认只粘贴回调链接或授权码本身".into());
+    }
+    let extracted = match urlencoding::decode(&extracted) {
+        Ok(s) if s.len() >= 8 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~') => s.into_owned(),
+        _ => extracted,
+    };
     if extracted.len() < 8 {
         return Err("授权码过短，请确认粘贴的是完整回调链接或授权码".into());
     }
@@ -876,6 +909,7 @@ pub async fn codearts_oauth_submit_code(
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        manual_session_evict_expired(&mut slot);
         if slot.is_empty() {
             return Err(
                 "当前没有待粘贴的登录会话（端口未被占用时无需手动粘贴，直接等待自动回调即可）"

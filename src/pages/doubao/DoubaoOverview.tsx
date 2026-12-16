@@ -337,7 +337,7 @@ export default function DoubaoOverview() {
   const refresh = async () => {
     setRefreshing(true);
     try {
-      // 环境检测 / 账号池 / 看板统计并行；后两者失败不阻断概述。
+      // 环境检测 / 账号池 / 看板统计并行；失败不阻断概述。
       // locate 单独 catch 为 null：否则 reject 会短路 Promise.all，丢弃已成功的账号池/看板统计结果
       let locateErr: unknown = null;
       const [loc, accs, st] = await Promise.all([
@@ -345,16 +345,31 @@ export default function DoubaoOverview() {
           locateErr = e;
           return null;
         }),
-        api.doubao.accountsList().catch(() => [] as DoubaoAccountView[]),
+        // undefined 哨兵=「读取失败」保留旧列表（2026-12 审查 P2-2）：此前降级为空数组，
+        // 读失败被伪装成「0 账号 / 0 额度」空态，引导用户做无谓操作（对齐 QuotaDashboard 口径）
+        api.doubao.accountsList().catch(() => undefined as DoubaoAccountView[] | undefined),
         api.doubao.dashboardStats().catch(() => undefined),
       ]);
       // locate 失败沿用原有失败路径（toast 提示环境检测问题），但不清空已有 locate、不丢其余数据
       if (loc == null) pushToast('error', `豆包环境检测失败：${String(locateErr)}`);
       else setLocate(loc);
-      setAccounts(accs);
+      if (accs !== undefined) setAccounts(accs);
       // undefined 哨兵=「查询失败」保留旧统计；null 是 stats 的「空数据」语义，
       // 失败也置 null 会把已有统计闪成空态（对齐 accountsList 降级口径）
       if (st !== undefined) setStats(st);
+      // 失败源合并为单条 toast（2026-12 三轮审查 P3，对齐 QuotaDashboard 口径）：
+      // 此前 accounts/stats 各弹各的（stats 完全静默），多源同失败时刷屏且口径不一
+      const failedNames = [accs === undefined && '账号列表', st === undefined && '看板统计'].filter(
+        Boolean,
+      ) as string[];
+      if (failedNames.length > 0) {
+        const anyRetained =
+          (accs === undefined && accounts.length > 0) || (st === undefined && stats !== null);
+        pushToast(
+          'error',
+          `${failedNames.join('、')}读取失败${anyRetained ? '，已保留上次数据' : '，暂无数据'}`,
+        );
+      }
     } finally {
       setRefreshing(false);
     }

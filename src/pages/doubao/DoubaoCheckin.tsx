@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { PlayCircle, Users, CheckCircle2, CircleSlash, XCircle, CalendarDays } from 'lucide-react';
+import { PlayCircle, Users, CheckCircle2, CircleSlash, XCircle, CalendarDays, RefreshCw } from 'lucide-react';
 import PageHeader from '../../components/PageHeader';
 import { Badge, Progress } from '../../components/ui';
 import CheckinCalendarCard from '../../components/CheckinCalendar';
@@ -39,6 +39,9 @@ export default function DoubaoCheckin() {
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [calDays, setCalDays] = useState<CheckinCalendarDay[]>([]);
   const [loading, setLoading] = useState(false);
+  // 读取失败标记（2026-12 三轮审查 P3）：失败与「暂无账号」是两种空态，读失败时
+  // 不渲染误导性引导（对齐 Overview/QuotaDashboard 口径）
+  const [loadFailed, setLoadFailed] = useState(false);
   const [scope, setScope] = useState<Scope>('all');
   const [groupId, setGroupId] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -46,8 +49,10 @@ export default function DoubaoCheckin() {
   const [lines, setLines] = useState<ResultLine[]>([]);
   const [summary, setSummary] = useState<{ ok: number; failed: number; skipped: number; reward: number } | null>(null);
   // 「获取额度」列数据源：uid → 今日签到获得额度（按日落库）。未签/失败/跳过为 0；
-  // 成功/已签展示实际奖励，回执无 reward（旧数据/捕获链路缺字段）按 200 展示
-  const [todayRewards, setTodayRewards] = useState<Record<string, number>>({});
+  // success/already 展示实际奖励；回执无 reward（代理捕获的 already 形态通常缺字段）
+  // 置 null 展示「已签」——不虚构金额（2026-12 审查 P3：原实现硬编码 +200，
+  // 阶梯奖励场景展示错误值误导用户）
+  const [todayRewards, setTodayRewards] = useState<Record<string, number | null>>({});
 
   // 组件存活标记：切页卸载后终止批量签到循环（单账号 invoke 超时 600s，不守卫会后台继续发真实签到请求；
   // 重进页面是新实例、running 归零，不守卫还会造成并发双跑）
@@ -68,6 +73,10 @@ export default function DoubaoCheckin() {
   const reload = async () => {
     setLoading(true);
     try {
+      // 2026-12 三轮审查 P3：日期键现取——页面闲置跨零点后点刷新，若沿用渲染期
+      // 捕获的旧 today，「获取额度」列仍按昨日键筛选，与「今日已签」徽标口径错位
+      //（对齐 QuotaDashboard 的现取惯例）
+      const todayNow = todayKey();
       const [accs, gs, det] = await Promise.all([
         api.doubao.accountsList(),
         api.groups.sharedList().catch(() => [] as GroupView[]),
@@ -78,23 +87,25 @@ export default function DoubaoCheckin() {
       // 迟到响应不得 setState / pushToast / setLoading
       if (!aliveRef.current) return;
       setAccounts(accs);
+      setLoadFailed(false);
       setGroups(gs);
       setCalDays(daysFromDoubaoDetail(det));
-      const rewards: Record<string, number> = {};
+      const rewards: Record<string, number | null> = {};
       for (const d of det) {
-        if (d.date !== today) continue;
+        if (d.date !== todayNow) continue;
         for (const r of d.accounts) {
           rewards[r.user_id] =
             r.status === 'success' || r.status === 'already'
               ? Number(r.reward) > 0
                 ? Number(r.reward)
-                : 200
+                : null // 已签但回执无 reward：展示「已签」，不虚构金额
               : 0;
         }
       }
       setTodayRewards(rewards);
     } catch (err) {
       if (!aliveRef.current) return;
+      setLoadFailed(true);
       pushToast('error', `读取豆包账号失败：${String(err)}`);
     } finally {
       if (aliveRef.current) setLoading(false);
@@ -225,9 +236,30 @@ export default function DoubaoCheckin() {
 
   return (
     <div className="animate-fade-in">
-      <PageHeader title="豆包 · 一键签到" desc="有会话凭证的账号批量完成每日签到 · 成功后自动回写总额度与连续签到天数" />
+      <PageHeader
+        title="豆包 · 一键签到"
+        desc="有会话凭证的账号批量完成每日签到 · 成功后自动回写总额度与连续签到天数"
+        actions={
+          // 手动刷新（2026-12 审查 P3）：数据仅在挂载与签到收尾时重载——客户端内
+          // 手动签到/定时任务签到后，本页「今日已签」等状态会滞留旧值，需切页重进
+          <button onClick={() => void reload()} className="btn-outline" disabled={loading || running}>
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> {loading ? '刷新中…' : '刷新'}
+          </button>
+        }
+      />
 
-      {accounts.length === 0 ? (
+      {loading && accounts.length === 0 ? (
+        // 首屏加载中（2026-12 审查 P3）：resultsDetail 含全表反序列化可感知，
+        // 此前按 length===0 判空态会先闪出误导性「暂无账号」引导
+        <div className="mt-5 card p-8 text-center">
+          <p className="text-sm text-slate-400">加载中…</p>
+        </div>
+      ) : loadFailed && accounts.length === 0 ? (
+        // 读失败 ≠ 暂无账号（2026-12 三轮审查 P3）：不渲染引导文案误导用户去保存登录态
+        <div className="mt-5 card p-8 text-center">
+          <p className="text-sm text-slate-500">账号列表读取失败，请点击右上角「刷新」重试。</p>
+        </div>
+      ) : accounts.length === 0 ? (
         <div className="mt-5 card p-8 text-center">
           <p className="text-sm text-slate-500">暂无豆包账号，请先到「账号管理」保存登录态。</p>
           <button onClick={() => setView('doubao-accounts')} className="btn-outline mt-3">
@@ -387,13 +419,17 @@ export default function DoubaoCheckin() {
                         </td>
                         <td className="whitespace-nowrap px-3 py-2">{todayBadge(a)}</td>
                         <td className="whitespace-nowrap px-3 py-2 text-xs tabular-nums">
-                          {(todayRewards[a.user_id] ?? 0) > 0 ? (
-                            <span className="font-medium text-amber-600 dark:text-amber-400">
-                              +{(todayRewards[a.user_id] ?? 0).toLocaleString()}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">0</span>
-                          )}
+                          {(() => {
+                            const v = todayRewards[a.user_id] ?? 0;
+                            if (v > 0) {
+                              return (
+                                <span className="font-medium text-amber-600 dark:text-amber-400">
+                                  +{v.toLocaleString()}
+                                </span>
+                              );
+                            }
+                            return <span className="text-slate-400">{todayRewards[a.user_id] === null ? '已签' : '0'}</span>;
+                          })()}
                         </td>
                       </tr>
                     );

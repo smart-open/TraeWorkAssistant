@@ -278,6 +278,38 @@ fn parse_human_size(s: &str) -> Option<u64> {
     Some((v * mult as f64) as u64)
 }
 
+/// HTML 页面解析出的资产名规范化（审查 B-M4）：href 属性内的文件名是 URL 编码
+/// 形态（空格 %20 等），直接透传会让 ensure_safe_asset_name 白名单拒绝 '%'
+/// 字符（后续 validate_target 直接失败）；HTML 实体（&amp; 等）同理。先实体
+/// 解码再 URL 解码，非法编码序列保持原样视为字面量。独立纯函数便于单测。
+fn normalize_html_asset_name(name: &str) -> String {
+    let unescaped = html_unescape_entities(name);
+    match urlencoding::decode(&unescaped) {
+        Ok(s) => s.into_owned(),
+        Err(_) => unescaped,
+    }
+}
+
+/// 最小 HTML 实体解码（仅资产名可能出现的实体；&amp; 最后替换，避免
+/// &amp;lt; 之类双重解码出多余字符）
+fn html_unescape_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = s.to_string();
+    for (ent, ch) in [
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&apos;", '\''),
+        ("&#x27;", '\''),
+    ] {
+        out = out.replace(ent, &ch.to_string());
+    }
+    out.replace("&amp;", "&")
+}
+
 /// A：解析 expanded_assets 页面 HTML → API 形态资产数组（{name, browser_download_url, size}）。
 /// 仅收录 <tag> 段下的 releases/download 链接（archive 链接与其他 tag 天然排除），同名去重
 /// 取首个；大小取链接后窗口内最近的人类可读文本（缺失落 0）。独立成纯函数便于单测
@@ -293,7 +325,7 @@ fn parse_assets_from_html(html: &str, tag: &str) -> Vec<serde_json::Value> {
             Some(e) => e,
             None => break,
         };
-        let name = &after[..end];
+        let name = normalize_html_asset_name(&after[..end]);
         // 大小窗口：get 切片避免 end+1000 落在多字节字符中间 panic（审查 M-1）；
         // 误归仅限病态命名且仅展示用（实际大小以 Content-Length/SHA256 为准）
         let tail = &after[end..];
@@ -302,12 +334,15 @@ fn parse_assets_from_html(html: &str, tag: &str) -> Vec<serde_json::Value> {
         rest = &after[end..];
         if !name.is_empty()
             && !name.contains('/')
-            && out.iter().all(|a| a.get("name").and_then(|v| v.as_str()) != Some(name))
+            && out
+                .iter()
+                .all(|a| a.get("name").and_then(|v| v.as_str()) != Some(name.as_str()))
         {
+            // URL 用规范化名重新编码（规范化可能还原出空格等必须编码的字符）
             out.push(serde_json::json!({
-                "name": name,
+                "name": &name,
                 "browser_download_url":
-                    format!("https://github.com{RELEASE_DOWNLOAD_PATH}{tag}/{name}"),
+                    format!("https://github.com{RELEASE_DOWNLOAD_PATH}{tag}/{}", urlencoding::encode(&name)),
                 "size": size,
             }));
         }

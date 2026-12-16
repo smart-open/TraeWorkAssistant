@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::state::AppState;
+use crate::fs_utils;
 
 // ── 平台标识 ────────────────────────────────────────────────────────────────
 
@@ -302,15 +303,15 @@ pub fn is_risk_control_failure(platform: &str, r: &TodayStatus) -> bool {
         // Trae：结果表无 message，风控类失败由调度器既有 error_type 分类兜底
         PLAT_TRAE => false,
         // WorkBuddy / buddy-ai：封禁/限制类关键词（对齐 wb_common::refresh_fail_hint
-        // 口径，不含 forbidden——WAF 403 拦截页误报）
+        // 口径，不含 forbidden——WAF 403 拦截页误报）。「频率」「频繁」不收入终态
+        // （2026-12 审查 H-1）：典型的 429 暂态限流文案，固定模式下走调度器退避冷却
+        // 后重试大概率自愈；随机模式若按终态当日停手则漏签——账号级封禁词才终态
         PLAT_WB | PLAT_BUDDY_AI => {
             m.contains("disabled")
                 || m.contains("banned")
                 || m.contains("suspended")
                 || m.contains("blocked")
                 || m.contains("风控")
-                || m.contains("频率")
-                || m.contains("频繁")
         }
         // 豆包：IP/设备级风控信号（is_risk_stop_signal 同口径：HTTP 429 /
         // 710022004 风控验证码）与账号级风控文案
@@ -487,8 +488,22 @@ pub fn filter_due(
     //   skipped_all_done 正常 mark_run 关闭当日；启动补签直接跳过）；
     // - 当日内短冷却（Server/Client 600s 等）→ 随机模式计入 pending（冷却到期
     //   自然重试），启动补签保持 due（一次性入口接受重试，行为不回退）。
+    // 冷却表为只读判定点（本函数不写回），读失败折空表不会破坏写链；但宽松
+    // 读会把「永久冷却账号被重新探测」静默化——先走严格版，Err（读库失败/
+    // 损坏行）落 app_log 可观测后降级宽松读（保留可读条目，仅丢损坏行），
+    // 一次瞬态读失败不至于当日全平台停止重试
     let cooldowns = if platform == PLAT_TRAE {
-        crate::store::docs::account_cooldowns_load(&crate::store::db(&st.data_dir)).cooldowns
+        let db = crate::store::db(&st.data_dir);
+        match crate::store::docs::account_cooldowns_load_checked(&db) {
+            Ok(f) => f.cooldowns,
+            Err(e) => {
+                fs_utils::app_log(
+                    &st.data_dir,
+                    &format!("[随机签到] Trae 冷却表严格读取失败（降级宽松读，损坏行将被丢弃）: {e}"),
+                );
+                crate::store::docs::account_cooldowns_load(&db).cooldowns
+            }
+        }
     } else {
         Default::default()
     };

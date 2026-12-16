@@ -472,7 +472,8 @@ export const api = {
       invoke('doubao_account_set_credential', {
         userId,
         sessionId: sessionId ?? null,
-        sidGuard: sidGuard ?? null,
+        // sidGuard 空串原样透传（= 后端 Some("") 清除）；undefined 才折 null（None=保留）
+        sidGuard: sidGuard === undefined ? null : sidGuard,
         ttwid: ttwid ?? null,
       }),
     // ---- D1 对话数据（客户端状态）独立备份/恢复 ----

@@ -392,7 +392,7 @@ fn tick(app: &AppHandle, st: &AppState) {
         };
         // 失败冷却：退避窗口内静默等待重试，不重复执行也不刷日志
         if let Some(ts) = last_fail_ts(st, t.key) {
-            if chrono::Utc::now().timestamp_millis() - ts < retry_cooldown_ms(st, t.key) {
+            if chrono::Utc::now().timestamp_millis() - ts < fail_cooldown_ms(st, t.key) {
                 continue;
             }
         }
@@ -488,8 +488,9 @@ fn tick(app: &AppHandle, st: &AppState) {
                     }
                 };
                 mark_fail(st, t.key, &summary);
-                // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶）
-                let cooldown_min = (retry_cooldown_ms(st, t.key) / 60_000).max(1);
+                // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶；
+                // 随机签到模式固定 30 分钟不指数化，见 fail_cooldown_ms）
+                let cooldown_min = (fail_cooldown_ms(st, t.key) / 60_000).max(1);
                 fs_utils::app_log(&st.data_dir, &format!("[调度器] {}（{}）失败，{cooldown_min} 分钟后重试：{}", t.name, trigger, summary));
                 // 调度任务失败通知（通知渠道面板）：推 Bark/Webhook/Server酱（无 AppHandle，仅渠道；
                 // 渠道失败静默，绝不影响调度循环）
@@ -1427,6 +1428,20 @@ fn retry_cooldown_ms(st: &AppState, key: &str) -> i64 {
     let streak = if streak < 0 { 0 } else { streak };
     let shift: u32 = if streak <= 1 { 0 } else if streak >= 3 { 2 } else { 1 };
     RETRY_COOLDOWN_MS << shift
+}
+
+/// 失败冷却的统一入口（tick 触发判定与失败日志共用，二者必须同口径）：
+/// 随机签到模式固定 30 分钟不指数化——随机模式的整轮失败通常是部分账号个体
+/// 故障（风控/登录失效），不代表任务级故障；指数退避会把后续健康账号的随机
+/// 窗口整体推迟 60/120 分钟，破坏当日随机时间线（且随机模式本就靠
+/// skipped_pending_random 在 tick 间持续推进，30 分钟粒度足够防抖）。
+/// 普通任务维持 retry_cooldown_ms 的 30→60→120 分钟指数退避。
+fn fail_cooldown_ms(st: &AppState, key: &str) -> i64 {
+    if crate::tasks::random_checkin::random_enabled(st, key) {
+        RETRY_COOLDOWN_MS
+    } else {
+        retry_cooldown_ms(st, key)
+    }
 }
 
 // ── 审查修复（第6项）：buddy-ai 打卡整轮失败连击（kv 持久化，跨日重置）────────

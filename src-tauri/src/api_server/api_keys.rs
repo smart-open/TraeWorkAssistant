@@ -173,7 +173,9 @@ impl ResolvedKey {
         if self.allowed_accounts.is_empty() && self.dedicated_account.is_empty() && !self.org_constrained {
             return None;
         }
-        // 专一模式生效的专一账号（空 → allowed 首个），解析归属池与裸 uid
+        // 专一模式生效的专一账号（空 → allowed 首个），解析归属池与裸 uid。
+        // 裸 uid 归属 = 绑定池（bind_pool，缺失归 buddy）——与下方混合白名单 scoped
+        // 同口径（2026-12 审查 H-1：bind=trae/custom + 组/标签时裸 uid 不得错归 buddy）
         let dedicated = if self.schedule_mode == MODE_DEDICATED {
             let raw = if self.dedicated_account.is_empty() {
                 self.allowed_accounts.first().cloned().unwrap_or_default()
@@ -182,18 +184,23 @@ impl ResolvedKey {
             };
             let (p, u) = split_pool_tagged(&raw);
             let u = u.to_string();
-            (!u.is_empty()).then(|| (p.unwrap_or("buddy"), u))
+            (!u.is_empty()).then(|| (p.or(self.bind_pool()).unwrap_or("buddy"), u))
         } else {
             None
         };
         if self.is_mixed_whitelist() {
-            // 混合白名单：按前缀作用域到指定池（裸 uid 防御性归属 buddy）
+            // 混合白名单：按前缀作用域到指定池。裸条目归属 = Key 的绑定池（bind_pool），
+            // 绑定池缺失时防御性归 buddy（旧数据混入兜底）——此前硬编码 buddy，bind=trae
+            // /custom 等绑定池 Key 在「绑定池 + 组/标签」组合下裸条目会被错归 buddy
+            //（custom 池候选为 cm.id、五池候选为账号 uid，均不在 buddy 域）→ scoped
+            // 恒空集 → 绑定池被整体排除、取号必失败（2026-12 审查 H-1）
+            let bind_fallback = self.bind_pool().unwrap_or("buddy");
             let scoped: HashSet<String> = self
                 .allowed_accounts
                 .iter()
                 .filter(|u| match split_pool_tagged(u) {
                     (Some(p), _) => p == pool,
-                    (None, _) => pool == "buddy",
+                    (None, _) => pool == bind_fallback,
                 })
                 .map(|u| split_pool_tagged(u).1.to_string())
                 .collect();
@@ -1103,6 +1110,72 @@ mod tests {
         assert!(c.allowed.is_none());
         assert_eq!(c.dedicated.as_deref(), Some("t9"));
         assert!(rk.pool_constraints("buddy").is_none());
+    }
+
+    /// 2026-12 审查 H-1 回归：混合白名单（组/标签已配置）下裸条目归属 = 绑定池，
+    /// 不再硬编码 buddy——bind=custom 时裸 cm.id 必须进 custom 池 scoped 集
+    /// （否则 scoped 恒空 → custom 被整体排除 → 取号必失败）；
+    /// bind=trae 的裸账号 uid 同口径；未绑定时保持旧兜底 buddy。
+    #[test]
+    fn pool_constraints_mixed_naked_entries_scope_to_bind_pool() {
+        use super::super::org_index::OrgIndex;
+        // bind=custom：裸 cm.id 条目 + 组标签（org 展开置 org_constrained → 混合分支）
+        let mut e = entry("k1", "ck-a", true, 0);
+        e.bind_pool = "custom".into();
+        e.allowed_accounts = vec!["cm-abc123".into()];
+        e.allowed_groups = vec!["shg_x".into()];
+        let idx = OrgIndex {
+            group_members: [("shg_x".to_string(), vec!["cm-abc123".to_string()])]
+                .into_iter()
+                .collect(),
+            account_tags: Default::default(),
+        };
+        let mut rk = constraints_of(&e);
+        rk.apply_org_expansion(&idx);
+        let c = rk.pool_constraints("custom").expect("custom 约束应存在");
+        let allowed = c.allowed.expect("混合白名单 → Some");
+        assert!(
+            allowed.contains("cm-abc123"),
+            "裸 cm.id 应归绑定池 custom: {allowed:?}"
+        );
+        // buddy 池：scoped 空 = 排除（裸条目不再错归 buddy）
+        let b = rk.pool_constraints("buddy").unwrap();
+        assert!(b.allowed.unwrap().is_empty());
+
+        // bind=trae：裸 uid 归 trae（同款错配修复）
+        let mut e2 = entry("k2", "ck-b", true, 0);
+        e2.bind_pool = "trae".into();
+        e2.allowed_accounts = vec!["t1".into()];
+        e2.allowed_groups = vec!["shg_x".into()];
+        let mut rk2 = constraints_of(&e2);
+        rk2.apply_org_expansion(&idx);
+        let c2 = rk2.pool_constraints("trae").unwrap();
+        assert!(c2.allowed.expect("非空").contains("t1"));
+
+        // bind=""：裸条目保持旧兜底 buddy（防御旧数据语义不变）
+        let mut e3 = entry("k3", "ck-c", true, 0);
+        e3.allowed_accounts = vec!["b1".into()];
+        e3.allowed_groups = vec!["shg_x".into()];
+        let mut rk3 = constraints_of(&e3);
+        rk3.apply_org_expansion(&idx);
+        let c3 = rk3.pool_constraints("buddy").unwrap();
+        assert!(c3.allowed.expect("非空").contains("b1"));
+
+        // bind=custom + 专一模式：裸 dedicated uid 归属池 = custom（非归属池整体排除）
+        let mut e4 = entry("k4", "ck-d", true, 0);
+        e4.bind_pool = "custom".into();
+        e4.schedule_mode = MODE_DEDICATED.into();
+        e4.allowed_accounts = vec!["cm-abc123".into()];
+        e4.dedicated_account = "cm-def456".into();
+        e4.allowed_groups = vec!["shg_x".into()];
+        let mut rk4 = constraints_of(&e4);
+        rk4.apply_org_expansion(&idx);
+        let c4 = rk4.pool_constraints("custom").unwrap();
+        assert_eq!(c4.dedicated.as_deref(), Some("cm-def456"));
+        assert!(c4.allowed.expect("归属池并入专一").contains("cm-def456"));
+        // 非 custom 池整体排除
+        let t4 = rk4.pool_constraints("trae").unwrap();
+        assert!(t4.allowed.unwrap().is_empty());
     }
 
     #[test]
