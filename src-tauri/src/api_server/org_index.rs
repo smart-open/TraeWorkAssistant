@@ -94,7 +94,13 @@ pub fn get(data_dir: &Path) -> OrgIndex {
         "org_index",
         || load_index(data_dir),
         || {
-            crate::fs_utils::app_log(data_dir, "[org_index] 读库失败且无旧快照，回退空索引");
+            // app_log_once（复审同步）：fallback 在首启无快照 + 持续读库故障时
+            // 逐请求触发（鉴权/诊断热路径），不去重会刷屏
+            crate::fs_utils::app_log_once(
+                data_dir,
+                "org_index:empty_fallback",
+                "[org_index] 读库失败且无旧快照，回退空索引",
+            );
             OrgIndex::default()
         },
     )

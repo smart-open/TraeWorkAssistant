@@ -1142,14 +1142,9 @@ export default function ApiKeysManager({
               {orgPreview.codearts ? ` · CodeArts ${orgPreview.codearts}` : ''}
               {orgPreview.custom ? ` · 自定义 ${orgPreview.custom}` : ''}
               {orgPreview.total === 0 && ' ⚠ 展开为空集：该 Key 将无任何可取号账号，请调整分组/标签组合'}
-              {/* 第四轮审查 D-M2：绑定池在组/标签展开下零条目 = 该池被排除（预览
-                  说能取、实际取不到）。组/标签仅覆盖账号池（custom 条目无组织归属），
-                  绑定 custom 时展开恒不含 custom 条目——明示避免误判 */}
-              {editBindPool === 'custom' && (editGroups.size > 0 || editTags.size > 0) && (
-                <span className="block font-medium text-amber-500">
-                  ⚠ 绑定自定义池 + 组/标签约束：展开仅命中账号池账号，自定义上游不在组织维度内，custom 池实际被排除（回退按绑定序兜底取号）
-                </span>
-              )}
+              {/* 第四轮审查 D-M2（2026-12 复审 N2 合并）：绑定 custom + 组/标签的
+                  排除警示已并入下方独立 <p>（issue #269 问题4 版文案更全，含处置
+                  指引）——此处不再重复渲染同一警示 */}
             </p>
           )}
           {/* issue #269 审查问题4：绑定 custom 池 + 组/标签约束时，组/标签展开只含

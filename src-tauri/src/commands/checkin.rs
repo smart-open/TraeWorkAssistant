@@ -379,8 +379,12 @@ fn run_checkin_worker(
                     // SessionDead=JWT 被服务端吊销（永久）；AuthRejected=服务端拒绝认证
                     // （issue #128，凭证级失效重试无法自愈）；DeviceSigned=服务端按设备
                     // 当日去重（issue #110，次日 0 点自动解除）；BadJwt=JWT 损坏无法解析
-                    // （1373b5c2 合入，重抓凭证前重试必然再失败）——重试必然同样失败，跳过以免白等
-                    Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected") | Some("BadJwt") => false,
+                    // （1373b5c2 合入，重抓凭证前重试必然再失败）；NoJwt=未配置 jwt
+                    //（2026-12 合并审查 Low：事件补登记 error_type 后入表，防 UI 重试
+                    // 轮对注定失败的账号白等 30s/90s 再跑一轮）——重试必然同样失败，
+                    // 跳过以免白等
+                    Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected") | Some("BadJwt")
+                    | Some("NoJwt") => false,
                     _ => true,
                 }
             })

@@ -526,6 +526,10 @@ export default function ResourceSummary() {
     return () => { active = false; };
   }, [reloadSeq]);
 
+  // reserveCredits 不传（保持默认 0，2026-12 复审 Info 收口）：顶层 metrics 位于
+  // policy state 声明之前无法取值；其 dispatchHealth 当前无消费者（健康卡走下方
+  // snapshotMetrics :363 已传 policy.reserve_credits）——将来消费顶层 dispatchHealth
+  // 时必须改由 snapshotMetrics 或提升 policy 读取，勿留默认 0 语义
   const metrics = computePoolMetrics(pool, accounts, wbAccounts, customModels, qoderAccounts, buddyAiAccounts, tags, codeartsAccounts);
   const buddyStrategyText = pool?.wb_strategy ? (STRATEGY_LABELS[pool.wb_strategy] ?? pool.wb_strategy) : '加权公平轮转（默认）';
   const qoderStrategyText = pool?.qoder_strategy ? (STRATEGY_LABELS[pool.qoder_strategy] ?? pool.qoder_strategy) : pool?.strategy ? `跟随 Trae 池（${STRATEGY_LABELS[pool.strategy] ?? pool.strategy}）` : '—';

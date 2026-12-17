@@ -63,6 +63,10 @@ export default function BuddyAiApiService() {
   // onBlur 保存链对 null（清空/跟随全局）不传键 = DB 旧显式值清不掉——保存时
   // 判定「编辑态 null + DB 显式值在位」→ 追加 poolReserveReset 真清除
   const loadedAiReserveRef = useRef<number | null>(null);
+  // reserve reset 代序（复审 H-1/L-1）：onBlur 清空路径与按钮路径都会发
+  // poolReserveReset，两者在途重叠时后发者接管清除意图——过期响应（序号不符）
+  // 不得恢复旧值或覆盖编辑态
+  const resetSeqRef = useRef(0);
   const [flags, setFlags] = useState<{
     buddyAiEnabled: boolean;
     buddyAiStickyEnabled: boolean;
@@ -1051,15 +1055,32 @@ export default function BuddyAiApiService() {
                             // onBlur 是唯一保存时机——追加 poolReserveReset 真清除
                             //（pool_set 不传键 = None = 保留原值，清空永远清不掉）
                             if (loadedAiReserveRef.current !== null) {
+                              const stale = loadedAiReserveRef.current;
+                              const resetSeq = ++resetSeqRef.current;
+                              // 清空失焦 = 提交清除语义：fire 前先落 ref=null（复审
+                              // 2026-12 修复 N3 结构缺陷——ref 在清空路径从不归位，
+                              // reset 返回后乱序判定恒走「重输」分支把旧显式值重新
+                              // 保存回 DB：清空被静默撤销、UI 与 DB 分叉，且每次
+                              // 清空失焦都重复 reset→复原循环）。失败时恢复基线
+                              // 以便下次失焦重试（仅当代序未被后发 reset 接管）
+                              loadedAiReserveRef.current = null;
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('buddy-ai');
                                   // 乱序收敛（审查 N3 补充）：reset 在途时用户已重新输入
                                   // 并失焦保存（loadedAiReserveRef 已更新为新值）——本次
                                   // reset 结果作废，把最新编辑值补发落库，否则会把刚存的
-                                  // 显式值清掉、UI 与 DB 分叉
+                                  // 显式值清掉、UI 与 DB 分叉。后发 reset#2 已把本 reset#1
+                                  // 的清除意图接管（序号更小 = 过期），恢复旧值会撤销 #2
+                                  // 的清空意图，同样作废
+                                  if (resetSeq !== resetSeqRef.current) return;
                                   if (loadedAiReserveRef.current === null) {
                                     setReserveCreditsGlobal(g);
+                                    // 基线同步（2026-12 合并审查 Low，对齐按钮路径）：
+                                    // reset 后 savedParams 仍留旧显式值的话，随后重输
+                                    // 同值会命中「未编辑不保存」守卫跳过落库，UI 与 DB
+                                    // 分叉到下次刷新。NaN = 无已保存显式值基线
+                                    savedParamsRef.current.reserve = Number.NaN;
                                     pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                   } else {
                                     const latest = loadedAiReserveRef.current;
@@ -1067,6 +1088,11 @@ export default function BuddyAiApiService() {
                                     if (ok) savedParamsRef.current.reserve = latest;
                                   }
                                 } catch (err) {
+                                  // 恢复基线以便下次失焦重试（仅当代序未被后发 reset
+                                  // 接管——ref 已被后续操作归位时不得回写旧值）
+                                  if (resetSeq === resetSeqRef.current) {
+                                    loadedAiReserveRef.current = stale;
+                                  }
                                   pushToast('error', `清除保留积分显式值失败：${String(err)}`);
                                 }
                               })();
@@ -1087,14 +1113,27 @@ export default function BuddyAiApiService() {
                       {aiReserveCredits !== null && (
                         <button
                           type="button"
-                          className="text-[11px] text-slate-400 hover:text-brand-500"
+                          className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
                           title="立即清除本池显式值，恢复跟随全局默认"
+                          disabled={saving}
                           onClick={() => {
+                            // 点击按钮必先触发 blur（焦点转移）→ ref 已被 onBlur 同步
+                            // 置为当前编辑值（或 load 时已置为 DB 显式值），恒非 null
+                            //——「ref !== null」不能用作乱序判定（复审 H-1：上轮守卫
+                            // 恒真使按钮实际失效，DB 已清而 UI 不清）。改用点击时快照
+                            // 比对：reset 返回时 ref 与点击时不同 = 在途期间用户有新
+                            // 失焦动作接管，本次收敛让位；相同 = 正常清除，走 UI 收敛
+                            const refAtClick = loadedAiReserveRef.current;
+                            const resetSeq = ++resetSeqRef.current;
                             void (async () => {
                               try {
                                 const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                if (resetSeq !== resetSeqRef.current) return;
+                                if (loadedAiReserveRef.current !== refAtClick) {
+                                  pushToast('success', 'BuddyAI 国际池保留积分已由最新输入接管（跳过本次恢复跟随全局）');
+                                  return;
+                                }
                                 setAiReserveCredits(null);
-                                loadedAiReserveRef.current = null;
                                 setReserveCreditsGlobal(g);
                                 savedParamsRef.current.reserve = Number.NaN;
                                 pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);

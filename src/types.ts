@@ -1358,6 +1358,8 @@ export interface OAuthCallbackInfo {
   user_id: string | null;
   user_name: string | null;
   avatar: string | null;
+  /** 本次回调对应签发会话的 loginTraceID（= state）；oauth_login 收尾 CAS 清理会话用 */
+  login_trace_id?: string | null;
 }
 
 export interface OAuthLoginResult {
@@ -2203,6 +2205,8 @@ export interface CodeartsAccountView {
   added_at?: number | null;
   /** OAuth 凭据永久失效，需重新登录（6h 兜底刷新落库） */
   needs_relogin?: boolean;
+  /** 自动签到开关（后端 bool；当前 UI 未消费，声明对齐后端字段集） */
+  auto_checkin?: boolean;
   /** 需重登原因（静态描述，不含凭证） */
   relogin_reason?: string;
   /** 凭证来源：manual=手工 AK/SK / oauth=华为云 OAuth（空串或老后端缺省均不显示来源徽标） */

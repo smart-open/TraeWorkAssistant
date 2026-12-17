@@ -396,6 +396,20 @@ export default function ApiService() {
           traeReserveCredits,
         }),
       );
+      // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款，2026-12 合并审查 Low）：保存成功
+      // 后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存原样回传会
+      // 静默覆盖他端配置
+      let readback: ApiPoolFile | null = null;
+      try {
+        readback = await api.apiServer.poolList();
+        setPoolFile(readback);
+      } catch {
+        /* 回读失败保留旧快照 */
+      }
+      // 回读后同步显式值快照（审查 M-3 修复）：他端在保存窗口内改过 trae_reserve_credits
+      // 时，traeReserveExplicit 若仍持旧快照，下次「编辑态 null」保存会误触发
+      // poolReserveReset 清掉外部刚设置的显式值——以回读真值覆盖（回读失败保持原样）
+      if (readback) setTraeReserveExplicit(readback.trae_reserve_credits ?? null);
       // 保留积分显式值快照同步：保存成功后编辑态即落库真值（原实现漏更新，
       // 清空后显示链回落到旧显式值快照，与新落库值不一致直到下次刷新）
       if (traeReserveCredits !== null) {
@@ -1063,8 +1077,9 @@ export default function ApiService() {
                         {traeReserveExplicit !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
                             title="清除本池显式值，恢复跟随全局默认"
+                            disabled={savingPool}
                             onClick={() => {
                               void (async () => {
                                 try {

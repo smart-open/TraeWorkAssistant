@@ -1320,7 +1320,7 @@ impl ApiPool {
     /// 空闲健康候选时让位改走调度策略（并发健康优先于上游 KV cache 复用）；
     /// 全候选 busy / 未启用并发上限（limit=0）/ 无其他候选时保持粘性锁定。
     /// 返回 (账号, 调度事件)：事件非 None 时由调用方记 [SCHED] 日志
-    /// （sticky_yield=让位改选 / sticky_fallback=全 busy 保持粘性 / 
+    /// （sticky_yield=让位改选 / sticky_fallback=全 busy 保持粘性 /
     /// sticky_expire_yield=到期让位改选）。
     /// 2026-11-23 新增「到期让位」（sticky_expire_yield）：ExpireFirst 策略下，
     /// 指纹绑定 60s 滚动续期令活跃会话可全天粘住晚到期账号——先到期账号闲置到
@@ -1654,12 +1654,13 @@ impl ApiPool {
     /// `account cooldown: pool=<池> acct=<名称> uid=<uid> kind=<错误分类> action=<处置>`，
     /// 排查「账号何时、为何被打冷却→选池 no_healthy_account→跨池回退」链路时可直接定位
     pub fn note_error_until(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>) {
-        self.note_error_until_inner(uid, kind, unfreeze, true);
+        self.note_error_until_inner(uid, kind, unfreeze);
     }
 
-    /// [`Self::note_error_until`] 内核：`clamp=false` 时 unfreeze 原样生效
-    /// （秒级短让位通道，见 [`Self::note_error_short`]）
-    fn note_error_until_inner(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>, clamp: bool) {
+    /// [`Self::note_error_until`] 内核。秒级短让位通道（绕过 60s 下限钳制）不经
+    /// 本函数，见 [`Self::note_error_short`]——2026-12 合并审查移除恒为 true 的
+    /// clamp 参数（唯一调用点恒传 true，`clamp=false` 分支属死代码）
+    fn note_error_until_inner(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>) {
         let now = now_ts();
         let mut entries = safe_lock(&self.entries);
         let mut cooldown_ev: Option<(String, String)> = None;
@@ -1716,13 +1717,7 @@ impl ApiPool {
                     // 时刻可能晚于次日 04:00 属预期行为。只影响命中账号本身，
                     // 其余账号照常参与调度。
                     let until = match unfreeze {
-                        Some(u) => {
-                            if clamp {
-                                clamp_unfreeze(u, now)
-                            } else {
-                                u
-                            }
-                        }
+                        Some(u) => clamp_unfreeze(u, now),
                         None => (now + kind.cooldown_duration().as_secs() as i64).min(next_0400(now)),
                     };
                     e.until = until;
@@ -1739,13 +1734,7 @@ impl ApiPool {
                 }
                 ErrKind::SoftRate | ErrKind::NotFound => {
                     let until = match unfreeze {
-                        Some(u) => {
-                            if clamp {
-                                clamp_unfreeze(u, now)
-                            } else {
-                                u
-                            }
-                        }
+                        Some(u) => clamp_unfreeze(u, now),
                         None => now + kind.cooldown_duration().as_secs() as i64,
                     };
                     e.until = until;

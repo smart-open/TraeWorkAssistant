@@ -554,7 +554,9 @@ pub fn filter_due(
     };
     let now_s = chrono::Local::now().timestamp();
     use chrono::TimeZone;
-    // 当日边界 = 本地当日 23:59:59（≈ 北京次日零点前 1s），非 next_0400：
+    // 当日边界 = 宿主本地当日 23:59:59（≈ 北京次日零点前 1s；2026-12 合并审查
+    // Low 备注：scheduler trae 臂用东八固定偏移，此处用宿主本地时区——宿主非
+    // UTC+8 时两口径分叉，本键面向中国区部署假设宿主=北京时区），非 next_0400：
     // PlanLimit 冷却「取早」修复后长冷却可落在当日内到期（如深夜 00:00–03:59
     // 命中 → 当日 04:00 解冻），当日内到期必须计 pending 留补签窗口（审查问题1）
     let today_end_s = chrono::Local::now()
@@ -660,10 +662,14 @@ pub fn filter_due(
             plan.due.push(uid.clone());
         }
     }
-    // 尝试计数写回（kv_update 原子读改写，CLI/GUI 双进程并发安全）。fail-open：
+    // 尝试计数写回（kv_update 写侧原子读改写）。fail-open：
     // 写失败仅损失一次计数放宽上限，不阻断签到主链路（上限是防滥用护栏而非安全
     // 闸），但失败必须落日志留痕——连续写失败会让上限护栏整体失效且无任何痕迹，
-    // 与 claim_rejected_mark 等既有「尽力而为写回失败落 app_log」口径一致
+    // 与 claim_rejected_mark 等既有「尽力而为写回失败落 app_log」口径一致。
+    // 并发代价声明（2026-12 复审 L1）：attempt_bumps 基于函数开头的快照读算出绝对值，
+    // 「函数级读-写」间隙不在 kv_update 事务覆盖内——CLI/GUI 双进程并发 filter_due
+    // 时可能丢一次计数（上限 6 实际可能打到 7），方向 fail-open 仅延迟达限一轮，
+    // 可接受；若需严格上限须把 bump 计算挪进闭包内重读重算（当前不值得）
     if !attempt_bumps.is_empty() {
         let bump_n = attempt_bumps.len();
         if let Err(e) = crate::store::db(&st.data_dir).kv_update::<String>(KV_RANDOM_ATTEMPT_KEY, |v| {
@@ -681,6 +687,12 @@ pub fn filter_due(
             let counts = obj
                 .entry("counts".to_string())
                 .or_insert_with(|| serde_json::json!({}));
+            // counts 非对象（手工改坏）→ 重建空表再写入（2026-12 合并审查 Low）：
+            // 原实现静默跳过且返回 Ok，配合读侧把非对象折空表会让每账号恒从 0
+            // 起计、上限护栏永不生效且无任何痕迹，与上方写失败落 app_log 口径不一致
+            if !counts.is_object() {
+                *counts = serde_json::json!({});
+            }
             if let Some(m) = counts.as_object_mut() {
                 for (key, n, ts) in &attempt_bumps {
                     m.insert(key.clone(), serde_json::json!({ "n": n, "ts": ts }));

@@ -750,6 +750,19 @@ pub async fn codearts_oauth_login(
                 // 不影响本地进行中的登录会话
                 return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
                     .into_response();
+            } else if matches!(gate, CallbackGate::NoCode)
+                && params.get("error").is_none()
+                && params.get("error_description").is_none()
+            {
+                // NoCode 且无 error 参数（2026-12 合并审查 M-2）：无参探针/任意本机
+                // 进程对回环端口的裸 GET——与 TicketMismatch 同为「本机无关输入」，
+                // 不得消耗 done_once 终态令牌或 stop_loopback 杀死进行中的登录会话
+                //（可用性 DoS 面），仅留痕 + 重定向结果页；会话由真实回调或看门狗
+                // 超时自然收敛。合法授权失败（带 error/error_description 参数）仍走
+                // 下方终态分支
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调无 code 且无 error 参数（探针/裸请求），忽略该回调");
+                return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
+                    .into_response();
             } else {
                 let msg = params.get("error_description").cloned().unwrap_or_else(|| "授权未返回 code".into());
                 emit_done(false, "", "", &msg);

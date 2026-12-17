@@ -497,10 +497,13 @@ fn tick(
                 // 修复 M：豆包/buddy-ai 的轮内 skipped_busy 与调度器事后追加的
                 // skipped_pending_random 会落在同一载荷，若 busy 先命中，长持锁
                 // 连续达封顶时 mark_run 会丢失未到期账号的当日补打）。
-                // 代价声明（第六轮复核）：pending+busy 混合形态下 busy 封顶不生效
-                // 且无 busy 日志——可接受：pending 在场即有 due 子集真实执行（非
-                // 空转），封顶防的「零工作全天重跑」形态只在纯 busy 时出现；轮内
-                // busy 为短暂时锁，不构成全天封顶需求
+                // 代价声明（第六轮复核；2026-12 合并审查 Low 复核修正）：pending+busy
+                // 混合形态下 busy 封顶不生效且无 busy 日志——trae 臂 pending 在场即
+                // 有 due 子集真实执行（非空转）；豆包/codearts 的 busy 是轮内锁
+                //（run_batch/run_checkin_round 返回带 skipped_busy 的 done，attach
+                // 在其后追加 pending 键），此形态下 due 子集未真实执行、busy 封顶不
+                // 积累。可接受依据：busy 为短暂时锁，非自愈长持锁形态未观测到；
+                // 封顶防的「零工作全天重跑」只在纯 busy 时出现
                 if v.get("skipped_pending_random").is_some() {
                     transient_skip_streak_reset(t.key);
                 } else if v.get("skipped_busy").is_some() {
@@ -844,7 +847,8 @@ fn run_task(
             // Err 重试自愈）。冷却 ≤10min，60s tick 重跑时自然到期补打
             const LONG_COOLDOWN_TYPES: [&str; 6] =
                 ["SessionDead", "AuthRejected", "DeviceSigned", "PlanLimit", "NoJwt", "BadJwt"];
-            let now_ts = chrono::Utc::now().timestamp();            // 冷却表读取（三审对齐 random_checkin 同口径）：严格版 Err（读库失败/
+            let now_ts = chrono::Utc::now().timestamp();
+            // 冷却表读取（三审对齐 random_checkin 同口径）：严格版 Err（读库失败/
             // 损坏行）落日志后降级宽松读——宽松读会静默折掉损坏行的永久冷却账号，
             // 本轮被真实重签一次（失败后写回冷却自愈，代价是多打一次真实请求）；
             // 只读判定点不写回，降级不破坏写链，一次瞬态读失败不停止整轮调度
@@ -878,13 +882,6 @@ fn run_task(
                 (day_start + 86_400) - 8 * 3600
             };
             let mut skipped_today_heal = 0usize;
-            let next_local_midnight_local = {
-                use chrono::TimeZone;
-                chrono::FixedOffset::east_opt(8 * 3600)
-                    .and_then(|tz| tz.timestamp_opt(next_local_midnight, 0).single())
-                    .map(|d| d.format("%H:%M").to_string())
-                    .unwrap_or_else(|| "次日 04:00".into())
-            };
             let active: Vec<_> = round_accounts
                 .into_iter()
                 .filter(|a| match a.user_id.as_deref().and_then(|uid| cooled.get(uid)) {
@@ -905,9 +902,12 @@ fn run_task(
                 })
                 .collect();
             if skipped_cooldown > 0 {
-                crate::fs_utils::app_log(
+                // L2（2026-12 合并审查）：skipped_today_heal（当日可到期 PlanLimit）
+                // 也计入 skipped_cooldown，但其恰为「当日待补打」——日志分段如实
+                // 归因，防巡检把待补打账号误判为「本轮不参与待补打」
+                fs_utils::app_log(
                     &st.data_dir,
-                    &format!("Trae 签到：跳过 {skipped_cooldown} 个冷却中账号（其中瞬时冷却 {skipped_transient}，本轮不参与待补打）"),
+                    &format!("Trae 签到：跳过 {skipped_cooldown} 个冷却中账号（其中瞬时冷却 {skipped_transient}，本轮不参与待补打；当日可到期 PlanLimit 待补打 {skipped_today_heal}）"),
                 );
             }
             let mut events: Vec<Value> = Vec::new();
@@ -947,7 +947,8 @@ fn run_task(
                     // 无效重试 + 每轮失败推送噪声
                     matches!(
                         e.get("error_type").and_then(Value::as_str),
-                        Some("BadJwt") | Some("SessionDead") | Some("AuthRejected") | Some("DeviceSigned")
+                        Some("BadJwt") | Some("SessionDead") | Some("AuthRejected")
+                            | Some("DeviceSigned") | Some("NoJwt")
                     )
                 })
                 .count() as i64;
@@ -959,6 +960,33 @@ fn run_task(
                     "Trae 签到：{ok} 成功 / {already} 已签 / {retryable} 失败（稍后自动重试）"
                 ));
             }
+            // 第四轮审查 M-1：当日可到期 PlanLimit（取早修复的同日窗口）待补打——
+            // 不 mark_run 防空轮关当日（连击复位，冷却到期后自然补签）、静默
+            // （与 pending_random 同理，白天窗口会持续数小时），到达期后下一
+            // tick 正常补打。skipped_pending_random 键走 tick 既有分支。
+            // 分支次序（2026-12 合并审查 M）：必须先于瞬时冷却封顶分支——混合形态
+            //（同轮既有瞬时冷却又有当日到期 PlanLimit）若被 skipped_transient_
+            // cooldown 遮蔽，瞬时侧非自愈时连续 10 轮达 TRANSIENT_SKIP_ROUND_CAP
+            // 会 mark_run 关当日，PlanLimit 账号的当日补打窗口被关死，恰是 M-1
+            // 要防的形态。pending 键在 tick 链首位复位连击，两侧标记互不干扰；
+            // 代价（与 tick 侧 pending+busy 已声明代价同族）：pending+瞬时混合形态
+            // 下瞬时封顶不生效且 tick 侧无瞬时汇总/连击积累——run_task 的 L2 冷却
+            // 日志（:904）在该形态每 tick 仍输出瞬时计数，可观测面保留；可接受，
+            // PlanLimit 至多当日 heals、封顶防的「零工作全天重跑」只在无待补打形态
+            // 出现。retryable>0 已提前 Err 上抛，此处恒 0（防御性判定已删）
+            if skipped_today_heal > 0 {
+                let mut v = done.clone();
+                v["skipped"] = json!(format!(
+                    "{skipped_today_heal} 个账号套餐额度冷却中（次日零点前到期），本轮跳过待补打{}",
+                    // 混合形态（L3 复审）：attach_random_pending 先注入的随机 pending
+                    // 文案不得被整体覆盖——未到随机时刻的账号数保留在载荷中可观测
+                    (random_pending > 0)
+                        .then(|| format!("；另有 {random_pending} 个账号未到随机时刻"))
+                        .unwrap_or_default()
+                ));
+                v["skipped_pending_random"] = json!(true);
+                return Ok(v);
+            }
             // M2 收窄（审查修复）：存在瞬时冷却账号（本轮未参与）时不 mark_run——
             // 打 skipped_transient_cooldown 标记交 tick 仅落日志，下一 tick 冷却
             // 到期后补打（避免误触发当日首败通知，对齐 skipped_busy 口径）
@@ -968,18 +996,6 @@ fn run_task(
                     "{skipped_transient} 个账号瞬时冷却中（≤10min 自愈），本轮跳过待补打"
                 ));
                 v["skipped_transient_cooldown"] = json!(true);
-                return Ok(v);
-            }
-            // 第四轮审查 M-1：当日可到期 PlanLimit（取早修复的同日窗口）待补打——
-            // 不 mark_run 防空轮关当日（连击复位，冷却到期后自然补签）、静默
-            // （与 pending_random 同理，白天窗口会持续数小时），到达期后下一
-            // tick 正常补打。skipped_pending_random 键走 tick 既有分支
-            if skipped_today_heal > 0 && retryable == 0 {
-                let mut v = done.clone();
-                v["skipped"] = json!(format!(
-                    "{skipped_today_heal} 个账号套餐额度冷却中（当日 {next_local_midnight_local} 前到期），本轮跳过待补打"
-                ));
-                v["skipped_pending_random"] = json!(true);
                 return Ok(v);
             }
             Ok(done)

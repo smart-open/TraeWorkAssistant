@@ -707,16 +707,21 @@ pub fn run_batch(state: &AppState) -> Result<Value, String> {
         // 跳过不复活、新入池账号保留；quota_checked_at 沿用查询时刻。
         // 账号池含全部账号会话凭证（等同密码），事务内整表替换
         let _guard = state.doubao_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut latest: Value =
-            serde_json::to_value(crate::commands::doubao::load_pool(state)).unwrap_or(json!({}));
+        // 哨兵透传（2026-12 复审 M-1）：Value 往返会吞 #[serde(skip)] 的
+        // vault_degraded，save_pool 清除分支门控失效——保留原始 load_pool
+        // 的哨兵并在反序列化后回填
+        let orig = crate::commands::doubao::load_pool(state);
+        let mut latest: Value = serde_json::to_value(&orig).unwrap_or(json!({}));
         let mut merged = merge_quota_updates_into_pool(&mut latest, &quota_updates);
         merged += merge_detail_updates_into_pool(&mut latest, &detail_updates);
         // 会话失效回写（2026-12 审查 P2-3）：复用 checkin 的纯函数（二轮审查去重，
         // 被删账号不复活、已标记不重复计数）
         merged += crate::tasks::doubao_checkin::mark_accounts_expired(&mut latest, &expired_uids);
         if merged > 0 {
-            let file = serde_json::from_value::<crate::commands::doubao::DoubaoAccountPool>(latest)
-                .map_err(|e| e.to_string())?;
+            let mut file =
+                serde_json::from_value::<crate::commands::doubao::DoubaoAccountPool>(latest)
+                    .map_err(|e| e.to_string())?;
+            file.vault_degraded = orig.vault_degraded;
             crate::commands::doubao::save_pool(state, &file)?;
         }
     }

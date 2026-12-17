@@ -1821,6 +1821,7 @@ pub fn doubao_pool_load(s: &Store) -> crate::commands::doubao::DoubaoAccountPool
     crate::commands::doubao::DoubaoAccountPool {
         accounts,
         last_keepalive_at: meta.get("last_keepalive_at").and_then(Value::as_str).map(String::from),
+        vault_degraded: false,
     }
 }
 

@@ -125,7 +125,15 @@ where
             v
         }
         Err(err) => {
-            eprintln!("[config_cache] {key} 重载失败（沿用旧快照兜底）: {err}");
+            // app_log_once 落文件（2026-12 合并审查 Low + 复审 M：仅 eprintln 打包版
+            // 不可见；裸 app_log 在「不缓存失败结果」的语义下每次调用都 miss 重载，
+            // api_models/org_index 等每请求热路径持续故障时逐请求刷屏 + 文件 IO，
+            // 对齐 fs_utils::app_log_once 的热读取通道去重先例）
+            crate::fs_utils::app_log_once(
+                data_dir,
+                &format!("config_cache:{key}:load_fail"),
+                &format!("[config_cache] {key} 重载失败（沿用旧快照兜底）: {err}"),
+            );
             if let Some(json) = stale {
                 if let Ok(v) = serde_json::from_value::<T>((*json).clone()) {
                     return v;

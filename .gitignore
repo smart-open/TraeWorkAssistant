@@ -56,3 +56,6 @@ tauri.signing.conf.json
 out/
 target/
 
+# 审查/合并临时产物（patch 导出等）
+review_tmp/
+

@@ -425,10 +425,13 @@ export default function BuddyApiService() {
       // 保存后重新拉取池快照（审查残留项修复）：本页保存原样回传加载时的
       // enabled_uids/strategy/groups，页面停留期间若他端（全局 API 管理弹窗等）
       // 改动了池配置，旧快照回传会覆盖回去——保存成功后立即同步最新快照收窄窗口
-      try {
-        setPool(await api.apiServer.poolList());
-      } catch {
-        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      const readback = await api.apiServer.poolList().catch(() => null);
+      if (readback) {
+        setPool(readback);
+        // 同步显式值快照（对齐 Trae 页 M-3 修复）：他端在保存窗口内改过
+        // wb_reserve_credits 时，loadedWbReserveRef 若仍持旧快照，下次
+        // 「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
+        loadedWbReserveRef.current = readback.wb_reserve_credits ?? null;
       }
     } catch (err) {
       pushToast('error', `保存失败：${String(err)}`);
@@ -960,8 +963,9 @@ export default function BuddyApiService() {
                         {wbReserveCredits !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
                             title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                            disabled={saving}
                             onClick={() => {
                               void (async () => {
                                 try {

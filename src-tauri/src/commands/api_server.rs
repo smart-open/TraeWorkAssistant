@@ -243,28 +243,21 @@ async fn do_start_inner(
     // 存量 api_pool.json 缺键自动 None，升级后行为不变（默认取原全局配置迁移）。
     //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置）
     let reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
-    // 严格版读池文件（审查 M1）：本函数是运行池 reserve_credits 的**初始装配写点**，
-    // 宽松版读失败折 Default（五池显式值全 None）会把各池显式值静默丢成「跟随全局」
-    // ——且巡检热重载（reload_pools_if_running→apply_pool_snapshot）只重建成员、
-    // 不重设 reserve_credits，丢失会持续到重启或下次保存。读失败跳过显式值装配、
-    // 保留全局默认（行为=全部跟随全局），落日志留痕供排查
-    let pool_cfg = load_pool_file_checked(&state.data_dir);
-    if let Err(e) = &pool_cfg {
-        fs_utils::app_log(
-            &state.data_dir,
-            &format!("[api_pool] 启动装配读取失败，保留积分显式值跳过装配（各池暂跟随全局默认，保存/重启自愈）: {e}"),
-        );
-    }
-    let pool_cfg = pool_cfg.unwrap_or_default();
-    pool.set_reserve_credits(effective_reserve(pool_cfg.trae_reserve_credits, reserve_global));
-    wb_pool.set_reserve_credits(effective_reserve(pool_cfg.wb_reserve_credits, reserve_global));
-    qoder_pool.set_reserve_credits(effective_reserve(pool_cfg.qoder_reserve_credits, reserve_global));
+    // 复用上方严格版读取结果（2026-12 合并审查 L3）：do_start_inner 已 fail-closed
+    // 读过 pool_file（Err 即启动中止），此处不重读——消除重复 IO 与「两次读之间
+    // 他方写入」的口径分裂窗口。pool_file 同源于 load_pool_file_checked，字段同型
+    pool.set_reserve_credits(effective_reserve(pool_file.trae_reserve_credits, reserve_global));
+    wb_pool.set_reserve_credits(effective_reserve(pool_file.wb_reserve_credits, reserve_global));
+    qoder_pool.set_reserve_credits(effective_reserve(
+        pool_file.qoder_reserve_credits,
+        reserve_global,
+    ));
     buddy_ai_pool.set_reserve_credits(effective_reserve(
-        pool_cfg.buddy_ai_reserve_credits,
+        pool_file.buddy_ai_reserve_credits,
         reserve_global,
     ));
     codearts_pool.set_reserve_credits(effective_reserve(
-        pool_cfg.codearts_reserve_credits,
+        pool_file.codearts_reserve_credits,
         reserve_global,
     ));
     let (pool_count, wb_uids_len, wb_accounts_total, qoder_count, codearts_count) =
@@ -1034,19 +1027,16 @@ pub fn api_server_status(
 
 // ==================== 池管理命令 ====================
 
-/// 读取 api_pool 并应用 Buddy 池旧共享值一次性迁移（纯函数，便于单测）：
-/// per-pool 拆分后旧三池共用字段 `account_concurrency_limit` / `pool_sticky_ttl_secs`
-/// 已退役，迁移口径为**仅 Buddy 池沿用旧共享值**——Buddy 新字段缺失且旧字段存在时
-/// 回填旧值（下次 pool_set 保存即落盘固化，读取侧幂等），Trae/Qoder 池直接落
-/// serde default（并发 1 / 池粘性 300s / 会话粘性 1800s）。
-/// 入参为 kv 原始文本（None = 无记录），反序列化失败回退 Default（与 kv_get 一致）
-fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
-    let Some(text) = raw else {
-        return ApiPoolFile::default();
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone()).unwrap_or_default();
+/// 严格解析（2026-12 合并审查 M2）：JSON 解析失败 / ApiPoolFile 反序列化失败一律
+/// Err 上抛——损坏行折 Default 后被 pool_set / pool_reserve_reset 以 Default 基线
+/// 整键写回，会把可人工取证的原始文本抹掉、四池开关/白名单/TTL 全量丢失，与
+/// models_sync.rs 三态纪律（损坏行 Err 阻断覆写）同型收口。legacy 字段迁移仅在
+/// 解析成功后应用。
+fn parse_pool_file_with_legacy_migration(raw: &str) -> Result<ApiPoolFile, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("api_pool 存量行 JSON 解析失败（原始文本保留，放弃默认覆写）: {e}"))?;
+    let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone())
+        .map_err(|e| format!("api_pool 存量行结构损坏（原始文本保留，放弃默认覆写）: {e}"))?;
     if parsed.get("wb_account_concurrency_limit").is_none() {
         if let Some(old) = parsed
             .get("account_concurrency_limit")
@@ -1063,24 +1053,25 @@ fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
             pf.wb_pool_sticky_ttl_secs = old;
         }
     }
-    pf
+    Ok(pf)
 }
 
-/// 严格版读取（R1 fail-closed，审查修复）：区分「无键（Ok(None)）」与「读库失败
-///（Err，lock_conn 超时兜底后现实可达）」。**全部读改写基线必须走本入口**——
-/// 读失败折成 Default 再整键写回，会把 api_pool 全量配置（四池开关/策略/白名单/
-/// TTL/并发/伪流式开关）覆盖丢失；与 migrate.rs redirect_api_pool_group_ids 同纪律
+/// 严格版读取（R1 fail-closed，审查修复）：区分「无键（Ok(None)）」「读库失败
+///（Err，lock_conn 超时兜底后现实可达）」「存量行损坏（Err，2026-12 合并审查 M2）」
+/// 三态。**全部读改写基线必须走本入口**——读失败或损坏行折成 Default 再整键写回，
+/// 会把 api_pool 全量配置（四池开关/策略/白名单/TTL/并发/伪流式开关）覆盖丢失；
+/// 与 migrate.rs redirect_api_pool_group_ids 同纪律
 pub(crate) fn load_pool_file_checked(data_dir: &std::path::Path) -> Result<ApiPoolFile, String> {
     match crate::store::db(data_dir).kv_get_raw_checked("api_pool")? {
         None => Ok(ApiPoolFile::default()),
-        Some(raw) => Ok(load_pool_file_with_legacy_migration(Some(raw))),
+        Some(raw) => parse_pool_file_with_legacy_migration(&raw),
     }
 }
 
-/// 便捷封装：读 api_pool 原始文本 + Buddy 旧共享值迁移（pub(crate)：纯展示/只读
-/// 面统一走此入口——读失败落日志回退 Default，与既有 SQLite 错误口径一致，仅
-/// 丢失展示不影响落库）。读改写基线（pool_set / persist_pseudo_pool_fields /
-/// tags / shared_groups）必须走 [`load_pool_file_checked`] fail-closed
+/// 读取 api_pool（纯展示/只读面便捷封装）：读失败或存量行损坏落日志回退 Default
+/// （与既有 SQLite 错误口径一致，仅丢失展示不影响落库——不落盘即无破坏面）。
+/// 读改写基线（pool_set / persist_pseudo_pool_fields / tags / shared_groups /
+/// pool_reserve_reset）必须走 [`load_pool_file_checked`] fail-closed
 pub(crate) fn load_pool_file(data_dir: &std::path::Path) -> ApiPoolFile {
     match load_pool_file_checked(data_dir) {
         Ok(pf) => pf,
@@ -3285,6 +3276,16 @@ pub fn dispatch_policy_set(
     // fail-open 折 Default（全 None），会把运行中各池显式值错误覆盖回全局值。
     //（配置锁外，与 pool_set 热应用同模式；负值由 set_reserve_credits 防御归零）
     let pool_cfg = load_pool_file_checked(&state.data_dir);
+    if let Err(e) = &pool_cfg {
+        // 读失败留痕（2026-12 合并审查 L1）：fail-closed 方向正确（不折 Default 覆盖
+        // 显式值），但静默跳过与「服务未运行」不可区分——app_log_once 防热路径刷屏，
+        // 对齐 config_cache.rs:132 先例
+        crate::fs_utils::app_log_once(
+            &state.data_dir,
+            "dispatch_policy_set:pool_cfg_read_fail",
+            &format!("[api_pool] 调度策略保存后热应用跳过（池配置读取失败，未设置池保持旧全局值，重启/下次保存自愈）: {e}"),
+        );
+    }
     if let Ok(pool_cfg) = pool_cfg {
         if let Some(rt) = safe_lock(&runtime).as_ref() {
             if pool_cfg.trae_reserve_credits.is_none() {
@@ -3612,7 +3613,7 @@ pub fn qoder_context_length_set(
 
 #[cfg(test)]
 mod legacy_migration_tests {
-    use super::load_pool_file_with_legacy_migration;
+    use super::parse_pool_file_with_legacy_migration;
 
     #[test]
     fn buddy_inherits_legacy_shared_values() {
@@ -3624,7 +3625,7 @@ mod legacy_migration_tests {
             "account_concurrency_limit": 4,
             "pool_sticky_ttl_secs": 900
         }"#;
-        let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
+        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
         assert_eq!(pf.wb_account_concurrency_limit, 4);
         assert_eq!(pf.wb_pool_sticky_ttl_secs, 900);
         assert_eq!(pf.trae_account_concurrency_limit, 1);
@@ -3644,41 +3645,35 @@ mod legacy_migration_tests {
             "wb_account_concurrency_limit": 2,
             "wb_pool_sticky_ttl_secs": 620
         }"#;
-        let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
+        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
         assert_eq!(pf.wb_account_concurrency_limit, 2);
         assert_eq!(pf.wb_pool_sticky_ttl_secs, 620);
     }
 
     #[test]
-    fn missing_or_invalid_raw_falls_back_to_default() {
-        // 无记录 / 非法 JSON：全默认（与 kv_get 回退语义一致）
-        let pf = load_pool_file_with_legacy_migration(None);
-        assert_eq!(pf.wb_account_concurrency_limit, 1);
-        assert_eq!(pf.wb_pool_sticky_ttl_secs, 300);
-        let bad = load_pool_file_with_legacy_migration(Some("not-json".into()));
-        assert_eq!(bad.wb_account_concurrency_limit, 1);
-        assert_eq!(bad.wb_pool_sticky_ttl_secs, 300);
+    fn invalid_raw_rejected_fail_closed() {
+        // 2026-12 合并审查 M2 回归：非法 JSON 不得折 Default（写基线消费方
+        // load_pool_file_checked 对 Err 上抛，损坏行原始文本保留可人工取证）
+        assert!(parse_pool_file_with_legacy_migration("not-json").is_err());
+        // 结构合法 JSON 但字段形态损坏（数组顶层）同样拒绝
+        assert!(parse_pool_file_with_legacy_migration("[1,2,3]").is_err());
     }
 
     #[test]
     fn legacy_value_overflow_clamped_to_u32_max() {
         // 旧并发值超出 u32 范围：钳制为 u32::MAX（防 as 转换静默截断）
         let raw = r#"{ "account_concurrency_limit": 99999999999 }"#;
-        let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
+        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
         assert_eq!(pf.wb_account_concurrency_limit, u32::MAX);
     }
 
     #[test]
     fn pseudo_ttft_fallback_defaults_to_10_when_missing() {
         // issue #213 P3-3：旧版 api_pool.json 缺该字段 → serde default 10（0 =
-        // 显式关闭降级，不得因缺字段静默关闭）；None（无记录）同样全默认
+        // 显式关闭降级，不得因缺字段静默关闭）
         let raw = r#"{ "wb_enabled": true }"#;
-        let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
+        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
         assert_eq!(pf.pseudo_ttft_fallback_secs, 10);
-        let none = load_pool_file_with_legacy_migration(None);
-        assert_eq!(none.pseudo_ttft_fallback_secs, 10);
-        let bad = load_pool_file_with_legacy_migration(Some("not-json".into()));
-        assert_eq!(bad.pseudo_ttft_fallback_secs, 10);
     }
 }
 

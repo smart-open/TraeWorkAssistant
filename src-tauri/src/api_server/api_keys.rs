@@ -55,8 +55,9 @@ pub enum KeyCheck {
 pub struct ResolvedKey {
     pub id: String,
     /// 限定上游账号 uid 白名单；空 = 不限。
-    /// bind=""（跟随全局调度）时条目可带池前缀 `trae:`/`buddy:`/`buddy-ai:`/`qoder:`
-    /// （issue #30 混合白名单）；绑定池时为对应池裸 uid；旧数据全裸 uid = 仅约束 buddy 池
+    /// bind=""（跟随全局调度）时条目可带池前缀 `trae:`/`buddy:`/`buddy-ai:`/
+    /// `qoder:`/`codearts:`/`custom:`（issue #30 混合白名单）；绑定池时为对应池
+    /// 裸 uid；旧数据全裸 uid = 仅约束 buddy 池
     pub allowed_accounts: Vec<String>,
     /// expire_first | dedicated
     pub schedule_mode: String,
@@ -124,7 +125,7 @@ impl ResolvedKey {
     }
 
     /// 返回绑定的池标识（归一化后 Some("trae")/Some("buddy")/Some("buddy-ai")/
-    /// Some("qoder")/Some("custom")；空或非法 = None）
+    /// Some("qoder")/Some("codearts")/Some("custom")；空或非法 = None）
     pub fn bind_pool(&self) -> Option<&'static str> {
         parse_bind_pool(&self.bind_pool)
     }
@@ -137,10 +138,17 @@ impl ResolvedKey {
     /// 专一账号前缀（2026-12 审查问题3）：dedicated_account 形如 "pool_tag:uid"
     /// 时同样按混合白名单处理——否则 bind="" + 前缀专一账号落入 legacy 分支，
     /// 专一的归属池锁定被丢弃、buddy 池拿错池 uid 必然 no healthy。
+    /// 专一账号检查须与 pool_constraints 的 dedicated 解析同门控（仅 dedicated
+    /// 模式生效，2026-12 合并审查 M）：expire_first + 残留前缀 dedicated_account
+    /// （旧版前端数据/手工改文件）若判混合 → 裸 uid 白名单按绑定池兜底归 buddy、
+    /// 其余池 scoped 空集整体排除 → no healthy。现前端保存切回 expire_first 时
+    /// 会清空 dedicated_account（confirmKeyEdit），残留仅来自旧数据——对齐
+    /// pool_constraints 的模式门控后按 legacy 语义处理（dedicated 字段被忽略）
     pub fn is_mixed_whitelist(&self) -> bool {
         self.org_constrained
             || self.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some())
-            || split_pool_tagged(&self.dedicated_account).0.is_some()
+            || (self.schedule_mode == MODE_DEDICATED
+                && split_pool_tagged(&self.dedicated_account).0.is_some())
     }
 
     /// 该 Key 的 F-35 约束（allowed_accounts 白名单 + dedicated）是否作用于指定池。
@@ -484,22 +492,37 @@ struct KeysEntry {
 /// 迁移时点的 Key，迁移后在 vault 中新增/编辑的内容不可从遗留库恢复。
 /// 日志只记条数，不落 Key 值。
 fn registry_load(data_dir: &Path) -> (ApiKeysFile, bool) {
-    if let Some(v) = crate::vault::ns_get(data_dir, VAULT_NS, VAULT_KEY) {
-        match serde_json::from_value::<ApiKeysFile>(v) {
-            Ok(f) => return (f, false),
-            // 审查修复（M4/H2，对齐 store/migrate.rs）：vault 有记录但解析失败 =
-            // 权威存储「状态未知而非不存在」——不得走 legacy 迁移路径把迁移时点
-            // 快照覆盖写回 vault（vault 中新增/编辑/删除的 Key 全部回滚，被删 Key
-            // 复活属鉴权面回退）。fail-closed 返回空表：无启用 Key 时按缺省
-            // auth_disabled=false 拒绝请求（放行仅在显式 auth_disabled 时生效），
-            // 服务可经 UI 重建注册表；vault 原记录原样保留待人工排查。
-            Err(e) => {
-                eprintln!(
-                    "[api_keys] vault 注册表反序列化失败（fail-closed 返回空表，不覆盖 vault 原记录）: {e}"
-                );
-                return (ApiKeysFile::default(), true);
+    // 严格三态（2026-12 合并审查 M1）：vault 读失败 ≠ 无记录——宽松 ns_get 内部
+    // .ok().flatten() 把读失败折成 None 后会走下方 legacy 迁移写回，若 vault 写
+    // 通道随即恢复，迁移时点快照会覆盖回 vault（迁移后新增/编辑/删除的注册表被
+    // 回滚，被删 Key 复活 = 鉴权面回退）。读失败与解析失败同路径 fail-closed：
+    // 空表 + fail_closed 标记（save/flush 拒绝落盘），vault 原记录原样保留
+    match crate::vault::ns_get_checked(data_dir, VAULT_NS, VAULT_KEY) {
+        Err(e) => {
+            eprintln!(
+                "[api_keys] vault 注册表读取失败（fail-closed 返回空表，不触发 legacy 迁移写回，vault 原记录原样保留）: {e}"
+            );
+            return (ApiKeysFile::default(), true);
+        }
+        Ok(Some(v)) => {
+            match serde_json::from_value::<ApiKeysFile>(v) {
+                Ok(f) => return (f, false),
+                // 审查修复（M4/H2，对齐 store/migrate.rs）：vault 有记录但解析失败 =
+                // 权威存储「状态未知而非不存在」——不得走 legacy 迁移路径把迁移时点
+                // 快照覆盖写回 vault（vault 中新增/编辑/删除的 Key 全部回滚，被删 Key
+                // 复活属鉴权面回退）。fail-closed 返回空表：无启用 Key 时按缺省
+                // auth_disabled=false 拒绝请求（放行仅在显式 auth_disabled 时生效），
+                // 服务可经 UI 重建注册表；vault 原记录原样保留待人工排查。
+                Err(e) => {
+                    eprintln!(
+                        "[api_keys] vault 注册表反序列化失败（fail-closed 返回空表，不覆盖 vault 原记录）: {e}"
+                    );
+                    return (ApiKeysFile::default(), true);
+                }
             }
         }
+        // vault 确无记录：走下方 legacy 一次性迁移
+        Ok(None) => {}
     }
     let legacy = crate::store::docs::api_keys_load(&crate::store::db(data_dir));
     match registry_save(data_dir, &legacy) {
@@ -556,9 +579,12 @@ pub fn save(data_dir: &Path, f: &ApiKeysFile) -> Result<(), String> {
     let merged = {
         let mut reg = KEYS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let entry = entry_or_load(&mut reg, data_dir);
-        // fail-closed：vault 记录不可解析时空表不是权威副本，整表写回会销毁
-        // vault 原始记录——拒绝本次保存（内存也不更新，避免「看似保存成功、
-        // 重启后全丢」），等人工修复 vault 后重启进程自愈
+        // fail-closed：vault 记录不可解析（或读取失败，2026-12 复审 Low-2 注释
+        // 收口——两种形态进 KEYS_STATE 后进程内同等粘滞、无缓存失效重探路径）
+        // 时空表不是权威副本，整表写回会销毁 vault 原始记录——拒绝本次保存
+        //（内存也不更新，避免「看似保存成功、重启后全丢」），等人工修复 vault
+        // 后重启进程自愈。瞬时读故障同口径属 fail-closed 有意取舍（宁可 UI
+        // 持续报错也不拿空表冒充权威副本）
         if entry.fail_closed {
             eprintln!(
                 "[api_keys] save 被拒绝：vault 注册表反序列化失败处于 fail-closed 状态，禁止空表写回覆盖原始记录（请人工修复 vault 后重启）: {}",
@@ -1381,5 +1407,73 @@ mod tests {
         assert_eq!(ct.dedicated.as_deref(), Some("t9"));
         let cb = rk.pool_constraints("buddy").expect("非归属池应返回空集排除");
         assert!(cb.allowed.is_some_and(|a| a.is_empty()), "专一锁池：勾选集 b1 也不得放行");
+    }
+
+    /// 2026-12 合并审查 M 回归：expire_first（非专一模式）+ 残留带前缀
+    /// dedicated_account（旧版前端数据/手工改文件形态）不得误判混合白名单——
+    /// 否则裸 uid 白名单归 buddy 兜底、trae 池 scoped 空集整体排除 → no healthy。
+    /// 对齐 pool_constraints 的 dedicated 解析：仅 dedicated 模式看专一前缀
+    #[test]
+    fn pool_constraints_residual_prefixed_dedicated_non_dedicated_mode_is_legacy() {
+        let mut e = entry("k1", "ck-a", true, 0);
+        // expire_first（空串归一化同口径）+ 残留前缀专一 + 裸 uid 白名单
+        e.schedule_mode = MODE_EXPIRE_FIRST.into();
+        e.allowed_accounts = vec!["t1".into(), "t2".into()];
+        e.dedicated_account = "trae:t9".into();
+        let rk = constraints_of(&e);
+        assert!(
+            !rk.is_mixed_whitelist(),
+            "非专一模式的残留前缀专一不得判混合白名单"
+        );
+        // 走 legacy 分支：裸 uid 白名单按绑定池语义（bind="" 仅约束 buddy、trae 不限）
+        assert!(rk.pool_constraints("trae").is_none(), "trae 不得被空集排除");
+        let cb = rk.pool_constraints("buddy").expect("buddy 应按 legacy 白名单约束");
+        assert!(cb.allowed.is_some_and(|a| a.contains("t1") && a.contains("t2")));
+        assert!(cb.dedicated.is_none(), "非专一模式不得产出 dedicated 锁定");
+
+        // dedicated 模式同数据形态仍走混合分支（2026-12 审查问题3 语义保持）
+        e.schedule_mode = MODE_DEDICATED.into();
+        let rk = constraints_of(&e);
+        assert!(rk.is_mixed_whitelist());
+        let ct = rk.pool_constraints("trae").expect("归属池应有专一约束");
+        assert_eq!(ct.dedicated.as_deref(), Some("t9"));
+        assert!(ct.allowed.expect("白名单并入专一").contains("t9"));
+    }
+
+    /// 2026-12 合并审查 Low 回归：vault 注册表反序列化失败（fail-closed）时
+    /// save 必须拒绝落盘且不覆盖 vault 原始记录。全新 data_dir（KEYS_STATE 无
+    /// 缓存条目）→ 首次 save 触发 registry_load 读到坏值 → fail-closed 拒绝
+    #[test]
+    fn save_rejected_when_fail_closed() {
+        // vault 测试守卫（2026-12 复审 Low-4）：对齐 vault.rs:34-42 约定——凡触碰
+        // vault 的测试须持 vault_test_guard，防未来 vault 全局共享态引入竞态
+        let _guard = crate::vault::vault_test_guard();
+        let dir =
+            std::env::temp_dir().join(format!("twa_keys_failclosed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 直接向 vault 写入非法 JSON（非注册表形态）制造 fail-closed 源
+        crate::vault::ns_set(
+            &dir,
+            VAULT_NS,
+            VAULT_KEY,
+            &serde_json::Value::String("not-a-registry".into()),
+        )
+        .unwrap();
+        let f = ApiKeysFile {
+            keys: vec![entry("k1", "ck-a", true, 0)],
+            auth_disabled: false,
+        };
+        // 首次 save：entry_or_load 读到坏值进入 fail-closed → 拒绝保存
+        assert!(
+            save(&dir, &f).is_err(),
+            "fail-closed 态下 save 必须返回 Err（不得谎报保存成功）"
+        );
+        // vault 原始坏值原样保留（空表未写回覆盖，可人工取证修复）
+        let raw = crate::vault::ns_get(&dir, VAULT_NS, VAULT_KEY).unwrap();
+        assert_eq!(raw, serde_json::Value::String("not-a-registry".into()));
+        // flusher 路径同样被拒：无缓存脏标记（save 在内存更新前就拒绝），仅验证
+        // flush 不 panic 且返回 false
+        assert!(!flush_dirty(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

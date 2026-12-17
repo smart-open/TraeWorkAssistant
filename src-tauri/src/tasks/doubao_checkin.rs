@@ -782,12 +782,21 @@ pub fn run_one(
                 return json!({
                     "uid": uid, "name": name, "status": "success",
                     "reward": reward.map(Value::from).unwrap_or(Value::Null),
+                    // P3-13 契约（2026-12 合并审查 M，macos 侧恢复）：reward 缺席 =
+                    // 服务端「确认中」形态，前端 reward_present===false 判定消费——
+                    // 行内改「确认中」不虚报到账。合并曾按 main 口径删除本键，使
+                    // 前端 pendingReward 分支成死代码、误导文案回归
+                    "reward_present": reward.is_some(),
+                    "message": if reward.is_some() {
+                        format!("签到成功 +{} 额度", reward.unwrap_or(0))
+                    } else {
+                        "签到已提交，额度确认中".to_string()
+                    },
                     "continuous_days": continuous.map(Value::from)
                         .or_else(|| detail.get("continuous_days").cloned()),
                     "total_amount": total_amount,
                     "last_checkin_date": date.map(Value::from)
                         .or_else(|| detail.get("last_checkin_date").cloned()),
-                    "message": format!("签到成功 +{} 额度", reward.unwrap_or(0)),
                     "day": day,
                 });
             }
@@ -1159,8 +1168,12 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
                 .then(|| {
                     o.get("message")
                         .and_then(Value::as_str)
+                        // 存储侧钳制（2026-12 合并审查 M-1）：上游 message 无界来源
+                        //（post_json 错误路径原样拼「上游提示」），按日表是看板成本
+                        // 敏感路径，超长/多行文案必须截断单行化后再落库；
+                        // 空串照原语义不落（filter 在钳制前先行排除）
                         .filter(|m| !m.is_empty())
-                        .map(String::from)
+                        .map(clamp_stored_message)
                 })
                 .flatten(),
             o.get("day").and_then(Value::as_str).unwrap_or(&today).to_string(),
@@ -1205,15 +1218,19 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
         .collect();
     if !outcomes.is_empty() {
         let _guard = state.doubao_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut latest: Value =
-            serde_json::to_value(crate::commands::doubao::load_pool(state)).unwrap_or(json!({}));
+        // 哨兵透传（2026-12 复审 M-1）：to_value→from_value 往返会把 #[serde(skip)]
+        // 的 vault_degraded 吞成 false，save_pool 清除分支门控失效——保留原始
+        // load_pool 的哨兵并在反序列化后回填
+        let orig = crate::commands::doubao::load_pool(state);
+        let mut latest: Value = serde_json::to_value(&orig).unwrap_or(json!({}));
         let mut merged = merge_checkin_updates_into_pool(&mut latest, &updates);
         merged += mark_accounts_expired(&mut latest, &expired_uids);
         if merged > 0 {
             // 回写失败不吞（收尾尽力而为，错误不上抛、不改变签名语义）：解析失败说明
             // 池结构异常、保存失败说明落库故障，均落 app_log 便于排查（静默丢弃难定位）
             match serde_json::from_value::<crate::commands::doubao::DoubaoAccountPool>(latest) {
-                Ok(file) => {
+                Ok(mut file) => {
+                    file.vault_degraded = orig.vault_degraded;
                     if let Err(e) = crate::commands::doubao::save_pool(state, &file) {
                         fs_utils::app_log(
                             &state.data_dir,
@@ -1229,7 +1246,10 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
         }
     }
 
-    // ③ 运维历史（逐账号，kind="checkin"）；skip 是确定性跳过非故障，不算 ok=false
+    // ③ 运维历史（逐账号，kind="checkin"）；skip 是确定性跳过非故障，不算 ok=false。
+    // summary 钳制（2026-12 合并审查 M-1）：与落库 entries 同源防无界膨胀——上游
+    // 异常文案经 post_json 错误路径原样拼入 message（无界来源），运维历史同样是
+    // 滚动保留窗口的全量反序列化敏感面
     for o in outcomes {
         let status = o.get("status").and_then(Value::as_str).unwrap_or("fail");
         let ok = status != "fail";
@@ -1238,11 +1258,26 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
             json!({
                 "ts": fs_utils::now_ts(), "kind": "checkin", "uid": o.get("uid"), "ok": ok,
                 "status": o.get("status"), "reward": o.get("reward"),
-                "summary": o.get("message"), "source": source,
+                "summary": o.get("message").and_then(Value::as_str).map(clamp_stored_message), "source": source,
             }),
         );
     }
     persisted
+}
+
+/// 落库/历史存储侧文案钳制（2026-12 合并审查 M-1，恢复被合并删除的
+/// clamp_fail_message 语义）：截断 500 字符 + 控制字符清洗 + 多行单行化——防上游
+/// 异常文案把按日结果表（365 天窗口全量反序列化是看板成本敏感路径）与运维历史
+/// 撑爆、防多行内容干扰日志 grep（日志注入面）。errors 数组保原文供前端展示，
+/// 前端 toast 已另截 80 字符
+fn clamp_stored_message(v: &str) -> String {
+    v.chars()
+        // 换行/制表映射为空格（直接删除会把多行文案在行边界粘连成
+        // "HTTP 401详情：xxx" 式畸形串）；其余控制字符剔除
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .take(500)
+        .collect()
 }
 
 /// 修复④：失败分流（纯函数，run_batch Err/Ok 判定与单测共用）——

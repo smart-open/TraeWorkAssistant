@@ -576,15 +576,19 @@ fn run_renewal(state: &AppState, renew_url: &str, probe_url: &str) -> Value {
     // 被删账号不复活；字段级合并避免覆盖并发方的其他字段更新
     if !changes.is_empty() {
         let _guard = state.doubao_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut latest: Value =
-            serde_json::to_value(crate::commands::doubao::load_pool(state)).unwrap_or(json!({}));
+        // 哨兵透传（2026-12 复审 M-1）：Value 往返会吞 #[serde(skip)] 的
+        // vault_degraded，save_pool 清除分支门控失效——保留原始 load_pool
+        // 的哨兵并在反序列化后回填
+        let orig = crate::commands::doubao::load_pool(state);
+        let mut latest: Value = serde_json::to_value(&orig).unwrap_or(json!({}));
         if !latest.is_object() {
             latest = json!({"accounts": []});
         }
         let merged = merge_diffs_into_pool(&mut latest, &changes);
         if merged > 0 {
             match serde_json::from_value::<crate::commands::doubao::DoubaoAccountPool>(latest) {
-                Ok(file) => {
+                Ok(mut file) => {
+                    file.vault_degraded = orig.vault_degraded;
                     // 巡检回写失败不中断主流程，但落日志不静默
                     if let Err(e) = crate::commands::doubao::save_pool(state, &file) {
                         crate::fs_utils::app_log(

@@ -368,6 +368,26 @@ export default function CodeArtsApiService() {
           codeartsUids: [...(enabledUids ?? new Set())],
         }),
       );
+      // 保留积分快照次序（复审 Low-1，对齐 Buddy 页）：编辑态先落 ref（本次保存
+      // 即落库真值），回读真值再覆盖；reset 分支在其后判定——reset 失败时 ref
+      // 保持回读真值（非 null），下次保存仍能检出「编辑态 null + DB 有显式值」
+      // 重试清除。原实现把 ref=编辑态放在 reset 之后无条件覆写，reset 失败后
+      // 检测丢失、DB 旧显式值滞留生效而 UI 显示跟随全局（静默分叉到刷新）
+      loadedCaReserveRef.current = caReserveCredits;
+      // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款，2026-12 合并审查 Low）：保存成功
+      // 后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存原样回传会
+      // 静默覆盖他端配置（保留积分编辑态为独立 state，回读不影响）
+      let readback: ApiPoolFile | null = null;
+      try {
+        readback = await api.apiServer.poolList();
+        setPoolFile(readback);
+      } catch {
+        /* 回读失败保留旧快照 */
+      }
+      // M-3（对齐 Trae 页）：回读后同步显式值快照——他端在保存窗口内改过
+      // codearts_reserve_credits 时，loadedCaReserveRef 若仍持旧快照，下次
+      // 「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
+      if (readback) loadedCaReserveRef.current = readback.codearts_reserve_credits ?? null;
       toast('success', `账号池已更新（CodeArts 池${caEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
       // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
       // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除。
@@ -375,13 +395,13 @@ export default function CodeArtsApiService() {
       if (caReserveCredits === null && loadedCaReserveRef.current !== null) {
         try {
           const g = await api.apiServer.poolReserveReset('codearts');
+          loadedCaReserveRef.current = null;
           setReserveCreditsGlobal(g);
           toast('success', `CodeArts 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
         } catch (err) {
           toast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
         }
       }
-      loadedCaReserveRef.current = caReserveCredits;
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
     } finally {
@@ -942,8 +962,9 @@ export default function CodeArtsApiService() {
                         {caReserveCredits !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
                             title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                            disabled={savingPool}
                             onClick={() => {
                               void (async () => {
                                 try {

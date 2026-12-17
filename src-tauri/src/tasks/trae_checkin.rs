@@ -42,14 +42,14 @@ const CLAIM_REWARD_KEYS: [&str; 10] = [
     "gained", "credits", "amount",
 ];
 
-/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态与失败类型。
-/// statuses: uid -> success/already/fail；error_types: 仅失败且分类非 Unknown 时登记
-///（SessionDead=JWT 被吊销为永久失效，AuthRejected=服务端拒绝认证（#128）同为永久，
-/// DeviceSigned=设备当日去重次日解除，重试轮据此排除）。
+/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态。
+/// statuses: uid -> success/already/fail。
+///（2026-12 合并审查 Low：原 error_types 字段仅写不读——命令层重试编排
+/// commands/checkin.rs 用自建 outcome 从事件流登记 error_type，本结构体的
+/// 该字段为两侧机制半融合残留，已移除）
 #[derive(Default)]
 pub struct RoundOutcome {
     pub statuses: HashMap<String, &'static str>,
-    pub error_types: HashMap<String, String>,
 }
 
 // ── HTTP 层（对齐 python _build_headers / _http_post）──────────────────────
@@ -729,6 +729,9 @@ pub fn run_round(
             emit(&json!({
                 "type": "account", "index": idx, "user_id": uid, "name": name,
                 "status": "fail", "message": "未配置 jwt",
+                // UI 重试轮据此排除（对齐 BadJwt 口径，2026-12 合并审查 Low）：
+                // 不带 error_type 会让重试轮对注定失败的账号白等 30s/90s
+                "error_type": "NoJwt",
             }));
             round_names.insert(uid.clone(), name.clone());
             outcome.statuses.insert(uid, "fail");
@@ -853,7 +856,6 @@ pub fn run_round(
                 emit_error_type = Some(error_type);
                 let cd = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
                 emit_cooldown_until = cd.cooldowns.get(&uid_str).map(|e| e.until).or(Some(0));
-                outcome.error_types.insert(uid_str.clone(), error_type.to_string());
             }
             failed += 1;
         }

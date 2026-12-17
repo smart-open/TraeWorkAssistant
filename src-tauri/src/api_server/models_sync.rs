@@ -139,8 +139,9 @@ fn backfill_functions(mut list: Vec<ModelOption>) -> (Vec<ModelOption>, bool) {
 /// 读库失败 fail-closed（第四轮审查修复，R1 纪律）：宽松版 kv_get 把读失败折成
 /// 空 Vec，判空成立会把用户同步落库的模型列表（含 rate/context/function 运营
 /// 字段与官网新增项）整键覆写为内置默认——持久丢失，需手动同步才恢复。现改
-/// get_or_load_fallible：读失败不缓存失败结果、沿用旧快照（即使已过期）或仅
-/// 内存返回默认（fallback 不落盘），破坏性覆写不再发生。
+/// get_or_load_fallible：读失败不缓存失败结果、沿用旧快照（即使已过期）；首启
+/// 无任何快照且读失败时仅内存返回空列表（fallback 不写库，破坏性覆写不再发生；
+/// 2026-12 合并审查更正注释——fallback 是空列表而非内置默认列表）。
 pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
     // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取。
     // 可失败版（2026-12 审查 M）：读库瞬时失败不得折成空 Vec——空列表会让

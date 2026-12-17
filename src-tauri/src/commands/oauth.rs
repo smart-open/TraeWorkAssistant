@@ -142,6 +142,10 @@ pub struct OAuthCallbackInfo {
     /// 交换与 device_map 回写，保证整条登录链路设备同源
     #[serde(default)]
     pub device_id: Option<String>,
+    /// 回调携带的 loginTraceID（即签发会话的 state）：oauth_login 收尾清理会话
+    /// 时做 CAS 比对，防误杀并发新登录会话（2026-12 合并审查）
+    #[serde(default)]
+    pub login_trace_id: Option<String>,
 }
 
 /// OAuth 登录 URL 响应
@@ -654,9 +658,34 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
         return;
     }
     // 先读后判（审查 b）：已标记（含回退归属键）快速跳过——幂等命中不再走
-    // kv_update 事务与告警日志，避免超限持续期间每轮签到刷屏
+    // kv_update 事务与告警日志，避免超限持续期间每轮签到刷屏。
+    // 严格版（2026-12 合并审查 Low）：宽松 kv_get 把读失败折空 map——快速路径
+    // 早退失效 + 归属告警日志稳态刷屏（正确性由 kv_update 事务幂等兜底，仅
+    // 可观测性问题），与 saturated_device_ids 严格版口径对齐
     let store = crate::store::db(&state.data_dir);
-    let existing: std::collections::HashMap<String, String> = store.kv_get(DEVICE_SATURATED_KEY);
+    // 预读失败（Err）与「真未标记」区分（2026-12 合并审查 L1）：Err 时置 None——
+    // 快速路径失效不可避（正确性由 kv_update 事务幂等兜底），但下方归属告警日志
+    // 依赖「未标记」判定，读故障期间 existing 折空 map 会让该日志稳态刷屏
+    //（每轮命中都打一条实际什么都没写的「回退标记」）。None = 预读失败，跳过
+    // 归属告警（预读失败本身已有专门日志留痕）
+    let existing: Option<std::collections::HashMap<String, String>> =
+        match store.kv_get_raw_checked(DEVICE_SATURATED_KEY) {
+            Err(e) => {
+                // app_log_once（2026-12 复审 Low）：持续读库故障期间每轮签到命中都会
+                // 走到本分支，逐条 app_log 会按轮次刷屏——对齐 config_cache.rs:132
+                // 的热路径去重先例（故障细节含错误串，同一故障形态去重不留痕损失有限）
+                fs_utils::app_log_once(
+                    &state.data_dir,
+                    "note_device_limit_hit:preread_fail",
+                    &format!("OAuth: 负面标记预读失败（快速路径失效，命中照走 kv_update 幂等写入）: {e}"),
+                );
+                None
+            }
+            Ok(raw) => Some(
+                raw.and_then(|s| serde_json::from_str::<std::collections::HashMap<String, String>>(&s).ok())
+                    .unwrap_or_default(),
+            ),
+        };
     // 归属目标：请求设备非本机真实凭证 → 回退首个真实凭证（与统计/轮转口径一致）。
     // 告警日志只看归属键是否已标记（审查 M 修复：原条件含 device_id 前半恒真——
     // 派生/伪设备永远不进标记集合，即使归属键已标记快速路径早退，日志也先打一条，
@@ -668,7 +697,8 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
     } else {
         match creds.first() {
             Some(first) => {
-                if !existing.contains_key(&first.device_id) {
+                let unmarked = existing.as_ref().is_some_and(|m| !m.contains_key(&first.device_id));
+                if unmarked {
                     fs_utils::app_log(
                         &state.data_dir,
                         &format!(
@@ -683,7 +713,7 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
             None => device_id.to_string(), // 本机无真实凭证：按上报原样记录
         }
     };
-    if existing.contains_key(&target) {
+    if existing.as_ref().is_some_and(|m| m.contains_key(&target)) {
         return; // 已标记（快速路径）：不重复告警、不写盘
     }
     let since = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -1212,12 +1242,11 @@ pub fn oauth_parse_callback(
         && params.get("loginTraceID").or_else(|| params.get("login_trace_id")).is_none()
         && params.get("refreshToken").or_else(|| params.get("refresh_token")).is_some();
     if is_refresh_direct {
-        let issued = LAST_OAUTH_STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|p| p.state.clone());
-        if issued.is_some() {
+        // 2026-12 合并审查 M：判定必须用入口快照 issued_state，不得二次 lock——
+        // 快照后并发 oauth_login 成功收尾清空 LAST_OAUTH_STATE 的竞窗内，二次
+        // lock 读到 None 会放行直传，绕过「在途会话必须携带 loginTraceID」防线
+        //（与上方 CSRF 校验、fallback_device 同源快照语义）
+        if issued_state.is_some() {
             return Err(
                 "OAuth 直传回调校验失败：本机存在在途登录会话，但回调未携带 loginTraceID，\
                  无法确认与本机登录请求的对应关系（可能为伪造或重放），已拒绝——\
@@ -1292,6 +1321,8 @@ pub fn oauth_parse_callback(
         // 会话设备透传给 oauth_login：刷新交换与 device_map 回写共用同一台
         //（与 AuthCode 交换共用入口选定值，防分钟级交换窗口内两处漂移）
         device_id: Some(fallback_device),
+        // 会话标识透传给 oauth_login：收尾清理做 CAS 比对（见 oauth_login 尾部）
+        login_trace_id: issued_state,
     })
 }
 
@@ -1657,7 +1688,8 @@ fn mask_sensitive(v: &mut serde_json::Value) {
 }
 
 /// 在 JSON 树中递归查找指定键（大小写不敏感）的首个非空字符串值（仅取值，不落日志）
-fn find_token_value(v: &serde_json::Value, keys: &[&str]) -> Option<String> {    match v {
+fn find_token_value(v: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    match v {
         serde_json::Value::Object(m) => {
             // 精确匹配优先，其次大小写不敏感
             for k in keys {
@@ -2454,10 +2486,15 @@ pub fn oauth_login(
     crate::commands::api_server::reload_pools_if_running(&state, &runtime);
 
     // 登录闭环完成：清理本机登录会话（PKCE verifier / loginTraceID / 会话设备），
-    // 防止会话状态跨登录残留被重放利用；失败路径不清理（用户可能重试粘贴回调）
+    // 防止会话状态跨登录残留被重放利用；失败路径不清理（用户可能重试粘贴回调）。
+    // CAS 清理（2026-12 合并审查 Low）：仅当在途会话仍是本次回调对应的会话时清空——
+    // 分钟级交换窗口内前端已签发新登录（覆盖写入）时，无条件置 None 会把新会话
+    // 一并清掉，新回调落入无会话兜底路径
     {
         let mut guard = LAST_OAUTH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        if guard.as_ref().map(|p| p.state.clone()) == callback_info.login_trace_id {
+            *guard = None;
+        }
     }
 
     Ok(OAuthLoginResult {

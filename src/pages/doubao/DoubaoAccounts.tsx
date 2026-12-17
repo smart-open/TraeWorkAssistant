@@ -995,7 +995,7 @@ export default function DoubaoAccounts() {
                       {!chatdataInfos[a.user_id]?.backed && chatdataInfos[a.user_id]?.orphaned_bak && (
                         <div
                           className="mt-1 text-amber-600 dark:text-amber-400"
-                          title={`检测到上次备份中断的残留数据（${chatdataInfos[a.user_id]?.bak_path ?? 'data/doubao_chats/<uid>.bak'}），后端自动恢复失败时可手动将其改名为同名 <uid> 目录后重试「恢复对话数据」`}
+                          title={`检测到上次备份中断的残留数据（${chatdataInfos[a.user_id]?.bak_path ?? `data/doubao_chats/${a.user_id}.bak`}），后端自动恢复失败时可手动将其改名为同名 <uid> 目录后重试「恢复对话数据」`}
                         >
                           备份中断残留
                         </div>

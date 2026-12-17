@@ -245,6 +245,8 @@ export default function QoderApiService() {
       // 本页 poolSet 用页面加载时的 pool 旧快照原样回传 uids/strategy/groups，其他端改过的
       // 池配置会被旧快照静默回退；回读顺带把后端归一化后的真实落库值同步回编辑态。
       // 回读容错：失败静默保留现状（此时保存已成功，不能让外层 catch 误报「保存失败」）
+      // M-3（对齐 Trae/Buddy 页）：refresh 回显含 qoder_reserve_credits 回读真值，
+      // loadedQoderReserveRef 在 refresh 内 :138 已同步——此处无需额外处理
       await refresh().catch(() => {});
     } catch (err) {
       pushToast('error', `保存失败：${String(err)}`);
@@ -807,8 +809,9 @@ export default function QoderApiService() {
                   {qoderReserveCredits !== null && (
                     <button
                       type="button"
-                      className="text-[11px] text-slate-400 hover:text-brand-500"
+                      className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
                       title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                      disabled={saving || refreshing}
                       onClick={() => {
                         void (async () => {
                           try {

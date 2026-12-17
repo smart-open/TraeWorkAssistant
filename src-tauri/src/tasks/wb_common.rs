@@ -1243,7 +1243,8 @@ pub fn refresh_token_once_locked(
                      （store 条目与凭证均无 uid）——放弃换 auth 文件源重试（fail-closed，维持需重登结论）"
                 ),
             );
-            // 落入下方主路径结论（new=None, fail=Auth），调用方按需重登处理
+            // 落入下方主路径结论（new=None, fail=Auth），调用方按需重登处理。
+            // `let _ = &new;` 为该分支的 unused 占位（new 在此分支确不消费）
             let _ = &new;
             return (None, Some(RefreshFail::Auth), detail);
         };
@@ -1262,7 +1263,20 @@ pub fn refresh_token_once_locked(
                 } else {
                     n2.uid.clone()
                 };
-                if !new_uid.is_empty() && new_uid != acct_uid {
+                // 归属不可验证（new_uid 空：store 条目无 uid 且 JWT 解析失败）同样
+                // fail-closed（2026-12 合并审查 Low：原 `!new_uid.is_empty() &&`
+                // 守卫把空 uid 放行落库，与上方「归属完全不可验证 → 放弃换源」
+                // 处置不对称，跨账号污染防线在 JWT 异常形态下失效）
+                if new_uid.is_empty() {
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "wb: 账号 {acct_id} 换 auth 文件源刷新成功，但新凭证归属不可验证（uid 缺失且 JWT 解析失败）——拒绝落库（放弃自愈，维持需重登结论）"
+                        ),
+                    );
+                    return (None, Some(RefreshFail::Auth), detail);
+                }
+                if new_uid != acct_uid {
                     fs_utils::app_log(
                         &state.data_dir,
                         &format!(
@@ -1308,8 +1322,13 @@ pub fn refresh_token_once_locked(
                     }
                 }
             }
-            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
-            let _ = fail2;
+            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）。
+            // fail2=Network 透传（2026-12 合并审查 Low）：纯网络故障维持 Auth 会
+            // 误标 needs_relogin，而下轮网络恢复后 alt 源本可自愈——Network 口径
+            // 调用方不标记重登、仅按可重试失败处理
+            if matches!(fail2, RefreshFail::Network) {
+                return (None, Some(RefreshFail::Network), None);
+            }
         }
     }
     if let Some(n) = &new {
