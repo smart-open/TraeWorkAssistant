@@ -32,6 +32,7 @@ import type {
   CreditDetail,
   CreditsDailySnapshot,
   CustomModel,
+  DeviceBindingStat,
   DeviceConflictGroup,
   DispatchPolicy,
   FingerprintSample,
@@ -399,6 +400,8 @@ export async function listen<T>(
 export const api = {
   accounts: {
     list: () => invoke<AccountView[]>('accounts_list'),
+    /** 设备绑定分布统计（issue #270 账号页预警数据源） */
+    deviceBindingStats: () => invoke<DeviceBindingStat[]>('device_binding_stats'),
     addManual: (name: string, jwt: string, groupId?: string) =>
       invoke('account_add_manual', { name, jwt, groupId }),
     delete: (userId: string, deleteProfile: boolean) =>

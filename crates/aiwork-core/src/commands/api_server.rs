@@ -1501,20 +1501,16 @@ pub fn api_keys_org_preview(
                 &idx,
             ));
         }
-        // 与运行时 pool_constraints 分池语义对齐（issue #30）：
-        // - 混合白名单（组/标签已配置 → 展开条目必带前缀；或精确白名单含前缀条目）
-        //   → 裸 uid 防御性归属 buddy（旧数据混入兜底，与运行时一致）
-        // - 非混合（全裸 uid 旧语义）→ 白名单整体作用于 bind_pool 所指池
-        //   （未绑定 = buddy，F-35 旧语义；bind=trae/buddy 各归其池）
-        let mixed = !k.allowed_groups.is_empty()
-            || !k.allowed_tags.is_empty()
-            || k.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some());
+        // 与运行时 pool_constraints 分池语义对齐（issue #30 + 2026-12 审查 H-1，
+        // 移植 main 30f92669）：裸 uid 归属 = 绑定池（缺失归 buddy），混合/非混合
+        // 统一口径——运行时 pool_constraints 的 mixed 分支裸条目同样归 bind_pool；
+        // 非混合时白名单整体作用于 bind_pool 所指池（未绑定 = buddy，F-35 旧语义）
         let legacy_pool = parse_bind_pool(&k.bind_pool).unwrap_or("buddy");
         let mut counts: HashMap<String, usize> = HashMap::new();
         for u in &allowed {
             let pool = match split_pool_tagged(u) {
                 (Some(p), _) => p,
-                (None, _) => if mixed { "buddy" } else { legacy_pool },
+                (None, _) => legacy_pool,
             };
             *counts.entry(pool.to_string()).or_default() += 1;
         }

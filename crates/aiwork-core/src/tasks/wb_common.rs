@@ -939,6 +939,13 @@ pub fn refresh_token_once_ex(
     (Some(out), RefreshFail::NoRefreshToken, None)
 }
 
+/// refresh token 被服务端吊销/轮换的报文特征（issue #271，移植 main 30f92669）：
+/// invalid_grant + revoked/rotated 同现才算「RT 被上游轮换吊销，而客户端可能刚在 auth 文件留下更新的凭证」
+fn is_revoked_detail(detail: &str) -> bool {
+    let d = detail.to_ascii_lowercase();
+    d.contains("invalid_grant") && (d.contains("revoked") || d.contains("rotated"))
+}
+
 /// 标记账号需重新登录（审查 P1-4：刷新凭证失效时回写账号池）。
 /// 回写后立即触发网关池热重载（disabled=needs_relogin 即时生效，审查 #11——
 /// 此前需等下次任意热重载/重启）；调度跳过仅在调用方显式传 skip_expired 时生效
@@ -1227,6 +1234,79 @@ pub fn refresh_token_once_locked(
         return (Some(store_cur), None, None);
     }
     let (new, fail, detail) = refresh_token_once_ex(agent, stale);
+    // issue #271：RT 被服务端吊销（invalid_grant/revoked）≠ 双源皆死——上游 RT
+    // 轮换挤兑场景下，桌面客户端可能刚在 auth 文件留下更新的一代凭证（旧一代
+    // 已被轮换吊销，新一代仍有效）。判死前换 auth 文件源重试一次（与 stale 的
+    // RT 不同才值得试；归属守卫用 stale.uid，避免把他人账号的凭证刷进本账号）。
+    // 成功即自愈落库，不误标 needs_relogin；失败保持原 Auth 结论。
+    // （移植 main 30f92669）
+    if matches!(fail, RefreshFail::Auth)
+        && detail.as_deref().map(is_revoked_detail).unwrap_or(false)
+    {
+        let acct_uid = if !stale.uid.is_empty() {
+            stale.uid.clone()
+        } else {
+            // 2026-12-16 审查 M-1：store 记录缺 uid 时改从 store 条目自身取归属——
+            // 此前用 auth 文件当前 uid 兜底，而 alt 同样读自 auth 文件，守卫
+            // `alt.uid == acct_uid` 自引用恒真，形同虚设；auth 文件当前登录的是
+            // 另一账号时会把他人的新一代凭证刷进本账号条目（跨账号凭证污染）。
+            // stale 与 store 条目均无 uid → 归属完全不可验证，放弃换源（宁可漏
+            // 自愈不可错归属，保持原 Auth 结论）
+            load_token_store(state)
+                .get("tokens")
+                .and_then(|t| t.get(acct_id))
+                .map(creds_of)
+                .map(|c| c.uid)
+                .unwrap_or_default()
+        };
+        let alt = read_auth_file(state);
+        let alt_usable = !acct_uid.is_empty()
+            && !alt.refresh_token.is_empty()
+            && alt.refresh_token != stale.refresh_token
+            && (alt.uid.is_empty() || alt.uid == acct_uid);
+        if alt_usable {
+            let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
+            if let Some(n2) = &new2 {
+                // uid 后检（2026-12-16 三轮审查 L-1）：上游 refresh 响应携带 uid 且
+                // 与归属不一致 → 新凭证属于他账号，拒绝落库（维持原 Auth 结论），
+                // 彻底封死跨账号凭证污染窗口（alt.uid 为空放行场景的最后防线）
+                if !acct_uid.is_empty() && !n2.uid.is_empty() && n2.uid != acct_uid {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "wb: 账号 {acct_id} RT 吊销自愈换源重试成功，但新凭证 uid 与归属不一致（{}≠{}），拒绝落库",
+                            n2.uid, acct_uid
+                        ),
+                    );
+                    return (None, Some(RefreshFail::Auth), detail);
+                }
+                // refreshed_unsaved 显式告警（2026-12-16 审查 M-2，口径对齐主路径）：
+                // 落库失败时新 RT 仅在本轮内存，auth 文件里的旧 RT 已被上游轮换
+                // 吊销——下一轮自愈必失败走 needs_relogin，不可静默吞掉、日志也
+                // 不能宣称「免重登」
+                let saved = save_token_store(state, acct_id, n2);
+                if saved.is_err() {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "[wb] refreshed_unsaved（id={acct_id}）：RT 吊销自愈续期已执行但落库失败，refresh token 已轮换且仅在内存，重启后需重新续期/重新登录: {}",
+                            saved.unwrap_err()
+                        ),
+                    );
+                } else {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "wb: 账号 {acct_id} refresh token 被上游吊销，已换 auth 文件源重试成功（客户端侧新一代凭证仍有效，免重登）"
+                        ),
+                    );
+                }
+                return (new2, None, None);
+            }
+            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
+            let _ = fail2;
+        }
+    }
     if let Some(n) = &new {
         // refreshed_unsaved 显式告警（口径对齐 ensure_fresh，M8 审查收口）：
         // 落库失败时新 RT 仅在内存，重启即丢——不可静默吞掉
@@ -1382,5 +1462,27 @@ mod tests {
         assert!(refresh_fail_hint("user is banned").contains("禁用"));
         // 通用拒绝 → 重新登录/导入凭证
         assert!(refresh_fail_hint("invalid_client").contains("重新登录或重新导入"));
+    }
+
+    // ==================== issue #271：吊销形态识别（换源重试的触发门） ====================
+
+    #[test]
+    fn revoked_detail_detection() {
+        // issue #271 实测报文形态：invalid_grant + revoked
+        assert!(is_revoked_detail(
+            "12153:refresh token failed, idsvc token: invalid_grant: refresh token revoked"
+        ));
+        // 大小写不敏感
+        assert!(is_revoked_detail("Invalid_Grant: Refresh Token REVOKED"));
+        // 轮换挤兑变体（revoked/rotated 同族）
+        assert!(is_revoked_detail("invalid_grant: token has been rotated"));
+        // invalid_grant 但非吊销（会话失效类）：不触发换源重试
+        assert!(!is_revoked_detail(
+            "invalid_grant: Session doesn't have required client"
+        ));
+        // 吊销词但非 invalid_grant（其他 4xx）：不触发
+        assert!(!is_revoked_detail("token expired, please revoke again"));
+        // 空串
+        assert!(!is_revoked_detail(""));
     }
 }

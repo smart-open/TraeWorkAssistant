@@ -409,9 +409,10 @@ fn tick(st: &AppState) {
             }
         };
         // 失败冷却：退避窗口内静默等待重试，不重复执行也不刷日志
-        //（retry_cooldown_ms 与 last_fail_ts 同取整轮快照，零额外 IO）
+        //（fail_cooldown_ms 退避半边与 last_fail_ts 同取整轮快照，零额外 IO；
+        // 随机签到模式固定 30 分钟不指数化，见 fail_cooldown_ms）
         if let Some(ts) = last_fail_ts(&state, t.key) {
-            if chrono::Utc::now().timestamp_millis() - ts < retry_cooldown_ms(&state, t.key) {
+            if chrono::Utc::now().timestamp_millis() - ts < fail_cooldown_ms(st, &state, t.key) {
                 continue;
             }
         }
@@ -515,10 +516,11 @@ fn tick(st: &AppState) {
             }
             Err(summary) => {
                 mark_fail(st, t.key, &summary);
-                // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶）；
+                // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶；
+                // 随机签到模式固定 30 分钟不指数化，见 fail_cooldown_ms）；
                 // 重载状态读取刚写入的 fail_streak（tick 顶部快照不含本次失败）
                 let cooldown_min =
-                    (retry_cooldown_ms(&load_state(st), t.key) / 60_000).max(1);
+                    (fail_cooldown_ms(st, &load_state(st), t.key) / 60_000).max(1);
                 fs_utils::app_log(
                     &st.data_dir,
                     &format!(
@@ -1006,6 +1008,23 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
             );
             // 随机模式仍有未到期账号 → skipped_pending_random（tick 不 mark_run、静默）
             attach_random_pending(&mut done, random_pending, "Trae");
+            // 签到后刷新积分快照并回写运行池：签到成功当天新增 100 积分包，其到期
+            // 时间（次日 08:40）晚于旧快照的 credits_expire_at——不刷新的话，旧快照
+            // 到期后 selectable() 会按「积分过期」把全池账号过滤掉（账号余额明明 >0），
+            // 调度归因 credit_blocked/credit_reserve 恒 503（2026-12-14 故障）。
+            // 此前只有每天 23:40 的 trae-credits-snapshot 才会回写，白天白等。
+            //（移植 main 73ea169a；docker 的 refresh_remaining_credits_impl 无运行池
+            // runtime 参数，签名仅收 &AppState）
+            if done.get("ok").and_then(Value::as_i64).unwrap_or(0) > 0
+                || done.get("already").and_then(Value::as_i64).unwrap_or(0) > 0
+            {
+                if let Err(e) = crate::commands::accounts::refresh_remaining_credits_impl(st) {
+                    fs_utils::app_log(
+                        &st.data_dir,
+                        &format!("Trae 签到后积分快照刷新失败: {e}"),
+                    );
+                }
+            }
             let failed = done.get("failed").and_then(Value::as_i64).unwrap_or(0);
             let failed_permanent = events
                 .iter()
@@ -1675,6 +1694,23 @@ fn retry_cooldown_ms(state: &Value, key: &str) -> i64 {
     let streak = if streak < 0 { 0 } else { streak };
     let shift: u32 = if streak <= 1 { 0 } else if streak >= 3 { 2 } else { 1 };
     RETRY_COOLDOWN_MS << shift
+}
+
+/// 失败冷却的统一入口（tick 触发判定与失败日志共用，二者必须同口径）：
+/// 随机签到模式固定 30 分钟不指数化——随机模式的整轮失败通常是部分账号个体
+/// 故障（风控/登录失效），不代表任务级故障；指数退避会把后续健康账号的随机
+/// 窗口整体推迟 60/120 分钟，破坏当日随机时间线（且随机模式本就靠
+/// skipped_pending_random 在 tick 间持续推进，30 分钟粒度足够防抖）。
+/// 普通任务维持 retry_cooldown_ms 的 30→60→120 分钟指数退避。（移植 main 30f92669）
+/// docker 适配：docker 的 retry_cooldown_ms 为快照式（入参 &Value），退避半边的
+/// 状态快照由调用方按需 load_state——tick 触发判定沿用整轮快照（零额外 IO），
+/// 失败日志分支重载拿刚写入的 fail_streak
+fn fail_cooldown_ms(st: &AppState, state: &Value, key: &str) -> i64 {
+    if crate::tasks::random_checkin::random_enabled(st, key) {
+        RETRY_COOLDOWN_MS
+    } else {
+        retry_cooldown_ms(state, key)
+    }
 }
 
 /// 最近一次成功执行时间戳（hourly 模式节流用；mark_run 写入）

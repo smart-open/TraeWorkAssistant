@@ -1587,7 +1587,35 @@ impl ApiPool {
                         if unfreeze.is_some() { "上游解冻时刻" } else { "下个04:00" }
                     ));
                 }
-                ErrKind::PlanLimit | ErrKind::SoftRate | ErrKind::NotFound => {
+                ErrKind::PlanLimit => {
+                    // 套餐额度按自然日重置（Free 档每日额度，移植 main 7e2f1e9a）：
+                    // 冷却取「固定 12h」与「次日 04:00」的较早者——额度次日恢复时账号
+                    // 不必空等满 12h（22:39 命中 → 原口径锁到次日 10:39，白锁约 6.5h），
+                    // 同时永不比原口径更长（10:00 命中时 12h 更早，仍取 12h）。
+                    // 2026-12-16 审查 L-2：上游解冻时刻分支同样取 min(unfreeze, next_0400)
+                    // ——若上游给出跨过下个 04:00 的重置时刻（月度重置/解析偏移），账号
+                    // 仍会锁过额度自然日翻牌点，与 None 分支同型空锁。只影响命中账号
+                    // 本身，其余账号照常参与调度。
+                    let until = match unfreeze {
+                        Some(u) => {
+                            let clamped = if clamp { clamp_unfreeze(u, now) } else { u };
+                            clamped.min(next_0400(now))
+                        }
+                        None => (now + kind.cooldown_duration().as_secs() as i64).min(next_0400(now)),
+                    };
+                    e.until = until;
+                    e.reason = kind.as_str().to_string();
+                    e.err_count = 0;
+                    action = Some(format!(
+                        "action=cooldown secs={} until={} ({})",
+                        until - now,
+                        fmt_local_ts(until),
+                        if unfreeze.is_some() { "上游解冻时刻与次日重置取早" } else { "固定时长与次日重置取早" }
+                    ));
+                    // P2 修复10：不重置 cb_trips——熔断记忆只应在 note_success 重置，
+                    // 否则 Server 熔断记忆被非 Server 错误意外清零
+                }
+                ErrKind::SoftRate | ErrKind::NotFound => {
                     let until = match unfreeze {
                         Some(u) => {
                             if clamp {
@@ -2258,7 +2286,9 @@ fn clamp_unfreeze(unfreeze: i64, now: i64) -> i64 {
     unfreeze.clamp(now + 60, now + 7 * 24 * 3600)
 }
 
-/// 次日 04:00（本地东八区，与代码库其它处 local_ts 约定一致）的 Unix 秒
+/// 次日 04:00 的 Unix 秒——注意是「固定北京时（UTC+8）04:00」而非宿主机本地
+/// 时区的 04:00（now+8h 平移后再取整，与上游积分重置时区对齐；宿主机处于其他
+/// 时区时同样是北京时间 04:00 翻牌）。返回值换算回 UTC 秒。
 pub fn next_0400(now: i64) -> i64 {
     let local = now + 8 * 3600;
     let day_start = local - (local % 86400);
@@ -3626,12 +3656,76 @@ mod tests {
         pool.note_error_retry_after("uid_a", ErrKind::SoftRate, Some(0));
         let clamped = pool.status_list()[0].cooldown_until.unwrap() - now_ts();
         assert!((59..=61).contains(&clamped), "0s 退避应钳制到 ~60s，实际 {}s", clamped);
-        // 非 SoftRate 忽略 retry_after：用 PlanLimit 验证（单次失败即冷却 12h；
+        // 非 SoftRate 忽略 retry_after：用 PlanLimit 验证（单次失败即冷却，
+        // 取「12h」与「次日 04:00」的较早者——额度按自然日重置，不必空等满 12h；
         // Server 单次不冷却——熔断需连续 3 次，cooldown_until 为 None 断言不了）
         pool.clear_cooldowns();
+        let cap_before = next_0400(now_ts()) - now_ts();
         pool.note_error_retry_after("uid_a", ErrKind::PlanLimit, Some(5));
         let plan_secs = pool.status_list()[0].cooldown_until.unwrap() - now_ts();
-        assert!(plan_secs > 1000, "PlanLimit 不应采用 5s Retry-After（应 12h 固定时长），实际 {}s", plan_secs);
+        let cap_after = next_0400(now_ts()) - now_ts();
+        // 命中值应等于 min(12h, 次日04:00)；04:00 边界前后 cap 会在调用间翻转，
+        // 故对「前后两次 cap 的较小者/较大者」两个目标都算一遍容差——若取值恰在
+        // 边界翻转瞬间，plan_secs 可能是 min(12h, 小cap) 或 min(12h, 大cap) 任一，
+        // 双目标判定彻底消除毫秒级时刻依赖型偶发失败。
+        // 二轮审查加固：测试启动于 04:00 前 ≤200s 内（target_lo ≤ 200）时，
+        // cap ∈ [1,130] 段正确值与「误采纳 Retry-After 后被 clamp 到 60s」的
+        // buggy 值距离 ≤70——原理上不可区分；[131,200] 段虽可区分（差 71~140）
+        // 仍一并跳过（保守方向、多跳过无害）。gate 概率 ≈0.23%/次，其余时刻
+        // 防线完整生效；clamp 防线已由上方 ~60s 断言独立覆盖
+        let target_lo = (12 * 3600).min(cap_before).min(cap_after);
+        let target_hi = (12 * 3600).min(cap_before.max(cap_after));
+        if target_lo > 200 {
+            assert!(
+                (plan_secs - target_lo).abs() <= 70 || (plan_secs - target_hi).abs() <= 70,
+                "PlanLimit 应取 min(12h, 次日04:00)（{}s 或 {}s）且不采用 5s Retry-After，实际 {}s",
+                target_lo,
+                target_hi,
+                plan_secs
+            );
+        }
+        assert!(
+            plan_secs <= 12 * 3600 + 5,
+            "PlanLimit 冷却不得超原 12h 口径，实际 {}s",
+            plan_secs
+        );
+    }
+
+    /// PlanLimit 冷却永不长于原 12h 口径，且额度自然日重置后即可恢复
+    /// （移植 main 7e2f1e9a，历史事故：22:39 命中后锁到次日 10:39，额度凌晨
+    /// 已恢复，白锁约 6.5h）
+    #[test]
+    fn plan_limit_cooldown_capped_at_next_reset() {
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::PlanLimit);
+        let secs = pool.status_list()[0].cooldown_until.unwrap() - now_ts();
+        // 上限：原 12h 口径（不得因新规则变长）
+        assert!(secs <= 12 * 3600 + 5, "PlanLimit 冷却不得超 12h，实际 {}s", secs);
+        // 上限：不跨过次日 04:00 重置点（+70s 容忍 04:00 边界翻转与执行耗时）
+        let cap = next_0400(now_ts()) - now_ts();
+        assert!(
+            secs <= cap + 70,
+            "PlanLimit 冷却不得跨过次日重置点（cap={}s），实际 {}s",
+            cap,
+            secs
+        );
+        assert_eq!(
+            pool.status_list()[0].cooldown_reason.as_deref(),
+            Some("PlanLimit")
+        );
+    }
+
+    /// PlanLimit 冷却只影响命中账号本身，其余账号照常参与调度
+    #[test]
+    fn plan_limit_on_one_account_leaves_others_schedulable() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        pool.note_error("uid_a", ErrKind::PlanLimit);
+        let statuses = pool.status_list();
+        let a = statuses.iter().find(|s| s.uid == "uid_a").unwrap();
+        let b = statuses.iter().find(|s| s.uid == "uid_b").unwrap();
+        assert!(a.cooling, "命中账号应冷却");
+        assert!(!b.cooling, "另一账号不得被连带冷却");
+        assert!(pool.has_selectable(), "仍有健康账号时必须可调度");
     }
 
     #[test]
@@ -3730,11 +3824,26 @@ mod tests {
                 "上限钳制 7 天: {c}"
             );
         }
-        // ④ PlanLimit 同口径：解冻时刻优先于固定 12h 冷却
+        // ④ PlanLimit 同口径：解冻时刻生效，但受次日 04:00 封顶（审查 L-2）——
+        //    断言双目标（解冻早于 04:00 取解冻；反之取 04:00），容忍执行耗时抖动。
+        //    gate（审查三轮 L-1）：target_lo > 200 才断言——若测试起始点距北京
+        //    04:00 < 200s，外层预计算与被测函数内部 now_ts() 会跨翻转点取值，
+        //    target_lo 失真（比照 retry_after 测试同款防线）
         pool.note_error_until("uid_a", ErrKind::PlanLimit, Some(now + 7200));
         {
             let entries = safe_lock(&pool.entries);
-            assert_eq!(entries.get("uid_a").unwrap().until, now + 7200);
+            let got = entries.get("uid_a").unwrap().until;
+            let target_lo = (now + 7200).min(next_0400(now));
+            if target_lo > 200 {
+                assert!(
+                    got >= target_lo && got <= target_lo + 70,
+                    "PlanLimit 解冻时刻封顶: got={got} lo={target_lo}"
+                );
+            }
+            assert!(
+                got <= next_0400(now_ts()) + 70,
+                "PlanLimit 不得锁过下个 04:00: got={got}"
+            );
         }
     }
 

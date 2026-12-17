@@ -109,6 +109,9 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
     match name {
         // ==================== accounts（账号/分组/积分） ====================
         "accounts_list" => to_json(accounts::accounts_list(state)),
+        // device_binding_stats（issue #270，移植 main 007ef7bc）：设备绑定分布统计，
+        // 账号页绑定超限预警横幅数据源（impl 设 pub 供本桥接层调用）
+        "device_binding_stats" => to_json(oauth::device_binding_stats_impl(state)),
         "accounts_export_raw" => {
             let ids: Option<Vec<String>> = opt_arg(&args, "ids")?;
             accounts::accounts_export_raw(state, ids).and_then(to_json)

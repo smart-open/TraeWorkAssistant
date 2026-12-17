@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::state::AppState;
+use crate::fs_utils;
 
 // ── 平台标识 ────────────────────────────────────────────────────────────────
 
@@ -281,15 +282,16 @@ pub fn is_risk_control_failure(platform: &str, r: &TodayStatus) -> bool {
         // Trae：结果表无 message，风控类失败由调度器既有 error_type 分类兜底
         PLAT_TRAE => false,
         // WorkBuddy / buddy-ai：封禁/限制类关键词（对齐 wb_common::refresh_fail_hint
-        // 口径，不含 forbidden——WAF 403 拦截页误报）
+        // 口径，不含 forbidden——WAF 403 拦截页误报）。「频率」「频繁」不收入终态
+        // （2026-12 审查 H-1，移植 main 30f92669）：典型的 429 暂态限流文案，固定模式
+        // 下走调度器退避冷却后重试大概率自愈；随机模式若按终态当日停手则漏签——
+        // 账号级封禁词才终态
         PLAT_WB | PLAT_BUDDY_AI => {
             m.contains("disabled")
                 || m.contains("banned")
                 || m.contains("suspended")
                 || m.contains("blocked")
                 || m.contains("风控")
-                || m.contains("频率")
-                || m.contains("频繁")
         }
         // Qoder：风控信任未建立（issue #190 fail_kind=blocked_need_trust）。
         // fail_kind 单源判定（落库行恒带 fail_kind，qoder_checkin 随记录写入）：
@@ -452,8 +454,32 @@ pub fn filter_due(
     //   skipped_all_done 正常 mark_run 关闭当日）；
     // - 当日内短冷却（Server/Client 600s 等）→ 随机模式计入 pending（冷却到期
     //   自然重试）。
+    // 冷却表为只读判定点（本函数不写回），读失败折空表不会破坏写链；但宽松
+    // 读会把「永久冷却账号被重新探测」静默化——先走严格版，Err（读库失败/
+    // 损坏行）落 app_log 可观测后降级宽松读（保留可读条目，仅丢损坏行），
+    // 一次瞬态读失败不至于当日全平台停止重试（移植 main 30f92669）
     let cooldowns = if platform == PLAT_TRAE {
-        crate::store::docs::account_cooldowns_load(&crate::store::db(&st.data_dir)).cooldowns
+        let db = crate::store::db(&st.data_dir);
+        match crate::store::docs::account_cooldowns_load_checked(&db) {
+            Ok(f) => f.cooldowns,
+            Err(e) => {
+                fs_utils::app_log(
+                    &st.data_dir,
+                    &format!("[随机签到] Trae 冷却表严格读取失败（降级宽松读，损坏行将被丢弃）: {e}"),
+                );
+                let fallback = crate::store::docs::account_cooldowns_load(&db);
+                // 2026-12-16 审查 L-4：宽松读也整表折空（含永久哨兵 9_999_999_999
+                // 在内的全部条目不可用）时加醒目告警——此形态下随机模式将每 30min
+                // 真实重探全部冷却账号直到当日结束，运维需要知道停手机制已失效
+                if fallback.cooldowns.is_empty() {
+                    fs_utils::app_log(
+                        &st.data_dir,
+                        "[随机签到] 警告：冷却表宽松读取结果为空，全部冷却条目不可用（含永久冷却），随机模式将按无冷却重试",
+                    );
+                }
+                fallback.cooldowns
+            }
+        }
     } else {
         Default::default()
     };
@@ -621,6 +647,12 @@ mod tests {
         // WB：封禁关键词（大小写不敏感）
         assert!(is_risk_control_failure(PLAT_WB, &fail("account blocked")));
         assert!(is_risk_control_failure(PLAT_WB, &fail("user is Banned")));
+        // WB：纯限流词（429 频率超限）不是风控终态——随机模式走 30 分钟冷却重试
+        // 而非当日停手（2026-12-16 审查修复：剔除「频率/频繁」的口径锁定，
+        // 防止后续补齐关键词时无意回退）；混合封禁词仍命中终态
+        assert!(!is_risk_control_failure(PLAT_WB, &fail("请求频率超限，请稍后再试")));
+        assert!(!is_risk_control_failure(PLAT_WB, &fail("操作过于频繁")));
+        assert!(is_risk_control_failure(PLAT_WB, &fail("频率超限，account banned")));
         // WB 会话失效不是风控
         assert!(!is_risk_control_failure(PLAT_WB, &fail("刷新失败（HTTP 401）：invalid_grant（服务端会话已失效）")));
         assert!(!is_risk_control_failure(PLAT_WB, &fail("需重新登录")));

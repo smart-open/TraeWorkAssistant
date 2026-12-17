@@ -21,18 +21,42 @@ use crate::tasks::codearts_oauth as oauth;
 const CALLBACK_PORT: u16 = 17389;
 /// 手动粘贴兜底会话（ticket_id → PKCE/DPoP 材料）：用户在浏览器完成授权后把
 /// 回调 URL（或 code）粘贴回来换取凭据。按 ticket_id 多槽并存（2026-12-01
-/// 审查修复，移植 main 98d6c44f）——后发起的登录不再整槽覆盖前一会话的材料，
-/// 各回调可独立换取；ticket_id 为授权 URL 的 state 同源值，也是手动粘贴回调的
-/// CSRF 校验键。成功消费或取消登录时清除。
+/// 审查修复，移植 main 98d6c44f）——后发起的登录不再整槽覆盖前一会话的材料。
+/// ticket_id 只存在于授权 URL 中，华为云回调不会回传它（移植 main 87d65196：
+/// 回传的 `state` 是授权端自签发值，与本地 ticket_id 无派生关系）——粘贴回调
+/// 链接时按「仅剩一个会话」归属，粘完整授权链接时按 ticket_id 精确取槽。
+/// 成功消费或取消登录时清除。
 /// docker 版这是唯一完成通道（Web 化后无本地回环回调）。
 static MANUAL_SESSION: OnceLock<Mutex<std::collections::HashMap<String, ManualSession>>> =
     OnceLock::new();
+
+/// 手动兜底会话 TTL：入槽 10 分钟后逐出（移植 main 30f92669）。粘贴窗口 10 分钟
+/// 已足够宽裕；无 TTL 的多槽并存会无限累积（PKCE/DPoP 材料常驻内存 + 陈旧
+/// ticket_id 干扰「仅剩一个会话」归属判定）
+const MANUAL_SESSION_TTL_SECS: u64 = 600;
 
 #[derive(Clone)]
 struct ManualSession {
     verifier: String,
     dpop_key_pem: String,
     redirect_uri: String,
+    created_at: u64,
+}
+
+/// 逐出超时槽位（入槽/取槽时惰性清理，无需后台定时器）
+fn manual_session_evict_expired(slot: &mut std::collections::HashMap<String, ManualSession>) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    slot.retain(|_, s| now.saturating_sub(s.created_at) < MANUAL_SESSION_TTL_SECS);
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn progress(state: &AppState, stage: &str, message: &str, auth_url: Option<&str>) {
@@ -515,12 +539,14 @@ pub fn codearts_oauth_login(state: &AppState) -> Result<String, String> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // 按 ticket_id 入槽（不覆盖既有会话：多会话并存，各回调用各自材料）
+        manual_session_evict_expired(&mut slot);
         slot.insert(
             ticket_id.clone(),
             ManualSession {
                 verifier,
                 dpop_key_pem: dpop_key,
                 redirect_uri,
+                created_at: now_unix_secs(),
             },
         );
     }
@@ -558,7 +584,9 @@ pub fn codearts_oauth_submit_code(state: &AppState, code: String) -> Result<(), 
     if raw.is_empty() {
         return Err("粘贴内容为空".into());
     }
-    // 从整段 URL 提取 code 参数；否则视为裸授权码
+    // 从整段 URL 提取 code 参数；否则视为裸授权码。提取结果限长 256（移植 main
+    // 30f92669）：粘贴内容可能是整段页面源码等超长噪声，避免其直通上游请求体；
+    // URL 编码的 code（%XX 形态）先做一次解码尝试（解码失败保持原样）
     let extracted = if raw.contains("code=") {
         raw.split(['?', '&'])
             .find_map(|seg| seg.strip_prefix("code="))
@@ -568,46 +596,72 @@ pub fn codearts_oauth_submit_code(state: &AppState, code: String) -> Result<(), 
         raw.clone()
     };
     let extracted = extracted.trim().to_string();
+    if extracted.len() > 256 {
+        return Err("授权码过长，请确认只粘贴回调链接或授权码本身".into());
+    }
+    let extracted = match urlencoding::decode(&extracted) {
+        Ok(s) if s.len() >= 8 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' || c == '~') => s.into_owned(),
+        _ => extracted,
+    };
     if extracted.len() < 8 {
         return Err("授权码过短，请确认粘贴的是完整回调链接或授权码".into());
     }
-    // state/ticket_id 校验（与桌面版自动回调同口径）：URL 带 state 时按 ticket
-    // 精确取对应会话的槽（多会话并存，2026-12-01 移植 main 98d6c44f），防本机
-    // 其他进程/页面注入伪造 code。URL 不带 state（用户只粘裸 code 或上游省略）
-    // 时仅剩一个待粘贴会话则按它消费，多个并存无法归属则拒绝——材料本就一次性、
-    // consumed 后失效。粘错链接（state 不匹配）时保留 PKCE 材料，用户可直接重粘
-    // 正确链接而不必重新走完整登录流程。
+    // 取槽只看 ticket_id（移植 main 87d65196，与真实回调形态同口径）：state 是华为云
+    // 授权端自签发的值（72 位 hex），与本地 ticket_id 无任何派生关系且回调不会回传
+    // ticket_id——state 不能当取槽键。真实回调链接不带 ticket_id——仅剩一个待粘贴
+    // 会话时按它消费，多个并存无法归属则拒绝（材料一次性、consumed 后失效）。
+    // 用户粘的是完整授权链接（带 ticket_id）时按 ticket_id 精确取槽，防本机其他
+    // 进程/页面注入伪造 code。校验通过后才 take 消费：粘错链接时保留 PKCE 材料，
+    // 用户可直接重粘正确链接而不必重新走完整登录流程。
     let session = {
         let mut slot = MANUAL_SESSION
             .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if slot.is_empty() {
+        // docker 侧改进（main 30f92669 同分支仅有「不匹配」单文案）：在逐出前先
+        // 记录目标槽是否在位——逐出后取槽失败时区分「已过期（>10 分钟，需重新
+        // 发起登录）」与「ticket_id 不匹配（粘错链接，材料保留可重粘）」，避免
+        // TTL 过期被误报成校验失败误导用户重粘
+        let ticket_marker = raw
+            .split(['?', '&'])
+            .find_map(|seg| seg.strip_prefix("ticket_id="))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let pre_evict_present = ticket_marker
+            .as_ref()
+            .map(|t| slot.contains_key(t.as_str()))
+            .unwrap_or(false);
+        manual_session_evict_expired(&mut slot);
+        // 2026-12-16 审查 M-3：空判断带上 pre_evict_present——单会话恰好 TTL
+        // 过期（最常见的粘贴超时场景）时逐出后 map 恰好为空，若先做空判断会
+        // 返回「没有待粘贴会话」泛化文案，令「已过期」分支不可达
+        if slot.is_empty() && !pre_evict_present {
             return Err("当前没有待粘贴的登录会话（请先点击登录获取授权链接）".to_string());
         }
-        let marker = raw
-            .split(['?', '&'])
-            .find_map(|seg| {
-                seg.strip_prefix("state=")
-                    .or_else(|| seg.strip_prefix("ticket_id="))
-            })
-            .filter(|s| !s.is_empty());
-        let session = match marker {
-            Some(st) => slot.remove(st).ok_or_else(|| {
-                "回调链接校验失败（state/ticket_id 不匹配），请确认粘贴的是本次登录的回调链接"
-                    .to_string()
-            })?,
+        let session = match &ticket_marker {
+            Some(t) => match slot.remove(t.as_str()) {
+                Some(s) => s,
+                None if pre_evict_present => {
+                    return Err("登录会话已过期（超过 10 分钟），请重新发起登录后再粘贴".to_string());
+                }
+                None => {
+                    return Err(
+                        "回调链接校验失败（ticket_id 不匹配），请确认粘贴的是本次登录的授权链接"
+                            .to_string(),
+                    );
+                }
+            },
             None => {
                 if slot.len() > 1 {
                     return Err(format!(
-                        "存在 {} 个待粘贴登录会话且链接不带 state，无法归属——请粘贴完整回调链接（含 state 参数）",
+                        "存在 {} 个待粘贴登录会话且链接不带 ticket_id，无法归属——请重新发起登录",
                         slot.len()
                     ));
                 }
                 slot.values().next().expect("len==1 已检查").clone()
             }
         };
-        if marker.is_none() {
+        if ticket_marker.is_none() {
             slot.clear(); // 唯一会话已按裸 code 消费
         }
         session

@@ -74,6 +74,11 @@ export interface AccountView {
   general_credits: number | null;
   /** Work 积分（product_id == 209）剩余 */
   work_credits: number | null;
+  /** 积分快照文件级采集时间（remaining_credits.json updated_at，Unix 秒——注意与
+   *  Buddy/Qoder/BuddyAI/CodeArts 视图同名字段（RFC3339 字符串）形态不同，勿直接
+   *  互传；一次刷新全量写入。调度中心 reserve 新鲜度判定数据源，issue #261；
+   *  缺省 undefined = 老后端未下发，按快照未知处理） */
+  credits_fetched_at?: number | null;
   /** 本周期积分包总额度（credits_limit 合计；到期日历「剩余 X / 总 Y」口径） */
   total_credits?: number | null;
   /** 套餐身份（Free / Lite / Pro ...，来自 ide_user_pay_status 缓存） */
@@ -486,6 +491,18 @@ export interface DeviceConflictAccount {
 export interface DeviceConflictGroup {
   device_id: string;
   accounts: DeviceConflictAccount[];
+}
+
+/** 设备绑定分布（issue #270 账号页预警数据源）：按真实凭证 / 合成身份 / 伪设备归组 */
+export interface DeviceBindingStat {
+  device_id: string;
+  /** real=本机真实客户端凭证 / synthetic=per-uid 合成身份 / derived=派生或捕获伪设备 */
+  source: 'real' | 'synthetic' | 'derived';
+  bound_accounts: number;
+  account_names: string[];
+  /** 服务端确认绑定超限（负面标记，轮转跳过） */
+  saturated: boolean;
+  saturated_since: string | null;
 }
 
 export interface CreditsDailySnapshot {

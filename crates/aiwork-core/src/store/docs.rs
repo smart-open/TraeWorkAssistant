@@ -1509,6 +1509,49 @@ pub fn account_tags_remove_tag(s: &Store, tag_id: &str) -> Result<usize, String>
 
 // ── 剩余积分缓存（remaining_credits.json → remaining_credits 表，8 平行 map 合并行）──
 
+pub fn remaining_credits_load_checked(s: &Store) -> Result<RemainingCreditsFile, String> {
+    // R1 写回链 fail-closed（2026-12-16 审查）：与 account_cooldowns_load_checked
+    // 同构——读失败或行损坏（null）直接 Err，杜绝「读失败折 Default → Default 参与
+    // 整表覆写 → 全部账号积分快照被清空，updated_at 还被正常刷新」的 fail-open。
+    // 字段级缺省仍宽容（缺键 = 无到期约束/未刷新，本表 schema 语义即如此）。
+    let rows = s.rows_all("remaining_credits")?;
+    let mut f = RemainingCreditsFile::default();
+    for (uid, data) in rows {
+        if data.is_null() {
+            return Err(format!("remaining_credits 行损坏（data 不可解析）uid={uid}"));
+        }
+        let get_f = |k: &str| data.get(k).and_then(Value::as_f64);
+        let get_i = |k: &str| data.get(k).and_then(Value::as_i64);
+        if let Some(v) = get_f("credits") {
+            f.credits.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("expire_time") {
+            f.expire_times.insert(uid.clone(), v);
+        }
+        // 通用积分到期（API 网关调度口径，issue #28）；缺键 = 无到期约束/未刷新
+        if let Some(v) = get_i("general_expire_time") {
+            f.general_expire_times.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("general") {
+            f.general.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("work") {
+            f.work.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("total_limit") {
+            f.total_limit.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("membership_expire") {
+            f.membership_expire.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("membership_next_billing") {
+            f.membership_next_billing.insert(uid.clone(), v);
+        }
+    }
+    f.updated_at = s.kv_get::<Option<String>>("remaining_credits_updated_at");
+    Ok(f)
+}
+
 pub fn remaining_credits_load(s: &Store) -> RemainingCreditsFile {
     let mut f = RemainingCreditsFile::default();
     for (uid, data) in s.rows_all("remaining_credits").unwrap_or_default() {

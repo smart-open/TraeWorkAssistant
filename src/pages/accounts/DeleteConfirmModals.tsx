@@ -1,4 +1,5 @@
 import { Modal } from '../../components/ui';
+import { ShieldAlert } from 'lucide-react';
 import type { AccountView } from '../../types';
 
 /** 删除账号确认弹框（禁 window.confirm，红线）。
@@ -36,6 +37,13 @@ export function DeleteAccountConfirmModal({
         {target?.device_id_masked && (
           <div className="mt-1 text-xs text-slate-400">将一并清理该账号的设备 ID。</div>
         )}
+        <div className="mt-2 flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-700 dark:border-amber-700/50 dark:bg-amber-900/20 dark:text-amber-300">
+          <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+          <span>
+            删除仅移除本地账号与设备映射，不会解除 Trae 服务端的账号-设备绑定。若该账号占用了一台设备的绑定配额，请先在
+            Trae 客户端解绑后再删除（设备绑定数达服务端上限会导致该设备上全部账号无法使用）。
+          </span>
+        </div>
       </div>
     </Modal>
   );

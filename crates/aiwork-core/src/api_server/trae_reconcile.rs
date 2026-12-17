@@ -399,6 +399,9 @@ fn fetch_session_usage(
 /// input 增量与 cache 增量同源同轮（同一账单快照差分），构成回查口径命中率
 /// Δcache/Δinput 的分子分母——不与 SSE 转发口径混算（issue #251 报告者判据
 /// 「取得到就把命中率从 — 升级为真数」，且分母不得借用 SSE prompt_tokens）。
+/// （2026-12-16 审查 L-5：生产路径已内联进 apply_delta 支撑 reset 连击判定，
+/// 此处保留供单测锁定基础差分语义）
+#[cfg(test)]
 fn compute_delta(prev: Option<(u64, u64)>, cur: Billing) -> (u64, u64, &'static str) {
     match prev {
         None => (0, 0, "baseline"),
@@ -431,6 +434,20 @@ fn reconcile_disabled() -> bool {
 
 /// 回查入口（routes.rs 记账点调用）：判据 1 三条同判后异步旁路执行。
 /// 不阻塞主链路——名额满/禁用/参数缺失直接返回。
+///
+/// 同 session 节流（2026-12 审查 C-M3）：判据 1 的 `sse_cached == 0` 在 #169
+///（SSE 缓存字段恒 0）前提下恒真，即每条成功且 pt>0 的 Trae 请求都会触发一次
+/// 账单接口真实查询——16 槽并发闸只限瞬时并发、不降总频率，高负载下账单端点
+/// 请求量与对话请求量 1:1（叠加单次重试翻倍），属可观测的异常流量形态。会话
+/// 增量由快照差分天然补齐，跳过节流窗口内的轮次不丢增量。
+///（移植 main 30f92669）
+const RECONCILE_MIN_INTERVAL_SECS: u64 = 60;
+/// 节流表裁剪阈值（条目数）：超过即 retain 逐出节流窗外的陈旧 session 键
+const LAST_QUERY_TRIM_THRESHOLD: usize = 4096;
+static LAST_QUERY_AT: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
 pub fn spawn_reconcile(
     state: Arc<super::ApiSharedState>,
     uid: String,
@@ -438,6 +455,34 @@ pub fn spawn_reconcile(
     prompt_tokens: u64,
 ) {
     if reconcile_disabled() || session_id.trim().is_empty() || prompt_tokens == 0 {
+        return;
+    }
+    // 节流判定（同步段，O(1)）：同 session 60s 内已发起过 → 跳过本轮。
+    // 表裁剪（2026-12 四轮审查）：HashMap 每 session 一键且无清理，长跑进程下
+    // 陈旧会话累积无上界（Instant 超过 60s 节流窗即永久失效）——表超阈值时
+    // retain 逐出过期项，表规模有界（阈值远大于长跑会话数的合理量级，
+    // 正常路径几乎不触发裁剪、O(n) 摊销可忽略）（移植 main 30f92669）
+    let throttled = {
+        let mut m = LAST_QUERY_AT
+            .get_or_init(|| std::sync::Mutex::new(Default::default()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if m.len() > LAST_QUERY_TRIM_THRESHOLD {
+            m.retain(|_, t| now.duration_since(*t).as_secs() < RECONCILE_MIN_INTERVAL_SECS);
+        }
+        match m.get(&session_id) {
+            Some(t) if now.duration_since(*t).as_secs() < RECONCILE_MIN_INTERVAL_SECS => true,
+            _ => {
+                m.insert(session_id.clone(), now);
+                false
+            }
+        }
+    };
+    if throttled {
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || bump_stat(&state, "skip_throttle")).await;
+        });
         return;
     }
     tokio::spawn(async move {
@@ -458,10 +503,12 @@ pub fn spawn_reconcile(
                 return;
             }
         };
+        let data_dir = state.data_dir.clone();
         let joined =
             tokio::task::spawn_blocking(move || reconcile_once(&state, &uid, &session_id)).await;
         if let Err(e) = joined {
-            eprintln!("[trae_reconcile] task join error: {e}");
+            // app_log（2026-12 审查 L-3）：打包 GUI 无 stderr，eprintln 不可见
+            crate::fs_utils::app_log(&data_dir, &format!("[trae_reconcile] task join error: {e}"));
         }
     });
 }
@@ -471,7 +518,9 @@ fn reconcile_once(state: &super::ApiSharedState, uid: &str, session_id: &str) {
         // 独立 gone 标签：账号已被移除/换号重建 ≠ 网络故障，混记 network 会误导排障
         bump_stat(state, "gone");
         state.logger.log_sched_event(&format!(
-            "rec_fail kind=gone note=account_gone uid={uid} sid={}",
+            // uid 掩码（2026-12 审查 L-10）：与同函数其余分支 sid 截 8 的脱敏风格对齐
+            "rec_fail kind=gone note=account_gone uid={} sid={}",
+            body_slice(uid, 8),
             body_slice(session_id, 8)
         ));
         return;
@@ -502,12 +551,14 @@ fn reconcile_once(state: &super::ApiSharedState, uid: &str, session_id: &str) {
 /// 差值对账 + 入账：kv 单键原子读改写（并发回查同 session 序列化，
 /// 后到者基于前者快照差分为 0，天然防双计）
 fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
-    let today = super::usage::today_key();
     let mut delta_input: u64 = 0;
     let mut delta_cache: u64 = 0;
     let db = crate::store::db(&state.data_dir);
     let sid = session_id.to_string();
     let result: Result<(), String> = db.kv_update::<String>(KV_KEY, |v| {
+        // today 取值移入事务闭包（2026-12 审查 L-2）：与 retain/落键同一取值点，
+        // 消除「闭包外取 today → 跨零点写事务 → 计数落昨日键被 retain 清掉」的竞态
+        let today = super::usage::today_key();
         let obj = v.as_object_mut().ok_or_else(|| "kv doc not object".to_string())?;
         // 裁剪：session 快照保留今昨两日；stats 仅保留今日（边界有界）
         let yesterday = (chrono::Local::now().date_naive() - chrono::Duration::days(1))
@@ -523,19 +574,53 @@ fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
             });
         }
         // 读 prev → 差值（判据 3）→ 写新快照（先终结 sessions 借用，再取 stats）
-        let prev: Option<(u64, u64)> = sessions.get(&sid).and_then(|e| {
+        let prev: Option<(u64, u64, u64)> = sessions.get(&sid).and_then(|e| {
             let i = e.get("in").and_then(Value::as_u64)?;
             let c = e.get("cr").and_then(Value::as_u64)?;
-            Some((i, c))
+            let n = e.get("rc").and_then(Value::as_u64).unwrap_or(0);
+            Some((i, c, n))
         });
-        let (d_in, d, tag) = compute_delta(prev, cur);
+        // (prev, cur) → (Δin, Δcache, tag)。cur < prev 的「reconcile」不采信——
+        // 但真实计费重置（上游 session 累计清零重计）也满足 cur < prev，若永不
+        // 采信则该 session 此后所有增量恒记 0，直到快照被今昨两日 retain 逐出
+        // （上界约 2 天）。连续 3 次 reconcile（计数存 rc 字段，随快照持久化）
+        // 后判定为真实重置：改记 reset 标签（可观测）并采信 cur 重建基线
+        let (d_in, d, tag, trust_cur) = match prev {
+            None => (0, 0, "baseline", true),
+            Some((pin, pcr, rn)) => {
+                if cur.0 < pin || cur.1 < pcr {
+                    if rn + 1 >= 3 {
+                        (0, 0, "reset", true)
+                    } else {
+                        (0, 0, "reconcile", false)
+                    }
+                } else {
+                    (
+                        cur.0.saturating_sub(pin),
+                        cur.1.saturating_sub(pcr),
+                        "ok",
+                        true,
+                    )
+                }
+            }
+        };
         delta_input = d_in;
         delta_cache = d;
         if let Some(m) = sessions.as_object_mut() {
-            m.insert(
-                sid.clone(),
-                json!({ "in": cur.0, "cr": cur.1, "day": today }),
-            );
+            // 降级回执不覆盖快照（2026-12 审查 L-1）：「reconcile」不采信分支保留
+            // prev 快照不写（rc 连击计数仍要递增以支撑 reset 判定，故仍需 insert）
+            if trust_cur {
+                m.insert(
+                    sid.clone(),
+                    json!({ "in": cur.0, "cr": cur.1, "day": today, "rc": 0 }),
+                );
+            } else {
+                let (pin, pcr, rn) = prev.expect("reconcile 分支 prev 必为 Some");
+                m.insert(
+                    sid.clone(),
+                    json!({ "in": pin, "cr": pcr, "day": today, "rc": rn + 1 }),
+                );
+            }
         }
         let stats = obj.entry("stats").or_insert_with(|| json!({}));
         if let Some(m) = stats.as_object_mut() {

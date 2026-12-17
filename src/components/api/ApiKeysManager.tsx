@@ -13,10 +13,11 @@ import { copyText } from '../../lib/clipboard';
 import { useAppStore } from '../../store';
 import { maskApiKey, fmtTokens } from '../../lib/format';
 import { isPoolVisible } from '../../lib/appVisibility';
-import type { ApiKeyEntry, GroupView, PoolStatus, TagView, UsageDayView } from '../../types';
+import type { ApiKeyEntry, CustomModel, GroupView, PoolStatus, TagView, UsageDayView } from '../../types';
 
-/** issue #30 混合白名单：候选账号平台标记 */
-type CandidatePool = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts';
+/** issue #30 混合白名单：候选账号平台标记；custom = 自定义上游池（issue #269：
+ *  候选条目为自定义上游 cm.id，非账号 uid——后端 custom_lb 按 cm.id 过滤白名单） */
+type CandidatePool = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom';
 /** 调度配置候选：上游账号 + 所属池标记 */
 interface PoolCandidate extends PoolStatus {
   pool: CandidatePool;
@@ -29,6 +30,7 @@ const POOL_TAG: Record<CandidatePool, { label: string; tone: 'blue' | 'green' | 
   'buddy-ai': { label: 'BuddyAI', tone: 'cyan' },
   qoder: { label: 'Qoder', tone: 'violet' },
   codearts: { label: 'CodeArts', tone: 'cyan' },
+  custom: { label: '自定义', tone: 'blue' },
 };
 /** 绑定池 → 展示文案（空串由调用方处理为跨池文案） */
 const bindPoolLabel = (p: string) =>
@@ -109,6 +111,9 @@ export default function ApiKeysManager({
   const [buddyAiPoolStatus, setBuddyAiPoolStatus] = useState<PoolStatus[]>([]);
   const [qoderPoolStatus, setQoderPoolStatus] = useState<PoolStatus[]>([]);
   const [codeArtsPoolStatus, setCodeArtsPoolStatus] = useState<PoolStatus[]>([]);
+  // 自定义上游条目（issue #269）：Key 绑定 custom 池时白名单按 cm.id 过滤
+  // （custom_lb.rs pick_upstream），候选列表须列自定义上游而非五池账号
+  const [customModels, setCustomModels] = useState<CustomModel[]>([]);
   // 今日按 Key 的 token 用量（「今日已用」列展示；四桶分账记账，跨桶合并后按 Key 聚合）
   const [usage, setUsage] = useState<UsageDayView[][]>([]);
   // Qoder 上游开关（对齐方案 §5.3 警告徽标数据源，已交付归档）：
@@ -286,13 +291,21 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留上次候选 */
       });
+    // 自定义上游条目即时刷新（issue #269 审查 M-1）：custom 池候选的数据源，
+    // 与五池候选「弹框打开即刷新」惯例一致
+    api.apiServer
+      .customModelsList()
+      .then(setCustomModels)
+      .catch(() => {
+        /* 保留上次候选 */
+      });
   };
 
   const confirmKeyEdit = () => {
     if (!editKey) return;
     // issue #30：归一化比较——用户未改动白名单/专一（仅打开弹框触发的前缀归一）
     // 时写回原值，旧裸 uid 保持旧语义（trae 不限）；改动过才落前缀编码（升级语义）
-    const stripTag = (v: string) => v.replace(/^(trae|buddy|buddy-ai|qoder|codearts):/i, '');
+    const stripTag = (v: string) => v.replace(/^(trae|buddy|buddy-ai|qoder|codearts|custom):/i, '');
     const normSig = (arr: string[]) =>
       arr
         .map(stripTag)
@@ -440,6 +453,13 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留空列表 */
       });
+    // 自定义上游条目（issue #269）：custom 池绑定的候选数据源
+    api.apiServer
+      .customModelsList()
+      .then(setCustomModels)
+      .catch(() => {
+        /* 保留空列表 */
+      });
     // 今日 token 用量（读落盘数据，仅取当日条目）：六桶并拉——key_tokens 按池分账
     // （Trae/Buddy/BuddyAI 国际/Qoder/CodeArts/Custom 各自的 DayStats），只读 Trae 桶会漏记
     // 非 Trae 流量的 Key 用量
@@ -496,19 +516,51 @@ export default function ApiKeysManager({
   // 修复历史问题：原候选列表拉的是 Trae 池，而后端白名单只作用于 WB 池
   const editCandidates: PoolCandidate[] = useMemo(() => {
     const tag = (pool: CandidatePool, list: PoolStatus[]) => list.map((p) => ({ ...p, pool }));
+    // issue #269：custom 池白名单按自定义上游条目 id（cm.id）匹配（custom_lb
+    // pick_upstream），候选项 uid 填 cm.id；停用条目排除（上游不被调度）。
+    // credits 恒 null——积分列不适用（展示上游名 + 备胎标记），冷却字段不适用
+    const customCandidates = (): PoolCandidate[] =>
+      customModels
+        .filter((m) => m.enabled)
+        .map(
+          (m): PoolCandidate => ({
+            uid: m.id,
+            name: m.standby ? `${m.name}（备胎）` : m.name,
+            credits: null,
+            credits_expire_at: null,
+            cooling: false,
+            cooldown_until: null,
+            cooldown_reason: null,
+            disabled: false,
+            err_count: 0,
+            pool: 'custom',
+          }),
+        );
     if (editBindPool === 'trae') return tag('trae', poolStatus);
     if (editBindPool === 'buddy') return tag('buddy', buddyPoolStatus);
     if (editBindPool === 'buddy-ai') return tag('buddy-ai', buddyAiPoolStatus);
     if (editBindPool === 'qoder') return tag('qoder', qoderPoolStatus);
     if (editBindPool === 'codearts') return tag('codearts', codeArtsPoolStatus);
+    if (editBindPool === 'custom') return customCandidates();
+    // 跟随全局调度：五池账号 + 自定义上游条目一并展示（审查修复：此前漏列
+    // custom 条目，全局模式下无法勾选自定义上游做白名单/专一）
     return [
       ...tag('trae', poolStatus),
       ...tag('buddy', buddyPoolStatus),
       ...tag('buddy-ai', buddyAiPoolStatus),
       ...tag('qoder', qoderPoolStatus),
       ...tag('codearts', codeArtsPoolStatus),
+      ...customCandidates(),
     ];
-  }, [editBindPool, poolStatus, buddyPoolStatus, buddyAiPoolStatus, qoderPoolStatus, codeArtsPoolStatus]);
+  }, [
+    editBindPool,
+    poolStatus,
+    buddyPoolStatus,
+    buddyAiPoolStatus,
+    qoderPoolStatus,
+    codeArtsPoolStatus,
+    customModels,
+  ]);
 
   // issue #30 编码：跟随全局调度时白名单/专一值携带池前缀（trae:/buddy:/qoder:），
   // 后端按前缀分池作用域；绑定池时存裸 uid（与旧格式一致）
@@ -519,7 +571,7 @@ export default function ApiKeysManager({
 
   // 可见池名串（限定上游提示文案用；全部隐藏时兜底占位）
   const visiblePoolsText =
-    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'] as CandidatePool[])
+    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'custom'] as CandidatePool[])
       .filter((p) => isPoolVisible(settings, p))
       .map((p) => POOL_TAG[p].label)
       .join(' + ') || '无可见池';
@@ -731,6 +783,18 @@ export default function ApiKeysManager({
                       {k.bind_pool === 'buddy-ai' && <Badge tone="cyan" className="ml-1">BuddyAI 国际池</Badge>}
                       {k.bind_pool === 'qoder' && <Badge tone="violet" className="ml-1">Qoder 池</Badge>}
                       {k.bind_pool === 'codearts' && <Badge tone="cyan" className="ml-1">CodeArts 池</Badge>}
+                      {/* issue #269：绑定自定义上游池徽标（此前缺失，绑定成功不可见） */}
+                      {k.bind_pool === 'custom' && <Badge tone="blue" className="ml-1">自定义上游池</Badge>}
+                      {/* §5.3 同口径：绑定自定义池但全部模型已停用 → 警告徽标
+                         （custom_lb 取号按 enabled 过滤，全停用 = 取号必失败） */}
+                      {k.bind_pool === 'custom' && customModels.length > 0 && customModels.every((m) => !m.enabled) && (
+                        <span
+                          className="ml-1 inline-flex align-middle"
+                          title="自定义上游池全部模型已停用：该 Key 的请求将取号失败；开启入口在全局 API 管理「自定义模型」页"
+                        >
+                          <Badge tone="amber">模型已全停用</Badge>
+                        </span>
+                      )}
                       {/* §5.3 保存后校验提示：绑定 Qoder 池但上游未启用 → 警告徽标 */}
                       {k.bind_pool === 'qoder' && qoderEnabled === false && (
                         <span
@@ -900,6 +964,13 @@ export default function ApiKeysManager({
                 CodeArts「资源调度」页开启「启用 CodeArts 上游」。
               </p>
             )}
+            {/* §5.3 同口径：绑定自定义池但全部模型已停用 → 弹框内即时提示 */}
+            {editBindPool === 'custom' && customModels.length > 0 && customModels.every((m) => !m.enabled) && (
+              <p className="mt-1.5 text-xs text-amber-500">
+                自定义上游池当前全部模型已停用：保存后该 Key 的请求将取号失败；请先到
+                全局 API 管理「自定义模型」页启用模型。
+              </p>
+            )}
           </div>
           <div>
             <div className="mb-1.5 text-xs font-medium text-slate-500">调度模式</div>
@@ -1061,6 +1132,8 @@ export default function ApiKeysManager({
               {orgPreview['buddy-ai'] ? ` · BuddyAI 国际 ${orgPreview['buddy-ai']}` : ''}
               {orgPreview.qoder ? ` · Qoder ${orgPreview.qoder}` : ''}
               {orgPreview.codearts ? ` · CodeArts ${orgPreview.codearts}` : ''}
+              {/* bind=custom 时后端按 cm.id 归 custom 池计数（H-1），明细同步展示（二轮审查修复） */}
+              {orgPreview.custom ? ` · 自定义 ${orgPreview.custom}` : ''}
               {orgPreview.total === 0 && ' ⚠ 展开为空集：该 Key 将无任何可取号账号，请调整分组/标签组合'}
             </p>
           )}

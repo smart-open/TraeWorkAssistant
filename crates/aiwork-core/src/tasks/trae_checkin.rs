@@ -157,20 +157,25 @@ fn get_device_for(state: &AppState, uid: &str) -> DeviceEntry {
 
 // ── status 预检 / claim（对齐 python status_check / _signin_request）────────
 
+/// 「设备绑定数已达上限」类服务端错误特征（issue #76 转译 / issue #270 负面标记共用）：
+/// 特征词必须是设备绑定上限消息的完整短语——「已达上限」「账户数量」单独出现
+/// 是「使用额度已达上限」等非设备绑定类错误的子串，过宽会误判。
+pub(crate) fn is_device_limit_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    // 特征词 =「账户数量已达上限」且同现「绑定」（移植 main 8628629 收窄 + 兼容变体）：
+    // 完整短语硬编码「的」会漏判上游「绑定账户数量已达上限」等无「的」变体，
+    // 故拆为两词同现判断（docker 既有口径，勿改成 main 的硬编码短语）
+    (message.contains("账户数量已达上限") && message.contains("绑定"))
+        || lower.contains("device limit")
+        || lower.contains("bound to this device")
+}
+
 /// 识别「设备绑定数已达上限」类服务端错误并转译为可操作引导（issue #76）：
 /// 服务端按 device_id 统计账号绑定数，超限后该设备上新登录的账号能换到 token
 /// 但使用类接口（签到/积分查询）全拒。命中特征词时在原文后追加解决路径，
 /// 否则原样透传。未识别（上游改文案）时不影响原始错误可见性。
 pub fn humanize_device_limit(message: &str) -> String {
-    let lower = message.to_lowercase();
-    // 特征词 =「账户数量已达上限」且同现「绑定」（移植 main 8628629 收窄 + 兼容变体）：
-    // 「已达上限」「账户数量」单独出现是「使用额度已达上限」等非设备绑定类错误的
-    // 子串，过宽会误追加重新 OAuth 登录引导；完整短语硬编码「的」会漏判上游
-    // 「绑定账户数量已达上限」等无「的」变体，故拆为两词同现判断
-    let hit = (message.contains("账户数量已达上限") && message.contains("绑定"))
-        || lower.contains("device limit")
-        || lower.contains("bound to this device");
-    if !hit {
+    if !is_device_limit_message(message) {
         return message.to_string();
     }
     format!(
@@ -290,6 +295,8 @@ fn status_check(
     let credits = find_payload_field(&data, "credits").and_then(as_int_tolerant);
     let msg = data.get("message").and_then(Value::as_str).unwrap_or("").to_string();
     if code != Some(0) {
+        // issue #270：命中设备绑定上限时把本次请求设备记入负面标记，OAuth 轮转跳过
+        crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, &msg);
         return StatusOutcome {
             ok: false,
             checked_in,
@@ -323,11 +330,14 @@ fn signin_request(
     match body.filter(|b| b.is_object()) {
         Some(data) => {
             let code = data.get("code").and_then(Value::as_i64);
-            let msg = data
-                .get("message")
-                .and_then(Value::as_str)
-                .map(humanize_checkin_error)
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let raw_msg = data.get("message").and_then(Value::as_str).unwrap_or("");
+            // issue #270：命中设备绑定上限时把本次请求设备记入负面标记，OAuth 轮转跳过
+            crate::commands::oauth::note_device_limit_hit(state, &dev.device_id, raw_msg);
+            let msg = if raw_msg.is_empty() {
+                format!("HTTP {status}")
+            } else {
+                humanize_checkin_error(raw_msg)
+            };
             (code == Some(0), msg, code, status, Some(data))
         }
         None => {

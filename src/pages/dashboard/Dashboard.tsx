@@ -5,7 +5,7 @@ import { SOURCE_LABELS, SOURCES, type BoardSource } from '../../components/Chart
 import { api, listen } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
-import { fmtCredits, dateStrToEndTs } from '../../lib/format';
+import { fmtCredits, dateStrToEndTs, UNPACKED_DIFF_EPS } from '../../lib/format';
 import KpiRow, { type PlatformKpi, type PlatformScope } from './KpiRow';
 import ExpiryTab from './ExpiryTab';
 import CreditsTab from './CreditsTab';
@@ -779,14 +779,21 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
     let expiring = 0;
     for (const a of accs) {
       totalCredits += a.balance ?? 0;
+      let sumPkgs = 0;
       for (const p of a.packages ?? []) {
-        // 包计数与到期日历对齐：remaining > 0 才计
-        if (p.remaining <= 0) continue;
+        // 差额求和与后端 packages_remaining_sum / 到期日历同口径：全部包计入
+        //（remaining 缺失按 0，负值不剔除），仅包计数/即将到期跳过剩余 ≤ 0
+        sumPkgs += p.remaining ?? 0;
+        // 包计数与到期日历对齐：remaining > 0 才计（缺失按 0 同口径防御）
+        if ((p.remaining ?? 0) <= 0) continue;
         packages += 1;
         if (p.expire_ts != null && p.expire_ts > nowSec && p.expire_ts <= horizon) {
           expiring += p.remaining;
         }
       }
+      // issue #260：余额与包明细合计差额 > 1 时，明细行/到期日历会补一条「未随包
+      // 下发的积分」汇总条目 → KPI 同步 +1，三处口径一致
+      if ((a.balance ?? 0) - sumPkgs > UNPACKED_DIFF_EPS) packages += 1;
     }
     // 今日新增：有账号筛选时按筛选口径取数（与积分统计 Tab 同源的逐账号差分+签到归并）；
     // 无筛选时方案 B 快照 earned 优先，回退方案 A 签到 reward 聚合

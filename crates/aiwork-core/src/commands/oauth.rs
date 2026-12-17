@@ -416,21 +416,29 @@ fn credential_binding_counts(
     counts
 }
 
-/// 选择绑定数最少的凭证下标（并列取凭证表序靠前者，保证同状态选择稳定）
-fn select_credential_index(
+/// 轮转候选下标选择（负面标记过滤 + 最小绑定数，纯函数供 select_login_device 与单测共用）：
+/// 被负面标记（saturated）的凭证整体退出候选、不参与最小绑定数比较（issue #270——
+/// 本地计数仅基于 device_map 估计，感知不到 IDE 内登录/历史版本积累的服务端绑定，
+/// 标记即服务端确认超限，即使本地计数为 0 也跳过）；其余取绑定数最少者（并列取
+/// 凭证表序靠前者，保证同状态选择稳定）；候选为空（全部被标记或无凭证）→ None，
+/// 调用方走 synthetic 生成路径
+fn select_rotation_index(
     creds: &[crate::icube_auth::DeviceCredential],
     counts: &std::collections::HashMap<String, usize>,
+    saturated: &std::collections::HashSet<String>,
 ) -> Option<usize> {
     creds
         .iter()
         .enumerate()
+        .filter(|(_, c)| !saturated.contains(&c.device_id))
         .min_by_key(|(i, c)| (counts.get(&c.device_id).copied().unwrap_or(0), *i))
         .map(|(i, _)| i)
 }
 
 /// 选定本次登录使用的设备：本机有凭证时取「已绑定账号数最少」的一套
 ///（issue #76 轮转），machine_id 取凭证自带值（与 ExchangeToken DeviceInfo
-/// .MachineID 同源，对齐真实客户端 URL 参数 = telemetry.machineId）；
+/// .MachineID 同源，对齐真实客户端 URL 参数 = telemetry.machineId）；服务端确认
+/// 绑定超限的凭证被负面标记跳过（issue #270，即使本地计数为 0），全部被标记或
 /// Web-only 无本机凭证时为本次登录生成 synthetic 身份
 fn select_login_device(state: &AppState) -> (String, String) {
     let creds = icube_device_creds(&state.data_dir);
@@ -443,7 +451,9 @@ fn select_login_device(state: &AppState) -> (String, String) {
             .map(|a| a.user_id.clone())
             .collect();
         let counts = credential_binding_counts(creds, &map, &uids);
-        if let Some(cred) = select_credential_index(creds, &counts).map(|i| &creds[i]) {
+        // issue #270：负面标记凭证整体退出候选（过滤口径见 select_rotation_index）
+        let saturated = saturated_device_ids(state);
+        if let Some(cred) = select_rotation_index(creds, &counts, &saturated).map(|i| &creds[i]) {
             return (cred.device_id.clone(), cred.machine_id.clone());
         }
     }
@@ -541,6 +551,214 @@ pub(crate) fn remove_account_synthetic_device(state: &AppState, uid: &str) {
     }
     let _ = crate::store::db(&state.data_dir)
         .kv_delete(&format!("{SYNTHETIC_DEVICE_KEY_PREFIX}{uid}"));
+}
+
+// ── 设备绑定上限负面标记（issue #270，移植 main 007ef7bc / 30f92669）─────────
+//
+// 服务端按 device_id 统计账号绑定数，超限后该设备上的账号能换到 token 但使用类
+// 接口全拒（issue #76 行为）。本地轮转计数仅基于 device_map 估计，感知不到 IDE 内
+// 登录/历史版本积累的服务端绑定——本地以为「绑定数 0」的凭证可能实际已满。签到/
+// 积分查询命中绑定上限错误时，把请求携带的 device_id 记入负面标记（kv，device_id
+// → 命中日期），轮转决策跳过该凭证（即使本地计数为 0），新登录改走 per-uid
+// synthetic 身份。用户在 Trae 客户端解绑账号释放配额后，标记不自动清除（轮转继续
+// 走 synthetic，不影响可用性）；如需复用真实凭证可在数据库 kv 中删除该键。
+
+/// 负面标记存储键：HashMap<device_id, 首次命中日期 yyyy-MM-dd>
+const DEVICE_SATURATED_KEY: &str = "oauth_device_saturated";
+
+/// 签到/积分查询命中「设备绑定上限」时调用：识别特征词后把请求设备记入负面标记。
+/// 幂等（已标记直接返回）；写入失败仅落日志（下次命中重新写入）。
+pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: &str) {
+    if device_id.is_empty() || !crate::tasks::trae_checkin::is_device_limit_message(message) {
+        return;
+    }
+    let store = crate::store::db(&state.data_dir);
+    let since = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // 幂等先读（2026-12-16 审查 L-1）：已标记直接返回不进写事务——绑定超限持续
+    // 期间每次签到/积分查询都会命中本函数，此前「kv_update + 外层 marked.is_ok()
+    // 判日志」无法区分首标与幂等命中，每命中一行「已负面标记」日志刷屏。
+    // 先读仅作快速跳过；未标记才走 kv_update 原子写（仍防 GUI 与 --task-run
+    // 并发的读改写覆盖），kv_update bool 返回 true=本次写入，false=事务内竞争
+    // 判定他方已标（同样不重复告警）
+    // kv_get 失败/缺键折 Null（非对象）→ contains_key 判 false，自然进入写事务
+    if store
+        .kv_get::<serde_json::Value>(DEVICE_SATURATED_KEY)
+        .as_object()
+        .map(|o| o.contains_key(device_id))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    // 原子读-改-写（kv_update 事务纪律）：签到任务可由 GUI 与 `--task-run` CLI 并发
+    // 执行，两段式 kv_get→kv_set 会以后写者旧快照整体覆盖丢键。
+    // 注意（二轮审查核实）：kv_update 在进闭包前会把非对象存量归一化为空对象
+    //（store 自愈语义），下方「存量值非对象」Err 分支按当前 store 实现
+    // 实际不可达——保留作防御（store 行为若变更则 fail-closed 兜底）
+    let marked = store.kv_update(DEVICE_SATURATED_KEY, |v| {
+        let obj = match v.as_object_mut() {
+            Some(o) => o,
+            None => {
+                return Err::<bool, String>("设备负面标记存量值非对象".to_string());
+            }
+        };
+        if obj.contains_key(device_id) {
+            return Ok(false); // 幂等：已标记（他方在先）
+        }
+        obj.insert(
+            device_id.to_string(),
+            serde_json::Value::String(since.clone()),
+        );
+        Ok(true)
+    });
+    match marked {
+        // Ok=写入完成。kv_update 的 bool 返回（true=本次写入/false=事务内他方已标）
+        // 在内部被消费为「是否落盘」，调用面拿不到——并发首标竞态窗口最多多打一行
+        // （状态转换时刻一次性），稳态重复已由上方先读后判挡掉
+        Ok(()) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "OAuth: 设备 {device_id} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）"
+                ),
+            );
+        }
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("OAuth: 设备 {device_id} 负面标记写入失败（下次命中重新写入）: {e}"),
+            );
+        }
+    }
+}
+
+/// 已负面标记的设备集合（轮转决策消费）
+fn saturated_device_ids(state: &AppState) -> std::collections::HashSet<String> {
+    // checked 读（2026-12-16 三轮审查 L-3）：kv_get 读失败折空 set 会让已标记
+    // 凭证静默重回轮转候选——降级方向等价旧行为（fail-open，无数据破坏），但
+    // 必须留痕可观测，与 random_checkin 冷却表降级告警同口径
+    match crate::store::db(&state.data_dir).kv_get_raw_checked(DEVICE_SATURATED_KEY) {
+        Ok(raw) => raw
+            .and_then(|s| serde_json::from_str::<std::collections::HashMap<String, String>>(&s).ok())
+            .unwrap_or_default()
+            .into_keys()
+            .collect(),
+        Err(e) => {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("OAuth: 设备负面标记读取失败（降级为无标记，已标记设备本轮重回轮转候选）: {e}"),
+            );
+            std::collections::HashSet::new()
+        }
+    }
+}
+
+// ── 设备绑定分布统计（issue #270 账号页预警数据源）──────────────────────────
+
+/// 单台设备的账号绑定分布（account_names 为用户自定义名，非敏感凭证）
+#[derive(Serialize)]
+pub struct DeviceBindingStat {
+    pub device_id: String,
+    /// real=本机真实客户端凭证 / synthetic=per-uid 合成身份 / derived=派生或捕获伪设备
+    pub source: String,
+    pub bound_accounts: usize,
+    pub account_names: Vec<String>,
+    /// 服务端确认绑定超限（负面标记，轮转跳过）
+    pub saturated: bool,
+    pub saturated_since: Option<String>,
+}
+
+/// 设备绑定分布统计：按本机真实凭证 / per-uid synthetic / 派生伪设备三类归组。
+/// 计数口径与轮转决策（credential_binding_counts）一致：device_map 无条目账号计入
+/// 首个真实凭证（历史版本 OAuth 登录恒用首个凭证，服务端绑定即在它）。
+/// pub 供 server crate cmd_bridge 注册为 device_binding_stats 命令（docker 无
+/// tauri command 宏层，main 的 #[tauri::command] 包装层不移植）
+pub fn device_binding_stats_impl(state: &AppState) -> Vec<DeviceBindingStat> {
+    let store = crate::store::db(&state.data_dir);
+    let map = crate::store::docs::device_map_load(&store);
+    let accounts = crate::vault::load_accounts(state);
+    let sat: std::collections::HashMap<String, String> = store.kv_get(DEVICE_SATURATED_KEY);
+    let creds = icube_device_creds(&state.data_dir);
+    let cred_ids: std::collections::HashSet<&str> =
+        creds.iter().map(|c| c.device_id.as_str()).collect();
+
+    let mut by_device: std::collections::BTreeMap<String, DeviceBindingStat> = Default::default();
+    // 真实凭证预置条目（绑定 0 也展示，前端据此呈现轮转可用性）
+    for c in creds {
+        by_device.insert(
+            c.device_id.clone(),
+            DeviceBindingStat {
+                device_id: c.device_id.clone(),
+                source: "real".into(),
+                bound_accounts: 0,
+                account_names: Vec::new(),
+                saturated: sat.contains_key(&c.device_id),
+                saturated_since: sat.get(&c.device_id).cloned(),
+            },
+        );
+    }
+    let first_cred = creds.first();
+    for acc in &accounts.accounts {
+        let Some(uid) = acc.user_id.as_deref() else {
+            continue;
+        };
+        let name = acc.name.clone();
+        let entry = map.get(uid);
+        let (dev_id, source) = match entry {
+            Some(e) if !e.device_id.is_empty() => {
+                if cred_ids.contains(e.device_id.as_str()) {
+                    (e.device_id.clone(), "real")
+                } else {
+                    let saved: serde_json::Value =
+                        store.kv_get(&format!("{SYNTHETIC_DEVICE_KEY_PREFIX}{uid}"));
+                    match crate::icube_auth::device_credential_from_json(&saved) {
+                        Some(sc) if sc.device_id == e.device_id => (e.device_id.clone(), "synthetic"),
+                        _ => (e.device_id.clone(), "derived"),
+                    }
+                }
+            }
+            // 无条目/空条目：历史 OAuth 恒用首个真实凭证登录（与轮转估计口径一致）
+            _ => match first_cred {
+                Some(c) => (c.device_id.clone(), "real"),
+                None => continue,
+            },
+        };
+        let slot = by_device.entry(dev_id.clone()).or_insert_with(|| DeviceBindingStat {
+            device_id: dev_id.clone(),
+            source: source.to_string(),
+            bound_accounts: 0,
+            account_names: Vec::new(),
+            saturated: sat.contains_key(&dev_id),
+            saturated_since: sat.get(&dev_id).cloned(),
+        });
+        slot.bound_accounts += 1;
+        slot.account_names.push(name.clone());
+        // derived 条目（签到路径 get_device_for 落盘的派生设备）同时计入首个真实
+        // 凭证的绑定数——服务端真实绑定就在首凭证（与 credential_binding_counts
+        // 轮转估计口径一致，2026-12 审查 H1）。此前统计只停留在派生设备行上，
+        // 首凭证 bound_accounts≈0，账号页预警横幅阈值判定（source=real && >=10）
+        // 在 issue #270 的实际受害场景下永不触发（移植 main 30f92669）
+        if source == "derived" {
+            if let Some(c) = first_cred {
+                let est = by_device.entry(c.device_id.clone()).or_insert_with(|| DeviceBindingStat {
+                    device_id: c.device_id.clone(),
+                    source: "real".to_string(),
+                    bound_accounts: 0,
+                    account_names: Vec::new(),
+                    saturated: sat.contains_key(&c.device_id),
+                    saturated_since: sat.get(&c.device_id).cloned(),
+                });
+                est.bound_accounts += 1;
+                est.account_names.push(format!("{name}（派生）"));
+            }
+        }
+    }
+    let mut out: Vec<DeviceBindingStat> = by_device.into_values().collect();
+    out.sort_by(|a, b| {
+        b.bound_accounts
+            .cmp(&a.bound_accounts)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    out
 }
 
 /// OAuth 登录成功后回写 device_map（issue #76 次因修复）：登录/交换签发的新 JWT
@@ -2243,6 +2461,19 @@ pub fn oauth_login(
 mod oauth_tests {
     use super::*;
 
+    /// 选择绑定数最少的凭证下标（并列取凭证表序靠前者，保证同状态选择稳定）。
+    /// 生产路径已内联进 select_rotation_index（叠加负面标记过滤），此处仅供测试
+    fn select_credential_index(
+        creds: &[crate::icube_auth::DeviceCredential],
+        counts: &std::collections::HashMap<String, usize>,
+    ) -> Option<usize> {
+        creds
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, c)| (counts.get(&c.device_id).copied().unwrap_or(0), *i))
+            .map(|(i, _)| i)
+    }
+
     /// 定级回归（2026-10-06 缺陷）：app.log 实测响应形态必须被识别为 code=20101，
     /// 且判为「服务端明确拒绝」——旧实现对同一响应恒判「无 Error 信封」，
     /// 失效凭证被记成「网络类不计失效」，永不置 refresh_token_invalid。
@@ -2376,6 +2607,46 @@ mod oauth_tests {
         assert_eq!(select_credential_index(&creds, &counts), None);
         let counts2 = credential_binding_counts(&creds, &DeviceMap::new(), &[]);
         assert!(counts2.is_empty());
+    }
+
+    /// issue #270：本地计数为 0 但已被负面标记（服务端确认绑定超限）的凭证跳过，
+    /// 全部凭证被标记 → None（调用方走 synthetic 生成路径）；未标记凭证仍按
+    /// 最小绑定数选择（并列取表序靠前者）
+    #[test]
+    fn rotation_index_skips_saturated_credential() {
+        let creds = vec![mk_cred("111"), mk_cred("222")];
+        let counts = credential_binding_counts(&creds, &DeviceMap::new(), &[]);
+        let mut sat = std::collections::HashSet::new();
+        // 无标记：全零计数取首个（同状态稳定）
+        assert_eq!(select_rotation_index(&creds, &counts, &sat), Some(0));
+        // 111 被标记（服务端确认超限）→ 跳过取 222（即使本地计数同为 0）
+        sat.insert("111".to_string());
+        assert_eq!(select_rotation_index(&creds, &counts, &sat), Some(1));
+        // 全部被标记 → None（synthetic 兜底）
+        sat.insert("222".to_string());
+        assert_eq!(select_rotation_index(&creds, &counts, &sat), None);
+    }
+
+    /// issue #270：被标记凭证不参与最小绑定数比较，候选内仍取剩余最小者
+    ///（docker select_login_device 语义：轮转恒有产出，除非全部被标记）——
+    /// 333 被标记后选 222（计 1）而非 111（计 2），依次标记最终 None
+    #[test]
+    fn rotation_index_still_rotates_among_remaining_after_skip() {
+        let creds = vec![mk_cred("111"), mk_cred("222"), mk_cred("333")];
+        let map: DeviceMap = DeviceMap::from([
+            ("u1".to_string(), mk_entry("111")),
+            ("u2".to_string(), mk_entry("111")),
+            ("u3".to_string(), mk_entry("222")),
+        ]);
+        let uids = vec![Some("u1".into()), Some("u2".into()), Some("u3".into())];
+        let counts = credential_binding_counts(&creds, &map, &uids);
+        let mut sat = std::collections::HashSet::new();
+        sat.insert("333".to_string()); // 零绑定的 333 被标记：不回落它，选 222
+        assert_eq!(select_rotation_index(&creds, &counts, &sat), Some(1));
+        sat.insert("222".to_string());
+        assert_eq!(select_rotation_index(&creds, &counts, &sat), Some(0));
+        sat.insert("111".to_string());
+        assert_eq!(select_rotation_index(&creds, &counts, &sat), None);
     }
 
     // ── issue #231：UID 融合校验（平台迁移账号 OAuth 登录）──────────────────

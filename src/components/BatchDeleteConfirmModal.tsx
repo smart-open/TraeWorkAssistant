@@ -1,4 +1,5 @@
 import { Modal } from './ui';
+import { ShieldAlert } from 'lucide-react';
 
 /** 批量删除二次确认：显示实际选中条目，失败项不会在确认后被静默吞掉。 */
 export default function BatchDeleteConfirmModal({
@@ -45,6 +46,14 @@ export default function BatchDeleteConfirmModal({
           ))}
           {names.length > 20 && <li>……以及另外 {names.length - 20} 个账号</li>}
         </ul>
+        {/* issue #270 同口径：与单账号删除确认弹框对齐，批量删除更可能集中占用绑定配额 */}
+        <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-700 dark:border-amber-700/50 dark:bg-amber-900/20 dark:text-amber-300">
+          <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+          <span>
+            删除仅移除本地账号与设备映射，不会解除 Trae 服务端的账号-设备绑定。若被删账号占用设备的绑定配额，请先在
+            Trae 客户端解绑后再删除（设备绑定数达服务端上限会导致该设备上全部账号无法使用）。
+          </span>
+        </div>
       </div>
     </Modal>
   );
