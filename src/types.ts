@@ -1022,6 +1022,13 @@ export interface ApiPoolFile {
   codearts_group_ids?: string[];
   /** CodeArts 池标签筛选；空 = 不限 */
   codearts_tag_ids?: string[];
+  /** 各池账号保留剩余积分阈值（issue #91 per-pool 化）：剩余 ≤ 阈值的账号暂停参与本池调度；
+   * null/缺省 = 未单独设置（跟随全局 dispatch_policy.reserve_credits）；0 = 关闭本池过滤 */
+  trae_reserve_credits?: number | null;
+  wb_reserve_credits?: number | null;
+  qoder_reserve_credits?: number | null;
+  buddy_ai_reserve_credits?: number | null;
+  codearts_reserve_credits?: number | null;
 }
 
 /** CC Switch 协同状态（T5.7/F-43） */
@@ -1275,8 +1282,10 @@ export interface DoubaoChatdataInfo {
   files?: number;
   size_bytes?: number;
   backed_at?: string | null;
-  /** backed=false 时：上次备份在换名窗口内被中断、<uid>.bak 残留存在（可手动改回） */
-  interrupted_backup?: boolean;
+  /** 备份换名中断残留探测（2026-12 审查）：唯一数据滞留 <uid>.bak 且自动恢复失败时为 true */
+  orphaned_bak?: boolean;
+  /** 中断残留目录绝对路径（排障/手动恢复指向） */
+  bak_path?: string;
 }
 
 /** D2：对话记录导出结果（Rust tasks/doubao_chats.rs，原 doubao_chats.py stdout 末行 JSON） */
@@ -1958,7 +1967,7 @@ export interface QoderAccountView {
   group_id: string;
   note: string;
   credits_balance: number | null;
-  /** 最早积分包到期时刻（秒级 unix 时间戳；issue #102 调度口径，老后端缺省 undefined） */
+  /** 最早积分包到期时间缓存（Unix 秒；null = 无到期信息，老后端缺省 undefined） */
   credits_expire_at?: number | null;
   credits_fetched_at: string | null;
   has_credential: boolean;

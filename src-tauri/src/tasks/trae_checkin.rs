@@ -450,17 +450,19 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
             }
         }
     } else {
-        // PlanLimit 取早（2026-12 二审 L-1）：与 api 池同口径，冷却不超过次日北京时
-        // 04:00 额度翻牌点——12h 上限只在翻牌点更远时生效（白天命中）
-        let until = if error_type == "PlanLimit" {
+        // PlanLimit 对齐池侧口径（2026-12 审查问题8）：min(12h, 次日北京 04:00)
+        // 取早——深夜（如 22:39）命中 12h 会锁到次日 10:39，翻牌点（额度次日
+        // 04:00 重置，pool.rs next_0400 同源固定 UTC+8）后仍被挡在冷却外白等；
+        // 白天命中 12h 更早维持原时长。DeviceSigned 已单独拨明日 00:05 不受影响
+        let secs = if error_type == "PlanLimit" {
             let now = chrono::Utc::now().timestamp();
-            (now + cooldown_seconds).min(crate::api_server::pool::next_0400(now))
+            cooldown_seconds.min(crate::api_server::pool::next_0400(now) - now)
         } else {
-            chrono::Utc::now().timestamp() + cooldown_seconds
+            cooldown_seconds
         };
         CooldownEntry {
             error_type: error_type.into(),
-            until,
+            until: chrono::Utc::now().timestamp() + secs,
             reason: reason.into(),
             error_count: 0,
         }

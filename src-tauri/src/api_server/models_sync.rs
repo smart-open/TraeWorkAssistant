@@ -142,25 +142,30 @@ fn backfill_functions(mut list: Vec<ModelOption>) -> (Vec<ModelOption>, bool) {
 /// get_or_load_fallible：读失败不缓存失败结果、沿用旧快照（即使已过期）或仅
 /// 内存返回默认（fallback 不落盘），破坏性覆写不再发生。
 pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
-    // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取
+    // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取。
+    // 可失败版（2026-12 审查 M）：读库瞬时失败不得折成空 Vec——空列表会让
+    // fetch_official（官网模型同步，整键 kv_set 覆写 api_models）抹掉用户同步
+    // 落库的模型列表（含 rate/context/function 运营字段）；fail-open 沿用旧
+    // 快照/仅内存兜底
     super::config_cache::get_or_load_fallible(
         data_dir,
         "api_models",
-        || load_models_uncached(data_dir),
-        default_models,
+        || load_models_uncached_checked(data_dir),
+        || Vec::new(),
     )
 }
 
-fn load_models_uncached(data_dir: &Path) -> Result<Vec<ModelOption>, String> {
-    let raw = crate::store::db(data_dir)
-        .kv_get_raw_checked("api_models")
-        .map_err(|e| e.to_string())?;
-    let list: Vec<ModelOption> = match raw {
-        // 键缺失 = 从未配置，落默认（正常首装路径，非读失败）
+/// 严格版读取（三态，R1 纪律）：①读库失败 → Err 上抛（fail-open 沿用旧快照）；
+/// ②无键 = 真空库 → Ok(空) 走默认写入（语义不变）；③存量行存在但解析失败 =
+/// 行损坏 → 同样 Err 上抛——不得折成空列表走 default_models 整键覆写，否则与
+/// 读失败折空同源，会把用户同步落库的模型列表（含 rate/context/function 运营
+/// 字段）整体抹掉。旧实现 unwrap_or_default 把 ②③ 合并，属 fail-open 漏判。
+fn load_models_uncached_checked(data_dir: &Path) -> Result<Vec<ModelOption>, String> {
+    let list: Vec<ModelOption> = match crate::store::db(data_dir).kv_get_raw_checked("api_models")? {
+        // 无键 = 真空库：空列表触发下方默认写入
         None => Vec::new(),
-        Some(raw) => {
-            serde_json::from_str(&raw).map_err(|e| format!("api_models 解析失败: {e}"))?
-        }
+        Some(raw) => serde_json::from_str(&raw)
+            .map_err(|e| format!("api_models 存量行损坏（解析失败），放弃默认覆写: {e}"))?,
     };
     if !list.is_empty() {
         // 历史数据兼容：存量条目 function 为空 → 一次性回填写回（见 backfill_functions）；
@@ -716,6 +721,48 @@ fn parse_official_diag(text: &str) -> Result<(Vec<ModelOption>, FilterDiag), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 严格版读取三态（审查 M3 回归）：①无键 = 真空库 → Ok(默认列表) 并写库；
+    /// ②存量行损坏（非法 JSON）→ Err 上抛（阻断 default 整键覆写，保护用户同步
+    /// 的模型列表）；③正常存量行 → 原样返回 + 缺 function 回填
+    #[test]
+    fn load_models_uncached_checked_tri_state() {
+        let dir = std::env::temp_dir().join(format!("models_sync_checked_{}", std::process::id()));
+
+        // ① 无键：真空库 → 默认列表 + 落库
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = load_models_uncached_checked(&dir).unwrap();
+        assert!(!ok.is_empty(), "真空库应返回默认模型列表");
+        assert!(crate::store::db(&dir).kv_get_raw("api_models").is_some(), "默认列表应写库");
+
+        // ③ 正常存量行：原样返回（含缺 function 回填）
+        let user_list = serde_json::json!([
+            {"id": "user-synced", "label": "User Synced", "function": "solo_agent"}
+        ]);
+        crate::store::db(&dir).kv_set("api_models", &user_list).unwrap();
+        let ok2 = load_models_uncached_checked(&dir).unwrap();
+        assert_eq!(ok2.len(), 1);
+        assert_eq!(ok2[0].id, "user-synced");
+        assert_eq!(ok2[0].function, "solo_agent");
+
+        // ② 存量行损坏（非合法 JSON）→ Err，且不得触发默认覆写
+        crate::store::db(&dir)
+            .kv_set_raw("api_models", "{corrupted")
+            .unwrap();
+        let err = match load_models_uncached_checked(&dir) {
+            Err(e) => e,
+            Ok(_) => panic!("存量行损坏必须 Err 上抛，不得折空列表走默认覆写"),
+        };
+        assert!(err.contains("损坏"), "损坏归因: {err}");
+        // 覆写阻断验证：读回原始内容仍是损坏串（未被 default_models 替换）
+        assert_eq!(
+            crate::store::db(&dir).kv_get_raw("api_models").as_deref(),
+            Some("{corrupted"),
+            "默认列表不得覆盖损坏行（fail-closed 保护用户数据）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn function_override_solo_agent_models() {

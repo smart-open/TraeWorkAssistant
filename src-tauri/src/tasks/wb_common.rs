@@ -918,6 +918,12 @@ fn is_revoked_detail(detail: &str) -> bool {
     d.contains("invalid_grant") && (d.contains("revoked") || d.contains("rotated"))
 }
 
+/// 取 uid 尾 6 位用于日志辨认（避免完整 uid 进日志；同 oauth.rs tail6 语义，此处
+/// 独立小函数防 tasks→commands 反向依赖）
+fn tail_uid(s: &str) -> String {
+    s.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect()
+}
+
 /// 标记账号需重新登录（审查 P1-4：刷新凭证失效时回写账号池，
 /// 网关池同步（sync_from_wb disabled=needs_relogin）与调度跳过随之生效）
 pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
@@ -1204,44 +1210,71 @@ pub fn refresh_token_once_locked(
     // issue #271：RT 被服务端吊销（invalid_grant/revoked）≠ 双源皆死——上游 RT
     // 轮换挤兑场景下，桌面客户端可能刚在 auth 文件留下更新的一代凭证（旧一代
     // 已被轮换吊销，新一代仍有效）。判死前换 auth 文件源重试一次（与 stale 的
-    // RT 不同才值得试；归属守卫用 stale.uid，避免把他人账号的凭证刷进本账号）。
+    // RT 不同才值得试；归属守卫必须可独立验证——2026-12 审查 a：alt 与 stale 兜底
+    // 同读一个 auth 文件会恒真，auth 文件属他账号时跨账号凭证污染）。
     // 成功即自愈落库，不误标 needs_relogin；失败保持原 Auth 结论。
     if matches!(fail, RefreshFail::Auth)
         && detail.as_deref().map(is_revoked_detail).unwrap_or(false)
     {
-        // 归属守卫 fail-closed（2026-12 审查复核）：stale.uid 为空时不再以 auth
-        // 文件当前账号兜底归属——兜底值与 alt 同源恒相等，守卫被自身构造绕过，
-        // auth 文件若属他账号会把他人凭证刷进本账号 store 记录。空 uid = store
-        // 记录无法证伪归属，放弃换源重试（维持原 Auth 结论，提示重登）
-        if stale.uid.is_empty() {
+
+        // 归属 uid 从 store 池条目取（2026-12 审查 a：stale.uid 为空时不得用 auth
+        // 文件自身 uid 兜底——alt 也读自同一 auth 文件，守卫恒真失效）。store 条目
+        // 也无 uid 时归属完全不可验证 → 放弃换源 fail-closed（保持需重登结论，
+        // 宁可误标重登不引入跨账号污染）
+        let pool = crate::store::docs::wb_pool_load(&crate::store::db(&state.data_dir));
+        let acct_uid: Option<String> = if stale.uid.is_empty() {
+            pool.get("accounts")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|a| a.get("id").and_then(Value::as_str) == Some(acct_id))
+                        .and_then(|a| a.get("uid").and_then(Value::as_str))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+        } else {
+            Some(stale.uid.clone())
+        };
+        let Some(acct_uid) = acct_uid else {
             fs_utils::app_log(
                 &state.data_dir,
                 &format!(
-                    "wb: 账号 {acct_id} refresh token 被上游吊销，但 store 记录无 uid 无法确认 auth 文件归属，跳过换源重试（保持需重登结论）"
+                    "wb: 账号 {acct_id} refresh token 被上游吊销，但归属 uid 不可验证\
+                     （store 条目与凭证均无 uid）——放弃换 auth 文件源重试（fail-closed，维持需重登结论）"
                 ),
             );
-        } else {
-            let acct_uid = stale.uid.clone();
-            let alt = read_auth_file(state);
-            // 归属守卫（第四轮审查 C-M1）：alt.uid 有值才做前置校验；alt.uid 为空
-            // 不再放行（auth 文件缺 uid 键且实际属他账号时，会把他人凭证刷进本
-            // 账号 store 记录）——改为刷新成功后以新 JWT uid 复核（JWT 由授权
-            // 服务签发不可篡改，与登录链路同源口径），不一致即放弃落库。
-            let alt_usable = !alt.refresh_token.is_empty()
-                && alt.refresh_token != stale.refresh_token
-                && (alt.uid == acct_uid || alt.uid.is_empty());
-            if alt_usable {
-                let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
-                if let Some(n2) = &new2 {
-                    // 空 alt.uid 的归属复核：新 access_token 的 JWT uid 必须 ==
-                    // acct_uid 才落库（其余场景 alt.uid 前置校验已把关）
-                    let identity_ok = !alt.uid.is_empty()
-                        || crate::jwt::parse(&n2.access_token)
-                            .user_id
-                            .map(|u| u == acct_uid)
-                            .unwrap_or(false);
-                    if identity_ok {
-                        let _ = save_token_store(state, acct_id, n2);
+            // 落入下方主路径结论（new=None, fail=Auth），调用方按需重登处理
+            let _ = &new;
+            return (None, Some(RefreshFail::Auth), detail);
+        };
+        let alt = read_auth_file(state);
+        let alt_usable = !alt.refresh_token.is_empty()
+            && alt.refresh_token != stale.refresh_token
+            && (alt.uid.is_empty() || alt.uid == acct_uid);
+        if alt_usable {
+            let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
+            if let Some(n2) = &new2 {
+                // 自愈成功后补 uid 后检（2026-12 审查 c）：新凭证 uid（缺失时以
+                // access_token JWT 解析复核）与归属不一致即拒绝落库并留痕——
+                // alt RT 意外属他账号时不得把他人凭证刷进本账号
+                let new_uid = if n2.uid.is_empty() {
+                    crate::jwt::parse(&n2.access_token).user_id.unwrap_or_default()
+                } else {
+                    n2.uid.clone()
+                };
+                if !new_uid.is_empty() && new_uid != acct_uid {
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "wb: 账号 {acct_id} 换 auth 文件源刷新成功，但新凭证 uid 尾号 {} 与归属 uid 尾号 {} 不一致——拒绝落库（放弃自愈，维持需重登结论）",
+                            tail_uid(&new_uid),
+                            tail_uid(&acct_uid),
+                        ),
+                    );
+                    return (None, Some(RefreshFail::Auth), detail);
+                }
+                match save_token_store(state, acct_id, n2) {
+                    Ok(()) => {
                         fs_utils::app_log(
                             &state.data_dir,
                             &format!(
@@ -1250,16 +1283,33 @@ pub fn refresh_token_once_locked(
                         );
                         return (new2, None, None);
                     }
-                    fs_utils::app_log(
-                        &state.data_dir,
-                        &format!(
-                            "wb: 账号 {acct_id} auth 文件无 uid 且换源刷新产物身份不符（JWT uid ≠ 本账号），放弃落库（保持需重登结论，防跨账号凭证错绑）"
-                        ),
-                    );
+
+                    Err(e) => {
+                        // 自愈落库失败显式告警（2026-12 审查 b，对齐主路径
+                        // refreshed_unsaved 口径）：RT 一次性轮换，旧 RT 已作废，
+                        // 新凭证仅本轮内存有效，不得谎报「免重登」
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!(
+                                "wb: 账号 {acct_id} 换 auth 文件源刷新成功但落库失败（{e}）——\
+                                 新凭证仅本轮内存有效，重启后需重新登录；不得视为免重登"
+                            ),
+                        );
+                        // 返回形态说明（审查 M 口径裁决，不引入 RefreshFail::Unsaved）：
+                        // (Some(new2), None, None) 让调用方按「刷新成功」继续本轮——
+                        // fail=None 在此确有「落库未成功」的残余语义，但不新增枚举
+                        // 变体：qoder 式 note=refreshed_unsaved 标记同样写 token
+                        // store（本分支正是 store 写失败），标记必然同步失败无处
+                        // 落盘；三个调用方（wb_checkin×2/wb_credits）均只读 new
+                        // 不再分流 fail_reason，新增变体无结构化消费者。可观测性
+                        // 由上方 app_log 承担，与本仓库「尽力而为写失败落日志」
+                        // 口径一致
+                        return (new2, None, None);
+                    }
                 }
-                // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
-                let _ = fail2;
             }
+            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
+            let _ = fail2;
         }
     }
     if let Some(n) = &new {

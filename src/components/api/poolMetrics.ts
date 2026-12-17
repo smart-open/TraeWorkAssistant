@@ -189,6 +189,7 @@ export function computePoolMetrics(
   buddyAiAccounts: BuddyAiAccountView[] = [],
   tags: TagView[] = [],
   codeartsAccounts: CodeartsAccountView[] = [],
+  /** 全局默认保留积分（dispatch_policy.reserve_credits）：仅作各池未设置时的回退值 */
   reserveCredits = 0,
   nowMs = Date.now(),
 ): PoolMetrics {
@@ -244,6 +245,14 @@ export function computePoolMetrics(
     : codeartsOrgScoped;
   const codeartsKnown = codeartsPoolAccounts.some((a) => a.credits_balance != null);
   const codeartsTotalKnown = codeartsCredAccounts.some((a) => a.credits_balance != null);
+
+  // 各池保留积分生效值（issue #91 per-pool 化）：本池显式值优先，未设置跟随全局
+  // reserveCredits 参数（全局 dispatch_policy.reserve_credits）
+  const traeReserve = pool?.trae_reserve_credits ?? reserveCredits;
+  const wbReserve = pool?.wb_reserve_credits ?? reserveCredits;
+  const qoderReserve = pool?.qoder_reserve_credits ?? reserveCredits;
+  const buddyAiReserve = pool?.buddy_ai_reserve_credits ?? reserveCredits;
+  const codeartsReserve = pool?.codearts_reserve_credits ?? reserveCredits;
 
   // BuddyAI 国际池内口径：分组 ∩ 标签（无独立白名单字段 = fail-open 全部含
   // 凭证账号入池）；已停用（disabled）账号不入网关池，与后端装配一致不计入
@@ -302,34 +311,33 @@ export function computePoolMetrics(
           ? new Date(a.credits_fetched_at * 1000).toISOString()
           : null,
         expiresAt: a.credits_expire_at,
-      })), reserveCredits, nowMs),
+      })), traeReserve, nowMs),
       buddy: summarizeHealth(buddyPoolAccounts.map((a) => ({
         healthy: !a.needs_relogin,
         credits: a.credits_balance,
         fetchedAt: a.credits_fetched_at,
         expiresAt: null,
-      })), reserveCredits, nowMs),
+      })), wbReserve, nowMs),
       buddyAi: summarizeHealth(buddyAiPoolAccounts.map((a) => ({
         healthy: !a.needs_relogin,
         credits: a.credits_balance,
         fetchedAt: a.credits_fetched_at,
         expiresAt: a.credits_expire_at,
-      })), reserveCredits, nowMs),
+      })), buddyAiReserve, nowMs),
       qoder: summarizeHealth(qoderPoolAccounts.map((a) => ({
         healthy: !a.needs_relogin,
         credits: a.credits_balance,
         fetchedAt: a.credits_fetched_at,
-        // 第四轮审查修复：接真实到期时间——QoderAccountView.credits_expire_at
-        //（issue #102 调度口径，本次起随视图下发）参与后端 selectable 到期过滤，
-        // 此前硬编码 null 使健康汇总的 expired 归因恒 0。老后端缺省 undefined
+        // 2026-12 审查：后端视图已带出 credits_expire_at（老后端缺省 undefined）——
+        // 此前硬编码 null，健康汇总 expired 归因恒 0
         expiresAt: a.credits_expire_at ?? null,
-      })), reserveCredits, nowMs),
+      })), qoderReserve, nowMs),
       codearts: summarizeHealth(codeartsPoolAccounts.map((a) => ({
         healthy: !a.needs_relogin,
         credits: a.credits_balance ?? null,
         fetchedAt: a.credits_fetched_at ?? null,
         expiresAt: a.credits_expire_at ?? null,
-      })), reserveCredits, nowMs),
+      })), codeartsReserve, nowMs),
     },
   };
 }

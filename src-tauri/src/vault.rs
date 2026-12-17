@@ -717,6 +717,31 @@ pub fn ns_get(data_dir: &Path, ns: &str, key: &str) -> Option<serde_json::Value>
     .flatten()
 }
 
+/// 严格版命名空间凭证读取（2026-12 审查，对齐 kv_get_raw_checked 三态范式）：
+/// 区分「无键（Ok(None)）」与「读失败（Err）」——ns_get 内部 .ok() 把两者合并为
+/// None。凡「None 会触发删除/清空写」的调用点（如豆包 save_pool 清除分支）必须用
+/// 本版本：vault 瞬时故障时把「读失败」当「无凭证」会把真实存在的凭证误删。
+pub fn ns_get_checked(
+    data_dir: &Path,
+    ns: &str,
+    key: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if ns.is_empty() || key.is_empty() {
+        return Ok(None);
+    }
+    with_open(data_dir, false, |sh| {
+        let client = sh
+            .get_client(CLIENT_PATH.to_vec())
+            .map_err(|e| format!("获取 vault client 失败: {e}"))?;
+        match client.store().get(&ns_vault_key(ns, key)).map_err(|e| format!("vault 读取失败: {e}"))? {
+            Some(v) => {
+                serde_json::from_slice(&v).map(Some).map_err(|e| format!("凭证解析失败: {e}"))
+            }
+            None => Ok(None),
+        }
+    })
+}
+
 /// 写入命名空间凭证 + 快照落盘。失败返回 Err（调用方对齐 Trae 红线：
 /// 禁止在 vault 写失败时把明文落库，应只落占位并报错）。
 pub fn ns_set(data_dir: &Path, ns: &str, key: &str, v: &serde_json::Value) -> Result<(), String> {
@@ -1069,15 +1094,11 @@ pub fn migrate_ns_on_startup(state: &AppState) {
     {
         // 读-改-写互斥：load→save 持池锁，防启动迁移与并发写方互踩
         let _guard = state.doubao_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // 必须 load_pool（vault 回填版）而非 doubao_pool_load 原始读：save_pool 的
-        // 清除分支（2026-12 审查 M-1）会把「DB 值为空而 vault 仍存」的字段从 vault
-        // 删除——原始读的 DB 占位（None）会让已收敛账号的 vault 凭证被误删且随后
-        // 整表落库固化（凭证不可恢复）。回填版把 vault 凭证填回内存，清除分支不触发。
-        // 三审修正：明文计数用 doubao_pool_load 原始读（DB 明文残留才算待迁移），
-        // 保存用回填版——若计数也用回填口径（vault 有 session_id 即非空），只要
-        // vault 里有凭证每次启动都会全池 save_pool（vault 逐账号重写 + DB 整表
-        // 替换），写放大且偏离「仅明文残留时迁移」原语义
-        let plain = crate::store::docs::doubao_pool_load(&crate::store::db(&state.data_dir))
+        // 明文计数用原始 DB 读口径（vault.rs 迁移判定键）：仅明文残留的账号才需要
+        // 入 vault——若用回填版计数，vault 有凭证的账号每次启动都会全池 save_pool
+        // 写放大
+        let pool_raw = crate::store::docs::doubao_pool_load(&crate::store::db(&state.data_dir));
+        let plain = pool_raw
             .accounts
             .iter()
             .filter(|a| {
@@ -1086,8 +1107,11 @@ pub fn migrate_ns_on_startup(state: &AppState) {
                     .any(|v| v.map_or(false, |s| !s.is_empty()))
             })
             .count();
-        let pool = crate::commands::doubao::load_pool(state);
         if plain > 0 {
+            // save_pool 必须传 load_pool 回填版池（vault 值已回填）：save_pool 现带
+            // 清除分支（DB 值空而 vault 有键时删 vault 键），原始 DB 读池（凭证全是
+            // None 占位）会让清除分支把**已收敛账号**的 vault 凭证误删——回归教训
+            let pool = crate::commands::doubao::load_pool(state);
             match crate::commands::doubao::save_pool(state, &pool) {
                 Ok(()) => fs_utils::app_log(
                     &state.data_dir,

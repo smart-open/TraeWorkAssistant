@@ -199,29 +199,42 @@ pub(crate) fn save_pool(state: &AppState, pool: &DoubaoAccountPool) -> Result<()
         .unwrap_or_else(|e| e.into_inner());
     let mut secured = pool.clone();
     for a in secured.accounts.iter_mut() {
-        let mut entry = crate::vault::ns_get(&state.data_dir, "doubao", &a.user_id)
-            .unwrap_or_else(|| serde_json::json!({}));
+        // vault 读取区分「无键」与「读失败」（审查补充）：ns_get 内部 .ok() 把两者
+        // 合并为 None——读失败时走清除分支会把在 vault 中真实存在的凭证误删
+        //（fail-open 丢凭证）。读失败 fail-closed：放弃本账号的 vault 同步与落库，
+        // 明文保留在调用方内存池中，下次 save_pool 重试收敛
+        let mut entry = match crate::vault::ns_get_checked(&state.data_dir, "doubao", &a.user_id) {
+            Ok(e) => e.unwrap_or_else(|| serde_json::json!({})),
+            Err(e) => {
+                return Err(format!(
+                    "豆包凭证加密存储读取失败（数据库未改动，凭据未持久化）: {e}"
+                ));
+            }
+        };
         let mut dirty = false;
         for (field, val) in [
             ("session_id", &a.session_id),
             ("sid_guard", &a.sid_guard),
             ("ttwid", &a.ttwid),
         ] {
-            match val.as_deref().filter(|s| !s.is_empty()) {
-                Some(v) => {
-                    entry[field] = serde_json::json!(v);
+            if let Some(v) = val.as_deref().filter(|s| !s.is_empty()) {
+                entry[field] = serde_json::json!(v);
+                dirty = true;
+            } else if entry
+                .get(field)
+                .and_then(|v| v.as_str())
+                .map_or(false, |s| !s.is_empty())
+            {
+                // 清除分支（2026-12 审查）：DB 值空而 vault 有键 = 用户显式清空凭证
+                //（手动编辑清空/移除会话）——同步删 vault 键。否则 load_pool 的
+                //「仅填空值」回填会让凭证复活，永远清不掉。
+                // 注意：调用方必须传 load_pool 回填版池（vault 值已回填非空，走上方
+                // 写入分支）；传原始 DB 读池会把已收敛账号的 vault 凭证误删——
+                // vault.rs 启动迁移已对齐（计数用原始读、save_pool 用回填版）
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.remove(field);
                     dirty = true;
                 }
-                // 清除语义贯穿 vault（2026-12 审查 M-1）：DB 值为空而 vault 仍存
-                // 该字段时同步删除 vault 键——否则 load_pool 的「仅填空值」回填
-                // 会让用户在编辑弹框清空的凭证复活（清不掉）
-                None if entry.get(field).map(|v| !v.as_str().unwrap_or_default().is_empty()).unwrap_or(false) => {
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.remove(field);
-                        dirty = true;
-                    }
-                }
-                None => {}
             }
         }
         if dirty {
@@ -1285,7 +1298,10 @@ fn apply_credential(
     };
     // expired 重置收敛（2026-12 审查 M-3）：仅 session_id 真实变化时清除「需重登」标记——
     // ttwid 轮换等不携带新会话的抓包路径不得抹掉 checkin/quota 刚置的登录失效标记
-    // （710012001 置位后会话并未恢复，标记消失会让前端「需重登」徽标闪断）
+    // （710012001 置位后会话并未恢复，标记消失会让前端「需重登」徽标闪断）。
+    // 代理轮换回写同理（2026-12 审查）：客户端会话轮换回写新凭证（session_id 变化）
+    // 时清除 expired——会话已换成新一代，expored=true 滞留会让前端「需重登」徽标
+    // 误报；凭证回写进 vault 前先完成本判定（快照在 apply_credential 入口已取）
     let session_changed = acc.session_id.is_some() && pool_snapshot_session_id != acc.session_id;
     if session_changed {
         acc.expired = None;
@@ -2069,6 +2085,31 @@ fn chat_source_dirs(user_data: &std::path::Path) -> Vec<(String, PathBuf)> {
 /// CLI 不经此路径）
 static CHATDATA_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
+/// 换名窗口中断自愈（2026-12 审查 P3）：备份的 staging/bak 原子换名过程中进程
+/// 被杀 → dest 缺失、唯一数据滞留 <uid>.bak；此前的 info/restore 均按「没有备份」
+/// 报错且无任何指向。此处检测 dest 缺失且 .bak 在位时尽力改名找回——dest 不存在，
+/// rename 不会覆盖任何真实数据；失败时返回带路径指向的错误文案（仅当存在残留
+/// 恢复失败才会 Err，正常「无备份」场景照旧返回 false）。
+fn recover_orphaned_bak(data_dir: &std::path::Path, bak: &std::path::Path, dest: &std::path::Path, user_id: &str) -> Result<bool, String> {
+    if dest.is_dir() || !bak.is_dir() {
+        return Ok(false);
+    }
+    match std::fs::rename(bak, dest) {
+        Ok(()) => {
+            fs_utils::app_log(
+                data_dir,
+                &format!("doubao: 已自动恢复换名中断的残留对话备份 {user_id}（{} → {}）", bak.display(), dest.display()),
+            );
+            Ok(true)
+        }
+        Err(e) => Err(format!(
+            "检测到残留对话备份 {}（上次备份换名中断），自动恢复失败：{e}；请手动改名为 {} 后重试",
+            bak.display(),
+            dest.display()
+        )),
+    }
+}
+
 /// 备份当前豆包本地对话数据（自动先关闭豆包：leveldb 运行中复制易损坏）。
 /// 覆盖式备份（保留最新一份），结果 {ok, files, path}。
 #[tauri::command(async)]
@@ -2122,6 +2163,15 @@ pub fn doubao_chatdata_backup(state: State<AppState>, user_id: String) -> Result
     // 原子换名：旧备份先挪到 .bak（瞬时），staging 换名成功后清理；换名失败回滚
     // .bak，旧备份不丢
     let bak = chat_backup_dir(&state, &format!("{user_id}.bak"));
+    // 孤立 .bak 先归位（2026-12 二轮审查）：dest 缺失且 .bak 在位 = 上次换名中断
+    // 残留，可能是唯一数据——下方 remove_dir_all 会把它销毁，若随后 staging 换名
+    // 失败（dest 本就缺失、无回滚源），唯一数据永久丢失。先改名归位再走正常轮换
+    //（归位后 dest 在位 → 旧值轮换进 .bak → 新备份成功后统一清理）；归位失败
+    // 中止备份并指路，不得在新备份确认前销毁残留
+    if !dest_root.is_dir() && bak.is_dir() {
+        recover_orphaned_bak(&state.data_dir, &bak, &dest_root, user_id.trim())
+            .map_err(|e| format!("备份中止：检测到上次中断的残留备份数据，自动归位失败——{e}"))?;
+    }
     let _ = std::fs::remove_dir_all(&bak);
     let old_existed = dest_root.is_dir();
     if old_existed {
@@ -2174,19 +2224,24 @@ pub fn doubao_chatdata_restore(state: State<AppState>, user_id: String) -> Resul
         .unwrap_or_else(|e| e.into_inner());
     let backup = chat_backup_dir(&state, &user_id);
     if !backup.is_dir() {
-        // 崩溃窗口探测（三审 P3）：backup 的 staging/bak 原子换名方案中，进程在
-        // rename(dest→bak) 与 rename(staging→dest) 之间被杀会留下 dest 缺失、唯一
-        // 数据在 <uid>.bak 的状态——无指向提示时用户只看到「没有备份」，数据看似
-        // 丢失。命中残留时如实指路（不自动恢复：meta 未经验证，交用户决策）
+        // 换名窗口中断自愈：唯一数据滞留 <uid>.bak 时先改名找回再继续
         let bak = chat_backup_dir(&state, &format!("{user_id}.bak"));
         if bak.is_dir() {
-            return Err(format!(
-                "该账号没有对话数据备份，但发现上次中断的备份残留：{}——可手动将该目录改名为 {} 后重试恢复",
-                bak.display(),
-                backup.display()
-            ));
+            // 探测到中断残留：恢复失败时错误文案指路（审查 Low：此前 info/restore
+            // 均报「没有备份」无指向，唯一数据滞留 .bak 用户无从知晓）
+            recover_orphaned_bak(&state.data_dir, &bak, &backup, user_id.trim())?;
+            if !backup.is_dir() {
+                return Err(format!(
+                    "检测到上次备份中断的残留数据 {}（唯一数据滞留此目录），\
+                     已尝试自动恢复但失败——可手动将其改名为 {} 后重试恢复",
+                    bak.display(),
+                    backup.display()
+                ));
+            }
         }
-        return Err(format!("该账号没有对话数据备份：{}", backup.display()));
+        if !backup.is_dir() {
+            return Err(format!("该账号没有对话数据备份：{}", backup.display()));
+        }
     }
     // 会话备份 schemaVersion 兼容门禁（审查 P1-5，语义对齐 chromium.rs 快照校验）：
     // 当前仅支持 1；未来版本备份（>1）明确拒绝，防旧版应用按 v1 布局静默错乱恢复。
@@ -2244,14 +2299,22 @@ pub fn doubao_chatdata_info(state: State<AppState>, user_id: String) -> Result<s
     fs_utils::ensure_uid_safe(user_id.trim())?;
     let dir = chat_backup_dir(&state, &user_id);
     if !dir.is_dir() {
-        // 崩溃窗口探测（三审 P3）：dest 缺失而 <uid>.bak 残留 = 上次备份在换名窗口
-        // 内被中断——backed=false 之外附加 honest_bak 残留标记，前端/用户可知数据
-        // 在 .bak 而非丢失（恢复入口同样有此指路文案）
+        // 只探测不改文件系统（审查 Medium：info 被 20s 轮询且不持 CHATDATA_LOCK，
+        // 在此执行 recover_orphaned_bak（fs::rename 写操作）会与 backup 的两步换名
+        // 窗口竞态——backup 把旧备份挪到 .bak、staging 未换名入位的瞬间，info 抢先
+        // 把 .bak rename 回 dest，backup 的 staging→dest 失败且回滚 rename(bak→dest)
+        // 也失败（bak 已被 info 移走），报「旧备份滞留 .bak」误导性错误。rename 一律
+        // 交给均持锁的 backup/restore；info 仅如实标记残留，前端琥珀徽标+手动恢复
+        // 指路口径不变
         let bak = chat_backup_dir(&state, &format!("{user_id}.bak"));
-        return Ok(serde_json::json!({
-            "backed": false,
-            "interrupted_backup": bak.is_dir(),
-        }));
+        if bak.is_dir() {
+            return Ok(serde_json::json!({
+                "backed": false,
+                "orphaned_bak": true,
+                "bak_path": bak.display().to_string(),
+            }));
+        }
+        return Ok(serde_json::json!({ "backed": false }));
     }
     let (size, files) = crate::commands::profile::dir_stats_cached(&dir, &state.data_dir);
     let meta_raw = std::fs::read_to_string(dir.join("chat_backup_meta.json")).unwrap_or_default();

@@ -465,10 +465,10 @@ fn run_checkin_worker(
         crate::checkin_results::record_today(&state.data_dir, entries);
     }
     emit_final_done(app, ok, already, failed, total_all, notify_done);
-    // _held 作用域收窄（三审 P3）：刷新块放在 guard 释放之后——积分快照刷新是
-    // 逐账号网络查询（账号多时数十秒），在 guard 持有期内执行会令期间用户再次
-    // 点签到被「已有签到任务运行中」误拒。先显式 drop 再刷新（只读池状态、与
-    // CheckinGuard 无锁序环），签到互斥语义保持「仅覆盖真实签到轮次」
+    // 显式释放签到互斥（审查问题9）：下方积分快照刷新是逐账号网络请求（可达
+    // 数十秒），在 CheckinGuard 临界区内执行会让刷新期间用户再点签到被
+    // 「已有签到任务正在进行中」误拒——签到轮次已结束、结果已汇总落库，
+    // 互斥的职责（防签到轮次重入）到此完成
     drop(held);
     // 签到后刷新积分快照并回写运行池（与调度器 trae-checkin 分支同口径）：
     // 签到成功当天新增 100 积分包，其到期时间（次日 08:40）晚于旧快照的

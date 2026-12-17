@@ -24,7 +24,7 @@ import PageHeader from '../../components/PageHeader';
 import SwitchProgressPanel from '../../components/SwitchProgressPanel';
 import { Badge, Modal } from '../../components/ui';
 import { api } from '../../lib/tauri';
-import { DOUBAO_RENEW_STATUS_LABELS } from '../../lib/doubaoRenewStatus';
+import { RENEW_STATUS_LABEL } from '../../lib/doubaoRenewStatus';
 import { withMinDelay } from '../../lib/delay';
 import { useAppStore } from '../../store';
 import { GroupSelect } from '../accounts/GroupSelect';
@@ -55,9 +55,6 @@ type DialogState =
 
 /** 对话数据备份/恢复/导出的确认弹框目标（禁 window.confirm，红线） */
 type ChatConfirm = { kind: 'backup' | 'restore' | 'export'; account: DoubaoAccountView } | null;
-
-/** 续期巡检状态中文映射（共享口径见 lib/doubaoRenewStatus.ts） */
-const RENEW_STATUS_LABEL = DOUBAO_RENEW_STATUS_LABELS;
 
 export default function DoubaoAccounts() {
   const pushToast = useAppStore((s) => s.pushToast);
@@ -993,10 +990,12 @@ export default function DoubaoAccounts() {
                           对话已备份
                         </div>
                       )}
-                      {chatdataInfos[a.user_id]?.interrupted_backup && (
+                      {/* 备份中断残留（2026-12 审查）：唯一数据滞留 <uid>.bak 自动恢复失败，
+                          琥珀徽标提示可手工恢复（防用户以为无备份） */}
+                      {!chatdataInfos[a.user_id]?.backed && chatdataInfos[a.user_id]?.orphaned_bak && (
                         <div
                           className="mt-1 text-amber-600 dark:text-amber-400"
-                          title="上次对话备份在落盘换名窗口内被中断（如应用退出/断电），唯一备份残留于 <uid>.bak 目录——重新执行一次「备份对话数据」即可自动收敛，或联系恢复入口的指路文案手动改回"
+                          title={`检测到上次备份中断的残留数据（${chatdataInfos[a.user_id]?.bak_path ?? 'data/doubao_chats/<uid>.bak'}），后端自动恢复失败时可手动将其改名为同名 <uid> 目录后重试「恢复对话数据」`}
                         >
                           备份中断残留
                         </div>
@@ -1070,10 +1069,16 @@ export default function DoubaoAccounts() {
                           title={
                             chatdataInfos[a.user_id]?.backed
                               ? `恢复对话数据备份到本机豆包（备份时间 ${chatdataInfos[a.user_id]?.backed_at ?? '—'}）`
-                              : '恢复对话数据（尚无备份，请先点击左侧备份图标）'
+                              : chatdataInfos[a.user_id]?.orphaned_bak
+                                ? '检测到备份中断残留（唯一数据滞留 <uid>.bak），后端会先尝试自动恢复后继续恢复流程'
+                                : '恢复对话数据（尚无备份，请先点击左侧备份图标）'
                           }
                           onClick={() => void doChatRestore(a)}
-                          disabled={anyBusy || chatBusyFor === a.user_id || !chatdataInfos[a.user_id]?.backed}
+                          disabled={
+                            anyBusy ||
+                            chatBusyFor === a.user_id ||
+                            (!chatdataInfos[a.user_id]?.backed && !chatdataInfos[a.user_id]?.orphaned_bak)
+                          }
                           className="btn-ghost !p-2 text-sky-600 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-sky-500/10"
                         >
                           <ArchiveRestore size={14} />

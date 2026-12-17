@@ -375,22 +375,40 @@ fn fetch_session_usage(
 
 // ==================== 差值对账（判据 3） ====================
 
+/// 连续回退判定阈值（审查问题9）：账单侧 session 真实计费重置（如封禁重开/计费
+/// 周期清零）后该 session 增量长期记 0——单次 cur<prev 可能是账单调档抖动，
+/// 连续 3 次回退判定为真实重置，改记 reset 标签并采信重建基线（2~3 天后裁剪
+/// 自愈的空窗消除）
+const RESET_DOWN_STREAK: u32 = 3;
+
 /// 差值计算：返回 (本轮 input 增量, 本轮缓存命中增量, 结果标签)。
-/// 首见建基线不回填（防重启中途会话把此前轮次重复计入）；账单调档回退不采信。
+/// 首见建基线不回填（防重启中途会话把此前轮次重复计入）；账单调档回退不采信，
+/// 但快照携带的连击计数达 [`RESET_DOWN_STREAK`] 时判真实重置：按 baseline 语义
+/// 重建基线（本轮不回填）并计 reset 标签——重置后账单从 0 重新累计，旧基线
+/// 永远大于 cur，按 reconcile 无限搁置只会空窗到裁剪自愈。
 /// input 增量与 cache 增量同源同轮（同一账单快照差分），构成回查口径命中率
 /// Δcache/Δinput 的分子分母——不与 SSE 转发口径混算（issue #251 报告者判据
 /// 「取得到就把命中率从 — 升级为真数」，且分母不得借用 SSE prompt_tokens）。
-fn compute_delta(prev: Option<(u64, u64)>, cur: Billing) -> (u64, u64, &'static str) {
+/// `prev_rc` = 快照携带的连续回退连击（旧快照缺 rc 字段按 0 宽容兼容）。
+fn compute_delta(prev: Option<(u64, u64, u32)>, cur: Billing) -> (u64, u64, &'static str, u32) {
     match prev {
-        None => (0, 0, "baseline"),
-        Some((pin, pcr)) => {
+        None => (0, 0, "baseline", 0),
+        Some((pin, pcr, prc)) => {
             if cur.0 < pin || cur.1 < pcr {
-                (0, 0, "reconcile")
+                let rc = prc + 1;
+                if rc >= RESET_DOWN_STREAK {
+                    // 连续回退达阈值 = 真实计费重置：采信 cur 为新基线（本轮
+                    // 不回填，后续轮次从新基线正常差分）
+                    (0, 0, "reset", 0)
+                } else {
+                    (0, 0, "reconcile", rc)
+                }
             } else {
                 (
                     cur.0.saturating_sub(pin),
                     cur.1.saturating_sub(pcr),
                     "ok",
+                    0,
                 )
             }
         }
@@ -439,14 +457,11 @@ pub fn spawn_reconcile(
     // 陈旧会话累积无上界（Instant 超过 60s 节流窗即永久失效）——表超阈值时
     // retain 逐出过期项，表规模有界（阈值远大于长跑会话数的合理量级，
     // 正常路径几乎不触发裁剪、O(n) 摊销可忽略）。
-    // 已知权衡（三审 Low，有意不修）：节流槽位先于名额/账号归属检查消耗——
-    // skip_full / gone 轮次同样烧掉 60s 窗。增量不丢（下次 ≥60s 后按累计差分
-    // 补齐），仅回查及时性略降；跳过轮次不 insert 可让高负载下 16 槽满时同
-    // session 逐请求反复进入下游检查，节流本身也是对这些场景的防抖。
-    // skip_throttle 计数经 tokio::spawn + spawn_blocking 异步落库（与下方 skip_full
-    // 路径同构）：bump_stat 内部 kv_update 是同步 SQLite 写，直接在调用线程执行会
-    // 阻塞 SSE 转发路径，故包 spawn_blocking 让写库跑在线程池（第四轮审查对齐
-    // 注释与实现——原注释称「直接同步落库」与实际不符）
+    // 权衡（2026-12 审查问题5 ②注释化，不改代码）：节流槽位同步段先于名额/
+    // 账号检查消耗——skip_full/gone 等提前跳过的轮次同样烧掉 60s 窗，该轮
+    // 不会发起任何账单查询；增量不丢（差值对账下次补齐），仅统计及时性略降。
+    // skip_throttle 计数为异步落库（tokio::spawn + spawn_blocking，不阻塞
+    // 记账主链路），非直接同步写库
     let throttled = {
         let mut m = LAST_QUERY_AT
             .get_or_init(|| std::sync::Mutex::new(Default::default()))
@@ -541,7 +556,12 @@ fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
         // 消除「闭包外取 today → 跨零点写事务 → 计数落昨日键被 retain 清掉」的竞态
         let today = super::usage::today_key();
         let obj = v.as_object_mut().ok_or_else(|| "kv doc not object".to_string())?;
-        // 裁剪：session 快照保留今昨两日；stats 仅保留今日（边界有界）
+        // 裁剪：session 快照保留今昨两日；stats 仅保留今日（边界有界）。
+        // 权衡（2026-12 审查问题5 ①注释化，不改代码）：账单调档回退（tag=
+        // "reconcile"）不覆盖基线的自愈依赖本 retain——被回退快照挂起的会话条目
+        // 最长存活 ≤2 天（今昨两日），第 3 天起被裁掉；届时下次回查按「首见
+        // 建基线不回填」重新建线，此前回退期的消耗不再追补（对账窗口有界，
+        // 换取快照规模有界不无限膨胀）
         let yesterday = (chrono::Local::now().date_naive() - chrono::Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
@@ -554,28 +574,31 @@ fn apply_delta(state: &super::ApiSharedState, session_id: &str, cur: Billing) {
                     .unwrap_or(false)
             });
         }
-        // 读 prev → 差值（判据 3）→ 写新快照（先终结 sessions 借用，再取 stats）
-        let prev: Option<(u64, u64)> = sessions.get(&sid).and_then(|e| {
+        // 读 prev → 差值（判据 3）→ 写新快照（先终结 sessions 借用，再取 stats）。
+        // rc = 连续回退连击（审查问题9：真实计费重置判定），旧快照缺 rc 按 0 宽容
+        let prev: Option<(u64, u64, u32)> = sessions.get(&sid).and_then(|e| {
             let i = e.get("in").and_then(Value::as_u64)?;
             let c = e.get("cr").and_then(Value::as_u64)?;
-            Some((i, c))
+            let rc = e.get("rc").and_then(Value::as_u64).unwrap_or(0) as u32;
+            Some((i, c, rc))
         });
-        let (d_in, d, tag) = compute_delta(prev, cur);
+        let (d_in, d, tag, new_rc) = compute_delta(prev, cur);
         delta_input = d_in;
         delta_cache = d;
         if let Some(m) = sessions.as_object_mut() {
             // 降级回执不覆盖快照（2026-12 审查 L-1）：cur < prev 的「reconcile」
             // 不采信分支此前仍无条件 insert——基线被覆盖为回退值后，账单恢复到
-            // 原值时 (原值 - 回退值) 会被误记为新增量双计。保留 prev 快照不写。
-            // 已知权衡（三审 Low，自愈通道=快照保留期）：若上游把 session 累计值
-            // 永久重建（非瞬时回退），该 session 此后恒 reconcile、增量不入账，
-            // 直至快照因 day 停止刷新被「今昨两日」retain 裁掉（≤2 天）后重建
-            // 基线——换回的是账单瞬时抖动下不双计的确定性
+            // 原值时 (原值 - 回退值) 会被误记为新增量双计。保留 prev 快照不写，
+            // 仅递增连击（审查问题9）；reset 分支采信 cur 重建基线并清零连击
             if tag != "reconcile" {
                 m.insert(
                     sid.clone(),
-                    json!({ "in": cur.0, "cr": cur.1, "day": today }),
+                    json!({ "in": cur.0, "cr": cur.1, "rc": new_rc, "day": today }),
                 );
+            } else if let Some(e) = m.get_mut(&sid) {
+                if let Some(em) = e.as_object_mut() {
+                    em.insert("rc".to_string(), json!(new_rc));
+                }
             }
         }
         let stats = obj.entry("stats").or_insert_with(|| json!({}));
@@ -807,21 +830,38 @@ mod tests {
     fn compute_delta_cumulative_diff_not_equality() {
         // 判据 3：账单累计值（1846 → 3692），差值非严格相等
         assert_eq!(
-            compute_delta(Some((1846, 1800)), (3692, 3600)),
-            (1846, 1800, "ok")
+            compute_delta(Some((1846, 1800, 0)), (3692, 3600)),
+            (1846, 1800, "ok", 0)
         );
         // 首见建基线不回填
-        assert_eq!(compute_delta(None, (1846, 1800)), (0, 0, "baseline"));
-        // 账单调档回退不采信
+        assert_eq!(compute_delta(None, (1846, 1800)), (0, 0, "baseline", 0));
+        // 账单调档回退不采信（连击 1）
         assert_eq!(
-            compute_delta(Some((3692, 3600)), (1846, 1800)),
-            (0, 0, "reconcile")
+            compute_delta(Some((3692, 3600, 0)), (1846, 1800)),
+            (0, 0, "reconcile", 1)
         );
         // cache 不变 input 增长 → cache 增量 0、input 增量照记（回查口径率诚实摊薄）
         assert_eq!(
-            compute_delta(Some((3692, 3600)), (5538, 3600)),
-            (1846, 0, "ok")
+            compute_delta(Some((3692, 3600, 0)), (5538, 3600)),
+            (1846, 0, "ok", 0)
         );
+    }
+
+    /// 真实计费重置判定（审查问题9 回归）：连续回退达阈值判 reset 采信重建基线；
+    /// 中途回升清零连击；旧快照缺 rc 宽容按 0 起算
+    #[test]
+    fn compute_delta_reset_after_down_streak() {
+        // 第 1、2 次回退：reconcile 连击递增
+        assert_eq!(compute_delta(Some((3692, 3600, 0)), (3000, 3000)), (0, 0, "reconcile", 1));
+        assert_eq!(compute_delta(Some((3692, 3600, 1)), (2000, 2000)), (0, 0, "reconcile", 2));
+        // 第 3 次回退：判真实重置，采信 cur 重建基线（本轮不回填）、连击清零
+        assert_eq!(compute_delta(Some((3692, 3600, 2)), (1000, 500)), (0, 0, "reset", 0));
+        // 重置后从新基线正常差分
+        assert_eq!(compute_delta(Some((1000, 500, 0)), (2000, 900)), (1000, 400, "ok", 0));
+        // 中途回升（cur ≥ prev）：连击清零，不计 reset
+        assert_eq!(compute_delta(Some((3692, 3600, 1)), (4000, 3700)), (308, 100, "ok", 0));
+        // 达限后再次回退从头计连击（重置后账单继续下降 → 新一轮抖动判定）
+        assert_eq!(compute_delta(Some((1000, 500, 0)), (500, 100)), (0, 0, "reconcile", 1));
     }
 
     // ---- RecFail 分类 ----

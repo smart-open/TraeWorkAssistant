@@ -458,15 +458,16 @@ pub fn profile_restore(
     user_id: String,
     target_app: Option<String>,
 ) -> Result<(), String> {
-    // uid 直接作为快照槽目录名传入 switcher，先做防路径注入校验
-    // （第四轮审查对齐 backup/delete 顺序：校验先于路径拼接，防恶意 uid 借
-    // slot_dir.exists() 做路径存在性探测）
-    let uid = user_id.trim();
-    fs_utils::ensure_uid_safe(uid)?;
-    // 检查快照是否存在（按目标应用的 profiles 根目录）
-    let slot_dir = profiles_dir(&state, target_app.as_deref()).join(uid);
+    // uid 直接作为快照槽目录名传入 switcher，先做防路径注入校验——必须在路径
+    // 拼接之前：存在性检查先于白名单校验会让恶意 uid 借 exists() 做路径探测
+    //（2026-12 审查，对齐 profile_backup / profile_delete 顺序）
+    fs_utils::ensure_uid_safe(user_id.trim())?;
+    // 检查快照是否存在（按目标应用的 profiles 根目录）；join 用 trim 版与
+    // profile_backup 同口径（审查 Low：带首尾空格的 uid 两处路径不一致会让
+    // restore 探测一个带空格的目录名恒不存在）
+    let slot_dir = profiles_dir(&state, target_app.as_deref()).join(user_id.trim());
     if !slot_dir.exists() {
-        return Err(format!("账号 {} 的登录态快照不存在", uid));
+        return Err(format!("账号 {} 的登录态快照不存在", user_id));
     }
     let target = normalize_target_app(target_app.as_deref());
     fs_utils::app_log(
@@ -524,9 +525,10 @@ pub fn profile_delete(
     user_id: String,
     target_app: Option<String>,
 ) -> Result<(), String> {
-    // uid 直接拼进 profiles 根目录路径且本命令整目录删除（remove_dir_all），必须先校验
+    // uid 直接拼进 profiles 根目录路径且本命令整目录删除（remove_dir_all），必须先校验；
+    // join 用 trim 版与 backup/restore 同口径（校验的也是 trim 版）
     fs_utils::ensure_uid_safe(user_id.trim())?;
-    let slot_dir = profiles_dir(&state, target_app.as_deref()).join(&user_id);
+    let slot_dir = profiles_dir(&state, target_app.as_deref()).join(user_id.trim());
     if !slot_dir.exists() {
         return Ok(()); // 不存在视为已删除
     }

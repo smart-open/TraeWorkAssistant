@@ -673,7 +673,10 @@ pub async fn codearts_oauth_login(
     let app_cb = app.clone();
     let st_cb = st.clone();
     let ticket_cb = ticket_id.clone();
-    // 看门狗活动时间戳：回调到达即刷新（任意请求，含校验失败分支）
+    // 看门狗活动时间戳：只在有效回调（Accept / error 终态）刷新——TicketMismatch
+    //（旧标签页残留/注入）与 NoCode（无参探针/任意本机进程对回环端口的裸 GET）
+    // 都不算活动：无条件刷新会让旧标签页轮询或无关端口扫描给当前会话无限续命，
+    // 空闲看门狗失效、回环端口占用被拉长（审查 Low 收窄）
     let last_active = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
         chrono::Utc::now().timestamp(),
     ));
@@ -700,11 +703,17 @@ pub async fn codearts_oauth_login(
                     done(&app, ok, id, name, message);
                 }
             };
-            last_active.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed);
             // 回调准入判定见 callback_gate：只认 ticket_id；state 是华为云授权端自签发
             // 的值，与本地 ticket_id 无任何派生关系，不参与校验；不带 ticket_id 时
             // 直接收 code，防伪造由 PKCE 一次性 verifier 承担。
             let gate = callback_gate(&params, &ticket);
+            // 看门狗活动时间戳只在有效回调（Accept / error 终态）刷新：TicketMismatch
+            //（旧标签页/注入残留）与 NoCode（无参探针/本机端口扫描）都不算活动——
+            // 若在此无条件刷新，旧标签页轮询或无关扫描会给当前会话无限续命，
+            // 空闲看门狗失效（与上方声明处注释一致）
+            if !matches!(gate, CallbackGate::TicketMismatch | CallbackGate::NoCode) {
+                last_active.store(chrono::Utc::now().timestamp(), std::sync::atomic::Ordering::Relaxed);
+            }
             let ok = matches!(gate, CallbackGate::Accept(_));
             if let CallbackGate::Accept(code) = gate {
                 let code = code.to_string();
@@ -730,12 +739,15 @@ pub async fn codearts_oauth_login(
                     }
                 }
             } else if matches!(gate, CallbackGate::TicketMismatch) {
-                // ticket_id 与本次登录不一致：旧授权页残留回调或伪造注入，不消费会话。
-                // 第四轮审查 C-L2：仅记日志不占终态、不 stop——终止动作会杀死当前
-                // 进行中的新登录（旧标签页延迟回调到达时新会话正在等待授权，用户
-                // 无故看到登录失败）；新会话看门狗超时自行收敛
-                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（ticket_id 不匹配），拒绝换取（当前登录会话不受影响，继续等待）");
-                // 不刷 last_active：旧回调不能为看门狗续命
+                // ticket_id 与本次登录不一致：旧授权页残留回调或伪造注入。
+                // 只记日志，不占终态令牌、不 stop_loopback、不刷新看门狗活动
+                // 时间戳——用户残留旧标签页的延迟回调若发 done(false)+停机，
+                // 会杀死当前进行中的新登录会话（可用性 DoS）；新会话由自身
+                // 回调或空闲看门狗超时自然收敛。注意：不 store last_active，
+                // 旧标签页轮询不会给当前会话续命。
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（ticket_id 不匹配），忽略该回调");
+                // 旧标签页同样重定向回 portal 结果页（与正常回调一致），仅展示失败；
+                // 不影响本地进行中的登录会话
                 return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
                     .into_response();
             } else {
@@ -778,30 +790,29 @@ pub async fn codearts_oauth_login(
                 );
             }
             let auth_url = oauth::build_authorize_url(CALLBACK_PORT, &ticket_id, &challenge);
+            // 浏览器打开失败不再静默吞掉（也不 Err 终止）：材料已在槽内，直接
+            // 终止会让用户拿不到授权 URL 也无指引。对齐主路径（M2）：补 app_log
+            // 记录失败原因 + progress(manual) 引导用户手动复制授权链接打开，
+            // TTL 内可完成授权后手动粘回。
             let url = auth_url.clone();
-            // 浏览器打开失败不再 Err 终止（三审 P3 对齐主路径）：材料已在槽内，
-            // 终止会让用户拿不到授权 URL 也没有下一步指引——降级 progress(manual)
-            // 携带完整授权链接，用户手动复制打开即可，材料 10 分钟 TTL 内可粘回
-            if let Err(e) = tokio::task::spawn_blocking(move || open_in_browser(&url))
+            let open_result = tokio::task::spawn_blocking(move || open_in_browser(&url))
                 .await
                 .map_err(|e| format!("浏览器打开任务失败：{e}"))
-                .and_then(|r| r)
-            {
+                .and_then(|r| r);
+            if let Err(e) = open_result {
                 crate::fs_utils::app_log(
-                    &state.data_dir,
-                    &format!("CodeArts OAuth 端口被占分支浏览器打开失败（材料保留，走手动打开兜底）: {e}"),
+                    &st.data_dir,
+                    &format!("CodeArts OAuth 端口被占分支浏览器打开失败，已武装手动粘贴兜底: {e}"),
                 );
                 progress(
                     &app,
                     "manual",
-                    &format!(
-                        "本地回调端口被占用且无法自动打开浏览器（{e}）。请手动复制下方授权页链接到浏览器打开，完成授权后把回调链接粘贴回来"
-                    ),
+                    "本地回调端口被占用且浏览器打开失败：请手动复制下方授权页链接到浏览器打开；完成授权后把回调链接粘贴回应用即可完成登录",
                     Some(&auth_url),
                 );
-                return Ok(auth_url);
+            } else {
+                progress(&app, "manual", "本地回调端口被占用，已打开授权页——完成授权后请把浏览器地址栏的回调链接粘贴回来", Some(&auth_url));
             }
-            progress(&app, "manual", "本地回调端口被占用，已打开授权页——完成授权后请把浏览器地址栏的回调链接粘贴回来", Some(&auth_url));
             return Ok(auth_url);
         }
     };
@@ -985,28 +996,52 @@ pub async fn codearts_oauth_submit_code(
     // 用户可直接重粘正确链接而不必重新走完整登录流程。
     // MutexGuard 非 Send：校验/取出全部在 await 之前的独立作用域内完成，
     // session 材料按值移出，后续 spawn_blocking 不再触碰锁。
+    // 逐出前先记录目标槽在位状态（pre_evict_present）：TTL（10 分钟）过期被
+    // 惰性逐出后，失败文案据此区分「会话已过期（需重新发起登录）」与
+    // 「ticket_id 不匹配（材料仍在，可直接重粘正确链接）」——此前统一报
+    // ticket_id 不匹配 / 没有待粘贴会话，误导用户反复重粘必然超时的旧链接。
     let session = {
         let mut slot = MANUAL_SESSION
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        manual_session_evict_expired(&mut slot);
-        if slot.is_empty() {
-            return Err(
-                "当前没有待粘贴的登录会话（端口未被占用时无需手动粘贴，直接等待自动回调即可）"
-                    .to_string(),
-            );
-        }
+        // 先提取 ticket 标记并记录逐出前在位状态，再做惰性清理（顺序不可换）
         let ticket_marker = raw
             .split(['?', '&'])
             .find_map(|seg| seg.strip_prefix("ticket_id="))
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let session = match &ticket_marker {
-            Some(t) => slot.remove(t.as_str()).ok_or_else(|| {
-                "回调链接校验失败（ticket_id 不匹配），请确认粘贴的是本次登录的授权链接"
+        let pre_evict_present = ticket_marker
+            .as_ref()
+            .is_some_and(|t| slot.contains_key(t.as_str()));
+        manual_session_evict_expired(&mut slot);
+        let expired_msg = format!(
+            "登录会话已过期（粘贴窗口 {} 分钟），请重新发起登录",
+            MANUAL_SESSION_TTL_SECS / 60
+        );
+        if slot.is_empty() {
+            // 目标槽逐出前在位 = TTL 过期（最常见粘贴超时）；否则才是真的没有会话
+            return Err(if pre_evict_present {
+                expired_msg
+            } else {
+                "当前没有待粘贴的登录会话（端口未被占用时无需手动粘贴，直接等待自动回调即可）"
                     .to_string()
-            })?,
+            });
+        }
+        let session = match &ticket_marker {
+            Some(t) => match slot.remove(t.as_str()) {
+                Some(s) => s,
+                None => {
+                    // 槽非空但目标不在：逐出前在位 = TTL 过期；否则 ticket_id 不匹配
+                    if pre_evict_present {
+                        return Err(expired_msg);
+                    }
+                    return Err(
+                        "回调链接校验失败（ticket_id 不匹配），请确认粘贴的是本次登录的授权链接"
+                            .to_string(),
+                    );
+                }
+            },
             None => {
                 if slot.len() > 1 {
                     return Err(format!(

@@ -1,10 +1,6 @@
-/**
- * 豆包续期巡检状态中文映射（共享口径：原在 DoubaoSettings.tsx 与
- * DoubaoAccounts.tsx 双份维护，新增状态易漏改一处）。
- * 值域与后端 tasks/doubao_session.rs 的 api_probe 产出枚举对齐
- *（ok / expired / error，无凭证槽位探针补 unknown），缺键兜底透出原文。
- */
-export const DOUBAO_RENEW_STATUS_LABELS: Record<string, string> = {
+/** 豆包续期巡检状态中文映射（共享常量，2026-12 审查 nit：DoubaoSettings 与
+ *  DoubaoAccounts 双份维护收敛到此处，此前直接透出英文枚举 ok/expired/…） */
+export const RENEW_STATUS_LABEL: Record<string, string> = {
   ok: '有效',
   expired: '已过期',
   error: '异常',

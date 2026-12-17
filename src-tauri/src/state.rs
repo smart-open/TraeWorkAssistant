@@ -309,9 +309,10 @@ impl AppState {
         // 回填默认开；kv 存在时新增字段由 serde default_true 兜底，
         // 用户显式关闭后不会被此处重新打开。外层布尔守卫：默认开的常规路径
         // 不追加第二次 kv 查询（settings() 为高频调用）。
-        // 「从未配置」判定含损坏 kv（审查 Low）：值存在但解析失败时 kv_get 已
-        // 回退默认（豆包双开关落 false），仅按键存在性放行会把损坏行误当
-        // 「已配置」漏回填——值不可解析同样视为从未配置
+        // 「从未配置」判定（审查 M，kv_get_raw_checked 三态）：值存在但解析失败
+        // 时同样视为从未配置；**读库失败（Err）保守跳过回填 fail-closed**——裸
+        // kv_get_raw 的 .ok() 会把读失败与无键合并为 None，瞬时读库失败会把用户
+        // 显式关闭的开关重新打开（重开用户配置）。同构 random_checkin 三态模式
         if !s.doubao_keepalive_enabled || !s.doubao_quota_enabled || !s.doubao_probe_auto_keepalive {
             // 「从未配置」判定：键缺失，或键存在但内容损坏——kv_get 对损坏内容
             // 回退 Settings::default()（双开关落 false）而 kv_get_raw 返回 Some，
@@ -357,22 +358,21 @@ impl AppState {
         //（issue #255，默认开）同款回填——kv 完全缺失走派生 Default（bool=false）
         // 会漏开。回填开前必须核实 kv 是否显式携带该键：用户显式关闭但从未配置
         // 时刻的场景（kv 有 trae_checkin_enabled=false、无 trae_checkin_hhmm），
-        // hhmm 为空但开关必须保持关闭，不得被此处重新打开
+        // hhmm 为空但开关必须保持关闭，不得被此处重新打开。
+        // 审查 M（三态对齐）：读库失败（Err）保守视为「已配置」跳过开关回填
+        // fail-closed——裸 kv_get_raw 的 .ok() 会把读失败折叠成「从未配置」，
+        // 瞬时读库失败会重开用户显式关闭的开关
         if s.trae_checkin_hhmm.trim().is_empty() {
-            // 严格版读取（三审修复）：kv_get_raw 的 .ok() 会把「读库失败」与「无键」
-            // 合并为 None——读库瞬时失败（busy/锁超时）被误判为未配置，把用户显式
-            // 关闭的签到开关重新打开。fail-closed：Err 保守跳过回填（维持 s 现值，
-            // 下次启动重试），None 才视为未配置
-            let kv_read = crate::store::db(&self.data_dir).kv_get_raw_checked("app_settings");
-            let explicit_enabled_in_kv = match &kv_read {
-                Err(_) => false,
-                Ok(None) => false,
-                Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(raw)
-                    .ok()
-                    .and_then(|v| v.get("trae_checkin_enabled").cloned())
-                    .is_some(),
-            };
-            if kv_read.is_ok() && !explicit_enabled_in_kv {
+            let explicit_enabled_in_kv =
+                match crate::store::db(&self.data_dir).kv_get_raw_checked("app_settings") {
+                    Err(_) => true, // 读库失败：保守按「已配置」处理，不回填开关
+                    Ok(None) => false,
+                    Ok(Some(raw)) => serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.get("trae_checkin_enabled").cloned())
+                        .is_some(),
+                };
+            if !explicit_enabled_in_kv {
                 s.trae_checkin_enabled = true;
             }
             s.trae_checkin_hhmm = "09:00".into();
@@ -724,6 +724,28 @@ mod tests {
         db.kv_set_raw("app_settings", r#"{"proxy_domains":"example.com,custom.org"}"#).unwrap();
         let s2 = st.settings();
         assert_eq!(s2.proxy_domains, "example.com,custom.org");
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// kv_get_raw_checked 三态回填方向（审查 M3 回归）：①损坏行 =「从未配置」
+    /// 语义（豆包默认开回填走 true 分支、trae 开关回填放行）；②读库失败无法在
+    /// 临时库注入，方向已由 Err 分支注释锁定（豆包 Err=>false 不回填防误开、
+    /// trae Err=>true 不回填防误关）——本测试覆盖可注入的两态
+    #[test]
+    fn settings_backfill_tri_state_on_corrupted_kv() {
+        let st = tmp_state("backfill_tristate");
+        let db = crate::store::db(&st.data_dir);
+        // ① 无键 = 从未配置：豆包三开关回填默认开
+        let s = st.settings();
+        assert!(s.doubao_keepalive_enabled && s.doubao_quota_enabled, "无键应回填默认开");
+        // ② 损坏行（非合法 JSON）= 值不可解析，同样视为「从未配置」回填
+        db.kv_set_raw("app_settings", "{corrupted").unwrap();
+        let s2 = st.settings();
+        assert!(s2.doubao_keepalive_enabled, "损坏行应按从未配置回填默认开");
+        // ③ 显式关闭不被回填覆盖（回归防误开）
+        db.kv_set_raw("app_settings", r#"{"doubao_keepalive_enabled":false}"#).unwrap();
+        let s3 = st.settings();
+        assert!(!s3.doubao_keepalive_enabled, "显式关闭不得被回填重开");
         let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 }

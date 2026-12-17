@@ -3,12 +3,9 @@ import { FolderSearch, Save, Clock3, MapPin, ShieldCheck, RefreshCw, Timer, Coin
 import PageHeader from '../../components/PageHeader';
 import { Badge } from '../../components/ui';
 import { api } from '../../lib/tauri';
-import { DOUBAO_RENEW_STATUS_LABELS } from '../../lib/doubaoRenewStatus';
+import { RENEW_STATUS_LABEL } from '../../lib/doubaoRenewStatus';
 import { useAppStore } from '../../store';
 import type { AppLocate, DoubaoRenewSummary } from '../../types';
-
-/** 续期巡检状态中文映射（共享口径见 lib/doubaoRenewStatus.ts） */
-const RENEW_STATUS_LABEL = DOUBAO_RENEW_STATUS_LABELS;
 
 /** 豆包环境配置：应用位置配置 + 会话保活 + 会员额度接口 */
 export default function DoubaoSettings() {

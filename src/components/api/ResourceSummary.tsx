@@ -462,8 +462,8 @@ function DispatchCenterCard({
             模型目录标注来源池
           </label>
           <label className="flex flex-wrap items-center gap-2 text-slate-500 dark:text-zinc-400"
-            title="剩余积分低于或等于该值的账号暂停调度；0 = 关闭。">
-            <span>账号保留剩余积分</span>
+            title="全局默认值：剩余积分低于或等于该值的账号暂停调度；0 = 关闭。各应用「资源调度-调度参数」页可为本池单独设置，未设置的池跟随此值。">
+            <span>账号保留剩余积分（全局默认）</span>
             <input type="number" className={`${selectCls} w-24`} min={0} step={1}
               value={reserveDraft ?? String(policy.reserve_credits)} disabled={saving}
               onChange={(e) => setReserveDraft(e.target.value)}

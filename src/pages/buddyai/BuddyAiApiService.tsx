@@ -55,6 +55,14 @@ export default function BuddyAiApiService() {
   const [aiConcurrency, setAiConcurrency] = useState(1);
   const [aiSessionTtl, setAiSessionTtl] = useState(1800);
   const [aiHedgeMs, setAiHedgeMs] = useState(8000);
+  // buddy-ai 池保留积分显式值（issue #91 per-pool 化）：null = 跟随全局 dispatch_policy，
+  // 随调度参数 onBlur 保存；全局值仅作回显兜底与文案提示
+  const [aiReserveCredits, setAiReserveCredits] = useState<number | null>(null);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 加载自后端的显式值快照（审查 N3 修复）：pool_set 的 None = 保留原值语义下，
+  // onBlur 保存链对 null（清空/跟随全局）不传键 = DB 旧显式值清不掉——保存时
+  // 判定「编辑态 null + DB 显式值在位」→ 追加 poolReserveReset 真清除
+  const loadedAiReserveRef = useRef<number | null>(null);
   const [flags, setFlags] = useState<{
     buddyAiEnabled: boolean;
     buddyAiStickyEnabled: boolean;
@@ -160,13 +168,24 @@ export default function BuddyAiApiService() {
         setAiConcurrency(pf.buddy_ai_account_concurrency_limit ?? 1);
         setAiSessionTtl(pf.buddy_ai_sticky_ttl_secs ?? 1800);
         setAiHedgeMs(pf.buddy_ai_hedge_threshold_ms ?? 8000);
+        // buddy-ai 池保留积分回显（issue #91 per-pool 化）：null = 跟随全局
+        setAiReserveCredits(pf.buddy_ai_reserve_credits ?? null);
+        loadedAiReserveRef.current = pf.buddy_ai_reserve_credits ?? null;
+        // onBlur 去重基线：显式值落库值即基线；null（跟随全局）时 onBlur 由
+        // 「未编辑不保存」守卫拦截，基线取 NaN 永不匹配（对齐本页 savedParamsRef 范式）
         savedParamsRef.current = {
           concurrency: pf.buddy_ai_account_concurrency_limit ?? 1,
           poolTtl: pf.buddy_ai_pool_sticky_ttl_secs ?? 0,
           sessionTtl: pf.buddy_ai_sticky_ttl_secs ?? 1800,
           hedge: pf.buddy_ai_hedge_threshold_ms ?? 8000,
+          reserve: pf.buddy_ai_reserve_credits ?? Number.NaN,
         };
       }
+      // 全局默认保留积分（issue #91 per-pool 化）：仅作回显兜底与文案提示
+      api.apiServer
+        .dispatchPolicyGet()
+        .then((p) => setReserveCreditsGlobal(p.reserve_credits))
+        .catch(() => {});
     } finally {
       // 仅当前序号才收 loading（过期请求早退时不抢最新请求的进行中态）
       if (seq === refreshSeqRef.current) setLoading(false);
@@ -278,6 +297,12 @@ export default function BuddyAiApiService() {
     buddyAiHedgeThresholdMs?: number;
     buddyAiGroupIds?: string[];
     buddyAiTagIds?: string[];
+    /** buddy-ai 池保留积分显式值（issue #91 per-pool 化，0 = 关闭本池过滤）。
+     * 注意：本键仅存在于 next 入参（payload 源），不属于 flags state 声明形状——
+     * 保留积分编辑态独立维护在 aiReserveCredits state（见 onBlur 保存点），
+     * 乐观 setFlags(next)/回滚把它混入 flags 属游离键（运行时无害：tsc 因变量
+     * 赋值不触发多余属性检查而通过，payload 以 next 为准） */
+    buddyAiReserveCredits?: number;
   }) => {
     if (!pool) {
       pushToast('error', '池配置未加载，无法保存（请先刷新重试）');
@@ -1001,6 +1026,96 @@ export default function BuddyAiApiService() {
                     <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">{item.desc}</p>
                   </div>
                 ))}
+                {/* 账号保留剩余积分（issue #91 per-pool 化）：onBlur 即存，null=跟随全局 */}
+                <div className="rounded-md px-1.5 py-1.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-slate-700 dark:text-zinc-200">账号保留剩余积分</span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        className="w-24 rounded-md border border-slate-200 bg-transparent px-2 py-1 text-right text-xs tabular-nums focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                        min={0}
+                        step={1}
+                        value={aiReserveCredits ?? reserveCreditsGlobal ?? 50}
+                        onChange={(e) =>
+                          // 清空 = 回置「跟随全局」而非误落 0（0 = 关闭本池过滤）；统一取整
+                          setAiReserveCredits(
+                            e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                          )
+                        }
+                        onBlur={() => {
+                          // 未编辑（仍为 null = 跟随全局）不保存：路过点击输入框不得把
+                          // 「跟随全局」静默固化成显式值（对齐本页 savedParamsRef 范式）
+                          if (aiReserveCredits === null) {
+                            // 审查 N3 修复：清空输入（null）且 DB 仍有旧显式值时，
+                            // onBlur 是唯一保存时机——追加 poolReserveReset 真清除
+                            //（pool_set 不传键 = None = 保留原值，清空永远清不掉）
+                            if (loadedAiReserveRef.current !== null) {
+                              void (async () => {
+                                try {
+                                  const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                  // 乱序收敛（审查 N3 补充）：reset 在途时用户已重新输入
+                                  // 并失焦保存（loadedAiReserveRef 已更新为新值）——本次
+                                  // reset 结果作废，把最新编辑值补发落库，否则会把刚存的
+                                  // 显式值清掉、UI 与 DB 分叉
+                                  if (loadedAiReserveRef.current === null) {
+                                    setReserveCreditsGlobal(g);
+                                    pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                  } else {
+                                    const latest = loadedAiReserveRef.current;
+                                    const ok = await saveFlags({ ...flags, buddyAiReserveCredits: latest });
+                                    if (ok) savedParamsRef.current.reserve = latest;
+                                  }
+                                } catch (err) {
+                                  pushToast('error', `清除保留积分显式值失败：${String(err)}`);
+                                }
+                              })();
+                            }
+                            return;
+                          }
+                          const clamped = Math.max(0, Math.round(aiReserveCredits));
+                          setAiReserveCredits(clamped);
+                          loadedAiReserveRef.current = clamped;
+                          void (async () => {
+                            if (savedParamsRef.current.reserve === clamped) return;
+                            const ok = await saveFlags({ ...flags, buddyAiReserveCredits: clamped });
+                            if (ok) savedParamsRef.current.reserve = clamped;
+                          })();
+                        }}
+                      />
+                      <span className="w-8 shrink-0 text-[11px] text-slate-400">积分</span>
+                      {aiReserveCredits !== null && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-slate-400 hover:text-brand-500"
+                          title="立即清除本池显式值，恢复跟随全局默认"
+                          onClick={() => {
+                            void (async () => {
+                              try {
+                                const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                setAiReserveCredits(null);
+                                loadedAiReserveRef.current = null;
+                                setReserveCreditsGlobal(g);
+                                savedParamsRef.current.reserve = Number.NaN;
+                                pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                              } catch (err) {
+                                pushToast('error', `清除失败：${String(err)}`);
+                              }
+                            })();
+                          }}
+                        >
+                          恢复跟随全局
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                    剩余积分低于或等于该值的账号暂停参与 buddy-ai 池调度；0 = 关闭
+                    {aiReserveCredits === null && reserveCreditsGlobal !== null
+                      ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                      : ''}
+                  </p>
+                </div>
               </div>
             </div>
             <div className="mt-3 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-4 text-slate-500 dark:bg-zinc-900 dark:text-zinc-400">

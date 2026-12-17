@@ -151,7 +151,7 @@ pub fn codearts_checkin_task_register(state: State<AppState>, times: Vec<String>
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_status() -> Result<Vec<String>, String> {
-    // macOS 兼容：同上，mac 恒 Err（前端按平台门控不发起）
+    // macOS 兼容：同上，mac 恒 Err（前端按平台门控不发起 / 有 catch 兜底）
     crate::commands::misc::schtasks_gate()?;
     let prefix = format!("{CODEARTS_TASK_PREFIX}_");
     Ok(task_names()

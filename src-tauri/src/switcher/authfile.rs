@@ -992,6 +992,10 @@ pub fn synthesize_auth_snapshot(
             .map_err(|e| e.to_string())
         })
     {
+        // 写入失败清理（审查补充）：create_dir_all 已把空 dest 留在槽位，不清理会被
+        // 下次合成的 dest.exists() 永久拒绝。remove_dir 仅在目录为空时成功，不会误删
+        // 含历史快照的槽位；auth 子目录一并尝试（先删空 auth 再删空 dest）
+        let _ = std::fs::remove_dir(dest.join("auth"));
         let _ = std::fs::remove_dir(&dest);
         sink.step("bootstrap", StepStatus::Warn, &format!("合成快照写入失败: {e}"));
         return None;

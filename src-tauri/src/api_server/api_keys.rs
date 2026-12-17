@@ -129,14 +129,14 @@ impl ResolvedKey {
         parse_bind_pool(&self.bind_pool)
     }
 
-    /// 混合白名单判定（issue #30）：allowed_accounts 中任一条目带池前缀，
-    /// 或专一账号带池前缀（dedicated_account="trae:xxx"——此前仅看白名单条目，
-    /// bind="" + 带前缀专一落入 legacy 分支：归属池锁定被丢弃、buddy 池拿到
-    /// 错池 uid 必然 no healthy）。
-    /// 新前端在 bind="" 下保存的列表必带前缀；旧数据全裸 uid = 旧语义。
-    /// 组/标签维度已配置（org_constrained）时恒为 true：展开条目必带池前缀；
-    /// 展开为空集时各池按前缀作用域得空集 → 该池被排除（空展开 = 无可取号账号，
-    /// 非「不限」——D5 风险表的运行时语义）
+    /// 混合白名单判定（issue #30）：allowed_accounts 中任一条目带池前缀，或
+    /// 专一账号带池前缀。新前端在 bind="" 下保存的列表必带前缀；旧数据全裸 uid
+    /// = 旧语义。组/标签维度已配置（org_constrained）时恒为 true：展开条目必带
+    /// 池前缀；展开为空集时各池按前缀作用域得空集 → 该池被排除（空展开 = 无可
+    /// 取号账号，非「不限」——D5 风险表的运行时语义）。
+    /// 专一账号前缀（2026-12 审查问题3）：dedicated_account 形如 "pool_tag:uid"
+    /// 时同样按混合白名单处理——否则 bind="" + 前缀专一账号落入 legacy 分支，
+    /// 专一的归属池锁定被丢弃、buddy 池拿错池 uid 必然 no healthy。
     pub fn is_mixed_whitelist(&self) -> bool {
         self.org_constrained
             || self.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some())
@@ -1285,6 +1285,49 @@ mod tests {
         assert!(cb.allowed.is_some_and(|a| a.contains("b1")));
         let ct = rk.pool_constraints("trae").expect("trae 应返回空集排除");
         assert!(ct.allowed.is_some_and(|a| a.is_empty()));
+    }
+
+    /// 2026-12 审查问题3 回归：bind="" + 专一账号带池前缀（"trae:t1"）——
+    /// is_mixed_whitelist 必须识别专一账号前缀走混合分支，否则落入 legacy 分支
+    /// 后专一的归属池锁定被丢弃：buddy 池拿 trae uid 必然 no healthy、trae 池
+    /// 专一锁定失效
+    #[test]
+    fn pool_constraints_dedicated_prefixed_unbound_uses_mixed_branch() {
+        let mut e = entry("k1", "ck-a", true, 0);
+        e.schedule_mode = MODE_DEDICATED.into();
+        e.dedicated_account = "trae:t1".into();
+        let rk = constraints_of(&e);
+        assert!(
+            rk.is_mixed_whitelist(),
+            "专一账号带池前缀应判为混合白名单（走前缀象限）"
+        );
+        // 归属池 trae：白名单并入专一账号（裸 uid 去前缀），dedicated 锁定保留
+        let ct = rk.pool_constraints("trae").expect("trae 应被约束（归属池）");
+        assert!(ct.allowed.is_some_and(|a| a.contains("t1") && a.len() == 1));
+        assert_eq!(ct.dedicated.as_deref(), Some("t1"));
+        // buddy 池：非归属池整体排除（Some(空集)），而非 legacy 分支的「拿错池 uid」
+        let cb = rk.pool_constraints("buddy").expect("buddy 应返回排除约束");
+        assert!(cb.allowed.is_some_and(|a| a.is_empty()));
+        assert!(cb.dedicated.is_none());
+    }
+
+    /// 2026-12 审查问题3 对称回归：混合白名单 + 前缀专一账号组合（前端
+    /// dedicated + 勾选列表共存形态）——两者前缀语义统一按混合象限处理
+    #[test]
+    fn pool_constraints_mixed_whitelist_with_prefixed_dedicated() {
+        let mut e = entry("k1", "ck-a", true, 0);
+        e.schedule_mode = MODE_DEDICATED.into();
+        e.allowed_accounts = vec!["buddy:b1".into()];
+        e.dedicated_account = "trae:t1".into();
+        let rk = constraints_of(&e);
+        assert!(rk.is_mixed_whitelist());
+        // trae：白名单并入前缀专一账号
+        let ct = rk.pool_constraints("trae").expect("trae 应被约束");
+        assert!(ct.allowed.is_some_and(|a| a.contains("t1")));
+        assert_eq!(ct.dedicated.as_deref(), Some("t1"));
+        // buddy：条目作用域 + 专一在另一池 → 整体排除
+        let cb = rk.pool_constraints("buddy").expect("buddy 应返回排除约束");
+        assert!(cb.allowed.is_some_and(|a| a.is_empty()));
     }
 
     #[test]
