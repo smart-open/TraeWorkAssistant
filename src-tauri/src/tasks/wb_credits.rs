@@ -548,19 +548,27 @@ fn packages_remaining_sum(pkgs: &[Value]) -> f64 {
         .sum()
 }
 
-/// 补充包去重（纯函数，单测锁定）：code 相同跳过；code 缺失按 (name, remaining)
-/// 兜底去重；剩余 ≤ 0 不补。两遍处理（编码身份优先）：先收全部带 code 候选，
+/// 补充包去重（纯函数，单测锁定）：code 相同跳过；code 缺失按 (name, remaining,
+/// expire_ts) 兜底去重；剩余 ≤ 0 不补。两遍处理（编码身份优先）：先收全部带 code 候选，
 /// 再收无 code 候选——旧接口响应内部也可能同包出现两次（一次带 code 一次不带），
 /// 候选自身必须相互去重，否则同一真实包重复补充、Σ包明细虚高误报差额。
+/// expire_ts 参与弱键（审查问题9）：仅 (name, remaining) 会把「同名同剩余但不同
+/// 到期」的两张真实双包误判为同一张而漏补其一；双侧 expire_ts 缺省（旧接口无
+/// 到期字段）退化 None==None 等价原口径，零回归。
 fn dedup_supplement_candidates(existing: &[Value], candidates: Vec<Value>) -> Vec<Value> {
     fn code_of(p: &Value) -> Option<&str> {
         p.get("code").and_then(Value::as_str).filter(|c| !c.is_empty())
     }
     fn name_key(p: &Value) -> String {
         format!(
-            "{}|{:.2}",
+            "{}|{:.2}|{}",
             p.get("name").and_then(Value::as_str).unwrap_or(""),
-            p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0)
+            p.get("remaining").and_then(Value::as_f64).unwrap_or(0.0),
+            // Option 形式参与键：缺省统一 "none"，有值用秒（两侧同缺 → 同键，原口径）
+            p.get("expire_ts")
+                .and_then(Value::as_i64)
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "none".to_string())
         )
     }
     fn usable(p: &Value) -> bool {
@@ -1625,6 +1633,32 @@ mod wb_credits_tests {
         assert_eq!(out.len(), 2, "只保留编码版 B 与 C");
         assert_eq!(out[0]["code"], json!("c2"));
         assert_eq!(out[1]["name"], json!("C"));
+    }
+
+    /// 弱键含 expire_ts（审查问题9 回归）：同名同剩余但不同到期的两张真实双包
+    /// 不再被 (name, remaining) 误判为同一张漏补；双侧 expire_ts 缺省退化原口径
+    #[test]
+    fn dedup_supplement_candidates_distinguishes_same_name_by_expire_ts() {
+        let existing = vec![json!({
+            "name": "裂变包", "remaining": 100.0, "expire_ts": 1_800_000_000i64
+        })];
+        let candidates = vec![
+            // 同 (name, remaining, expire_ts)：兜底去重跳过
+            json!({"name": "裂变包", "remaining": 100.0, "expire_ts": 1_800_000_000i64}),
+            // 同 (name, remaining) 但 expire_ts 不同：真实双包，保留
+            json!({"name": "裂变包", "remaining": 100.0, "expire_ts": 1_900_000_000i64}),
+            // 候选缺 expire_ts vs existing 有值：键不同，保留（宁多勿少显）
+            json!({"name": "裂变包", "remaining": 100.0}),
+        ];
+        let out = dedup_supplement_candidates(&existing, candidates);
+        assert_eq!(out.len(), 2, "不同到期的双包与缺到期候选均保留");
+        assert_eq!(out[0]["expire_ts"], json!(1_900_000_000i64));
+        assert_eq!(out[1].get("expire_ts"), None);
+        // 双侧缺 expire_ts（旧接口无到期字段形态）：退化原 (name, remaining) 口径
+        let plain_existing = vec![json!({"name": "旧包", "remaining": 50.0})];
+        let plain_candidates = vec![json!({"name": "旧包", "remaining": 50.0})];
+        let out2 = dedup_supplement_candidates(&plain_existing, plain_candidates);
+        assert!(out2.is_empty(), "双侧缺省退化原口径：同名同剩余仍去重");
     }
 
     // ── 并发取数 / SWR 缓存三态（2026-10-08 提速修订）────────────────────

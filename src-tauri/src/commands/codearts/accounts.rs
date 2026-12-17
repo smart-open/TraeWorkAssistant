@@ -68,7 +68,7 @@ fn view_of(
 }
 
 /// 账号列表（脱敏；只回凭证存在徽标，AK/SK 零明文出 Rust）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_accounts_list(state: State<AppState>) -> Vec<CodeartsAccountView> {
     let accounts = load_pool(&state);
     let tokens = crate::store::docs::codearts_token_store_load(&crate::store::db(&state.data_dir));
@@ -98,7 +98,7 @@ pub fn codearts_accounts_list(state: State<AppState>) -> Vec<CodeartsAccountView
 }
 
 /// AK/SK 手工入池（幂等：同凭据稳定同 id，重复导入只更新掩码/名称）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_account_import_ak_sk(
     app: AppHandle,
     state: State<AppState>,
@@ -170,7 +170,7 @@ pub fn codearts_account_import_ak_sk(
 }
 
 /// 改名 / 备注 / 分组（仅更新传入的 Some 字段；name/note 传 null 表示不改）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_account_save(
     app: AppHandle,
     state: State<AppState>,
@@ -228,7 +228,7 @@ struct ExportEntry {
 ///
 /// 这是本模块唯一回明文的命令：不含明文则备份无法迁移（OAuth 账号每次登录换新
 /// AK/SK，无法靠「重新授权」恢复同一条池记录）。前端必须先经二次确认才调用。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_accounts_export(
     state: State<AppState>,
     ids: Option<Vec<String>>,
@@ -412,7 +412,7 @@ pub struct CodeartsImportPreview {
 }
 
 /// 导入预览：解析文件并标注每条账号是否已存在、将新增哪些分组。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_accounts_import_preview(
     state: State<AppState>,
     content: String,
@@ -466,7 +466,7 @@ pub struct CodeartsImportReport {
 /// 导入账号：按 id 去重（AK/SK 账号 id 由凭据派生，天然幂等），
 /// 分组按 id 合并（保留文件中 id，保证本机分组绑定不丢）。
 /// `only`：仅导入指定下标的账号（下标为文件中 accounts 数组顺序）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_accounts_import(
     app: AppHandle,
     state: State<AppState>,
@@ -588,7 +588,7 @@ pub fn codearts_accounts_import(
 /// 争抢；锁被占（调度器同刻在跑）幂等返回 skipped 不报错。同步语义（前端按钮
 /// disabled 等结果），但阻塞段跑 spawn_blocking 线程池——续期逐账号走网络
 ///（通常数秒），同步命令跑主线程会冻结整个窗口（对齐 codearts_credits_fetch）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn codearts_credentials_refresh(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
@@ -601,7 +601,7 @@ pub async fn codearts_credentials_refresh(
 }
 
 /// 移除账号（同步清 token store / vault / 标签绑定）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_account_remove(app: AppHandle, state: State<AppState>, id: String) -> Result<(), String> {
     with_pool_mut(&state, |pool| {
         let before = pool.len();

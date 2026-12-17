@@ -38,16 +38,37 @@ function toneOf(days: number): 'red' | 'amber' | 'slate' {
 /** 长期有效哨兵时间戳（2100-01-01，与后端 pack_to_detail / CreditCell 口径一致） */
 const PERPETUAL_TS = 4102444800;
 
+/** 展示行数上限（合计恒 ≤ 30） */
+const MAX_ROWS = 30;
+/** 已知到期条目的保底配额：未知/包级条目再多也不得反向挤光全部真实到期预警
+ *  （含已过期/即将到期）——真实条目至少展示 5 行 */
+const REAL_FLOOR = 5;
+
 export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem[]; emptyHint?: string }) {
-  // expire_ts=null（上游无到期数据，issue #260）不再静默过滤——排序置末尾，
-  // 以「到期未知」段位展示（此前过滤会让「余额有值、明细缺失」完全不可见）
-  const sorted = useMemo(
-    () =>
-      [...items]
-        .sort((a, b) => (a.expire_ts ?? Number.POSITIVE_INFINITY) - (b.expire_ts ?? Number.POSITIVE_INFINITY))
-        .slice(0, 30),
-    [items],
-  );
+  // 截断算法（审查问题3 一次到位）：已知项与未知项分开处理——
+  // ① 已知项单独排序（比较器只见非 null 值，双 null 相减 NaN 消除）后截断，
+  //    被截断的恒是最远的已知到期项，不再误伤置末的「到期未知」；
+  // ② 未知条目不占截断名额、全量展示（expire_ts=null 无倒计时语义，溢出无害）；
+  // ③ 真实条目保底 REAL_FLOOR：未知/包级条目 ≥30 时反向挤光全部真实到期预警
+  //    的极端形态不得发生。各形态合计仍恒 ≤ MAX_ROWS；超限时补「另有 N 条已知
+  //    到期项未展示」提示
+  const { sorted, hiddenKnown, shownKnownCount } = useMemo(() => {
+    const known = items.filter((i): i is ExpiryItem & { expire_ts: number } => i.expire_ts != null);
+    const unknown = items.filter((i) => i.expire_ts == null);
+    known.sort((a, b) => a.expire_ts - b.expire_ts);
+    // 已知配额 = 上限 − 未知条数，但不低于保底；未知条目本身超上限时已知配额
+    // 取保底（合计可能略超 30——未知全量展示优先级高于上限恒等式，与「不占
+    // 截断名额」语义一致）
+    const knownQuota = Math.max(MAX_ROWS - unknown.length, REAL_FLOOR);
+    const shownKnown = known.slice(0, knownQuota);
+    return {
+      sorted: [...shownKnown, ...unknown],
+      hiddenKnown: known.length - shownKnown.length,
+      // 实际展示的已知条数（knownQuota 被 REAL_FLOOR 钳制时不等于 MAX_ROWS，
+      // 页脚提示须用真实值，避免「仅显示最近 30 条」与实际 5 条不符）
+      shownKnownCount: shownKnown.length,
+    };
+  }, [items]);
 
   if (sorted.length === 0) {
     return (
@@ -93,6 +114,11 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
           </div>
         );
       })}
+      {hiddenKnown > 0 && (
+        <p className="py-1.5 text-center text-xs text-slate-400">
+          另有 {hiddenKnown} 条已知到期项未展示（已显示最近 {shownKnownCount} 条已知项）
+        </p>
+      )}
     </div>
   );
 }

@@ -760,6 +760,13 @@ fn ensure_safe_asset_name(name: &str) -> Result<(), String> {
     {
         return Err(format!("资产文件名包含非法字符，已中止: {name}"));
     }
+    // 纵深防御（审查补充）：白名单字符集本身已排除 '/'、'\\' 与控制字符——
+    // 两者均非字母数字、\x00-\x1F/\x7F 亦非 is_alphanumeric，此处显式拒绝仅为
+    // 在路径语义层给出独立、明确的报错（asset_name 会参与临时目录 join 写盘，
+    // 与 validate_target 的 '/'/':' 拒绝口径统一）
+    if name.contains(['/', '\\']) || name.chars().any(|c| c.is_control()) {
+        return Err(format!("资产文件名含路径分隔符或控制字符，已中止: {name}"));
+    }
     Ok(())
 }
 

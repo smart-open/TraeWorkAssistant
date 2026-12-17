@@ -658,8 +658,10 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
       // 与 Buddy buddyKpi 循环同构）；无明细（老缓存）→ 回退账号级汇总（原实现）
       if (a.credit_packs != null) {
         for (const p of a.credit_packs ?? []) {
-          // 包计数与到期日历对齐：remaining > 0 才计（已用完不计，Buddy 同款口径）
-          if (p.remaining <= 0) continue;
+          // 包计数与到期日历对齐：remaining > 0 才计（已用完不计，Buddy 同款口径）；
+          // remaining ?? 0 统一缺失口径（审查问题7：直接 <=0 在字段缺失时条件恒假
+          // 会误计为有效包，与下方求和的 ?? 0 口径不一致）
+          if ((p.remaining ?? 0) <= 0) continue;
           packages += 1;
           // 长期有效哨兵（2100-01-01）远大于 horizon 自然排除；下限 now 排除已过期包
           if (p.expire_time > nowSec && p.expire_time <= horizon) {
@@ -733,8 +735,8 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
         // 差额求和与后端 packages_remaining_sum / 到期日历同口径：全部包计入
         //（remaining 缺失按 0，负值不剔除），仅包计数/即将到期跳过剩余 ≤ 0
         sumPkgs += p.remaining ?? 0;
-        // 包计数与到期日历对齐：remaining > 0 才计
-        if (p.remaining <= 0) continue;
+        // 包计数与到期日历对齐：remaining > 0 才计（缺失按 0，审查问题7 口径统一）
+        if ((p.remaining ?? 0) <= 0) continue;
         packages += 1;
         if (p.expire_ts != null && p.expire_ts > nowSec && p.expire_ts <= horizon) {
           expiring += p.remaining;

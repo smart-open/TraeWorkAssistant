@@ -5,14 +5,7 @@ import { Badge } from '../../components/ui';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import type { AppLocate, DoubaoRenewSummary } from '../../types';
-
-/** 续期巡检状态中文映射（对齐账号管理页；此前直接透出英文枚举） */
-const RENEW_STATUS_LABEL: Record<string, string> = {
-  ok: '有效',
-  expired: '已过期',
-  error: '异常',
-  unknown: '未探活',
-};
+import { RENEW_STATUS_LABEL } from '../../lib/doubaoRenewStatus';
 
 /** 豆包环境配置：两列布局（对齐 Trae 环境配置页）——
  *  左列「通用配置」（应用位置 / 快照设置 / 接口端点），右列「任务配置」（会话保活 / 额度巡检 / 每日签到）。 */

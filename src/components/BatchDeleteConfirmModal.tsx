@@ -1,16 +1,25 @@
 import { Modal } from './ui';
+import { ShieldAlert } from 'lucide-react';
 
-/** 批量删除二次确认：显示实际选中条目，失败项不会在确认后被静默吞掉。 */
+/**
+ * 批量删除二次确认：显示实际选中条目，失败项不会在确认后被静默吞掉。
+ * warnDeviceBinding（审查问题8，对齐单删弹框 DeleteAccountConfirmModal 口径）：
+ * 批量删除同样只清本地映射、不解 Trae 服务端账号-设备绑定——占用设备绑定配额的
+ * 账号批量删除后配额仍被占用（issue #270：超限设备全部账号不可用），须同款警示条。
+ */
 export default function BatchDeleteConfirmModal({
   open,
   names,
   busy = false,
+  warnDeviceBinding = false,
   onClose,
   onConfirm,
 }: {
   open: boolean;
   names: string[];
   busy?: boolean;
+  /** 展示服务端绑定警示条（Trae 账号删除场景；Buddy/Qoder/CodeArts 无设备绑定语义不展示） */
+  warnDeviceBinding?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -39,6 +48,15 @@ export default function BatchDeleteConfirmModal({
     >
       <div className="space-y-2 text-sm">
         <p>即将删除已选择的 {names.length} 个账号，操作不可撤销。</p>
+        {warnDeviceBinding && (
+          <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-700 dark:border-amber-700/50 dark:bg-amber-900/20 dark:text-amber-300">
+            <ShieldAlert size={13} className="mt-0.5 shrink-0" />
+            <span>
+              删除仅移除本地账号与设备映射，不会解除 Trae 服务端的账号-设备绑定。若所选账号占用了一台设备的绑定配额，请先在
+              Trae 客户端解绑后再删除（设备绑定数达服务端上限会导致该设备上全部账号无法使用）。
+            </span>
+          </div>
+        )}
         <ul className="space-y-1 text-xs text-slate-500 dark:text-slate-400">
           {names.slice(0, 20).map((name, index) => (
             <li key={`${name}-${index}`} className="truncate">· {name}</li>

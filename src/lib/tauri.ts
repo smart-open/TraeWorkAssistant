@@ -888,7 +888,7 @@ export const api = {
         note: note ?? null,
         // undefined = 保持不变（null）；null/'' = 清空为未分组（''，后端 group_id="" 即未分组）
         // 此前 null 直接透传，后端 if let Some 语义保留原值——选「未分组」永远无效还假成功
-        groupId: groupId === undefined ? null : groupId || '',
+        group_id: groupId === undefined ? null : groupId || '',
       }),
     accountRemove: (id: string) => invoke('codearts_account_remove', { id }),
     /** 导出账号（ids 省略=全部；含 vault 明文 AK/SK，调用前必须二次确认） */
@@ -1084,6 +1084,13 @@ export const api = {
         codeartsTagIds?: string[] | null;
         /** CodeArts 池内调度策略（空串 = 跟随 Trae 池）；null/未传 = 保留原值 */
         codeartsStrategy?: string;
+        /** 各池账号保留剩余积分阈值（issue #91 per-pool 化，0 = 关闭本池过滤）；
+         * null/未传 = 保留原值（未设置池运行时跟随全局 dispatch_policy 值） */
+        traeReserveCredits?: number | null;
+        wbReserveCredits?: number | null;
+        qoderReserveCredits?: number | null;
+        buddyAiReserveCredits?: number | null;
+        codeartsReserveCredits?: number | null;
       },
       wbStrategy?: string,
     ) =>
@@ -1139,9 +1146,18 @@ export const api = {
         codeartsGroupIds: wbFlags?.codeartsGroupIds ?? null,
         codeartsTagIds: wbFlags?.codeartsTagIds ?? null,
         codeartsStrategy: wbFlags?.codeartsStrategy ?? null,
+        traeReserveCredits: wbFlags?.traeReserveCredits ?? null,
+        wbReserveCredits: wbFlags?.wbReserveCredits ?? null,
+        qoderReserveCredits: wbFlags?.qoderReserveCredits ?? null,
+        buddyAiReserveCredits: wbFlags?.buddyAiReserveCredits ?? null,
+        codeartsReserveCredits: wbFlags?.codeartsReserveCredits ?? null,
         wbStrategy: wbStrategy ?? null,
       }),
     poolStatus: () => invoke<PoolStatus[]>('pool_status'),
+    /** 清除某池「账号保留剩余积分」显式值，恢复跟随全局 dispatch_policy（issue #91 per-pool 化）；
+     * 返回全局生效值供回显。pool ∈ trae | buddy | qoder | buddy-ai | codearts */
+    poolReserveReset: (pool: 'trae' | 'buddy' | 'qoder' | 'buddy-ai' | 'codearts') =>
+      invoke<number>('pool_reserve_reset', { pool }),
     /** Key 组/标签约束覆盖预览（D4/D5 实时展开；{key_id: {trae, buddy, qoder, total}}） */
     keysOrgPreview: (keys: ApiKeyEntry[]) =>
       invoke<Record<string, Record<string, number>>>('api_keys_org_preview', { keys }),

@@ -6,7 +6,7 @@ use crate::state::AppState;
 use crate::tasks::codearts_credits;
 
 /// 积分查询（user_id=Some 单账号 / None 全池；fresh=true 跳过缓存）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn codearts_credits_fetch(
     state: State<'_, AppState>,
     user_id: Option<String>,
@@ -24,7 +24,7 @@ pub async fn codearts_credits_fetch(
 /// 返回 {snapshots:[...]} 包装形状——与 workbuddy/qoder 的 *_credits_history_list
 /// 同一契约（wb 侧注释「形状与 usage_fallback 读取侧一致」）；此前返裸数组，
 /// 三平台契约分裂，前端被迫按平台特判。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_credits_history_list(state: State<AppState>) -> Result<serde_json::Value, String> {
     let snapshots =
         crate::store::docs::codearts_credits_history_load(&crate::store::db(&state.data_dir));

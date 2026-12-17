@@ -66,8 +66,9 @@ export default function ExpiryTab({
         // 有包明细（刷新过积分）→ 包级口径：包数真实计数、最近到期取包级最早（排除长期有效哨兵）；
         // 无明细（老缓存）→ 回退账号级汇总口径（原实现）
         const hasPacks = a.credit_packs != null;
-        // 与 Buddy activePkgs 同口径：只计剩余 > 0 的包（后端已过滤，前端同款防御）
-        const activePkgs = (a.credit_packs ?? []).filter((p) => p.remaining > 0);
+        // 与 Buddy activePkgs 同口径：只计剩余 > 0 的包（后端已过滤，前端同款防御；
+        // remaining ?? 0 缺失口径与 Dashboard KPI 统一，审查问题7）
+        const activePkgs = (a.credit_packs ?? []).filter((p) => (p.remaining ?? 0) > 0);
         const pkgRealExpires = activePkgs
           .filter((p) => p.expire_time > 0 && p.expire_time < PERPETUAL_TS)
           .map((p) => p.expire_time);
@@ -92,8 +93,9 @@ export default function ExpiryTab({
     }
     if (scope === 'buddy') {
       for (const a of wbCredits?.accounts ?? []) {
-        // 积分包数与 KPI「积分包总数」口径对齐：只计剩余 > 0 的包（已用完不计，审查遗留修复）
-        const activePkgs = (a.packages ?? []).filter((p) => p.remaining > 0);
+        // 积分包数与 KPI「积分包总数」口径对齐：只计剩余 > 0 的包（已用完不计，
+        // 审查遗留修复；缺失按 0 与 Dashboard 口径统一）
+        const activePkgs = (a.packages ?? []).filter((p) => (p.remaining ?? 0) > 0);
         const expires = activePkgs
           .filter((p) => p.expire_ts != null && p.expire_ts > 0)
           .map((p) => p.expire_ts as number);
@@ -194,8 +196,9 @@ export default function ExpiryTab({
           // 包级明细：每个可用包一条（对齐 Buddy 展示结构：label=平台·账号·包名、kind=积分包、
           // note=「剩余 X / 总 Y」两位小数；通用/Work 维度并入 note 前缀保留信息）
           (a.credit_packs ?? []).forEach((p, i) => {
-            // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示（与 Buddy 同款防御）
-            if (p.remaining <= 0) return;
+            // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示（与 Buddy 同款
+            // 防御；缺失按 0 与 Dashboard KPI 口径统一，审查问题7）
+            if ((p.remaining ?? 0) <= 0) return;
             items.push({
               key: `trae-${a.user_id}-pack-${i}`,
               label: `Trae · ${a.name} · ${p.source}`,
@@ -229,7 +232,7 @@ export default function ExpiryTab({
         // 而 expired_ents.name 是上游原始包名，两接口名字口径不同，按名字匹配必然落空；
         // 同包 credit_packs 信息更全（剩余/总额两位小数），expired_ents 只有额度上限
         const packKeys = new Set(
-          (a.credit_packs ?? []).filter((p) => p.remaining > 0).map((p) => p.expire_time),
+          (a.credit_packs ?? []).filter((p) => (p.remaining ?? 0) > 0).map((p) => p.expire_time),
         );
         const expiredList =
           expiredEnts?.accounts.find((x) => x.user_id === a.user_id)?.expired ?? [];
@@ -251,8 +254,8 @@ export default function ExpiryTab({
         let sumPkgs = 0;
         for (const pkg of acc.packages ?? []) {
           sumPkgs += pkg.remaining ?? 0;
-          // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示
-          if (pkg.remaining <= 0) continue;
+          // 剩余积分为 0 的包（已用完）无到期提醒价值，过滤不展示（缺失按 0 口径统一）
+          if ((pkg.remaining ?? 0) <= 0) continue;
           items.push({
             // 追加 remaining 区分同名包：dedup 弱键会放行「同名不同剩余」的补充包，
             // 仅 name+expire_ts 组 key 会碰撞（issue #260 审查修复）

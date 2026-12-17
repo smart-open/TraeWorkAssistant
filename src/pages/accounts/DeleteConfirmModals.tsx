@@ -40,7 +40,7 @@ export function DeleteAccountConfirmModal({
           <ShieldAlert size={13} className="mt-0.5 shrink-0" />
           <span>
             删除仅移除本地账号与设备映射，不会解除 Trae 服务端的账号-设备绑定。若该账号占用了一台设备的绑定配额，请先在
-            Trae 客户端解绑后再删除（issue #270：设备绑定数达服务端上限会导致该设备上全部账号无法使用）。
+            Trae 客户端解绑后再删除（设备绑定数达服务端上限会导致该设备上全部账号无法使用）。
           </span>
         </div>
       </div>

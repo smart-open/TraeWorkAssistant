@@ -61,30 +61,59 @@ function walkCopy(src, dst) {
   walk(src, '');
 }
 
-/** 极简 glob（支持段内 `*` 与整段 `**`，语义对齐 Python glob.glob 的实际用法） */
+/** 极简 glob（支持段内 `*` 与整段 `**`，语义对齐 Python glob.glob recursive 的实际用法） */
 function globList(pattern) {
   const segs = pattern.replace(/\//g, '\\').split('\\');
-  // 最深的无通配符前缀作为遍历起点
+  // 最深的无通配符前缀作为遍历起点（** 属通配段，不算固定前缀）
   let fixed = 0;
   while (fixed < segs.length && !segs[fixed].includes('*')) fixed++;
   const baseDir = segs.slice(0, fixed).join('\\');
-  const re = new RegExp(
-    '^' +
-      segs
-        .map((s) =>
-          s === '**'
-            ? '(?:.+)'
-            : s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^\\\\]*'),
-        )
-        .join('\\\\') +
-      '$',
-  );
+  // 纯字面模式（无通配符）：baseDir 即目标本身（可能是单文件，不能当目录遍历）
+  if (fixed === segs.length) {
+    return existsSync(baseDir) ? [baseDir] : [];
+  }
+  // 正则构造：按 * 切段、仅对字面段转义再拼接——此前先整段转义会把 * 变 \*，
+  // 二次替换 * 时残留反斜杠，正则恒不匹配（配置 glob 资源时全部被 WARN 吞掉）。
+  // ** 整段对齐 Python recursive 语义：匹配零或多层目录，吞掉自身后的分隔符
+  //（assets\**\a.txt 同时命中 assets\a.txt 与 assets\sub\a.txt）
+  const parts = [];
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    if (s === '**') {
+      if (i === segs.length - 1) {
+        // 段尾 **（Python recursive `dir/**` 形态）：匹配 baseDir 下全部后代
+        //（含多层子目录内文件）。不能复用段中 ** 的组——段中组强制以分隔符
+        // 结尾，而 walk 产出的路径永不带尾分隔符；也不能带前导分隔符——
+        // 前驱字面段已各自追加 `\\`，重复计一个会整体失配（段尾 ** 零匹配，
+        // 资源全部被 WARN 吞掉）。不含 baseDir 本身：调用方按 basename 平铺
+        // 进 dest，命中根目录会多套一层目录
+        parts.push('[^\\\\]+(?:\\\\[^\\\\]+)*');
+      } else {
+        // 段中 **：匹配零或多层目录并吞掉自身后的分隔符
+        //（assets\**\a.txt 同时命中 assets\a.txt 与 assets\sub\a.txt）
+        parts.push('(?:[^\\\\]+(?:\\\\[^\\\\]+)*\\\\)?');
+      }
+    } else {
+      parts.push(
+        s
+          .split('*')
+          .map((lit) => lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+          .join('[^\\\\]*'),
+      );
+      if (i < segs.length - 1) parts.push('\\\\');
+    }
+  }
+  const re = new RegExp('^' + parts.join('') + '$');
   if (!existsSync(baseDir)) return [];
   const out = [];
   const walk = (dir) => {
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, ent.name);
-      if (re.test(p)) out.push(p);
+      // 目录命中跳过（审查 Low：段尾 `dir/**` 的正则会命中中间子目录本身——
+      // 调用方按 basename 平铺后同一文件既留子目录树副本又有平铺副本，且
+      // __pycache__ 之外的中间目录平铺无意义）。目录递归复用下方分支（含
+      // SKIP_DIRS 剪枝）；当前 conf bundle.resources 为空，属潜在面防御
+      if (!ent.isDirectory() && re.test(p)) out.push(p);
       if (ent.isDirectory() && !SKIP_DIRS.has(ent.name)) walk(p);
     }
   };

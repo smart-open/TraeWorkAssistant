@@ -12,7 +12,7 @@ use crate::state::AppState;
 use crate::tasks::codearts_usage;
 
 /// 每日用量增量同步（user_id=Some 单账号 / None 全池；fresh=true 强制回溯 30 天）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn codearts_usage_sync(
     state: State<'_, AppState>,
     user_id: Option<String>,
@@ -31,7 +31,7 @@ pub async fn codearts_usage_sync(
 }
 
 /// 每日用量区间查询（落库数据；date=YYYY-MM-DD；user_id/model 可选过滤）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_usage_daily_query(
     state: State<AppState>,
     start: String,
@@ -44,7 +44,7 @@ pub fn codearts_usage_daily_query(
 }
 
 /// 每日用量同步状态（是否已有落库数据 + 最早日期 + 上次同步点；看板空态引导用）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_usage_status(state: State<AppState>) -> Value {
     let db = crate::store::db(&state.data_dir);
     let min = crate::store::docs::codearts_usage_daily_min_date(&db);
@@ -82,7 +82,7 @@ pub fn codearts_usage_status(state: State<AppState>) -> Value {
 /// 会话明细（CodeArts 官方源）：官方每日用量按「天×账号×模型」聚合行模拟会话行
 /// （上游 SyncUserDailyIndicators 无会话级明细 API；列口径对齐 UsageSessionView）。
 /// 纯落库查询零网络；has_data=false 时前端展示同步引导空态。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_usage_sessions_query(
     state: State<AppState>,
     start: String,

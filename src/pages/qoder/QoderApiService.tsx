@@ -49,6 +49,13 @@ export default function QoderApiService() {
   const [qoderAccountConcurrencyLimit, setQoderAccountConcurrencyLimit] = useState(1);
   const [qoderPoolStickyTtlSecs, setQoderPoolStickyTtlSecs] = useState(300);
   const [qoderStickyTtlSecs, setQoderStickyTtlSecs] = useState(1800);
+  // Qoder 池保留积分显式值（issue #91 per-pool 化）：null = 跟随全局 dispatch_policy
+  const [qoderReserveCredits, setQoderReserveCredits] = useState<number | null>(null);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 加载自后端的显式值快照（审查 N3 修复）：保存时判定「编辑态 null + DB 显式值
+  // 在位」→ 追加 poolReserveReset 真清除（pool_set 的 None = 保留原值语义下清空
+  // 输入永远清不掉 DB 旧值）
+  const loadedQoderReserveRef = useRef<number | null>(null);
   // 账号池选择（对齐 Buddy）：null = 未自定义（fail-open 全量，显示为全选）；
   // 值域 = a.id（qd- 前缀账号 id）；分组筛选空集 = 不限分组
   const [qoderUids, setQoderUids] = useState<string[] | null>(null);
@@ -126,6 +133,9 @@ export default function QoderApiService() {
         setQoderAccountConcurrencyLimit(pf.qoder_account_concurrency_limit ?? 1);
         setQoderPoolStickyTtlSecs(pf.qoder_pool_sticky_ttl_secs ?? 300);
         setQoderStickyTtlSecs(pf.qoder_sticky_ttl_secs ?? 1800);
+        // Qoder 池保留积分回显（issue #91 per-pool 化）：null = 跟随全局（回显全局生效值）
+        setQoderReserveCredits(pf.qoder_reserve_credits ?? null);
+        loadedQoderReserveRef.current = pf.qoder_reserve_credits ?? null;
         // 空数组 = fail-open（全部自动入池）→ 视为未自定义，显示为全选（对齐 Buddy）
         setQoderUids(pf.qoder_enabled_uids?.length ? pf.qoder_enabled_uids : null);
         // 分组筛选：空 = 不限（全部参与）
@@ -133,6 +143,11 @@ export default function QoderApiService() {
         // 标签筛选：空 = 不限（与分组合取交集，D5）
         setQoderPoolTags(new Set(pf.qoder_tag_ids ?? []));
       }
+      // 全局默认保留积分（issue #91 per-pool 化）：仅作回显兜底与文案提示
+      api.apiServer
+        .dispatchPolicyGet()
+        .then((p) => setReserveCreditsGlobal(p.reserve_credits))
+        .catch(() => {});
       api.misc
         .settingsGet()
         .then((s) =>
@@ -203,6 +218,8 @@ export default function QoderApiService() {
           qoderAccountConcurrencyLimit,
           qoderPoolStickyTtlSecs,
           qoderStickyTtlSecs,
+          // issue #91 per-pool 化：null = 跟随全局（后端 None = 保留原值不覆盖语义一致）
+          ...(qoderReserveCredits !== null ? { qoderReserveCredits } : {}),
           // null = 未自定义（后端保留原值保持 fail-open）；数组 = 白名单覆盖（[] = 清空恢复全量）
           ...(qoderUids !== null ? { qoderUids } : {}),
           qoderGroupIds: Array.from(qoderPoolGroups),
@@ -210,6 +227,19 @@ export default function QoderApiService() {
         }),
         600,
       );
+      // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
+      // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除。
+      // reset 失败仅提示，不影响本次保存成功的其余字段
+      if (qoderReserveCredits === null && loadedQoderReserveRef.current !== null) {
+        try {
+          const g = await api.apiServer.poolReserveReset('qoder');
+          setReserveCreditsGlobal(g);
+          pushToast('success', `Qoder 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
+        } catch (err) {
+          pushToast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
+        }
+      }
+      loadedQoderReserveRef.current = qoderReserveCredits;
       pushToast('success', 'Qoder 上游配置已保存（服务运行中即时生效）');
       // 审查修复（H3）：保存成功后回读后端最新池配置（对齐 BuddyAiApiService.savePool 模式）——
       // 本页 poolSet 用页面加载时的 pool 旧快照原样回传 uids/strategy/groups，其他端改过的
@@ -740,6 +770,56 @@ export default function QoderApiService() {
                     className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums text-slate-700 focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
                   />
                   <span className="text-[11px] text-slate-400">ms</span>
+                </span>
+              </div>
+              {/* 账号保留剩余积分（issue #91 per-pool 化）：null = 跟随全局，随面板「保存」一并提交 */}
+              <div className="flex items-center justify-between gap-3 px-1.5 pt-1">
+                <span className="min-w-0">
+                  <span className="block text-xs text-slate-700 dark:text-zinc-200">账号保留剩余积分</span>
+                  <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                    剩余积分低于或等于该值的账号暂停参与 Qoder 池调度；0 = 关闭
+                    {qoderReserveCredits === null && reserveCreditsGlobal !== null
+                      ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                      : ''}
+                  </span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={qoderReserveCredits ?? reserveCreditsGlobal ?? 50}
+                    onChange={(e) =>
+                      // 清空 = 回置「跟随全局」而非误落 0（0 = 关闭本池过滤）；统一取整
+                      setQoderReserveCredits(
+                        e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                      )
+                    }
+                    className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums text-slate-700 focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  />
+                  <span className="text-[11px] text-slate-400">积分</span>
+                  {qoderReserveCredits !== null && (
+                    <button
+                      type="button"
+                      className="text-[11px] text-slate-400 hover:text-brand-500"
+                      title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                      onClick={() => {
+                        void (async () => {
+                          try {
+                            const g = await api.apiServer.poolReserveReset('qoder');
+                            setQoderReserveCredits(null);
+                            loadedQoderReserveRef.current = null;
+                            setReserveCreditsGlobal(g);
+                            pushToast('success', `Qoder 池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                          } catch (err) {
+                            pushToast('error', `清除失败：${String(err)}`);
+                          }
+                        })();
+                      }}
+                    >
+                      恢复跟随全局
+                    </button>
+                  )}
                 </span>
               </div>
             </div>

@@ -297,9 +297,20 @@ fn post_json(
 
 /// 解析 detail 响应 → 签到状态 + 总额度（progress.total_amount）。
 /// tasks[] 无 daily_signin 项时按未签处理（checked_in_today=false）。
+/// detail_malformed（2026-12 审查）：data 信封缺失/非对象、或 data 是对象但 tasks
+/// 键缺失/非数组——响应形态已变（维护态空载荷/上游 tasks 挪位改名），状态不可判定。
+/// run_one 据此走 fail 重试链（skip 会把维护态空载荷固化成当日 skip，当日再也签不上）；
+/// 仅「tasks 数组存在但无 daily_signin 项」才判未投放（has_signin_task=false）。
 pub fn parse_detail(body: &Value) -> Value {
     let data = body.get("data");
-    let total_amount = data
+    // ① 信封级：data 缺失或非对象 → 形态损坏（维护态空载荷/信封结构变化）
+    let data_obj = data.filter(|d| d.is_object());
+    let malformed_envelope = data_obj.is_none();
+    // ② tasks 键级：data 是对象但 tasks 缺失/非数组 → 同样形态损坏（tasks 挪位/改名）
+    let tasks = data_obj.and_then(|d| d.get("tasks")).and_then(Value::as_array);
+    let malformed_tasks = !malformed_envelope && tasks.is_none();
+    let detail_malformed = malformed_envelope || malformed_tasks;
+    let total_amount = data_obj
         .and_then(|d| d.get("progress"))
         .and_then(|p| p.get("total_amount"))
         .and_then(Value::as_i64);
@@ -310,7 +321,7 @@ pub fn parse_detail(body: &Value) -> Value {
     let mut has_signin_task = false;
     // 修复⑥：task_status（magpie 口径 2=可领取，1=未满足条件/未投放）——提交前门槛判定用
     let mut task_status: Option<i64> = None;
-    if let Some(tasks) = data.and_then(|d| d.get("tasks")).and_then(Value::as_array) {
+    if let Some(tasks) = tasks {
         for t in tasks {
             if t.get("task_kind").and_then(Value::as_str) != Some("daily_signin") {
                 continue;
@@ -339,6 +350,7 @@ pub fn parse_detail(body: &Value) -> Value {
         "checked_in_today": checked_in_today,
         "has_signin_task": has_signin_task,
         "task_status": task_status,
+        "detail_malformed": detail_malformed,
         "continuous_days": continuous_days,
         "last_checkin_date": last_checkin_date,
         "reward_amount": reward_amount,
@@ -623,6 +635,19 @@ pub fn run_one(
             return o;
         }
     };
+    // ②′ detail 形态损坏门槛（2026-12 审查）：data 信封缺失/非对象、或 tasks 键缺失/
+    // 非数组（维护态空载荷/上游 tasks 挪位改名）——状态不可判定，按 fail 进重试链。
+    // 不能折叠成 has_signin_task=false 走 skip：skip 不进重试链，维护态空载荷会被
+    // 固化成当日 skip，维护结束后当日再也签不上（fail 冷却重跑后形态恢复即正常签）
+    if detail.get("detail_malformed").and_then(Value::as_bool).unwrap_or(false) {
+        return fail(
+            "detail 响应形态异常（data 信封或 tasks 列表缺失/非对象/非数组）——\
+             服务端可能在维护或接口结构已变化，稍后重试；若客户端能手动签到，\
+             请开启代理后在豆包客户端点一次（日志会捕获并按日落库）"
+                .to_string(),
+            Some(&detail),
+        );
+    }
     let checked_in_today = detail
         .get("checked_in_today")
         .and_then(Value::as_bool)
@@ -641,14 +666,14 @@ pub fn run_one(
         });
     }
 
-    // ③′ has_signin_task 门槛（2026-12 审查 P2-4）：detail 无 daily_signin 任务项 =
-    // 未加入当前签到活动（活动组不匹配/无资格），detail 阶段即可确定性判定——此前
-    // 漏判致未投放账号 task_status=None 走旧 claim 端点发出写请求被拒，每天固定烧
-    // 1 次写请求 + 1 次提交计数，与「不做高频无效写请求」红线自相矛盾（对齐 ④
-    // task_status 门槛的 skip 口径）。
-    // 仅显式 false 才 skip：字段缺失/null 是「detail 形态变化下的未知」，按本文件
-    // ③/注释的既有原则「字段缺失 ≠ 未投放」放行走 ④ 二次判定（True→流程正常），
-    // 不把上游字段摘除误判成全员无资格
+    // ③′ has_signin_task 门槛（2026-12 审查 P2-4）：detail 有 tasks 数组但无
+    // daily_signin 任务项 = 未加入当前签到活动（活动组不匹配/无资格），detail 阶段
+    // 即可确定性判定——此前漏判致未投放账号 task_status=None 走旧 claim 端点发出写
+    // 请求被拒，每天固定烧 1 次写请求 + 1 次提交计数，与「不做高频无效写请求」红线
+    // 自相矛盾（对齐 ④ task_status 门槛的 skip 口径）。
+    // 「tasks 数组存在但无 daily_signin 项」才判未投放；信封/tasks 缺失属形态损坏，
+    // 已在 ②′ 按 fail 进重试链（不得折叠成本门槛的 skip，否则上游 tasks 挪位/改名
+    // 会让全员当日固化 skip）。True→流程正常，此门槛仅拦显式 false
     if detail.get("has_signin_task") == Some(&Value::Bool(false)) {
         return skip(
             "该账号未加入当前签到活动（detail 无 daily_signin 任务项）——\
@@ -1279,8 +1304,10 @@ fn shuffle_targets<T>(targets: &mut [T]) {
 /// 最小侵入；调度器侧无更自然挂载点——tick 粒度与 10 分钟延迟不匹配）。复查只读
 /// 不发 claim 写请求：
 /// - checked_in_today 翻 true → 补记 success（带 detail.reward_amount，看板 reward_total
-///   完整）；防护：当日已有 success/already 记录则跳过（落库保护逻辑——success 是
-///   最强事实但补记可能无 reward，不得降级覆盖既有带 reward 的成功记录）
+///   完整）。防护（2026-12 审查，record_day 合并语义放宽为「仅补 reward 空洞」）：
+///   当日已有带 reward 的 success/already → 无空洞可补不落库（此前无 reward 的补记
+///   会整行替换降级既有成功记录）；既有 success/already 但 reward 为空且本次 detail
+///   带 reward → 仅补空洞（保留原状态升级 reward）；fail/skip/无记录 → 正常补记升级
 /// - 未翻转 → 落「请打开豆包客户端点击签到领取」skip（确定性结局，不进重试链；
 ///   record_day 允许 skip 覆盖 pending 落的 fail、不回退 success）；当日不再提交由
 ///   pending 时已落的 claim_rejected 标记保证（与修复④第 1 项同一标记）
@@ -1350,20 +1377,57 @@ fn spawn_pending_recheck(
             );
             return;
         }
-        // 翻 true：补记 success。防护（落库保护逻辑）：当日已有 success/already
-        // （客户端代理捕获/重试轮已补记）则不覆盖——避免无 reward 的补记降级既有
-        // 成功记录；fail/skip/无记录才补记升级
+        // 翻 true：补记 success。防护（落库保护逻辑，record_day 合并语义放宽版）：
+        // - 当日已有 success/already 且 reward 已有值 → 无空洞可补，不落库（此前
+        //   无条件补记会让无 reward 的复查结果降级既有带 reward 的成功记录——
+        //   record_day 虽不回退 success，但 reward 字段会被最后一次写入整行替换丢掉）
+        // - 既有 success/already 但 reward 为空（代理捕获的 already 形态常无 reward）
+        //   且本次 detail 带 reward → 仅补 reward 空洞（升级不改名）
+        // - fail/skip/无记录 → 正常补记升级为 success
         let f = crate::doubao_checkin_results::load(&data_dir);
-        let already_recorded = f
+        let prev = f
             .days
             .get(&day)
             .and_then(|d| d.accounts.get(&uid))
-            .map(|p| matches!(p.status.as_str(), "success" | "already"))
-            .unwrap_or(false);
-        if already_recorded {
-            return;
-        }
+            .cloned();
         let reward = detail.get("reward_amount").and_then(Value::as_i64);
+        if let Some(p) = &prev {
+            if matches!(p.status.as_str(), "success" | "already") {
+                if p.reward.is_some() || reward.is_none() {
+                    return; // 无 reward 空洞可补（已有 reward，或本次也无 reward）
+                }
+                // 仅补空洞：保留原状态/原时间戳语义，仅回填 reward 字段。
+                // 残余窗口（已知权衡）：load 判定与 record_day_at 落库之间他方
+                // （代理捕获/manual）若刚落了带 reward 的 success，本写入按
+                // record_day 的 success→success 最后写入者胜整行替换——reward
+                // 同源（同账号同日 detail 的 reward_amount），数值一致的实证下
+                // 仅 updated_at 被刷新；record_day_at 进程锁+跨进程锁已把窗口
+                // 压到最小，与 doubao_checkin_results 降级路径「重读~save 间竞态」
+                // 同款已知权衡口径
+                crate::doubao_checkin_results::record_day_at(
+                    &data_dir,
+                    [(
+                        uid.clone(),
+                        p.name.clone(),
+                        p.status.clone(),
+                        reward,
+                        None,
+                        day.clone(),
+                    )],
+                    false,
+                );
+                append_history(
+                    &data_dir,
+                    json!({
+                        "ts": fs_utils::now_ts(), "kind": "checkin", "uid": uid, "ok": true,
+                        "status": "success", "reward": reward,
+                        "summary": "pending 复查：detail 确认已签，补记既有成功记录的 reward 空洞",
+                        "source": "pending-recheck",
+                    }),
+                );
+                return;
+            }
+        }
         crate::doubao_checkin_results::record_day_at(
             &data_dir,
             [(
@@ -1871,6 +1935,54 @@ mod doubao_checkin_tests {
         assert_eq!(p["has_signin_task"], false);
         let body2 = json!({"code": 0, "data": {}});
         assert_eq!(parse_detail(&body2)["has_signin_task"], false);
+    }
+
+    // ── detail_malformed（2026-12 审查：解析门控——形态损坏归 fail 重试链，
+    //    仅「tasks 数组存在但无 daily_signin 项」判未投放 skip）──
+
+    #[test]
+    fn detail_malformed_信封缺失或非对象() {
+        // data 信封缺失（维护态空载荷形态）
+        let body = json!({"code": 0});
+        let p = parse_detail(&body);
+        assert_eq!(p["detail_malformed"], true, "data 缺失应判形态损坏");
+        // data 非对象（字符串/null/数组）
+        assert_eq!(parse_detail(&json!({"code": 0, "data": "maint"}))["detail_malformed"], true);
+        assert_eq!(parse_detail(&json!({"code": 0, "data": null}))["detail_malformed"], true);
+        assert_eq!(parse_detail(&json!({"code": 0, "data": []}))["detail_malformed"], true);
+    }
+
+    #[test]
+    fn detail_malformed_tasks键缺失或非数组() {
+        // data 是对象但 tasks 键缺失（上游 tasks 挪位/改名形态）
+        let body = json!({"code": 0, "data": {"progress": {"total_amount": 100}}});
+        let p = parse_detail(&body);
+        assert_eq!(p["detail_malformed"], true, "tasks 键缺失应判形态损坏");
+        // tasks 非数组（对象/字符串）
+        assert_eq!(
+            parse_detail(&json!({"code": 0, "data": {"tasks": {}}}))["detail_malformed"],
+            true
+        );
+        assert_eq!(
+            parse_detail(&json!({"code": 0, "data": {"tasks": "gone"}}))["detail_malformed"],
+            true
+        );
+    }
+
+    #[test]
+    fn detail_malformed_空tasks数组不算损坏() {
+        // tasks 数组存在但为空 = 明确「无任务项」→ 未投放判定（has_signin_task=false），
+        // 不得误判为形态损坏走 fail 重试链
+        let body = json!({"code": 0, "data": {"tasks": []}});
+        let p = parse_detail(&body);
+        assert_eq!(p["detail_malformed"], false);
+        assert_eq!(p["has_signin_task"], false);
+        // 正常结构同样不损坏（回归防误伤）
+        let ok = parse_detail(&json!({"code": 0, "data": {"tasks": [
+            {"task_kind": "daily_signin", "task_status": 1}
+        ]}}));
+        assert_eq!(ok["detail_malformed"], false);
+        assert_eq!(ok["has_signin_task"], true);
     }
 
     // ── parse_claim_outcome（修复②：信封 code=0 ≠ 领取成功；审查 #2：幂等归 already）──

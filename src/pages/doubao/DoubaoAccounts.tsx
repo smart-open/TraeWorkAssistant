@@ -55,13 +55,7 @@ type DialogState =
 /** 对话数据备份/恢复/导出的确认弹框目标（禁 window.confirm，红线） */
 type ChatConfirm = { kind: 'backup' | 'restore' | 'export'; account: DoubaoAccountView } | null;
 
-/** 续期巡检状态中文映射（2026-12 审查 P3：此前直接透出英文枚举 ok/expired/…） */
-const RENEW_STATUS_LABEL: Record<string, string> = {
-  ok: '有效',
-  expired: '已过期',
-  error: '异常',
-  unknown: '未探活',
-};
+import { RENEW_STATUS_LABEL } from '../../lib/doubaoRenewStatus';
 
 export default function DoubaoAccounts() {
   const pushToast = useAppStore((s) => s.pushToast);
@@ -983,6 +977,16 @@ export default function DoubaoAccounts() {
                           对话已备份
                         </div>
                       )}
+                      {/* 备份中断残留（2026-12 审查）：唯一数据滞留 <uid>.bak 自动恢复失败，
+                          琥珀徽标提示可手工恢复（防用户以为无备份） */}
+                      {!chatdataInfos[a.user_id]?.backed && chatdataInfos[a.user_id]?.orphaned_bak && (
+                        <div
+                          className="mt-1 text-amber-600 dark:text-amber-400"
+                          title={`检测到上次备份中断的残留数据（${chatdataInfos[a.user_id]?.bak_path ?? 'data/doubao_chats/<uid>.bak'}），后端自动恢复失败时可手动将其改名为同名 <uid> 目录后重试「恢复对话数据」`}
+                        >
+                          备份中断残留
+                        </div>
+                      )}
                     </td>
                     <td className="max-w-40 truncate px-3 py-2 text-xs text-slate-500" title={a.note}>
                       {a.note || '—'}
@@ -1052,10 +1056,16 @@ export default function DoubaoAccounts() {
                           title={
                             chatdataInfos[a.user_id]?.backed
                               ? `恢复对话数据备份到本机豆包（备份时间 ${chatdataInfos[a.user_id]?.backed_at ?? '—'}）`
-                              : '恢复对话数据（尚无备份，请先点击左侧备份图标）'
+                              : chatdataInfos[a.user_id]?.orphaned_bak
+                                ? '检测到备份中断残留（唯一数据滞留 <uid>.bak），后端会先尝试自动恢复后继续恢复流程'
+                                : '恢复对话数据（尚无备份，请先点击左侧备份图标）'
                           }
                           onClick={() => void doChatRestore(a)}
-                          disabled={anyBusy || chatBusyFor === a.user_id || !chatdataInfos[a.user_id]?.backed}
+                          disabled={
+                            anyBusy ||
+                            chatBusyFor === a.user_id ||
+                            (!chatdataInfos[a.user_id]?.backed && !chatdataInfos[a.user_id]?.orphaned_bak)
+                          }
                           className="btn-ghost !p-2 text-sky-600 hover:bg-sky-50 disabled:cursor-not-allowed disabled:opacity-40 dark:hover:bg-sky-500/10"
                         >
                           <ArchiveRestore size={14} />

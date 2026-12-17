@@ -453,7 +453,9 @@ export default function ApiKeysManager({
       .catch(() => {
         /* 保留空列表 */
       });
-    // 自定义上游条目（issue #269）：custom 池绑定的候选数据源
+    // 自定义上游条目（issue #269）：custom 池绑定的候选数据源。
+    // 挂载即刷新（审查问题8：绑定 custom 池但全部模型停用的警告徽标需要最新
+    // 启停状态，仅弹框内刷新在页面常驻时可能读到陈旧列表）
     api.apiServer
       .customModelsList()
       .then(setCustomModels)
@@ -569,9 +571,11 @@ export default function ApiKeysManager({
     [editBindPool],
   );
 
-  // 可见池名串（限定上游提示文案用；全部隐藏时兜底占位）
+  // 可见池名串（限定上游提示文案用；全部隐藏时兜底占位）。custom 池无应用
+  // 显隐联动（isPoolVisible 对 custom 恒 true），候选列表已含 custom 条目，
+  // 白名单区提示文案的池清单须同步列出，否则提示与候选列表口径不一致
   const visiblePoolsText =
-    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'] as CandidatePool[])
+    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'custom'] as CandidatePool[])
       .filter((p) => isPoolVisible(settings, p))
       .map((p) => POOL_TAG[p].label)
       .join(' + ') || '无可见池';
@@ -785,6 +789,16 @@ export default function ApiKeysManager({
                       {k.bind_pool === 'codearts' && <Badge tone="cyan" className="ml-1">CodeArts 池</Badge>}
                       {/* issue #269：绑定自定义上游池徽标（此前缺失，绑定成功不可见） */}
                       {k.bind_pool === 'custom' && <Badge tone="blue" className="ml-1">自定义上游池</Badge>}
+                      {/* 审查问题8（对齐 Qoder 上游未启用同口径）：绑定 custom 池但
+                          自定义上游全部停用 → 取号必失败，警告徽标提示 */}
+                      {k.bind_pool === 'custom' && customModels.length > 0 && !customModels.some((m) => m.enabled) && (
+                        <span
+                          className="ml-1 inline-flex align-middle"
+                          title="自定义上游全部停用：该 Key 的取号必失败；请到「自定义模型」面板启用至少一条上游，或改绑其他资源池"
+                        >
+                          <Badge tone="amber">上游未启用</Badge>
+                        </span>
+                      )}
                       {/* §5.3 保存后校验提示：绑定 Qoder 池但上游未启用 → 警告徽标 */}
                       {k.bind_pool === 'qoder' && qoderEnabled === false && (
                         <span
@@ -957,6 +971,14 @@ export default function ApiKeysManager({
                 CodeArts「资源调度」页开启「启用 CodeArts 上游」。
               </p>
             )}
+            {/* 审查问题8（对齐 Qoder 同口径）：绑定 custom 池但自定义上游全部停用 →
+                取号必失败，弹框内即时提示 */}
+            {editBindPool === 'custom' && customModels.length > 0 && !customModels.some((m) => m.enabled) && (
+              <p className="mt-1.5 text-xs text-amber-500">
+                自定义上游当前全部停用：保存后该 Key 的取号必失败；请先到「自定义模型」面板
+                启用至少一条上游，或改绑其他资源池。
+              </p>
+            )}
           </div>
           <div>
             <div className="mb-1.5 text-xs font-medium text-slate-500">调度模式</div>
@@ -1118,7 +1140,19 @@ export default function ApiKeysManager({
               {orgPreview['buddy-ai'] ? ` · BuddyAI 国际 ${orgPreview['buddy-ai']}` : ''}
               {orgPreview.qoder ? ` · Qoder ${orgPreview.qoder}` : ''}
               {orgPreview.codearts ? ` · CodeArts ${orgPreview.codearts}` : ''}
+              {orgPreview.custom ? ` · 自定义 ${orgPreview.custom}` : ''}
               {orgPreview.total === 0 && ' ⚠ 展开为空集：该 Key 将无任何可取号账号，请调整分组/标签组合'}
+            </p>
+          )}
+          {/* issue #269 审查问题4：绑定 custom 池 + 组/标签约束时，组/标签展开只含
+              账号池账号（org_index 索引五池账号，自定义上游 cm.id 不在分组/标签体系），
+              custom 池实际被排除——总数含 custom 白名单条目但展开不含，UI 明示琥珀色
+              警告防「覆盖 N 账号非零但 custom 实际取不到」误导（回退按绑定序兜底） */}
+          {editBindPool === 'custom' && (editGroups.size > 0 || editTags.size > 0) && (
+            <p className="text-xs text-amber-500">
+              ⚠ 当前绑定了自定义上游池且勾选了分组/标签：分组/标签展开仅覆盖五池账号，
+              custom 池实际被排除（取号将回退按绑定序兜底）。如需 custom 池可取号，请勿勾选分组/标签，
+              或改用上方精确白名单勾选自定义上游条目。
             </p>
           )}
           {editKey && (editKey.daily_stats?.length ?? 0) > 0 && (

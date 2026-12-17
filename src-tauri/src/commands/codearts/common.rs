@@ -195,12 +195,12 @@ pub fn load_settings(state: &AppState) -> CodeartsSettings {
     crate::store::db(&state.data_dir).kv_get("codearts_settings")
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_settings_get(state: State<AppState>) -> CodeartsSettings {
     load_settings(&state)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_settings_set(state: State<AppState>, patch: CodeartsSettings) -> Result<(), String> {
     // 入口校验（与前端 CodeArtsSettings.tsx 同口径，L3）：此前 patch 直接落库，
     // 畸形时刻/模式会让调度器对应分支静默空转

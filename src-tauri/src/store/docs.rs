@@ -627,6 +627,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 严格版读取（审查 M3 回归）：三态——正常行解析成功、损坏行（非对象/packs
+    /// 明细损坏）显式上抛、updated_at 缺失容忍。写基线 fail-closed 依赖本语义
+    #[test]
+    fn remaining_credits_load_checked_tri_state() {
+        use serde_json::json;
+        let (dir, s) = tmp_store("rc_checked");
+
+        // ① 正常行 + 字段级缺键宽容：解析成功，缺键字段为空
+        s.rows_replace("remaining_credits", &[("u1".into(), json!({"credits": 50.0, "general": 30.0}))])
+            .unwrap();
+        // ② 非对象行（数组）→ Err 上抛：注入合法 JSON 但非对象的 data
+        s.rows_replace(
+            "remaining_credits",
+            &[("u2".into(), json!([1, 2, 3]))],
+        )
+        .unwrap();
+        let err = match remaining_credits_load_checked(&s) {
+            Err(e) => e,
+            Ok(_) => panic!("非对象行必须显式上抛，不得折默认"),
+        };
+        assert!(err.contains("u2"), "损坏行必须带 uid 定位: {err}");
+        assert!(err.contains("非对象行"), "非对象行归因: {err}");
+        // ③ packs 明细损坏 → Err 上抛（不得静默落残缺包清单）：data 本身是合法
+        // JSON 对象但 packs 内元素缺必填字段（CreditPackDetail kind/source/…）
+        s.rows_replace(
+            "remaining_credits",
+            &[("u3".into(), json!({"packs": [{"remaining": 1.0}]}))],
+        )
+        .unwrap();
+        let err = match remaining_credits_load_checked(&s) {
+            Err(e) => e,
+            Ok(_) => panic!("packs 明细损坏必须显式上抛，不得落残缺包清单"),
+        };
+        assert!(err.contains("u3") && err.contains("packs"), "packs 损坏归因: {err}");
+
+        // ④ 干净状态全量回读（重建 store，①③ 的注入行不复用）：字段与 updated_at
+        // 元数据（缺键容忍 None）
+        let (dir2, s2) = tmp_store("rc_checked_ok");
+        s2.rows_replace("remaining_credits", &[("u1".into(), json!({"credits": 50.0, "general": 30.0}))])
+            .unwrap();
+        let f = remaining_credits_load_checked(&s2).unwrap();
+        assert_eq!(f.credits.get("u1"), Some(&50.0));
+        assert_eq!(f.general.get("u1"), Some(&30.0));
+        assert!(f.packs.get("u1").is_none(), "缺 packs 键 = 未刷新，非错误");
+        assert!(f.updated_at.is_none(), "updated_at 缺键容忍（纯展示面）");
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn api_usage_buckets_roundtrip() {
         use crate::api_server::usage::{DayStats, UsageBucket, UsageFile};
@@ -1266,6 +1315,63 @@ pub fn remaining_credits_load(s: &Store) -> RemainingCreditsFile {
     }
     f.updated_at = s.kv_get::<Option<String>>("remaining_credits_updated_at");
     f
+}
+
+/// 严格版积分快照读取（审查问题2，对齐 account_cooldowns_load_checked 范式）：
+/// 读库失败或行结构损坏（非对象行 / packs 明细解析失败）一律显式上抛。凡「读基线
+/// 参与整表覆写」的写点（fetch_remaining_credits 单账号回写 /
+/// refresh_remaining_credits_impl 批量整表 save）必须用本版本——宽松版读失败折
+/// Default 空基线，整表 save 会把全部账号积分快照清空。字段级缺键是合法形态
+/// （部分刷新/旧数据），宽容保留；updated_at 元数据为纯展示面，严格读容忍
+/// （Err 折 None，不影响行数据判定）。
+pub fn remaining_credits_load_checked(s: &Store) -> Result<RemainingCreditsFile, String> {
+    let mut f = RemainingCreditsFile::default();
+    for (uid, data) in s.rows_all("remaining_credits")? {
+        if !data.is_object() {
+            return Err(format!("remaining_credits 损坏行 uid={uid}: 非对象行"));
+        }
+        let get_f = |k: &str| data.get(k).and_then(Value::as_f64);
+        let get_i = |k: &str| data.get(k).and_then(Value::as_i64);
+        if let Some(v) = get_f("credits") {
+            f.credits.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("expire_time") {
+            f.expire_times.insert(uid.clone(), v);
+        }
+        // 通用积分到期（API 网关调度口径，issue #28）；缺键 = 无到期约束/未刷新
+        if let Some(v) = get_i("general_expire_time") {
+            f.general_expire_times.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("general") {
+            f.general.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("work") {
+            f.work.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_f("total_limit") {
+            f.total_limit.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("membership_expire") {
+            f.membership_expire.insert(uid.clone(), v);
+        }
+        if let Some(v) = get_i("membership_next_billing") {
+            f.membership_next_billing.insert(uid.clone(), v);
+        }
+        // 积分包明细：宽松版解析失败跳过不阻断，严格版显式上抛（损坏明细会让
+        // 「以最新为准整体覆盖」的写侧把空/残缺包清单落库）
+        if let Some(arr) = data.get("packs").and_then(Value::as_array) {
+            let packs: Vec<crate::models::CreditPackDetail> = arr
+                .iter()
+                .map(|p| {
+                    serde_json::from_value(p.clone())
+                        .map_err(|e| format!("remaining_credits 损坏行 uid={uid} packs 明细: {e}"))
+                })
+                .collect::<Result<_, String>>()?;
+            f.packs.insert(uid.clone(), packs);
+        }
+    }
+    f.updated_at = s.kv_get::<Option<String>>("remaining_credits_updated_at");
+    Ok(f)
 }
 
 pub fn remaining_credits_save(s: &Store, f: &RemainingCreditsFile) -> Result<(), String> {

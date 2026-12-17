@@ -15,7 +15,7 @@ fn emit_event(app: &AppHandle, data_dir: &std::path::Path, ev: &serde_json::Valu
     let _ = crate::events::emit_logged(app, "codearts-checkin-progress", json!(line), Some(data_dir));
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_start(
     app: AppHandle,
     state: State<AppState>,
@@ -61,7 +61,7 @@ pub fn codearts_checkin_start(
 }
 
 /// 签到结果（近 N 天，默认 30）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_results(state: State<AppState>, days: Option<i64>) -> Vec<serde_json::Value> {
     let days = days.unwrap_or(30).clamp(1, 365);
     let cutoff = (chrono::Local::now().date_naive() - chrono::Duration::days(days))
@@ -115,7 +115,7 @@ fn delete_task_checked(name: &str) -> Result<(), String> {
 }
 
 /// 注册每日签到计划任务（任务名 `AIWorkAssistant_CodeArtsCheckin_<HHMM>`，先建后删）。
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_register(state: State<AppState>, times: Vec<String>) -> Result<(), String> {
     if times.is_empty() {
         return Err("至少需要一个触发时间（如 10:20）".into());
@@ -146,7 +146,7 @@ pub fn codearts_checkin_task_register(state: State<AppState>, times: Vec<String>
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_status() -> Vec<String> {
     let prefix = format!("{CODEARTS_TASK_PREFIX}_");
     task_names()
@@ -160,7 +160,7 @@ pub fn codearts_checkin_task_status() -> Vec<String> {
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub fn codearts_checkin_task_unregister(state: State<AppState>) -> Result<(), String> {
     let mut failed = Vec::new();
     for name in task_names() {
