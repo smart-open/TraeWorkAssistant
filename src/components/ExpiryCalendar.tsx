@@ -39,17 +39,21 @@ function toneOf(days: number): 'red' | 'amber' | 'slate' {
 const PERPETUAL_TS = 4102444800;
 
 export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem[]; emptyHint?: string }) {
-  // expire_ts=null（上游无到期数据，issue #260）不再静默过滤——排序置末尾，
-  // 以「到期未知」段位展示（此前过滤会让「余额有值、明细缺失」完全不可见）
-  const sorted = useMemo(
-    () =>
-      [...items]
-        .sort((a, b) => (a.expire_ts ?? Number.POSITIVE_INFINITY) - (b.expire_ts ?? Number.POSITIVE_INFINITY))
-        .slice(0, 30),
-    [items],
-  );
+  // expire_ts=null（上游无到期数据，issue #260）不再静默过滤——以「到期未知」段位
+  // 展示在已知项之后（此前过滤会让「余额有值、明细缺失」完全不可见）。
+  // 第四轮审查 D-M1：未知条目不参与 30 条截断——多账号场景已知项排满 30 条会把
+  // 置末的未知条目整批截掉，修复目标被静默削弱；已知项单独排序截断（比较器只
+  // 见非 null 值，双 null 的 NaN 比较结果隐患随之消除），超限补「另有 N 条」提示。
+  const { visible, hiddenKnown } = useMemo(() => {
+    const known = items
+      .filter((it) => it.expire_ts != null)
+      .sort((a, b) => a.expire_ts! - b.expire_ts!);
+    const unknown = items.filter((it) => it.expire_ts == null);
+    const shown = known.slice(0, 30);
+    return { visible: [...shown, ...unknown], hiddenKnown: known.length - shown.length };
+  }, [items]);
 
-  if (sorted.length === 0) {
+  if (visible.length === 0) {
     return (
       <p className="py-6 text-center text-xs text-slate-400">
         {emptyHint ?? '暂无到期项：待账号录入凭证并完成签到/积分查询后展示。'}
@@ -59,7 +63,7 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
 
   return (
     <div className="space-y-2">
-      {sorted.map((it) => {
+      {visible.map((it) => {
         const unknown = it.expire_ts == null;
         const perpetual = it.expire_ts != null && it.expire_ts >= PERPETUAL_TS;
         const days = it.expire_ts != null ? daysUntil(it.expire_ts) : Number.POSITIVE_INFINITY;
@@ -93,6 +97,11 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
           </div>
         );
       })}
+      {hiddenKnown > 0 && (
+        <p className="py-1 text-center text-xs text-slate-400">
+          另有 {hiddenKnown} 条已知到期项未展示（按到期时间排序取前 30 条）
+        </p>
+      )}
     </div>
   );
 }

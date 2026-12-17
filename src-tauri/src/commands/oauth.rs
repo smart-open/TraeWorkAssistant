@@ -647,6 +647,27 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
     if device_id.is_empty() || !crate::tasks::trae_checkin::is_device_limit_message(message) {
         return;
     }
+    // 第四轮审查 C-M2：签到侧上报的 device_id 可能是派生伪设备（get_device_for
+    // 的确定性派生，无 device_map 凭证条目）——伪设备 id 永不命中任何真实凭证，
+    // 原样入库会让 saturated 集对肇事账号无效（轮转仍会把已满的首凭证选给下一个
+    // 新登录，#270 在存量账号群复现）。与 credential_binding_counts 的统计口径
+    // 对齐：非凭证设备回退标记首个真实凭证（该账号的服务端绑定就在它）。
+    let marked_device = {
+        let creds = icube_device_creds();
+        match creds.first() {
+            Some(first) if !creds.iter().any(|c| c.device_id == device_id) => {
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!(
+                        "OAuth: 设备 {device_id} 非本机凭证设备（派生伪设备），绑定超限负面标记回退至首凭证 {}（与轮转统计口径一致）",
+                        first.device_id
+                    ),
+                );
+                first.device_id.clone()
+            }
+            _ => device_id.to_string(),
+        }
+    };
     let store = crate::store::db(&state.data_dir);
     let since = chrono::Local::now().format("%Y-%m-%d").to_string();
     // 原子读-改-写（kv_update 事务纪律）：签到任务可由 GUI 与 `--task-run` CLI 并发
@@ -658,11 +679,11 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
                 return Err::<bool, String>("设备负面标记存量值非对象".to_string());
             }
         };
-        if obj.contains_key(device_id) {
+        if obj.contains_key(marked_device.as_str()) {
             return Ok(false); // 幂等：已标记
         }
         obj.insert(
-            device_id.to_string(),
+            marked_device.clone(),
             serde_json::Value::String(since.clone()),
         );
         Ok(true)
@@ -671,7 +692,7 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
         fs_utils::app_log(
             &state.data_dir,
             &format!(
-                "OAuth: 设备 {device_id} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）"
+                "OAuth: 设备 {marked_device} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）"
             ),
         );
     }

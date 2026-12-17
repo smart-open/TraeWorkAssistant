@@ -569,9 +569,10 @@ export default function ApiKeysManager({
     [editBindPool],
   );
 
-  // 可见池名串（限定上游提示文案用；全部隐藏时兜底占位）
+  // 可见池名串（限定上游提示文案用；全部隐藏时兜底占位）。
+  // custom 恒可见（isPoolVisible 硬编码 true）且全局模式候选含自定义条目，一并列出
   const visiblePoolsText =
-    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts'] as CandidatePool[])
+    (['trae', 'buddy', 'qoder', 'buddy-ai', 'codearts', 'custom'] as CandidatePool[])
       .filter((p) => isPoolVisible(settings, p))
       .map((p) => POOL_TAG[p].label)
       .join(' + ') || '无可见池';
@@ -1118,7 +1119,16 @@ export default function ApiKeysManager({
               {orgPreview['buddy-ai'] ? ` · BuddyAI 国际 ${orgPreview['buddy-ai']}` : ''}
               {orgPreview.qoder ? ` · Qoder ${orgPreview.qoder}` : ''}
               {orgPreview.codearts ? ` · CodeArts ${orgPreview.codearts}` : ''}
+              {orgPreview.custom ? ` · 自定义 ${orgPreview.custom}` : ''}
               {orgPreview.total === 0 && ' ⚠ 展开为空集：该 Key 将无任何可取号账号，请调整分组/标签组合'}
+              {/* 第四轮审查 D-M2：绑定池在组/标签展开下零条目 = 该池被排除（预览
+                  说能取、实际取不到）。组/标签仅覆盖账号池（custom 条目无组织归属），
+                  绑定 custom 时展开恒不含 custom 条目——明示避免误判 */}
+              {editBindPool === 'custom' && (editGroups.size > 0 || editTags.size > 0) && (
+                <span className="block font-medium text-amber-500">
+                  ⚠ 绑定自定义池 + 组/标签约束：展开仅命中账号池账号，自定义上游不在组织维度内，custom 池实际被排除（回退按绑定序兜底取号）
+                </span>
+              )}
             </p>
           )}
           {editKey && (editKey.daily_stats?.length ?? 0) > 0 && (

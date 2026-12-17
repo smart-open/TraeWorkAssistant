@@ -384,6 +384,65 @@ fn is_day_permanent_failure(platform: &str, r: &TodayStatus) -> bool {
 /// 账号若不加节流，会在「仍有账号未到随机时刻」期间每 tick（60s）重试一次（审查修复）
 const FAIL_RETRY_COOLDOWN_SECS: i64 = 30 * 60;
 
+/// 随机模式单账号当日真实尝试上限（第四轮审查 B-M2）：结果表无法分类的持续失败
+///（trae 未分类错误、wb「频繁」类限流文案等）按 30 分钟节流放行后无封顶，上游若为
+/// 当日硬限而非 429 暂态，账号会从随机时刻起每 30 分钟真实打一次上游直到当日关闭
+///（最多 ~28 次/账号/日）。上限 = 安全兜底：达限按终态处理（settled），次日自然重置。
+/// 计数口径 = 「进入 due 待签」（filter_due 随机分支推进时机）——冷却中/未到时刻的
+/// 账号不计数，不会烧掉冷却到期后的合法补签；轮次因 busy 未实际执行会产生少量
+/// 偏高计数（保守方向：更早停手，可接受）。跨进程并发丢计数仅使上限放宽，无害。
+const RANDOM_DAILY_ATTEMPT_CAP: u32 = 6;
+
+/// 当日尝试计数读取（kv `random_attempt_counters`，{"date": "YYYY-MM-DD",
+/// "counts": {平台: {uid: n}}}）：日期与今日不一致视为新一天，返回空计数（次日
+/// 自然重置）。读失败折空（计数从 0 起，仅放宽上限，不破坏其他停手机制）。
+fn daily_attempt_counts(st: &AppState, today: &str) -> HashMap<String, HashMap<String, u32>> {
+    let v: serde_json::Value = crate::store::db(&st.data_dir).kv_get("random_attempt_counters");
+    let same_day = v.get("date").and_then(|d| d.as_str()) == Some(today);
+    if !same_day {
+        return HashMap::new();
+    }
+    v.get("counts")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(plat, uids)| {
+                    let inner: HashMap<String, u32> = uids
+                        .as_object()?
+                        .iter()
+                        .filter_map(|(uid, n)| n.as_u64().map(|n| (uid.clone(), n as u32)))
+                        .collect();
+                    Some((plat.clone(), inner))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 当日尝试计数 +1 并落盘（kv_update 事务原子写；读失败折空后写回不丢其他键——
+/// kv_update 缺键折 {} 后插入）。跨进程并发丢失个别计数仅使上限放宽，无害。
+fn bump_daily_attempt(st: &AppState, platform: &str, uid: &str, today: &str) {
+    // kv_update 事务原子写（缺键折 {} 后插入）；Err 仅记日志——计数写失败只放宽
+    // 上限，不阻塞签到主链路
+    let r = crate::store::db(&st.data_dir).kv_update("random_attempt_counters", |current| {
+        if current.get("date").and_then(|d| d.as_str()) != Some(today) {
+            *current = serde_json::json!({ "date": today, "counts": {} });
+        }
+        let n = current
+            .pointer(&format!("/counts/{platform}/{uid}"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        current["counts"][platform][uid] = serde_json::json!(n + 1);
+        Ok::<bool, &str>(true)
+    });
+    if let Err(e) = r {
+        fs_utils::app_log(
+            &st.data_dir,
+            &format!("[随机签到] 当日尝试计数写入失败（上限放宽，不影响签到）: {e}"),
+        );
+    }
+}
+
 /// 失败记录是否落在重试节流窗口内（updated_at 缺失/解析失败按不节流处理，宁多勿漏）
 fn failed_recently(r: &TodayStatus) -> bool {
     if r.status != "fail" || r.updated_at.is_empty() {
@@ -477,6 +536,7 @@ pub fn filter_due(
     all_uids: &[String],
     random_mode: bool,
 ) -> DuePlan {
+    let today = crate::checkin_results::today_key();
     let outcomes = today_outcomes(st, platform);
     let now_hm = chrono::Local::now().format("%H:%M").to_string();
     let plans = if random_mode {
@@ -521,6 +581,14 @@ pub fn filter_due(
         .map(|t| t.timestamp())
         .unwrap_or(i64::MAX);
     let mut plan = DuePlan::default();
+    // 第四轮审查 B-M2：当日尝试计数（随机模式专用；启动补签一次性入口不设限）。
+    // 达限账号按终态计（settled），不再进 due——上限即停手，次日计数重置自然恢复。
+    let attempts = if random_mode {
+        daily_attempt_counts(st, &today)
+    } else {
+        HashMap::new()
+    };
+    let mut due_this_round: Vec<String> = Vec::new();
     for uid in all_uids {
         if let Some(cd) = cooldowns.get(uid.as_str()) {
             match cooldown_verdict(cd.until, now_s, today_end_s) {
@@ -540,10 +608,10 @@ pub fn filter_due(
             if random_mode {
                 match plans.get(uid) {
                     Some(hhmm) if hhmm.as_str() > now_hm.as_str() => plan.pending += 1,
-                    _ => plan.due.push(uid.clone()),
+                    _ => due_this_round.push(uid.clone()),
                 }
             } else {
-                plan.due.push(uid.clone());
+                due_this_round.push(uid.clone());
             }
             continue;
         };
@@ -565,11 +633,30 @@ pub fn filter_due(
             }
             match plans.get(uid) {
                 Some(hhmm) if hhmm.as_str() > now_hm.as_str() => plan.pending += 1,
-                _ => plan.due.push(uid.clone()),
+                _ => due_this_round.push(uid.clone()),
             }
         } else {
-            plan.due.push(uid.clone());
+            due_this_round.push(uid.clone());
         }
+    }
+    // 当日尝试上限过滤 + 计数推进：仅对真实进入 due 的账号 +1（冷却中/未到时刻
+    // 不计数，不烧冷却到期后的合法补签）。达限账号转 settled。
+    if random_mode {
+        for uid in due_this_round {
+            let n = attempts
+                .get(platform)
+                .and_then(|m| m.get(&uid))
+                .copied()
+                .unwrap_or(0);
+            if n >= RANDOM_DAILY_ATTEMPT_CAP {
+                plan.settled += 1;
+            } else {
+                bump_daily_attempt(st, platform, &uid, &today);
+                plan.due.push(uid);
+            }
+        }
+    } else {
+        plan.due = due_this_round;
     }
     plan
 }

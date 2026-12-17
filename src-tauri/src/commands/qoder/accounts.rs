@@ -29,6 +29,9 @@ pub struct QoderAccountView {
     pub note: String,
     pub credits_balance: Option<f64>,
     pub credits_fetched_at: Option<String>,
+    /// 最早积分包到期时间（Unix 秒；issue #102 调度口径，随视图下发供前端
+    /// 池健康汇总做 expired 归因）
+    pub credits_expire_at: Option<i64>,
     /// token store 中有可用凭证
     pub has_credential: bool,
     /// token 种类徽标：pat | client | unknown（脱敏，不含 token 本体）
@@ -132,6 +135,10 @@ fn view_of(
         note: a.note.clone(),
         credits_balance: a.credits_balance,
         credits_fetched_at: a.credits_fetched_at.clone(),
+        // 第四轮审查（D-待核实1→落实）：最早积分包到期时间随视图下发（issue #102
+        // 调度口径，池健康汇总前端此前恒按无到期处理）——与 credits_balance 同批
+        // 回写，无额外 IO
+        credits_expire_at: a.credits_expire_at,
         has_credential: has_token,
         token_kind: kind,
         fingerprint: a

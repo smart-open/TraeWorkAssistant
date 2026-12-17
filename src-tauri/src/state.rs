@@ -317,10 +317,15 @@ impl AppState {
             // 回退 Settings::default()（双开关落 false）而 kv_get_raw 返回 Some，
             // 只判键缺失会漏掉损坏路径（3.8.5 审查 L1：kv 半写/手改后双开关恒关）。
             // 解析口径与 kv_get::<Settings> 一致（合法 JSON 但按 Settings 解析失败
-            // 同样回退默认，Value 口径会漏判这类行）
-            let never_configured = match crate::store::db(&self.data_dir).kv_get_raw("app_settings") {
-                None => true,
-                Some(raw) => serde_json::from_str::<Settings>(&raw).is_err(),
+            // 同样回退默认，Value 口径会漏判这类行）。
+            // 严格版读取（第四轮审查修复，与下方 trae 判定同口径）：kv_get_raw 的
+            // None 把「读库失败」与「无键」合并——读库瞬时失败（busy/锁超时）会误判
+            // 从未配置，把用户显式关闭的三个豆包开关复活。fail-closed：Err 保守跳过
+            // 回填（维持 s 现值，下次启动重试），None 才视为未配置
+            let never_configured = match crate::store::db(&self.data_dir).kv_get_raw_checked("app_settings") {
+                Err(_) => false,
+                Ok(None) => true,
+                Ok(Some(raw)) => serde_json::from_str::<Settings>(&raw).is_err(),
             };
             if never_configured {
                 s.doubao_keepalive_enabled = true;

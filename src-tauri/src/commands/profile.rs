@@ -458,13 +458,16 @@ pub fn profile_restore(
     user_id: String,
     target_app: Option<String>,
 ) -> Result<(), String> {
-    // 检查快照是否存在（按目标应用的 profiles 根目录）
-    let slot_dir = profiles_dir(&state, target_app.as_deref()).join(&user_id);
-    if !slot_dir.exists() {
-        return Err(format!("账号 {} 的登录态快照不存在", user_id));
-    }
     // uid 直接作为快照槽目录名传入 switcher，先做防路径注入校验
-    fs_utils::ensure_uid_safe(user_id.trim())?;
+    // （第四轮审查对齐 backup/delete 顺序：校验先于路径拼接，防恶意 uid 借
+    // slot_dir.exists() 做路径存在性探测）
+    let uid = user_id.trim();
+    fs_utils::ensure_uid_safe(uid)?;
+    // 检查快照是否存在（按目标应用的 profiles 根目录）
+    let slot_dir = profiles_dir(&state, target_app.as_deref()).join(uid);
+    if !slot_dir.exists() {
+        return Err(format!("账号 {} 的登录态快照不存在", uid));
+    }
     let target = normalize_target_app(target_app.as_deref());
     fs_utils::app_log(
         &state.data_dir,

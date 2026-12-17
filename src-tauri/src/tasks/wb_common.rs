@@ -1223,20 +1223,39 @@ pub fn refresh_token_once_locked(
         } else {
             let acct_uid = stale.uid.clone();
             let alt = read_auth_file(state);
+            // 归属守卫（第四轮审查 C-M1）：alt.uid 有值才做前置校验；alt.uid 为空
+            // 不再放行（auth 文件缺 uid 键且实际属他账号时，会把他人凭证刷进本
+            // 账号 store 记录）——改为刷新成功后以新 JWT uid 复核（JWT 由授权
+            // 服务签发不可篡改，与登录链路同源口径），不一致即放弃落库。
             let alt_usable = !alt.refresh_token.is_empty()
                 && alt.refresh_token != stale.refresh_token
-                && (alt.uid.is_empty() || alt.uid == acct_uid);
+                && (alt.uid == acct_uid || alt.uid.is_empty());
             if alt_usable {
                 let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
                 if let Some(n2) = &new2 {
-                    let _ = save_token_store(state, acct_id, n2);
+                    // 空 alt.uid 的归属复核：新 access_token 的 JWT uid 必须 ==
+                    // acct_uid 才落库（其余场景 alt.uid 前置校验已把关）
+                    let identity_ok = !alt.uid.is_empty()
+                        || crate::jwt::parse(&n2.access_token)
+                            .user_id
+                            .map(|u| u == acct_uid)
+                            .unwrap_or(false);
+                    if identity_ok {
+                        let _ = save_token_store(state, acct_id, n2);
+                        fs_utils::app_log(
+                            &state.data_dir,
+                            &format!(
+                                "wb: 账号 {acct_id} refresh token 被上游吊销，已换 auth 文件源重试成功（客户端侧新一代凭证仍有效，免重登）"
+                            ),
+                        );
+                        return (new2, None, None);
+                    }
                     fs_utils::app_log(
                         &state.data_dir,
                         &format!(
-                            "wb: 账号 {acct_id} refresh token 被上游吊销，已换 auth 文件源重试成功（客户端侧新一代凭证仍有效，免重登）"
+                            "wb: 账号 {acct_id} auth 文件无 uid 且换源刷新产物身份不符（JWT uid ≠ 本账号），放弃落库（保持需重登结论，防跨账号凭证错绑）"
                         ),
                     );
-                    return (new2, None, None);
                 }
                 // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
                 let _ = fail2;

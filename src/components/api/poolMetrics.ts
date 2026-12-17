@@ -319,7 +319,10 @@ export function computePoolMetrics(
         healthy: !a.needs_relogin,
         credits: a.credits_balance,
         fetchedAt: a.credits_fetched_at,
-        expiresAt: null,
+        // 第四轮审查修复：接真实到期时间——QoderAccountView.credits_expire_at
+        //（issue #102 调度口径，本次起随视图下发）参与后端 selectable 到期过滤，
+        // 此前硬编码 null 使健康汇总的 expired 归因恒 0。老后端缺省 undefined
+        expiresAt: a.credits_expire_at ?? null,
       })), reserveCredits, nowMs),
       codearts: summarizeHealth(codeartsPoolAccounts.map((a) => ({
         healthy: !a.needs_relogin,

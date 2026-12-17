@@ -1958,6 +1958,8 @@ export interface QoderAccountView {
   group_id: string;
   note: string;
   credits_balance: number | null;
+  /** 最早积分包到期时刻（秒级 unix 时间戳；issue #102 调度口径，老后端缺省 undefined） */
+  credits_expire_at?: number | null;
   credits_fetched_at: string | null;
   has_credential: boolean;
   /** 共享标签 tag id 列表（老后端缺省 undefined） */

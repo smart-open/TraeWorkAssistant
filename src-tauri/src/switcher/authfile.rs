@@ -978,7 +978,10 @@ pub fn synthesize_auth_snapshot(
         }
     };
     // 合成 auth 快照含明文 token：原子落盘且 unix 创建即 0600——普通 fs::write 以
-    // umask 默认 0644 落盘，macOS 多用户机上其他用户在落盘窗口内可读明文凭证
+    // umask 默认 0644 落盘，macOS 多用户机上其他用户在落盘窗口内可读明文凭证。
+    // 第四轮审查 C-L5：写入失败必须清掉本函数 create_dir_all 建出的 dest 目录——
+    // 残留空目录会让下次合成被 L903 的 dest.exists() 拒绝（「槽位已存在快照」），
+    // 需手删才能恢复。remove 仅在目录为空时成功，不误删含历史快照的槽位
     if let Err(e) = std::fs::create_dir_all(dest.join("auth"))
         .map_err(|e| e.to_string())
         .and_then(|()| {
@@ -989,6 +992,7 @@ pub fn synthesize_auth_snapshot(
             .map_err(|e| e.to_string())
         })
     {
+        let _ = std::fs::remove_dir(&dest);
         sink.step("bootstrap", StepStatus::Warn, &format!("合成快照写入失败: {e}"));
         return None;
     }

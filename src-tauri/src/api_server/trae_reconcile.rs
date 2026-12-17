@@ -443,9 +443,10 @@ pub fn spawn_reconcile(
     // skip_full / gone 轮次同样烧掉 60s 窗。增量不丢（下次 ≥60s 后按累计差分
     // 补齐），仅回查及时性略降；跳过轮次不 insert 可让高负载下 16 槽满时同
     // session 逐请求反复进入下游检查，节流本身也是对这些场景的防抖。
-    // skip_throttle 计数直接同步落库（非 spawn+spawn_blocking）：该分支本就
-    // 在 spawn 之外、调用方（SSE 转发路径）不 await 它，同步写与下方异步路径
-    // 的线程池开销同量级，抽样计数反而损失可观测精度
+    // skip_throttle 计数经 tokio::spawn + spawn_blocking 异步落库（与下方 skip_full
+    // 路径同构）：bump_stat 内部 kv_update 是同步 SQLite 写，直接在调用线程执行会
+    // 阻塞 SSE 转发路径，故包 spawn_blocking 让写库跑在线程池（第四轮审查对齐
+    // 注释与实现——原注释称「直接同步落库」与实际不符）
     let throttled = {
         let mut m = LAST_QUERY_AT
             .get_or_init(|| std::sync::Mutex::new(Default::default()))

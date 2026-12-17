@@ -68,15 +68,23 @@ function globList(pattern) {
   let fixed = 0;
   while (fixed < segs.length && !segs[fixed].includes('*')) fixed++;
   const baseDir = segs.slice(0, fixed).join('\\');
+  // 组装正则：先按 `*` 切段、仅对字面段转义，再用字符类接回。不能对整段转义
+  // 后再替换 `*`——`*` 被转义成 `\*` 后替换会残留转义反斜杠（正则恒不匹配，
+  // 2026-12-16 第四轮审查实测发现）。`**` = 零或多级目录（对齐 glob recursive
+  // 语义）：非首段时连同前导分隔符一起进可选组，其后段保留必选分隔符，
+  // 使 `dir/**/*.ext` 也能命中零级目录形态 `dir/x.ext`。
   const re = new RegExp(
     '^' +
       segs
-        .map((s) =>
-          s === '**'
-            ? '(?:.+)'
-            : s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^\\\\]*'),
-        )
-        .join('\\\\') +
+        .map((s, i) => {
+          if (s === '**') return i === 0 ? '(?:.+\\\\)?' : '(?:\\\\.+)?';
+          const body = s
+            .split('*')
+            .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+            .join('[^\\\\]*');
+          return (i === 0 ? '' : '\\\\') + body;
+        })
+        .join('') +
       '$',
   );
   if (!existsSync(baseDir)) return [];

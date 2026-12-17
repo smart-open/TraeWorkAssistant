@@ -730,9 +730,14 @@ pub async fn codearts_oauth_login(
                     }
                 }
             } else if matches!(gate, CallbackGate::TicketMismatch) {
-                // ticket_id 与本次登录不一致：旧授权页残留回调或伪造注入，不消费会话
-                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（ticket_id 不匹配），拒绝换取");
-                emit_done(false, "", "", "回调校验失败（ticket_id 不匹配），请重新发起登录");
+                // ticket_id 与本次登录不一致：旧授权页残留回调或伪造注入，不消费会话。
+                // 第四轮审查 C-L2：仅记日志不占终态、不 stop——终止动作会杀死当前
+                // 进行中的新登录（旧标签页延迟回调到达时新会话正在等待授权，用户
+                // 无故看到登录失败）；新会话看门狗超时自行收敛
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调校验失败（ticket_id 不匹配），拒绝换取（当前登录会话不受影响，继续等待）");
+                // 不刷 last_active：旧回调不能为看门狗续命
+                return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
+                    .into_response();
             } else {
                 let msg = params.get("error_description").cloned().unwrap_or_else(|| "授权未返回 code".into());
                 emit_done(false, "", "", &msg);

@@ -844,8 +844,7 @@ fn run_task(
             // Err 重试自愈）。冷却 ≤10min，60s tick 重跑时自然到期补打
             const LONG_COOLDOWN_TYPES: [&str; 6] =
                 ["SessionDead", "AuthRejected", "DeviceSigned", "PlanLimit", "NoJwt", "BadJwt"];
-            let now_ts = chrono::Utc::now().timestamp();
-            // 冷却表读取（三审对齐 random_checkin 同口径）：严格版 Err（读库失败/
+            let now_ts = chrono::Utc::now().timestamp();            // 冷却表读取（三审对齐 random_checkin 同口径）：严格版 Err（读库失败/
             // 损坏行）落日志后降级宽松读——宽松读会静默折掉损坏行的永久冷却账号，
             // 本轮被真实重签一次（失败后写回冷却自愈，代价是多打一次真实请求）；
             // 只读判定点不写回，降级不破坏写链，一次瞬态读失败不停止整轮调度
@@ -863,6 +862,29 @@ fn run_task(
                 };
             let mut skipped_cooldown = 0usize;
             let mut skipped_transient = 0usize;
+            // 第四轮审查 M-1：PlanLimit 取早修复（min(12h, 次日北京04:00)）使长冷却
+            // 可能落在**当日**内到期（白天命中 12h 上限生效 → until≈当日22:00）。
+            // 这类「当日可自愈」冷却不能按 LONG 静默剔除——若剔除后 active 为空，
+            // 空轮 Ok 载荷无 skipped 键会被 tick mark_run 关当日，冷却到期后的
+            // 重试窗口被关死、当日积分丢失（与「PlanLimit 取早」修复相互抵消）。
+            // 判定边界 = 北京时**下一个自然日零点**（调度日结束点），不能用
+            // next_0400：北京 00:00–03:59 深夜命中时 until=当日04:00 恰等于翻牌点，
+            // 仍属当日窗口内到期；按日终算必须再等一整轮——次日轮 PlanLimit 已
+            // 翻牌重签，04:00 前 3.5h 的等待是正确行为非漏签。
+            let next_local_midnight = {
+                // 东八固定偏移（与 pool::next_0400 同源口径，不依赖宿主时区）
+                let local = now_ts + 8 * 3600;
+                let day_start = local - (local % 86_400);
+                (day_start + 86_400) - 8 * 3600
+            };
+            let mut skipped_today_heal = 0usize;
+            let next_local_midnight_local = {
+                use chrono::TimeZone;
+                chrono::FixedOffset::east_opt(8 * 3600)
+                    .and_then(|tz| tz.timestamp_opt(next_local_midnight, 0).single())
+                    .map(|d| d.format("%H:%M").to_string())
+                    .unwrap_or_else(|| "次日 04:00".into())
+            };
             let active: Vec<_> = round_accounts
                 .into_iter()
                 .filter(|a| match a.user_id.as_deref().and_then(|uid| cooled.get(uid)) {
@@ -870,8 +892,14 @@ fn run_task(
                         skipped_cooldown += 1;
                         if !LONG_COOLDOWN_TYPES.contains(&e.error_type.as_str()) {
                             skipped_transient += 1;
+                            false
+                        } else if e.error_type == "PlanLimit" && e.until <= next_local_midnight {
+                            // 当日可到期 PlanLimit：计入「待补打」，防空轮 mark_run
+                            skipped_today_heal += 1;
+                            false
+                        } else {
+                            false
                         }
-                        false
                     }
                     _ => true,
                 })
@@ -940,6 +968,18 @@ fn run_task(
                     "{skipped_transient} 个账号瞬时冷却中（≤10min 自愈），本轮跳过待补打"
                 ));
                 v["skipped_transient_cooldown"] = json!(true);
+                return Ok(v);
+            }
+            // 第四轮审查 M-1：当日可到期 PlanLimit（取早修复的同日窗口）待补打——
+            // 不 mark_run 防空轮关当日（连击复位，冷却到期后自然补签）、静默
+            // （与 pending_random 同理，白天窗口会持续数小时），到达期后下一
+            // tick 正常补打。skipped_pending_random 键走 tick 既有分支
+            if skipped_today_heal > 0 && retryable == 0 {
+                let mut v = done.clone();
+                v["skipped"] = json!(format!(
+                    "{skipped_today_heal} 个账号套餐额度冷却中（当日 {next_local_midnight_local} 前到期），本轮跳过待补打"
+                ));
+                v["skipped_pending_random"] = json!(true);
                 return Ok(v);
             }
             Ok(done)

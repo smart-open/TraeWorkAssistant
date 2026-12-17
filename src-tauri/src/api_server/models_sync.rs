@@ -136,15 +136,32 @@ fn backfill_functions(mut list: Vec<ModelOption>) -> (Vec<ModelOption>, bool) {
 /// 读取模型列表；kv 缺失或为空时写入默认列表。
 /// SQLite 化（P2）：data/api_models.json → kv `api_models`（热路径单行 SELECT+解析，
 /// 替代原 mtime 解析缓存；旧根路径兼容迁移由启动迁移器完成）。
+/// 读库失败 fail-closed（第四轮审查修复，R1 纪律）：宽松版 kv_get 把读失败折成
+/// 空 Vec，判空成立会把用户同步落库的模型列表（含 rate/context/function 运营
+/// 字段与官网新增项）整键覆写为内置默认——持久丢失，需手动同步才恢复。现改
+/// get_or_load_fallible：读失败不缓存失败结果、沿用旧快照（即使已过期）或仅
+/// 内存返回默认（fallback 不落盘），破坏性覆写不再发生。
 pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
     // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取
-    super::config_cache::get_or_load(data_dir, "api_models", || {
-        load_models_uncached(data_dir)
-    })
+    super::config_cache::get_or_load_fallible(
+        data_dir,
+        "api_models",
+        || load_models_uncached(data_dir),
+        default_models,
+    )
 }
 
-fn load_models_uncached(data_dir: &Path) -> Vec<ModelOption> {
-    let list: Vec<ModelOption> = crate::store::db(data_dir).kv_get("api_models");
+fn load_models_uncached(data_dir: &Path) -> Result<Vec<ModelOption>, String> {
+    let raw = crate::store::db(data_dir)
+        .kv_get_raw_checked("api_models")
+        .map_err(|e| e.to_string())?;
+    let list: Vec<ModelOption> = match raw {
+        // 键缺失 = 从未配置，落默认（正常首装路径，非读失败）
+        None => Vec::new(),
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|e| format!("api_models 解析失败: {e}"))?
+        }
+    };
     if !list.is_empty() {
         // 历史数据兼容：存量条目 function 为空 → 一次性回填写回（见 backfill_functions）；
         // 写库失败不阻塞读取（下次启动重试）。无需 invalidate：loader 返回值即本轮缓存内容
@@ -156,13 +173,13 @@ fn load_models_uncached(data_dir: &Path) -> Vec<ModelOption> {
                 fs_utils::app_log(data_dir, "模型目录历史数据兼容：已回填 function 视图字段");
             }
         }
-        return upgraded;
+        return Ok(upgraded);
     }
     let defaults = default_models();
     if let Err(e) = crate::store::db(data_dir).kv_set("api_models", &defaults) {
         fs_utils::app_log(data_dir, &format!("模型列表默认配置写入失败: {e}"));
     }
-    defaults
+    Ok(defaults)
 }
 
 /// 官方模型内部黑名单（非用户可见的 agent/内部配置）
