@@ -42,14 +42,11 @@ const CLAIM_REWARD_KEYS: [&str; 10] = [
     "gained", "credits", "amount",
 ];
 
-/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态与失败类型。
-/// statuses: uid -> success/already/fail；error_types: 仅失败且分类非 Unknown 时登记
-///（SessionDead=JWT 被吊销为永久失效，AuthRejected=服务端拒绝认证（#128）同为永久，
-/// DeviceSigned=设备当日去重次日解除，重试轮据此排除）。
+/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态。statuses: uid ->
+/// success/already/fail（失败类型经事件 error_type 字段外传，命令层自建表登记）。
 #[derive(Default)]
 pub struct RoundOutcome {
     pub statuses: HashMap<String, &'static str>,
-    pub error_types: HashMap<String, String>,
 }
 
 // ── HTTP 层（对齐 python _build_headers / _http_post）──────────────────────
@@ -423,6 +420,10 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         let _ = crate::store::docs::account_cooldowns_save(&store, &data);
         return;
     }
+    // 取时统一（docker 批审查修复）：now 在分支前取一次——原 PlanLimit 分支内取
+    // 第一次、until 行取第二次，两次之间跨过次日 04:00 翻牌点时 until 会多锁几毫秒，
+    // 与「取早」修复语义相悖（深夜白锁到 10:39）
+    let now = chrono::Utc::now().timestamp();
     let entry = if cooldown_seconds == -1 {
         CooldownEntry { error_type: error_type.into(), until: 9_999_999_999, reason: reason.into(), error_count: 0 }
     } else if error_type == "Server" || error_type == "Client" {
@@ -432,7 +433,7 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         } else {
             CooldownEntry {
                 error_type: error_type.into(),
-                until: chrono::Utc::now().timestamp() + cooldown_seconds,
+                until: now + cooldown_seconds,
                 reason: reason.into(),
                 error_count: 0,
             }
@@ -443,14 +444,13 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         // 04:00 重置，pool.rs next_0400 同源固定 UTC+8）后仍被挡在冷却外白等；
         // 白天命中 12h 更早维持原时长。DeviceSigned 已单独拨明日 00:05 不受影响
         let secs = if error_type == "PlanLimit" {
-            let now = chrono::Utc::now().timestamp();
             cooldown_seconds.min(crate::api_server::pool::next_0400(now) - now)
         } else {
             cooldown_seconds
         };
         CooldownEntry {
             error_type: error_type.into(),
-            until: chrono::Utc::now().timestamp() + secs,
+            until: now + secs,
             reason: reason.into(),
             error_count: 0,
         }
@@ -707,6 +707,7 @@ pub fn run_round(
             emit(&json!({
                 "type": "account", "index": idx, "user_id": uid, "name": name,
                 "status": "fail", "message": "未配置 jwt",
+                "error_type": "NoJwt", "cooldown_until": 9_999_999_999i64,
             }));
             round_names.insert(uid.clone(), name.clone());
             outcome.statuses.insert(uid, "fail");
@@ -831,7 +832,6 @@ pub fn run_round(
                 emit_error_type = Some(error_type);
                 let cd = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
                 emit_cooldown_until = cd.cooldowns.get(&uid_str).map(|e| e.until).or(Some(0));
-                outcome.error_types.insert(uid_str.clone(), error_type.to_string());
             }
             failed += 1;
         }

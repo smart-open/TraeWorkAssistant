@@ -25,6 +25,8 @@ interface ResultLine {
   status: 'success' | 'already' | 'skip' | 'fail';
   message?: string;
   reward?: number;
+  /** false = 后端已受理但额度未到账（P3-13）：成功行改显「额度确认中」 */
+  rewardPresent?: boolean;
 }
 
 /** 豆包 · 一键签到（参考 Trae 一键签到页：范围选择 + 账号勾选 + 逐账号结果 + 活动档期日历）。
@@ -161,7 +163,7 @@ export default function DoubaoCheckin() {
       if (!aliveRef.current) return;
       try {
         const r = (await api.doubao.checkinRun(a.user_id)) as {
-          outcome?: { status?: string; message?: string; reward?: number } | null;
+          outcome?: { status?: string; message?: string; reward?: number; reward_present?: boolean } | null;
           skipped?: string;
           probe_keepalive_error?: string | null;
         };
@@ -198,7 +200,17 @@ export default function DoubaoCheckin() {
           reward += rw;
           setLines((prev) => [
             ...prev,
-            { userId: a.user_id, name: a.name, status: st === 'already' ? 'already' : 'success', message: o?.message, reward: rw },
+            // reward_present === false（docker 批审查修复，P3-13）：额度确认中，
+            // 行内文案按 rewardPresent 分形态展示（见渲染段）；旧后端无此键时
+            // undefined 不误伤正常成功行
+            {
+              userId: a.user_id,
+              name: a.name,
+              status: st === 'already' ? 'already' : 'success',
+              message: o?.message,
+              reward: rw,
+              rewardPresent: o?.reward_present,
+            },
           ]);
         }
       } catch (err) {
@@ -478,7 +490,12 @@ export default function DoubaoCheckin() {
                     <span className="font-medium">{l.name}</span>
                     <span className="text-slate-500">
                       {l.status === 'success'
-                        ? `签到成功${l.reward ? ` · +${l.reward.toLocaleString()} 额度` : ''}`
+                        ? l.rewardPresent === false
+                          ? // P3-13：额度未到账（上游异步确认）——明示确认中而非伪装纯成功。
+                            // 不拼接 l.message（第4轮审查 FM-2）：后端该形态 message 恒为
+                            // 同文案，拼接会输出「…确认中（签到已提交，额度确认中）」自我重复
+                            '签到已提交，额度确认中'
+                          : `签到成功${l.reward ? ` · +${l.reward.toLocaleString()} 额度` : ''}`
                         : l.status === 'already'
                           ? '今天已签过（幂等跳过，计成功）'
                           : l.status === 'skip'

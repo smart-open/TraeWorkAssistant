@@ -706,7 +706,24 @@ pub async fn codearts_oauth_login(
                 // 不影响本地进行中的登录会话
                 return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
                     .into_response();
+            } else if matches!(gate, CallbackGate::NoCode)
+                && !params.contains_key("error")
+                && !params.contains_key("error_description")
+            {
+                // 纯裸 GET（无 code 且无 error/error_description；docker 批审查修复，
+                // 可用性 DoS）：探针/本机端口扫描/浏览器预取此前落入下方终态分支，
+                // 消耗 done_once 终态令牌 + stop_loopback——任意本机进程对回环端口
+                // GET 即可杀死进行中登录。改为仅落日志 + 重定向结果页：不消耗令牌、
+                // 不停回环、不刷看门狗活动时间戳（gate 判定已在上方排除续命）；
+                // 会话由真实回调或 5 分钟空闲看门狗超时自然收敛
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调无 code/error 参数（探针或扫描），忽略该请求");
+                return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
+                    .into_response();
             } else {
+                // 带授权端 error/error_description 的真实失败回调（对抗审查修复：
+                // callback_gate 只看 code 参数，error 形态同归 NoCode——若无本判定
+                // 会被上方裸 GET 分支吞掉，用户要等 5 分钟看门狗才见失败）维持原
+                // 终态语义：emit_done(false) 立即反馈 + 停回环
                 let msg = params.get("error_description").cloned().unwrap_or_else(|| "授权未返回 code".into());
                 emit_done(false, "", "", &msg);
             }

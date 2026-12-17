@@ -92,6 +92,18 @@ pub(crate) struct DoubaoAccountPool {
     /// 最近一次 KeepAlive 保活时间（池级：保活由豆包客户端对当前登录会话统一滑动续期）
     #[serde(default)]
     pub last_keepalive_at: Option<String>,
+    /// vault 降级哨兵（docker 批审查修复）：load_pool 读 vault 任一账号失败时置位
+    /// ——此刻内存池的凭证 None 不是「用户显式清空」而是「读不到」，save_pool 清除
+    /// 分支见哨兵必须拒绝执行，否则「load 时故障、save 时恢复」窗口内会把 vault 中
+    /// 真实凭证当显式清空误删。
+    /// 必须 serde(default) 而非 skip（对抗审查 High 修复）：三条任务回写链
+    /// （doubao_checkin persist_outcomes / doubao_quota / doubao_session）经
+    /// to_value→from_value 往返池结构——skip 会让哨兵在往返中静默归零，任务链面
+    /// 防线整体失效。default 只保证缺键时取 false；to_value 会带上真值，往返保留。
+    /// 该字段仅存内存 Value 往返（doubao_pool_save 只落 accounts 行与 meta kv），
+    /// 不会持久化到磁盘
+    #[serde(default)]
+    pub(crate) vault_degraded: bool,
 }
 
 /// 前端合并视图：快照槽（profiles_doubao/<uid>/）+ 账号池别名 + 当前账号标记
@@ -154,8 +166,29 @@ fn profiles_root(state: &State<AppState>) -> PathBuf {
 /// 保活/对话备份按无 sessionid 跳过），编辑弹框可手动重新录入。
 pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
     let mut pool = crate::store::docs::doubao_pool_load(&crate::store::db(&state.data_dir));
+    // vault 降级哨兵（docker 批审查修复）：任一账号 vault 读失败置位，save_pool
+    // 清除分支见哨兵拒绝执行——防「load 时故障（凭证折 None）、save 时恢复」
+    // 窗口内把 vault 中真实凭证误当「用户显式清空」删除
+    let mut vault_degraded = false;
     for a in pool.accounts.iter_mut() {
-        let Some(sec) = crate::vault::ns_get(&state.data_dir, "doubao", &a.user_id) else {
+        let sec = match crate::vault::ns_get_checked(&state.data_dir, "doubao", &a.user_id) {
+            Ok(sec) => sec,
+            Err(e) => {
+                vault_degraded = true;
+                // app_log_once（第4轮审查 L2）：vault 持续故障时本函数被页面刷新/
+                // 保存/保活回写高频调用，逐账号逐调用普通 app_log 会按账号数刷屏；
+                // 消息含 uid+错误文本，同账号同错误只落首条，恢复后再故障重新可见
+                crate::fs_utils::app_log_once(
+                    &state.data_dir,
+                    &format!(
+                        "[doubao] 账号 {} vault 凭证读取失败（保活/对话备份按无 sessionid 降级，保存前请刷新重载）: {e}",
+                        a.user_id
+                    ),
+                );
+                continue;
+            }
+        };
+        let Some(sec) = sec else {
             continue;
         };
         // 仅填空值：DB 明文优先（更新鲜，如迁移残留，待下次保存收敛）
@@ -181,6 +214,7 @@ pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
             }
         }
     }
+    pool.vault_degraded = vault_degraded;
     pool
 }
 
@@ -190,6 +224,14 @@ pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
 /// DB 中未收敛的明文凭证当场清空销毁）——不落库直接返回 Err，凭据仅存内存，
 /// 重新录入会话可恢复。
 pub(crate) fn save_pool(state: &AppState, pool: &DoubaoAccountPool) -> Result<(), String> {
+    // vault 降级哨兵守卫（docker 批审查修复）：本池来自 load_pool 且 vault 读失败过
+    // 时，内存池凭证 None 不可信——清除分支会把 vault 中真实凭证误删。拒绝整次保存
+    //（数据库不动，凭据安全），调用方重新 load_pool 恢复后重试
+    if pool.vault_degraded {
+        return Err(
+            "豆包账号池来自 vault 读取失败的降级加载（凭证完整性不可保证），已拒绝保存以防止凭证被误清除——请刷新页面重新加载后再保存".to_string(),
+        );
+    }
     // vault 同键 RMW 互斥（2026-12 三轮审查 P3）：本函数对 vault ns "doubao"/<uid>
     // 做 ns_get→改→ns_set，与代理 campaign 回写（handler.rs 持 DOUBAO_VAULT_LOCK）
     // 写同一键——此前只有代理侧持锁，save_pool 侧裸奔丢更新。锁序 pool→vault 单向，
@@ -1310,7 +1352,7 @@ fn apply_credential(
     // ttwid 轮换等不携带新会话的抓包路径不得抹掉 checkin/quota 刚置的登录失效标记
     // （710012001 置位后会话并未恢复，标记消失会让前端「需重登」徽标闪断）。
     // 代理轮换回写同理（2026-12 审查）：客户端会话轮换回写新凭证（session_id 变化）
-    // 时清除 expired——会话已换成新一代，expored=true 滞留会让前端「需重登」徽标
+    // 时清除 expired——会话已换成新一代，expired=true 滞留会让前端「需重登」徽标
     // 误报；凭证回写进 vault 前先完成本判定（快照在 apply_credential 入口已取）
     let session_changed = acc.session_id.is_some() && pool_snapshot_session_id != acc.session_id;
     if session_changed {
@@ -2197,12 +2239,16 @@ pub fn doubao_chatdata_backup(state: State<AppState>, user_id: String) -> Result
         });
     }
     // .bak 清理失败落日志可观测（审查 D-L11）：滞留的旧备份会占磁盘且下次备份
-    // 的「备份准备」rename 会因目标已存在而失败
+    // 的「备份准备」rename 会因目标已存在而失败。NotFound 不落日志（docker 批审查
+    // 修复）：首次备份路径本就无 .bak（old_existed=false 时 remove_dir_all 恒
+    // ENOENT），原实现无条件落日志让首次成功备份误报「旧备份清理失败」误导运维
     if let Err(e) = std::fs::remove_dir_all(&bak) {
-        fs_utils::app_log(
-            &state.data_dir,
-            &format!("doubao: 旧备份清理失败（滞留 {}）: {e}", bak.display()),
-        );
+        if e.kind() != std::io::ErrorKind::NotFound {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("doubao: 旧备份清理失败（滞留 {}）: {e}", bak.display()),
+            );
+        }
     }
     fs_utils::app_log(&state.data_dir, &format!("doubao: 对话数据已备份 {user_id}（{files} 文件）"));
     append_history(&state, serde_json::json!({

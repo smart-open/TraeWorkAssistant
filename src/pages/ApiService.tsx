@@ -69,6 +69,8 @@ export default function ApiService() {
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
   // 清除冷却二次确认（重置类操作需确认弹框，禁 window.confirm）
   const [cooldownConfirm, setCooldownConfirm] = useState(false);
@@ -412,6 +414,18 @@ export default function ApiService() {
         } catch (err) {
           toast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
         }
+      }
+      // 保存成功后回读池文件快照（docker 批审查修复，H-3/M-3 同款）：页面常驻期间
+      // 他端改过池配置（含 *_reserve_credits 显式值）时，本页旧快照下次保存会原样
+      // 回传覆盖——回读保鲜 poolFile 并同步显式值快照（防下次「编辑态 null」保存
+      // 误触发 poolReserveReset 清掉他端新值；try/catch 吞错：回读失败不阻塞保存
+      // 结果，下次刷新自愈）
+      try {
+        const pf = await api.apiServer.poolList();
+        setPoolFile(pf);
+        setTraeReserveExplicit(pf.trae_reserve_credits ?? null);
+      } catch {
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
       toast('success', `账号池已更新（Trae 池${traeEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
     } catch (err) {
@@ -1063,9 +1077,13 @@ export default function ApiService() {
                         {traeReserveExplicit !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="清除本池显式值，恢复跟随全局默认"
+                            // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                            // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                            disabled={reserveResetSaving || savingPool}
                             onClick={() => {
+                              setReserveResetSaving(true);
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('trae');
@@ -1075,6 +1093,8 @@ export default function ApiService() {
                                   toast('success', `Trae 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   toast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

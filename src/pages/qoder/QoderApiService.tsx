@@ -81,6 +81,8 @@ export default function QoderApiService() {
   const ctxListSeq = useRef(0);
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   // 模型目录定时同步配置（qoder_catalog_sync_enabled/hhmm 存 app Settings，独立保存）
   const [catSync, setCatSync] = useState({ enabled: true, hhmm: '05:50' });
@@ -801,9 +803,13 @@ export default function QoderApiService() {
                   {qoderReserveCredits !== null && (
                     <button
                       type="button"
-                      className="text-[11px] text-slate-400 hover:text-brand-500"
+                      className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                       title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                      // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                      // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                      disabled={reserveResetSaving || saving}
                       onClick={() => {
+                        setReserveResetSaving(true);
                         void (async () => {
                           try {
                             const g = await api.apiServer.poolReserveReset('qoder');
@@ -813,6 +819,8 @@ export default function QoderApiService() {
                             pushToast('success', `Qoder 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                           } catch (err) {
                             pushToast('error', `清除失败：${String(err)}`);
+                          } finally {
+                            setReserveResetSaving(false);
                           }
                         })();
                       }}

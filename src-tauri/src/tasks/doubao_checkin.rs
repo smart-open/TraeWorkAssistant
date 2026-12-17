@@ -779,15 +779,23 @@ pub fn run_one(
                 .and_then(Value::as_str)
                 .map(|s| s.to_string());
             if is_success {
+                // reward_present（docker 批审查修复，P3-13 同源）：reward=None 时
+                // 「+0 额度成功」是误导——上游异步确认场景下额度未到账，不区分会让
+                // 前端把「确认中」当纯成功。message 分形态 + 结构化键供前端判定
                 return json!({
                     "uid": uid, "name": name, "status": "success",
                     "reward": reward.map(Value::from).unwrap_or(Value::Null),
+                    "reward_present": reward.is_some(),
                     "continuous_days": continuous.map(Value::from)
                         .or_else(|| detail.get("continuous_days").cloned()),
                     "total_amount": total_amount,
                     "last_checkin_date": date.map(Value::from)
                         .or_else(|| detail.get("last_checkin_date").cloned()),
-                    "message": format!("签到成功 +{} 额度", reward.unwrap_or(0)),
+                    "message": if reward.is_some() {
+                        format!("签到成功 +{} 额度", reward.unwrap_or(0))
+                    } else {
+                        "签到已提交，额度确认中".to_string()
+                    },
                     "day": day,
                 });
             }
@@ -1160,7 +1168,7 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
                     o.get("message")
                         .and_then(Value::as_str)
                         .filter(|m| !m.is_empty())
-                        .map(String::from)
+                        .map(|m| clamp_stored_message(m))
                 })
                 .flatten(),
             o.get("day").and_then(Value::as_str).unwrap_or(&today).to_string(),
@@ -1229,7 +1237,8 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
         }
     }
 
-    // ③ 运维历史（逐账号，kind="checkin"）；skip 是确定性跳过非故障，不算 ok=false
+    // ③ 运维历史（逐账号，kind="checkin"）；skip 是确定性跳过非故障，不算 ok=false。
+    // summary 同样钳制（docker 批审查修复）：运维历史与按日结果表同为无界落库面
     for o in outcomes {
         let status = o.get("status").and_then(Value::as_str).unwrap_or("fail");
         let ok = status != "fail";
@@ -1238,7 +1247,8 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
             json!({
                 "ts": fs_utils::now_ts(), "kind": "checkin", "uid": o.get("uid"), "ok": ok,
                 "status": o.get("status"), "reward": o.get("reward"),
-                "summary": o.get("message"), "source": source,
+                "summary": o.get("message").and_then(Value::as_str).map(clamp_stored_message),
+                "source": source,
             }),
         );
     }
@@ -1249,6 +1259,29 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
 /// 返回 (提交类确定性拒绝失败数, 其他失败数)。前者 = outcome 带 claim_rejected=true
 /// 的 fail（claim 被拒/确认中，run_one 已落当日「不再重试提交」标记）；后者 = 网络层/
 /// 系统错误等非确定性失败，维持调度重试链
+/// 落库文案钳制（docker 批审查修复）：500 字符截断 + 控制字符清洗 + 单行化。
+/// post_json 错误路径原样拼接的异常文案（可能含多行/控制字符/超长 body 片段）此前
+/// 无界直落按日结果表与运维历史——结果表是 365 天窗口全量反序列化的成本敏感面，
+/// 多行内容兼日志注入面。fail/skip message 与运维 history summary 双点接入
+fn clamp_stored_message(m: &str) -> String {
+    let cleaned: String = m
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let one_line = cleaned.replace(['\n', '\r'], " ");
+    let mut clamped: String = one_line.chars().take(500).collect();
+    if one_line.chars().count() > 500 {
+        clamped.push('…');
+    }
+    clamped
+}
+
 fn split_claim_rejected_fails(outcomes: &[Value]) -> (usize, usize) {
     let rejected = outcomes
         .iter()

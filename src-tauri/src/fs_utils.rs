@@ -244,6 +244,23 @@ pub fn app_log(data_dir: &Path, msg: &str) {
     }
 }
 
+/// 同一消息进程内只落一次日志（对齐 vault::log_once 口径，docker 批审查修复）：
+/// 供每请求热路径（config_cache 重载失败、org_index 读库失败）使用——「不缓存
+/// 失败结果」语义下持续故障会逐请求刷屏 + 文件 IO；仅首条落盘，恢复后再次
+/// 故障（进程重启或消息含变化变量）重新可见
+pub fn app_log_once(data_dir: &Path, msg: &str) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(msg.to_string())
+    {
+        app_log(data_dir, msg);
+    }
+}
+
 // ── F-49：响应宽容解析（信封解包 + 递归键查找）────────────────────────────
 // 官方接口字段可能被 data/result/resp/response 等包裹键任意一层包裹
 // （参考 oss-ecosystem-research.md §5.5 dig() 规范），解析层统一采用以抗字段变动。

@@ -1588,6 +1588,10 @@ pub fn doubao_pool_load(s: &Store) -> crate::commands::doubao::DoubaoAccountPool
     crate::commands::doubao::DoubaoAccountPool {
         accounts,
         last_keepalive_at: meta.get("last_keepalive_at").and_then(Value::as_str).map(String::from),
+        // vault 降级哨兵：DB 装载路径不涉及 vault 读，恒 false（仅 load_pool 检测）。
+        // 字段现带 #[serde(default)]（对抗审查 High 修复：任务链 to_value→from_value
+        // 往返必须保留哨兵），此处手工构造仍显式 false
+        vault_degraded: false,
     }
 }
 
