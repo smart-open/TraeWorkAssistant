@@ -200,6 +200,40 @@ describe('computePoolMetrics（资源总览多池摘要口径）', () => {
     expect(zero.dispatchHealth.trae).toMatchObject({ available: 0, unknown: 0, creditBlocked: 1 });
   });
 
+  it('各池保留积分 per-pool 化：本池显式值优先，未设置跟随全局（移植 main a64f0157）', () => {
+    const now = Date.parse('2026-12-03T00:00:00Z');
+    const fresh = '2026-12-02T23:00:00Z';
+    const healthWb = (id: string, credits: number | null) =>
+      ({ id, has_credential: true, credits_balance: credits, credits_fetched_at: fresh, needs_relogin: false }) as WorkBuddyAccountView;
+    // 显式值 20 < 全局 50：余额 35 在显式口径下可用（若错误跟随全局 50 则被拦截）
+    const pool = { enabled_uids: [], wb_enabled: true, wb_reserve_credits: 20 } as ApiPoolFile;
+    const m = computePoolMetrics(pool, [], [healthWb('a', 35)], [], [], [], [], [], 50, now);
+    expect(m.dispatchHealth.buddy).toMatchObject({ available: 1, creditBlocked: 0, reserveBlocked: 0 });
+    // 显式 0 = 关闭本池过滤：余额 10 仍可用（全局 50 会拦截）
+    const off = computePoolMetrics(
+      { enabled_uids: [], wb_enabled: true, wb_reserve_credits: 0 } as ApiPoolFile,
+      [], [healthWb('a', 10)], [], [], [], [], [], 50, now,
+    );
+    expect(off.dispatchHealth.buddy).toMatchObject({ available: 1, creditBlocked: 0, reserveBlocked: 0 });
+    // 未设置（缺省）跟随全局 50：余额 35 被拦截
+    const follow = computePoolMetrics(
+      { enabled_uids: [], wb_enabled: true } as ApiPoolFile,
+      [], [healthWb('a', 35)], [], [], [], [], [], 50, now,
+    );
+    expect(follow.dispatchHealth.buddy).toMatchObject({ creditBlocked: 1, reserveBlocked: 1 });
+    // Trae 池显式值同样生效（enabled_uids 命中 u1，general_credits=35，显式 40 拦截）
+    const traePool = {
+      enabled_uids: ['u1'],
+      trae_reserve_credits: 40,
+    } as ApiPoolFile;
+    const mt = computePoolMetrics(
+      traePool,
+      [trae('u1', 35, null, Date.parse(fresh) / 1000)],
+      [], [], [], [], [], [], 50, now,
+    );
+    expect(mt.dispatchHealth.trae).toMatchObject({ creditBlocked: 1, reserveBlocked: 1 });
+  });
+
   it('节点健康：Trae 快照采集时间可判定 reserve（issue #261）：新鲜=可用，陈旧=未知，缺省=未知', () => {
     const now = Date.parse('2026-12-03T00:00:00Z');
     const freshSec = Math.floor(Date.parse('2026-12-02T23:00:00Z') / 1000);

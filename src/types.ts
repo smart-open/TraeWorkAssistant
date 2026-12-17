@@ -802,6 +802,13 @@ export interface ApiPoolFile {
   codearts_group_ids?: string[];
   /** CodeArts 池标签筛选；空 = 不限 */
   codearts_tag_ids?: string[];
+  /** 各池账号保留剩余积分阈值（issue #91 per-pool 化）：剩余 ≤ 阈值的账号暂停参与本池调度；
+   * null/缺省 = 未单独设置（跟随全局 dispatch_policy.reserve_credits）；0 = 关闭本池过滤 */
+  trae_reserve_credits?: number | null;
+  wb_reserve_credits?: number | null;
+  qoder_reserve_credits?: number | null;
+  buddy_ai_reserve_credits?: number | null;
+  codearts_reserve_credits?: number | null;
 }
 
 /** 用量统计计数（按模型/账号/Key 维度，T1） */
@@ -1404,6 +1411,8 @@ export interface QoderAccountView {
   note: string;
   credits_balance: number | null;
   credits_fetched_at: string | null;
+  /** 最早积分包到期时间缓存（Unix 秒；null = 无到期信息，老后端缺省 undefined） */
+  credits_expire_at?: number | null;
   has_credential: boolean;
   /** 共享标签 tag id 列表（老后端缺省 undefined） */
   tags?: string[];

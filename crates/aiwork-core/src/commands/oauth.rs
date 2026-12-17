@@ -567,33 +567,62 @@ pub(crate) fn remove_account_synthetic_device(state: &AppState, uid: &str) {
 const DEVICE_SATURATED_KEY: &str = "oauth_device_saturated";
 
 /// 签到/积分查询命中「设备绑定上限」时调用：识别特征词后把请求设备记入负面标记。
-/// 幂等（已标记直接返回）；写入失败仅落日志（下次命中重新写入）。
+/// 幂等（先读后判：已标记的设备不再重复告警/写入，超限持续期间不刷屏）；
+/// 写入失败显式落日志留痕（下次命中重新写入）。
+/// 回退归属（移植 main a64f0157 审查 a）：签到侧上报的 device_id 多为 uid 派生
+/// 伪设备，永不命中真实凭证 → saturated 集合永远拦不住真实凭证、轮转仍会把已满
+/// 的首凭证选给新登录。与 credential_binding_counts 统计口径一致：device_id 不在
+/// 本机真实凭证集合内时回退标记首个真实凭证（服务端按真实凭证计数，绑定就在它）；
+/// 回退动作落日志留痕。本机无真实凭证时才按原样记录上报值。
 pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: &str) {
     if device_id.is_empty() || !crate::tasks::trae_checkin::is_device_limit_message(message) {
         return;
     }
     let store = crate::store::db(&state.data_dir);
-    let since = chrono::Local::now().format("%Y-%m-%d").to_string();
-    // 幂等先读（2026-12-16 审查 L-1）：已标记直接返回不进写事务——绑定超限持续
-    // 期间每次签到/积分查询都会命中本函数，此前「kv_update + 外层 marked.is_ok()
-    // 判日志」无法区分首标与幂等命中，每命中一行「已负面标记」日志刷屏。
-    // 先读仅作快速跳过；未标记才走 kv_update 原子写（仍防 GUI 与 --task-run
-    // 并发的读改写覆盖），kv_update bool 返回 true=本次写入，false=事务内竞争
-    // 判定他方已标（同样不重复告警）
-    // kv_get 失败/缺键折 Null（非对象）→ contains_key 判 false，自然进入写事务
-    if store
-        .kv_get::<serde_json::Value>(DEVICE_SATURATED_KEY)
-        .as_object()
-        .map(|o| o.contains_key(device_id))
-        .unwrap_or(false)
-    {
-        return;
+    // 先读后判（审查 b）：已标记（含回退归属键）快速跳过——幂等命中不再走
+    // kv_update 事务与告警日志，避免超限持续期间每轮签到刷屏
+    let existing: std::collections::HashMap<String, String> = store.kv_get(DEVICE_SATURATED_KEY);
+    // 归属目标：请求设备非本机真实凭证 → 回退首个真实凭证（与统计/轮转口径一致）。
+    // 告警日志只看归属键是否已标记（main 审查 M 修复：原条件含 device_id 前半恒
+    // 真——派生/伪设备永远不进标记集合，即使归属键已标记快速路径早退，日志也先
+    // 打一条，稳态下每轮命中刷屏且文案声称「回退标记」实际什么都没写）
+    let creds = icube_device_creds(&state.data_dir);
+    let is_real_cred = creds.iter().any(|c| c.device_id == device_id);
+    let target = if is_real_cred {
+        device_id.to_string()
+    } else {
+        match creds.first() {
+            Some(first) => {
+                if !existing.contains_key(&first.device_id) {
+                    // 日志脱敏（二轮复审）：device_id 打尾 8 位即可辨认，全文不进日志
+                    let mask = |d: &str| -> String {
+                        let n = d.chars().count();
+                        if n <= 8 { d.to_string() } else { format!("…{}", d.chars().skip(n - 8).collect::<String>()) }
+                    };
+                    fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "OAuth: 设备绑定上限命中 device={}（派生/伪设备，非本机凭证）——\
+                             按绑定统计口径回退标记首个真实凭证 {}",
+                            mask(device_id),
+                            mask(&first.device_id)
+                        ),
+                    );
+                }
+                first.device_id.clone()
+            }
+            None => device_id.to_string(), // 本机无真实凭证：按上报原样记录
+        }
+    };
+    if existing.contains_key(&target) {
+        return; // 已标记（快速路径）：不重复告警、不写盘
     }
-    // 原子读-改-写（kv_update 事务纪律）：签到任务可由 GUI 与 `--task-run` CLI 并发
+    let since = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // 原子读-改-写（kv_update 事务纪律）：签到任务可由 CLI 与服务进程并发
     // 执行，两段式 kv_get→kv_set 会以后写者旧快照整体覆盖丢键。
-    // 注意（二轮审查核实）：kv_update 在进闭包前会把非对象存量归一化为空对象
-    //（store 自愈语义），下方「存量值非对象」Err 分支按当前 store 实现
-    // 实际不可达——保留作防御（store 行为若变更则 fail-closed 兜底）
+    // 注（main 审查 e 如实描述）：store::kv_update 在进闭包前会把非对象存量归一化为空
+    // 对象（自愈语义），下方 Err 分支按当前实现不可达，仅作防御保留——若未来
+    // store 层去掉归一化，此处仍能 fail-closed 防整键覆写。
     let marked = store.kv_update(DEVICE_SATURATED_KEY, |v| {
         let obj = match v.as_object_mut() {
             Some(o) => o,
@@ -601,31 +630,42 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
                 return Err::<bool, String>("设备负面标记存量值非对象".to_string());
             }
         };
-        if obj.contains_key(device_id) {
-            return Ok(false); // 幂等：已标记（他方在先）
+        if obj.contains_key(&target) {
+            return Ok(false); // 幂等：已标记（并发方先写）
         }
         obj.insert(
-            device_id.to_string(),
+            target.clone(),
             serde_json::Value::String(since.clone()),
         );
         Ok(true)
     });
+    // 尾 8 位脱敏（二轮复审）：小工具函数统一走 chars 迭代，防 `&s[n-8..]` 字节
+    // 索引切片在 device_id 含多字节字符时落在 UTF-8 边界外 panic（n 来自
+    // chars().count()，与字节索引不同域）
+    let tail8 = |s: &str| -> String {
+        let n = s.chars().count();
+        if n <= 8 {
+            s.to_string()
+        } else {
+            s.chars().skip(n - 8).collect()
+        }
+    };
     match marked {
-        // Ok=写入完成。kv_update 的 bool 返回（true=本次写入/false=事务内他方已标）
-        // 在内部被消费为「是否落盘」，调用面拿不到——并发首标竞态窗口最多多打一行
-        // （状态转换时刻一次性），稳态重复已由上方先读后判挡掉
         Ok(()) => {
             fs_utils::app_log(
                 &state.data_dir,
                 &format!(
-                    "OAuth: 设备 {device_id} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）"
+                    "OAuth: 设备 …{} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）",
+                    tail8(&target)
                 ),
             );
         }
         Err(e) => {
+            // 写入失败显式留痕（审查 b）：静默会让标记丢失后轮转继续把已满凭证
+            // 选给新登录，下次命中可重新写入但故障期不可观测；设备号同样尾 8 位脱敏
             fs_utils::app_log(
                 &state.data_dir,
-                &format!("OAuth: 设备 {device_id} 负面标记写入失败（下次命中重新写入）: {e}"),
+                &format!("OAuth: 设备 …{} 负面标记写入失败（轮转暂不跳过，下次命中重试）: {e}", tail8(&target)),
             );
         }
     }
@@ -986,6 +1026,44 @@ pub fn oauth_parse_callback(
         if issued.is_some() {
             return Err("OAuth 回调缺少 loginTraceID，无法确认与本机登录请求的对应关系，已拒绝".into());
         }
+    }
+
+    // refreshToken 直传路径 CSRF 校验（移植 main a64f0157 审查 d）：无 loginTraceID
+    // 且无 authCode 的 refreshToken 直传此前完全跳过 CSRF 匹配——诱导粘贴可把
+    // 攻击者回调注入受害者账号库。对齐 loginTraceID 同强度校验：
+    // - 本机有在途会话：直传回调（老形态）同样不回传 loginTraceID/state，无从
+    //   匹配 → 拒绝（与 authCode 缺失分支同口径：新会话签发后老形态直传不被信任，
+    //   重新走「打开登录页」流程即可）
+    // - 本机无在途会话（重启后粘贴回调兜底场景）：无会话可匹配，退而要求仅显式
+    //   UI 手动粘贴动作可触发（本命令仅由前端 OAuth 登录弹框的「手动完成登录」
+    //   动作与回调粘贴入口调用，均为显式登录动作），并落审计日志留痕
+    let is_refresh_direct = auth_code.is_none()
+        && params.get("loginTraceID").or_else(|| params.get("login_trace_id")).is_none()
+        && params.get("refreshToken").or_else(|| params.get("refresh_token")).is_some();
+    if is_refresh_direct {
+        let issued = LAST_OAUTH_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.state.clone());
+        if issued.is_some() {
+            // 拒绝路径同样留痕（审查 L-1）：受理路径有审计日志而拒绝静默，伪造/重放
+            // 尝试不可观测——落日志后仍 Err 拒绝
+            fs_utils::app_log(
+                &state.data_dir,
+                "OAuth 审计：refreshToken 直传回调被拒绝（本机存在在途登录会话，回调未携带 loginTraceID，疑似伪造/重放）",
+            );
+            return Err(
+                "OAuth 直传回调校验失败：本机存在在途登录会话，但回调未携带 loginTraceID，\
+                 无法确认与本机登录请求的对应关系（可能为伪造或重放），已拒绝——\
+                 请从「打开登录页」重新走一遍授权流程"
+                    .into(),
+            );
+        }
+        fs_utils::app_log(
+            &state.data_dir,
+            "OAuth 审计：refreshToken 直传回调（无在途会话，手动粘贴兜底路径）已受理",
+        );
     }
 
     // 无在途会话 fallback 设备入口一次性选定：会话快照的 device_id 优先，缺失时

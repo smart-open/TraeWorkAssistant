@@ -1589,17 +1589,23 @@ impl ApiPool {
                 }
                 ErrKind::PlanLimit => {
                     // 套餐额度按自然日重置（Free 档每日额度，移植 main 7e2f1e9a）：
-                    // 冷却取「固定 12h」与「次日 04:00」的较早者——额度次日恢复时账号
-                    // 不必空等满 12h（22:39 命中 → 原口径锁到次日 10:39，白锁约 6.5h），
-                    // 同时永不比原口径更长（10:00 命中时 12h 更早，仍取 12h）。
-                    // 2026-12-16 审查 L-2：上游解冻时刻分支同样取 min(unfreeze, next_0400)
-                    // ——若上游给出跨过下个 04:00 的重置时刻（月度重置/解析偏移），账号
-                    // 仍会锁过额度自然日翻牌点，与 None 分支同型空锁。只影响命中账号
-                    // 本身，其余账号照常参与调度。
+                    // 缺省冷却取「固定 12h」与「次日 04:00」的较早者——额度次日恢复时
+                    // 账号不必空等满 12h（22:39 命中 → 原口径锁到次日 10:39，白锁约
+                    // 6.5h），同时 12h 上限兜底（10:00 命中时 12h 更早，仍取 12h）。
+                    // unfreeze 分支（2026-12 审查问题4 语义裁决，方案 b，移植 main
+                    // a64f0157）：上游明示解冻时刻（付费档月度重置等）优先尊重、
+                    // 不叠加 04:00 封顶——clamp_unfreeze 的 [now+60s, now+7d] 钳制
+                    // 已防解析异常钉死，「永不比缺省口径更长」的不变量仅对缺省分支
+                    // 成立，明示解冻时刻可能晚于次日 04:00 属预期行为（原 L-2 的
+                    // min(next_0400) 封顶会把付费档月度重置错锁回 04:00 反复空锁）。
+                    // 只影响命中账号本身，其余账号照常参与调度。
                     let until = match unfreeze {
                         Some(u) => {
-                            let clamped = if clamp { clamp_unfreeze(u, now) } else { u };
-                            clamped.min(next_0400(now))
+                            if clamp {
+                                clamp_unfreeze(u, now)
+                            } else {
+                                u
+                            }
                         }
                         None => (now + kind.cooldown_duration().as_secs() as i64).min(next_0400(now)),
                     };
@@ -1610,7 +1616,7 @@ impl ApiPool {
                         "action=cooldown secs={} until={} ({})",
                         until - now,
                         fmt_local_ts(until),
-                        if unfreeze.is_some() { "上游解冻时刻与次日重置取早" } else { "固定时长与次日重置取早" }
+                        if unfreeze.is_some() { "上游解冻时刻" } else { "固定时长与次日重置取早" }
                     ));
                     // P2 修复10：不重置 cb_trips——熔断记忆只应在 note_success 重置，
                     // 否则 Server 熔断记忆被非 Server 错误意外清零
@@ -3824,25 +3830,27 @@ mod tests {
                 "上限钳制 7 天: {c}"
             );
         }
-        // ④ PlanLimit 同口径：解冻时刻生效，但受次日 04:00 封顶（审查 L-2）——
-        //    断言双目标（解冻早于 04:00 取解冻；反之取 04:00），容忍执行耗时抖动。
-        //    gate（审查三轮 L-1）：target_lo > 200 才断言——若测试起始点距北京
-        //    04:00 < 200s，外层预计算与被测函数内部 now_ts() 会跨翻转点取值，
-        //    target_lo 失真（比照 retry_after 测试同款防线）
+        // ④ PlanLimit：上游明示解冻时刻优先尊重、不叠加 04:00 封顶（2026-12 审查
+        //    问题4 方案 b，移植 main a64f0157——付费档月度重置等明示解冻可能晚于
+        //    次日 04:00，属预期行为；clamp_unfreeze 的 [now+60s, now+7d] 钳制防钉死）
         pool.note_error_until("uid_a", ErrKind::PlanLimit, Some(now + 7200));
         {
             let entries = safe_lock(&pool.entries);
             let got = entries.get("uid_a").unwrap().until;
+            // 解冻早于 04:00：取解冻值（±5s 容忍执行耗时抖动）；若测试起始点距
+            // 北京 04:00 < 200s（gate，比照 retry_after 测试同款防线），外层预计算
+            // 与被测函数内部 now_ts() 会跨翻转点取值，min 断言失真则跳过
             let target_lo = (now + 7200).min(next_0400(now));
             if target_lo > 200 {
                 assert!(
-                    got >= target_lo && got <= target_lo + 70,
-                    "PlanLimit 解冻时刻封顶: got={got} lo={target_lo}"
+                    got >= target_lo - 5 && got <= (now + 7200) + 70,
+                    "PlanLimit 明示解冻时刻生效（不封顶）: got={got} lo={target_lo}"
                 );
             }
+            // 新裁决下解冻晚于 04:00 也原样尊重——仅验证不超过 clamp 上限 7d
             assert!(
-                got <= next_0400(now_ts()) + 70,
-                "PlanLimit 不得锁过下个 04:00: got={got}"
+                got <= now + 7 * 24 * 3600 + 70,
+                "PlanLimit 不得超 clamp 上界: got={got}"
             );
         }
     }

@@ -1200,11 +1200,21 @@ pub fn fetch_remaining_credits(state: &AppState, user_id: String) -> Result<f64,
     // try_lock fail-fast（2026-12-16 三轮审查 M-1）：调用方是 admin 桥接命令（UI
     // 单账号「刷新积分」按钮），批量 impl 持锁做分钟级逐账号扫描期间，阻塞等待
     // 会表现为前端请求长时间无响应乃至超时——竞争时立即报「忙」返回。正确性
-    // 无损：批量轮本身会刷新该账号（本轮结果随即落库回写池），UI 稍后重试即可
-    let _refresh_guard = REFRESH_CREDITS_LOCK
+    // 无损：批量轮本身会刷新该账号（本轮结果随即落库回写池），UI 稍后重试即可。
+    // Poisoned 与 Busy 分开判定（移植 main a64f0157 审查 R2）：Poisoned 说明前
+    // 持锁方 panic（毒化后 try_lock 恒 Err，不作区分会把一次性 panic 固化成
+    // 「单账号刷新永久失败」且文案误导为批量刷新进行中）——poisoned 走 into_inner
+    // 复用锁（对齐批量 impl 的恢复纪律，毒化是罕见异常态），仅 Busy 才 fail-fast
+    let _refresh_guard = match REFRESH_CREDITS_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .try_lock()
-        .map_err(|_| "积分快照批量刷新进行中，请稍后再试".to_string())?;
+    {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err("积分快照批量刷新进行中，请稍后再试".to_string());
+        }
+    };
     let accounts = crate::vault::load_accounts(state);
     let account = accounts
         .accounts
@@ -1405,9 +1415,13 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
     // 快照中每个 uid 无条件拨新 credits_fetched_at，全失败轮次无条件回写会把陈旧
     // 余额在池侧「续命」，架空上面「全失败不刷新 updated_at」的 DB 层防线（reserve
     // 过滤与前端新鲜度判定读的是池侧时间戳）。全失败时池侧保留旧时间戳 → 按陈旧
-    // 判定 fail-closed
+    // 判定 fail-closed。
+    // 移植 main a64f0157（R2 裁决项①逐 uid 门控）：部分成功轮次仅回写本轮真实
+    // 采集成功的 uid（synced_uids 现成可用）——池侧对命中 uid 无条件拨新
+    // credits_fetched_at，把「本轮查询失败、余额未变」的账号也判「新鲜」会让
+    // reserve 过滤 fail-open，与 updated_at 的 ok_count 门控同口径
     if ok_count > 0 {
-        crate::commands::api_server::push_credits_if_running(state);
+        crate::commands::api_server::push_credits_if_running(state, Some(&synced_uids));
     }
 
     // 记录每日积分快照（total / earned / consumed + 逐账号 earned 维度）

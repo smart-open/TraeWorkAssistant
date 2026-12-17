@@ -111,6 +111,9 @@ const WB_PARAM_DEFAULTS = {
   wbHedgeThresholdMs: 8_000,
 };
 
+/** Buddy 池保留积分默认（issue #91 per-pool 化）：null = 跟随全局 */
+const WB_RESERVE_DEFAULT = null;
+
 export default function BuddyApiService() {
   const pushToast = useAppStore((s) => s.pushToast);
   const [pool, setPool] = useState<ApiPoolFile | null>(null);
@@ -125,6 +128,14 @@ export default function BuddyApiService() {
     buddyAiStickyEnabled: false,
   });
   const [wbParams, setWbParams] = useState({ ...WB_PARAM_DEFAULTS });
+  // Buddy 池保留积分显式值（issue #91 per-pool 化，移植 main a64f0157）：null =
+  // 跟随全局 dispatch_policy；全局值仅作回显兜底与文案提示
+  const [wbReserveCredits, setWbReserveCredits] = useState<number | null>(WB_RESERVE_DEFAULT);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 加载自后端的显式值快照（main 审查 N3 修复）：与编辑态分离，保存时判定
+  // 「编辑态 null + DB 显式值在位」→ 追加 poolReserveReset 真清除（pool_set 的
+  // None = 保留原值语义下清空输入永远清不掉 DB 旧值）
+  const loadedWbReserveRef = useRef<number | null>(null);
   // Buddy 池入池白名单（wb-<hash> 账号 id = a.id，与网关池键/PoolStatus.uid 同域；
   // 注意不是 a.uid——那是真实账号 uuid）：null = 未自定义（后端按「全部含凭证账号」自动入池）
   const [wbUids, setWbUids] = useState<string[] | null>(null);
@@ -245,7 +256,14 @@ export default function BuddyApiService() {
         setWbPoolGroups(new Set(pf.wb_group_ids ?? []));
         // 标签筛选：空 = 不限（与分组合取交集，D5）
         setWbPoolTags(new Set(pf.wb_tag_ids ?? []));
+        // Buddy 池保留积分回显（issue #91 per-pool 化）：null = 跟随全局（回显全局生效值）
+        setWbReserveCredits(pf.wb_reserve_credits ?? null);
+        loadedWbReserveRef.current = pf.wb_reserve_credits ?? null;
       }
+      api.apiServer
+        .dispatchPolicyGet()
+        .then((p) => setReserveCreditsGlobal(p.reserve_credits))
+        .catch(() => {});
     } catch (err) {
       pushToast('error', `读取资源状态失败：${String(err)}`);
     } finally {
@@ -370,9 +388,23 @@ export default function BuddyApiService() {
           wbAccountConcurrencyLimit: wbParams.wbAccountConcurrencyLimit,
           wbPoolStickyTtlSecs: wbParams.wbPoolStickyTtlSecs,
           wbStickyTtlSecs: wbParams.wbStickyTtlSecs,
+          wbReserveCredits,
         }),
         600,
       );
+      // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
+      // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除，
+      // 否则保存后 UI 显示跟随全局而旧显式值仍生效。reset 失败仅提示
+      if (wbReserveCredits === null && loadedWbReserveRef.current !== null) {
+        try {
+          const g = await api.apiServer.poolReserveReset('buddy');
+          setReserveCreditsGlobal(g);
+          pushToast('success', `Buddy 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
+        } catch (err) {
+          pushToast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
+        }
+      }
+      loadedWbReserveRef.current = wbReserveCredits;
       pushToast('success', '账号池选择、资源开关与调度参数已保存（服务运行中即时生效）');
       // 保存后重新拉取池快照（审查残留项修复）：本页保存原样回传加载时的
       // enabled_uids/strategy/groups，页面停留期间若他端（全局 API 管理弹窗等）
@@ -902,6 +934,57 @@ export default function BuddyApiService() {
                       </p>
                     </div>
                   ))}
+                  {/* 账号保留剩余积分（issue #91 per-pool 化，移植 main a64f0157）：
+                      null = 跟随全局，随面板「保存」一并提交 */}
+                  <div className="rounded-md px-1.5 py-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs text-slate-700 dark:text-zinc-200">账号保留剩余积分</span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          className="w-24 rounded-md border border-slate-200 bg-transparent px-2 py-1 text-right text-xs tabular-nums focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                          min={0}
+                          step={1}
+                          value={wbReserveCredits ?? reserveCreditsGlobal ?? 50}
+                          onChange={(e) =>
+                            // 清空 = 回置「跟随全局」而非误落 0（0 = 关闭本池过滤）；统一取整
+                            setWbReserveCredits(
+                              e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                            )
+                          }
+                        />
+                        <span className="w-8 shrink-0 text-[11px] text-slate-400">积分</span>
+                        {wbReserveCredits !== null && (
+                          <button
+                            type="button"
+                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                            onClick={() => {
+                              void (async () => {
+                                try {
+                                  const g = await api.apiServer.poolReserveReset('buddy');
+                                  setWbReserveCredits(null);
+                                  loadedWbReserveRef.current = null;
+                                  setReserveCreditsGlobal(g);
+                                  pushToast('success', `Buddy 池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                } catch (err) {
+                                  pushToast('error', `清除失败：${String(err)}`);
+                                }
+                              })();
+                            }}
+                          >
+                            恢复跟随全局
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                      剩余积分低于或等于该值的账号暂停参与 Buddy 池调度；0 = 关闭
+                      {wbReserveCredits === null && reserveCreditsGlobal !== null
+                        ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                        : ''}
+                    </p>
+                  </div>
                 </div>
               </div>
             </div>

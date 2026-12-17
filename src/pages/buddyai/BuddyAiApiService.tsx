@@ -55,6 +55,14 @@ export default function BuddyAiApiService() {
   const [aiConcurrency, setAiConcurrency] = useState(1);
   const [aiSessionTtl, setAiSessionTtl] = useState(1800);
   const [aiHedgeMs, setAiHedgeMs] = useState(8000);
+  // buddy-ai 池保留积分显式值（issue #91 per-pool 化，移植 main a64f0157）：
+  // 随调度参数 onBlur 保存；全局值仅作回显兜底与文案提示
+  const [aiReserveCredits, setAiReserveCredits] = useState<number | null>(null);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 加载自后端的显式值快照（main 审查 N3 修复）：pool_set 的 None = 保留原值语义下，
+  // onBlur 保存链对 null（清空/跟随全局）不传键 = DB 旧显式值清不掉——保存时
+  // 判定「编辑态 null + DB 显式值在位」→ 追加 poolReserveReset 真清除
+  const loadedAiReserveRef = useRef<number | null>(null);
   const [flags, setFlags] = useState<{
     buddyAiEnabled: boolean;
     buddyAiStickyEnabled: boolean;
@@ -92,6 +100,14 @@ export default function BuddyAiApiService() {
   // 保存请求序号守卫（审查 #6，与 ResourceSummary F2 同类竞态）：连续保存时旧请求
   // 慢败返回，陈旧快照回滚会覆盖其后已成功保存的字段并可能经下次 onBlur 写回后端
   const saveSeqRef = useRef(0);
+  // flags 最新值镜像（2026-12-17 审查 M1/M2，保留积分 onBlur 链专用）：onBlur 闭包
+  // 里的 flags 是渲染期快照，reset 在途补发 / 快速 blur+save 时用它构造 payload
+  // 才不会把并发已保存的其他字段（TTL/enabled/sticky）整包回退
+  const flagsRef = useRef(flags);
+  flagsRef.current = flags;
+  // 保留积分 onBlur 保存序号守卫（M2）：两次 blur 各起异步 IIFE 时仅最新序号允许
+  // 写 savedParamsRef 基线，防旧值响应后落导致 ref 与 DB 双双停在旧值
+  const reserveSaveSeqRef = useRef(0);
   // refresh 序号守卫（2026-11-20 审查修复，Medium）：savePool 结束后的 refresh() 与
   // 用户点「刷新」或挂载 effect 并发时，两个 Promise.all 乱序 resolve，旧快照
   // （含旧 pool、旧 pendingEnabled 清空）覆盖新快照——保存后列表回跳旧 disabled 态
@@ -192,13 +208,24 @@ export default function BuddyAiApiService() {
         setAiConcurrency(pf.buddy_ai_account_concurrency_limit ?? 1);
         setAiSessionTtl(pf.buddy_ai_sticky_ttl_secs ?? 1800);
         setAiHedgeMs(pf.buddy_ai_hedge_threshold_ms ?? 8000);
+        // buddy-ai 池保留积分回显（issue #91 per-pool 化）：null = 跟随全局
+        setAiReserveCredits(pf.buddy_ai_reserve_credits ?? null);
+        loadedAiReserveRef.current = pf.buddy_ai_reserve_credits ?? null;
+        // onBlur 去重基线：显式值落库值即基线；null（跟随全局）时 onBlur 由
+        // 「未编辑不保存」守卫拦截，基线取 NaN 永不匹配（对齐本页 savedParamsRef 范式）
         savedParamsRef.current = {
           concurrency: pf.buddy_ai_account_concurrency_limit ?? 1,
           poolTtl: pf.buddy_ai_pool_sticky_ttl_secs ?? 0,
           sessionTtl: pf.buddy_ai_sticky_ttl_secs ?? 1800,
           hedge: pf.buddy_ai_hedge_threshold_ms ?? 8000,
+          reserve: pf.buddy_ai_reserve_credits ?? Number.NaN,
         };
       }
+      // 全局默认保留积分（issue #91 per-pool 化）：仅作回显兜底与文案提示
+      api.apiServer
+        .dispatchPolicyGet()
+        .then((p) => setReserveCreditsGlobal(p.reserve_credits))
+        .catch(() => {});
     } finally {
       // 仅当前序号才收 loading（过期请求早退时不抢最新请求的进行中态）
       if (seq === refreshSeqRef.current) setLoading(false);
@@ -229,6 +256,13 @@ export default function BuddyAiApiService() {
     buddyAiHedgeThresholdMs?: number;
     buddyAiGroupIds?: string[];
     buddyAiTagIds?: string[];
+    /** buddy-ai 池保留积分显式值（issue #91 per-pool 化，0 = 关闭本池过滤）。
+     * 注意：本键仅允许 reserve 专用保存点（onBlur 链/乱序收敛补发）显式携带；
+     * 二轮复审 H2 修复：saveFlags 构造 payload 前剔除该键且不混入 flags state——
+     * 此前乐观 setFlags(next) 把它当游离键存进 flags，此后任意开关/TTL 保存的
+     * {...flags} 展开会把陈旧 reserve 值随 payload 静默写回（reset 清除后再切
+     * 开关即复现：DB 旧显式值复活、UI 仍显示跟随全局） */
+    buddyAiReserveCredits?: number;
   }) => {
     if (!pool) {
       pushToast('error', '池配置未加载，无法保存（请先刷新重试）');
@@ -238,13 +272,17 @@ export default function BuddyAiApiService() {
     // 用陈旧快照覆盖其后已成功保存的字段
     const seq = ++saveSeqRef.current;
     setSaving(true);
+    // payload 剥离 reserve 游离键（H2）：其余字段照常进 flags 乐观更新；
+    // reserve 仅由 onBlur 链保存点显式携带进 payload
+    const { buddyAiReserveCredits: reserveOverride, ...flagsPatch } = next;
     // 乐观更新（审查 P2：原在 await 之后 setFlags，保存进行中（≥400ms）再点
     // 另一个开关会基于旧 flags 快照提交，把第一次改动静默回退）
     const prev = flags;
-    setFlags(next);
+    setFlags(flagsPatch as typeof flags);
     try {
       await withMinDelay(
-        api.apiServer.poolSet(pool.enabled_uids, pool.strategy, pool.group_ids, next),
+        api.apiServer.poolSet(pool.enabled_uids, pool.strategy, pool.group_ids,
+          reserveOverride !== undefined ? { ...flagsPatch, buddyAiReserveCredits: reserveOverride } : flagsPatch),
         400,
       );
       pushToast(
@@ -258,7 +296,8 @@ export default function BuddyAiApiService() {
         // state 仅回滚本次 patch 键，避免连带抹掉并发已成功落库的其他字段
         setFlags((cur) => {
           const revert = { ...cur };
-          for (const k of Object.keys(next) as Array<keyof typeof next>) {
+          // 回滚仅遍历 flagsPatch 键（H2）：reserve 游离键不进 flags，无需回滚
+          for (const k of Object.keys(flagsPatch) as Array<keyof typeof flagsPatch>) {
             (revert as Record<string, unknown>)[k] = prev[k as keyof typeof prev];
           }
           return revert;
@@ -910,11 +949,124 @@ export default function BuddyAiApiService() {
                         <span className="w-8 shrink-0 text-[11px] text-slate-400">{item.unit}</span>
                       </div>
                     </div>
-                    <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">{item.desc}</p>
+                      <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">{item.desc}</p>
+                    </div>
+                  ))}
+                  {/* 账号保留剩余积分（issue #91 per-pool 化，移植 main a64f0157）：
+                      onBlur 即存，null=跟随全局 */}
+                  <div className="rounded-md px-1.5 py-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-xs text-slate-700 dark:text-zinc-200">账号保留剩余积分</span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          className="w-24 rounded-md border border-slate-200 bg-transparent px-2 py-1 text-right text-xs tabular-nums focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900"
+                          min={0}
+                          step={1}
+                          value={aiReserveCredits ?? reserveCreditsGlobal ?? 50}
+                          onChange={(e) =>
+                            // 清空 = 回置「跟随全局」而非误落 0（0 = 关闭本池过滤）；统一取整
+                            setAiReserveCredits(
+                              e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                            )
+                          }
+                          onBlur={() => {
+                            // 未编辑（仍为 null = 跟随全局）不保存：路过点击输入框不得把
+                            // 「跟随全局」静默固化成显式值（对齐本页 savedParamsRef 范式）
+                            if (aiReserveCredits === null) {
+                              // main 审查 N3 修复：清空输入（null）且 DB 仍有旧显式值时，
+                              // onBlur 是唯一保存时机——追加 poolReserveReset 真清除
+                              //（pool_set 不传键 = None = 保留原值，清空永远清不掉）。
+                              // 先置空 ref 再发起（二轮复审 H1：原顺序 ref 仍持旧值，
+                              // reset resolve 后补发判定恒走「有新值」分支把旧值立即
+                              // 写回——本页「清空=跟随全局」永不生效且每 blur 循环
+                              // reset+写回）；置空后补发条件才与语义吻合：仅用户在
+                              // reset 在途时重新输入 blur（ref 已更新）才触发补发
+                              if (loadedAiReserveRef.current !== null) {
+                                const prevRef = loadedAiReserveRef.current;
+                                loadedAiReserveRef.current = null;
+                                void (async () => {
+                                  try {
+                                    const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                    // 乱序收敛（main 审查 N3 补充）：reset 在途时用户已重新输入
+                                    // 并失焦保存（loadedAiReserveRef 已更新为新值）——本次
+                                    // reset 结果作废，把最新编辑值补发落库，否则会把刚存的
+                                    // 显式值清掉、UI 与 DB 分叉
+                                    if (loadedAiReserveRef.current === null) {
+                                      setReserveCreditsGlobal(g);
+                                      // 基线同步置 NaN（二轮复审 M2）：否则用户再输入
+                                      // 与旧显式值相同的值 blur 会被去重守卫拦截不保存，
+                                      // DB=全局 / UI=旧值分叉
+                                      savedParamsRef.current.reserve = Number.NaN;
+                                      pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                    } else {
+                                      // 乱序收敛补发（审查 M1）：payload 用 flagsRef
+                                      // 最新镜像构造，不用渲染期闭包 flags——reset
+                                      // 在途期间并发保存过的其他字段不得被整包回退
+                                      const latest = loadedAiReserveRef.current;
+                                      const ok = await saveFlags({ ...flagsRef.current, buddyAiReserveCredits: latest });
+                                      if (ok) savedParamsRef.current.reserve = latest;
+                                    }
+                                  } catch (err) {
+                                    // reset 失败（二轮复审 H1 配套）：仅当无并发编辑时恢复
+                                    // ref 支持重试——并发编辑已更新 ref 则不覆盖
+                                    if (loadedAiReserveRef.current === null) {
+                                      loadedAiReserveRef.current = prevRef;
+                                    }
+                                    pushToast('error', `清除保留积分显式值失败：${String(err)}`);
+                                  }
+                                })();
+                              }
+                              return;
+                            }
+                            const clamped = Math.max(0, Math.round(aiReserveCredits));
+                            setAiReserveCredits(clamped);
+                            loadedAiReserveRef.current = clamped;
+                            // 序号守卫（审查 M2）：快速 blur+save 并发时仅最新序号写
+                            // 基线；payload 用 flagsRef 最新镜像（同 M1，不用闭包快照）
+                            const seq = ++reserveSaveSeqRef.current;
+                            void (async () => {
+                              if (savedParamsRef.current.reserve === clamped) return;
+                              const ok = await saveFlags({ ...flagsRef.current, buddyAiReserveCredits: clamped });
+                              if (ok && seq === reserveSaveSeqRef.current) savedParamsRef.current.reserve = clamped;
+                            })();
+                          }}
+                        />
+                        <span className="w-8 shrink-0 text-[11px] text-slate-400">积分</span>
+                        {aiReserveCredits !== null && (
+                          <button
+                            type="button"
+                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            title="立即清除本池显式值，恢复跟随全局默认"
+                            onClick={() => {
+                              void (async () => {
+                                try {
+                                  const g = await api.apiServer.poolReserveReset('buddy-ai');
+                                  setAiReserveCredits(null);
+                                  loadedAiReserveRef.current = null;
+                                  setReserveCreditsGlobal(g);
+                                  savedParamsRef.current.reserve = Number.NaN;
+                                  pushToast('success', `BuddyAI 国际池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                } catch (err) {
+                                  pushToast('error', `清除失败：${String(err)}`);
+                                }
+                              })();
+                            }}
+                          >
+                            恢复跟随全局
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                      剩余积分低于或等于该值的账号暂停参与 buddy-ai 池调度；0 = 关闭
+                      {aiReserveCredits === null && reserveCreditsGlobal !== null
+                        ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                        : ''}
+                    </p>
                   </div>
-                ))}
+                </div>
               </div>
-            </div>
             <div className="mt-3 rounded-md bg-slate-50 px-3 py-2 text-[11px] leading-4 text-slate-500 dark:bg-zinc-900 dark:text-zinc-400">
               隔离说明：buddy-ai 档账号池 / 凭证存储（buddy-ai vault 命名空间）/ 模型冷却 /
               用量记账（buddy_ai_days）/ 清洗模板全部独立于国内 Buddy 档。

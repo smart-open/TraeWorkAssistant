@@ -30,6 +30,10 @@ pub struct QoderAccountView {
     pub note: String,
     pub credits_balance: Option<f64>,
     pub credits_fetched_at: Option<String>,
+    /// 最早积分包到期时间缓存（Unix 秒；issue #102 调度口径，移植 main a64f0157：
+    /// 存储层字段已存在且参与调度，视图层此前漏带 → 前端健康汇总 expired 归因恒 0。
+    /// None = 无到期信息；与 credits_balance 同批回写，无额外 IO）
+    pub credits_expire_at: Option<i64>,
     /// token store 中有可用凭证
     pub has_credential: bool,
     /// token 种类徽标：pat | client | unknown（脱敏，不含 token 本体）
@@ -80,6 +84,7 @@ fn view_of(a: &QoderAccount, tokens: &Value, tags: Vec<String>) -> QoderAccountV
         note: a.note.clone(),
         credits_balance: a.credits_balance,
         credits_fetched_at: a.credits_fetched_at.clone(),
+        credits_expire_at: a.credits_expire_at,
         has_credential: has_token,
         token_kind: kind,
         fingerprint: a

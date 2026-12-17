@@ -605,6 +605,44 @@ mod tests {
         (d, s)
     }
 
+    /// 严格版积分快照读取三态（移植 main a64f0157 审查回归）：①正常行 + 字段级
+    /// 缺键宽容；②非对象行（数组）→ Err 上抛带 uid 定位；③干净状态全量回读
+    /// 字段与 updated_at 缺键容忍
+    #[test]
+    fn remaining_credits_load_checked_tri_state() {
+        use serde_json::json;
+        let (dir, s) = tmp_store("rc_checked");
+
+        // ① 正常行 + 字段级缺键宽容：解析成功，缺键字段为空
+        s.rows_replace("remaining_credits", &[("u1".into(), json!({"credits": 50.0, "general": 30.0}))])
+            .unwrap();
+        // ② 非对象行（数组）→ Err 上抛：注入合法 JSON 但非对象的 data
+        s.rows_replace(
+            "remaining_credits",
+            &[("u2".into(), json!([1, 2, 3]))],
+        )
+        .unwrap();
+        let err = match remaining_credits_load_checked(&s) {
+            Err(e) => e,
+            Ok(_) => panic!("非对象行必须显式上抛，不得折默认"),
+        };
+        assert!(err.contains("u2"), "损坏行必须带 uid 定位: {err}");
+        assert!(err.contains("不可解析") || err.contains("损坏"), "非对象行归因: {err}");
+
+        // ④ 干净状态全量回读（重建 store，② 的注入行不复用）：字段与 updated_at
+        // 元数据（缺键容忍 None）
+        let (dir2, s2) = tmp_store("rc_checked_ok");
+        s2.rows_replace("remaining_credits", &[("u1".into(), json!({"credits": 50.0, "general": 30.0}))])
+            .unwrap();
+        let f = remaining_credits_load_checked(&s2).unwrap();
+        assert_eq!(f.credits.get("u1"), Some(&50.0));
+        assert_eq!(f.general.get("u1"), Some(&30.0));
+        assert!(f.expire_times.get("u1").is_none(), "缺 expire_time 键 = 无到期约束，非错误");
+        assert!(f.updated_at.is_none(), "updated_at 缺键容忍（纯展示面）");
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 审查修复（M7）：rows_replace_with_kv 单事务原语回环——行表替换与 kv 元数据
     /// 同事务生效（api_keys_save 最敏感：Key 行与鉴权开关不得分叉）。
     #[test]
@@ -1517,8 +1555,11 @@ pub fn remaining_credits_load_checked(s: &Store) -> Result<RemainingCreditsFile,
     let rows = s.rows_all("remaining_credits")?;
     let mut f = RemainingCreditsFile::default();
     for (uid, data) in rows {
-        if data.is_null() {
-            return Err(format!("remaining_credits 行损坏（data 不可解析）uid={uid}"));
+        // 行结构校验（移植 main a64f0157 审查加固）：非对象行（数组/标量，合法 JSON
+        // 但结构错误）同样 Err——数组行 data.get(key) 恒 None 会被静默跳过，折成
+        // 空基线参与整表覆写即 fail-open。带上 uid 定位
+        if !data.is_object() {
+            return Err(format!("remaining_credits 损坏行 uid={uid}: 非对象行"));
         }
         let get_f = |k: &str| data.get(k).and_then(Value::as_f64);
         let get_i = |k: &str| data.get(k).and_then(Value::as_i64);

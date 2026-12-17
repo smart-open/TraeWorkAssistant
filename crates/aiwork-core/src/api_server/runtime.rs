@@ -239,16 +239,44 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     qoder_pool.set_log_ctx(&state.data_dir, "qoder");
     buddy_ai_pool.set_log_ctx(&state.data_dir, "buddy-ai");
     codearts_pool.set_log_ctx(&state.data_dir, "codearts");
-    // 账号保留剩余积分（issue #91）：调度策略统一配置，启动时四池应用
-    //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置。
-    // M3 审查修复：buddy-ai 池补齐——原先冷启动漏设，调度策略保存前启动的服务
-    // 国际档不过滤低余额账号，与 dispatch_policy_set 热应用「四池即时生效」不一致）
-    let reserve_credits = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
-    pool.set_reserve_credits(reserve_credits);
-    wb_pool.set_reserve_credits(reserve_credits);
-    qoder_pool.set_reserve_credits(reserve_credits);
-    buddy_ai_pool.set_reserve_credits(reserve_credits);
-    codearts_pool.set_reserve_credits(reserve_credits);
+    // 账号保留剩余积分（issue #91 per-pool 化，移植 main a64f0157）：各池显式值
+    // 优先（0 = 关闭本池过滤），未单独设置（None）的池跟随全局
+    // dispatch_policy.reserve_credits——存量 api_pool.json 缺键自动 None，升级后
+    // 行为不变（默认取原全局配置迁移）。
+    //（credits=0 时无过滤；Qoder 池 credits 恒 None 不受影响，保持口径一致仍设置）
+    let reserve_global = crate::api_server::dispatch::load_policy(&state.data_dir).reserve_credits;
+    // 严格版读池文件（审查 M1）：本函数是运行池 reserve_credits 的**初始装配写点**，
+    // 宽松版读失败折 Default（五池显式值全 None）会把各池显式值静默丢成「跟随全局」
+    // ——且巡检热重载只重建成员、不重设 reserve_credits，丢失会持续到重启或下次
+    // 保存。读失败跳过显式值装配、保留全局默认（行为=全部跟随全局），落日志留痕
+    let pool_cfg = load_pool_file_checked(&state.data_dir);
+    if let Err(e) = &pool_cfg {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!("[api_pool] 启动装配读取失败，保留积分显式值跳过装配（各池暂跟随全局默认，保存/重启自愈）: {e}"),
+        );
+    }
+    let pool_cfg = pool_cfg.unwrap_or_default();
+    pool.set_reserve_credits(crate::commands::api_server::effective_reserve(
+        pool_cfg.trae_reserve_credits,
+        reserve_global,
+    ));
+    wb_pool.set_reserve_credits(crate::commands::api_server::effective_reserve(
+        pool_cfg.wb_reserve_credits,
+        reserve_global,
+    ));
+    qoder_pool.set_reserve_credits(crate::commands::api_server::effective_reserve(
+        pool_cfg.qoder_reserve_credits,
+        reserve_global,
+    ));
+    buddy_ai_pool.set_reserve_credits(crate::commands::api_server::effective_reserve(
+        pool_cfg.buddy_ai_reserve_credits,
+        reserve_global,
+    ));
+    codearts_pool.set_reserve_credits(crate::commands::api_server::effective_reserve(
+        pool_cfg.codearts_reserve_credits,
+        reserve_global,
+    ));
     // 启动期（无现有池态可保留）：读失败跳过装配得空池（apply_pool_snapshot
     // 内部已落日志），配置面按 Default 装配——唯一存留降级口径，落库无损、
     // pool_size=0 诊断日志可观测，下次凭据变更/巡检重载自愈

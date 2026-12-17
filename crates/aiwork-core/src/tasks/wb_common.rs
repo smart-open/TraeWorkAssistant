@@ -946,6 +946,12 @@ fn is_revoked_detail(detail: &str) -> bool {
     d.contains("invalid_grant") && (d.contains("revoked") || d.contains("rotated"))
 }
 
+/// 取 uid 尾 6 位用于日志辨认（避免完整 uid 进日志；同 oauth.rs tail6 语义，此处
+/// 独立小函数防 tasks→commands 反向依赖）（移植 main a64f0157）
+fn tail_uid(s: &str) -> String {
+    s.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect()
+}
+
 /// 标记账号需重新登录（审查 P1-4：刷新凭证失效时回写账号池）。
 /// 回写后立即触发网关池热重载（disabled=needs_relogin 即时生效，审查 #11——
 /// 此前需等下次任意热重载/重启）；调度跳过仅在调用方显式传 skip_expired 时生效
@@ -1267,15 +1273,24 @@ pub fn refresh_token_once_locked(
         if alt_usable {
             let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
             if let Some(n2) = &new2 {
-                // uid 后检（2026-12-16 三轮审查 L-1）：上游 refresh 响应携带 uid 且
-                // 与归属不一致 → 新凭证属于他账号，拒绝落库（维持原 Auth 结论），
-                // 彻底封死跨账号凭证污染窗口（alt.uid 为空放行场景的最后防线）
-                if !acct_uid.is_empty() && !n2.uid.is_empty() && n2.uid != acct_uid {
+                // uid 后检（2026-12-16 三轮审查 L-1 + 移植 main a64f0157 审查 c）：
+                // 新凭证 uid 缺失时以 access_token JWT 解析复核，与归属不一致即
+                // 拒绝落库（维持原 Auth 结论），彻底封死跨账号凭证污染窗口
+                //（alt.uid 为空放行场景的最后防线）
+                let new_uid = if n2.uid.is_empty() {
+                    crate::jwt::parse(&n2.access_token)
+                        .user_id
+                        .unwrap_or_default()
+                } else {
+                    n2.uid.clone()
+                };
+                if !new_uid.is_empty() && new_uid != acct_uid {
                     crate::fs_utils::app_log(
                         &state.data_dir,
                         &format!(
-                            "wb: 账号 {acct_id} RT 吊销自愈换源重试成功，但新凭证 uid 与归属不一致（{}≠{}），拒绝落库",
-                            n2.uid, acct_uid
+                            "wb: 账号 {acct_id} 换 auth 文件源刷新成功，但新凭证 uid 尾号 {} 与归属 uid 尾号 {} 不一致——拒绝落库（放弃自愈，维持需重登结论）",
+                            tail_uid(&new_uid),
+                            tail_uid(&acct_uid),
                         ),
                     );
                     return (None, Some(RefreshFail::Auth), detail);

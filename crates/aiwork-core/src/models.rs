@@ -793,6 +793,20 @@ pub struct ApiPoolFile {
     /// CodeArts 显式会话粘性 TTL 秒（默认 1800；预留）
     #[serde(default = "default_sticky_ttl_secs")]
     pub codearts_sticky_ttl_secs: u64,
+    // ── 各池账号保留剩余积分阈值（issue #91 per-pool 化，移植 main a64f0157）──
+    /// None = 未单独设置，运行时跟随全局 dispatch_policy.reserve_credits
+    /// （存量迁移口径：旧 api_pool.json 缺键自动 None，行为不变）；
+    /// Some(v) = 本池显式值（0 = 关闭本池过滤；负值由应用侧 .max(0.0) 防御归零）
+    #[serde(default)]
+    pub trae_reserve_credits: Option<f64>,
+    #[serde(default)]
+    pub wb_reserve_credits: Option<f64>,
+    #[serde(default)]
+    pub qoder_reserve_credits: Option<f64>,
+    #[serde(default)]
+    pub buddy_ai_reserve_credits: Option<f64>,
+    #[serde(default)]
+    pub codearts_reserve_credits: Option<f64>,
 }
 
 fn default_hedge_threshold_ms() -> u64 {
@@ -917,6 +931,11 @@ impl Default for ApiPoolFile {
             codearts_account_concurrency_limit: default_codearts_concurrency_limit(),
             codearts_pool_sticky_ttl_secs: default_pool_sticky_ttl_secs(),
             codearts_sticky_ttl_secs: default_sticky_ttl_secs(),
+            trae_reserve_credits: None,
+            wb_reserve_credits: None,
+            qoder_reserve_credits: None,
+            buddy_ai_reserve_credits: None,
+            codearts_reserve_credits: None,
         }
     }
 }

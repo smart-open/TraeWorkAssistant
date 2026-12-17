@@ -57,6 +57,13 @@ export default function CodeArtsApiService() {
   const [caPoolStickyTtl, setCaPoolStickyTtl] = useState(300);
   const [caStickyTtl, setCaStickyTtl] = useState(1800);
   const [caHedgeMs, setCaHedgeMs] = useState(8000);
+  // CodeArts 池保留积分显式值（issue #91 per-pool 化，移植 main a64f0157）：null = 跟随全局
+  const [caReserveCredits, setCaReserveCredits] = useState<number | null>(null);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 加载自后端的显式值快照（main 审查 N3 修复）：保存时判定「编辑态 null + DB 显式值
+  // 在位」→ 追加 poolReserveReset 真清除（pool_set 的 None = 保留原值语义下清空
+  // 输入永远清不掉 DB 旧值）
+  const loadedCaReserveRef = useRef<number | null>(null);
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
@@ -232,6 +239,13 @@ export default function CodeArtsApiService() {
       setCaPoolStickyTtl(pool.codearts_pool_sticky_ttl_secs ?? 300);
       setCaStickyTtl(pool.codearts_sticky_ttl_secs ?? 1800);
       setCaHedgeMs(pool.codearts_hedge_threshold_ms ?? 8_000);
+      // CodeArts 池保留积分回显（issue #91 per-pool 化）：null = 跟随全局（回显全局生效值）
+      setCaReserveCredits(pool.codearts_reserve_credits ?? null);
+      loadedCaReserveRef.current = pool.codearts_reserve_credits ?? null;
+      api.apiServer
+        .dispatchPolicyGet()
+        .then((p) => setReserveCreditsGlobal(p.reserve_credits))
+        .catch(() => {});
     } catch {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
       if (manual) toast('error', '加载账号池失败，请重试');
@@ -335,10 +349,24 @@ export default function CodeArtsApiService() {
           codeartsStickyTtlSecs: caStickyTtl,
           codeartsStickyEnabled: caStickyEnabled,
           codeartsHedgeThresholdMs: caHedgeMs,
+          ...(caReserveCredits !== null ? { codeartsReserveCredits: caReserveCredits } : {}),
           codeartsUids: [...(enabledUids ?? new Set())],
         }),
       );
       toast('success', `账号池已更新（CodeArts 池${caEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
+      // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
+      // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除。
+      // reset 失败仅提示，不影响本次保存成功的其余字段
+      if (caReserveCredits === null && loadedCaReserveRef.current !== null) {
+        try {
+          const g = await api.apiServer.poolReserveReset('codearts');
+          setReserveCreditsGlobal(g);
+          toast('success', `CodeArts 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
+        } catch (err) {
+          toast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
+        }
+      }
+      loadedCaReserveRef.current = caReserveCredits;
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
     } finally {
@@ -869,7 +897,60 @@ export default function CodeArtsApiService() {
                         <span className="text-[11px] text-slate-400">ms</span>
                       </span>
                     </div>
-                  </div>
+                    {/* 账号保留剩余积分（issue #91 per-pool 化，移植 main a64f0157）：
+                        null = 跟随全局，随面板「保存」一并提交 */}
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="min-w-0">
+                        <span className="block text-xs text-slate-700 dark:text-zinc-200">
+                          账号保留剩余积分
+                        </span>
+                        <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                          剩余积分低于或等于该值的账号暂停参与 CodeArts 池调度；0 = 关闭
+                          {caReserveCredits === null && reserveCreditsGlobal !== null
+                            ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                            : ''}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={caReserveCredits ?? reserveCreditsGlobal ?? 50}
+                          onChange={(e) =>
+                            // 清空 = 回置「跟随全局」而非误落 0（0 = 关闭本池过滤）；统一取整
+                            setCaReserveCredits(
+                              e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                            )
+                          }
+                          className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums text-slate-700 focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                        />
+                        <span className="text-[11px] text-slate-400">积分</span>
+                        {caReserveCredits !== null && (
+                          <button
+                            type="button"
+                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                            onClick={() => {
+                              void (async () => {
+                                try {
+                                  const g = await api.apiServer.poolReserveReset('codearts');
+                                  setCaReserveCredits(null);
+                                  loadedCaReserveRef.current = null;
+                                  setReserveCreditsGlobal(g);
+                                  toast('success', `CodeArts 池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                } catch (err) {
+                                  toast('error', `清除失败：${String(err)}`);
+                                }
+                              })();
+                            }}
+                          >
+                            恢复跟随全局
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                </div>
                 </div>
                 <p className="mt-3 text-xs text-slate-400 dark:text-zinc-500">
                   上方勾选与分组筛选决定 CodeArts 池取号范围（保存后即时生效）；

@@ -830,6 +830,7 @@ export default function Accounts() {
         open={batchDeleteOpen}
         names={selectedAccounts.map((a) => a.name || a.user_id)}
         busy={batchBusy}
+        warnDeviceBinding
         onClose={() => setBatchDeleteOpen(false)}
         onConfirm={() => void confirmBatchDelete()}
       />

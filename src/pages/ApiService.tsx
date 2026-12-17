@@ -121,10 +121,18 @@ export default function ApiService() {
   // 在途镜像 ref（审查修复）：loadModels 的整表回填不得回退在途 toggle 的函数式回填
   // ——state 闭包值在 useCallback 中恒为挂载时旧值，守卫须读 ref 实时值
   const savingLongCtxRef = useRef<string | null>(null);
-  // 账号保持剩余积分阈值（issue #91，调度策略 dispatch_policy.reserve_credits；
-  // issue #237 口径对齐：「可用账号数」须感知该阈值，否则整池被保留积分排除时
-  // 指标卡仍显示「可被调度选中」，误导排查。取不到回退默认 50）
-  const [reserveCredits, setReserveCredits] = useState(50);
+  // Trae 池保留积分（issue #91 per-pool 化，移植 main a64f0157）双 state：
+  // traeReserveCredits = 编辑态（null = 未改动，跟随全局）；traeReserveExplicit =
+  // 后端落库显式值快照（回显与指标卡口径）；reserveCreditsGlobal = 全局默认值
+  //（dispatch_policy.reserve_credits，仅作回显兜底与文案提示）
+  const [traeReserveCredits, setTraeReserveCredits] = useState<number | null>(null);
+  const [traeReserveExplicit, setTraeReserveExplicit] = useState<number | null>(null);
+  const [reserveCreditsGlobal, setReserveCreditsGlobal] = useState<number | null>(null);
+  // 保留积分编辑脏标记（三轮审查修复 M-1）：savePool 保存窗口（poolList/reset 网络
+  // 往返，可达数百 ms）内用户继续编辑输入框时置位——此后到达的回读/复位响应不得
+  // 覆盖编辑态（未保存的新编辑优先于 DB 旧值）。onChange 置位、保存发起前清零；
+  // 闭包态比较（=== 自身）感知不到窗口内编辑，必须走 ref 实时值
+  const traeReserveDirtyRef = useRef(false);
   // 快照序号（审查修复 TOCTOU）：toggle 落库成功时递增，使「先发出、toggle 落库
   // 后才返回」的旧整表快照失效——ref 镜像只覆盖「快照返回时 toggle 在途」，
   // 不覆盖该反向时序（快照返回时 ref 已清空，旧值会覆盖刚勾选的项）
@@ -140,7 +148,7 @@ export default function ApiService() {
     void loadModels();
     api.apiServer
       .dispatchPolicyGet()
-      .then((p) => setReserveCredits(p.reserve_credits))
+      .then((p) => setReserveCreditsGlobal(p.reserve_credits))
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshAccounts]);
@@ -255,6 +263,9 @@ export default function ApiService() {
       setTraePoolStickyTtlSecs(pool.trae_pool_sticky_ttl_secs ?? 300);
       setTraeStickyTtlSecs(Math.max(60, pool.trae_sticky_ttl_secs ?? 1800));
       setTraeHedgeThresholdMs(pool.trae_hedge_threshold_ms ?? 8_000);
+      // 保留积分阈值回显（issue #91 per-pool 化）：null = 跟随全局（回显全局生效值）
+      setTraeReserveCredits(pool.trae_reserve_credits ?? null);
+      setTraeReserveExplicit(pool.trae_reserve_credits ?? null);
       // 伪流式开关回显（issue #241）：失败置 null（置灰按默认关展示）
       api.apiServer
         .pseudoStreamSwitchesGet()
@@ -371,8 +382,37 @@ export default function ApiService() {
           traePoolStickyTtlSecs: traePoolStickyTtlSecs,
           traeStickyTtlSecs,
           traeHedgeThresholdMs,
+          traeReserveCredits,
         }),
       );
+      // 保留积分显式值快照同步：保存成功后回读 DB 真值（审查 L-1：编辑态闭包值
+      // 在保存进行中被继续编辑/刷新时会错位，回读落库真值与 Buddy 页回读范式同源）。
+      // 三轮审查修复 M-1：编辑态守卫走 traeReserveDirtyRef 实时值——原实现的
+      // `traeReserveCredits === editAtSave` 是闭包值与自身比较恒真死代码，保存窗口
+      // （poolList 网络往返）内用户对输入框的新编辑会被回读的 DB 旧值顶掉。
+      // onChange 置脏、保存发起前清零：窗口内编辑 → 守卫生效，只更新显式值快照
+      traeReserveDirtyRef.current = false;
+      try {
+        const pf = await api.apiServer.poolList();
+        setTraeReserveExplicit(pf.trae_reserve_credits ?? null);
+        if (!traeReserveDirtyRef.current) {
+          // 保存窗口内未继续编辑：编辑态与快照一并同步为 DB 真值
+          setTraeReserveCredits(pf.trae_reserve_credits ?? null);
+        }
+        // 清空（编辑态 null）但 DB 显式值仍在位：pool_set 的 None = 保留原值清不掉
+        // ——追加 poolReserveReset 真清除（显式 reset 入口），否则 UI 显示跟随全局
+        // 而旧显式值仍生效。reset 失败仅提示，不影响本次保存成功的其余字段。
+        // 编辑态守卫同上走 dirty ref（reset 二段网络窗口内编辑不被覆盖）
+        if (traeReserveCredits === null && pf.trae_reserve_credits != null) {
+          const g = await api.apiServer.poolReserveReset('trae');
+          if (!traeReserveDirtyRef.current) setTraeReserveCredits(null);
+          setTraeReserveExplicit(null);
+          setReserveCreditsGlobal(g);
+          toast('success', `Trae 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
+        }
+      } catch (err) {
+        toast('error', `保留积分显式值同步失败（其余配置已保存）：${String(err)}`);
+      }
       toast('success', `账号池已更新（Trae 池${traeEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
@@ -515,10 +555,14 @@ export default function ApiService() {
   // 归因（排障动作不同），分开计数——混入同一 hint 会把「次日自动恢复」
   // 误说成「调低阈值或补积分」
   const todayKey = new Date().toLocaleDateString('sv-SE');
+  // Trae 池保留积分生效值（issue #91 per-pool 化）：编辑中用编辑态，否则显式值
+  // 快照优先，未设置跟随全局（与后端 effective_reserve 同口径）
+  const traeReserveEffective =
+    traeReserveCredits ?? traeReserveExplicit ?? reserveCreditsGlobal ?? 50;
   const creditBlocked = (p: PoolStatus): boolean =>
     p.credits != null &&
     (p.credits <= 0 ||
-      p.credits <= reserveCredits ||
+      p.credits <= traeReserveEffective ||
       (p.credits_expire_at != null && p.credits_expire_at > 0 && p.credits_expire_at * 1000 < Date.now()));
   const hardCreditCount = poolStatus.filter((p) => !p.cooling && !p.disabled && p.hard_credit === true).length;
   const reserveBlockedCount = poolStatus.filter(
@@ -530,7 +574,7 @@ export default function ApiService() {
   // 异常账号 hint 片段（保留积分暂停 / 硬冷却两归因分行拼接，均无则空串）
   const availabilityHint = [
     reserveBlockedCount > 0
-      ? `另有 ${reserveBlockedCount} 个账号剩余积分 ≤ 保留阈值(${reserveCredits})被暂停调度——调低「账号保持剩余积分」或补积分后恢复`
+      ? `另有 ${reserveBlockedCount} 个账号剩余积分 ≤ 保留阈值(${traeReserveEffective})被暂停调度——调低「账号保留剩余积分」或补积分后恢复`
       : '',
     hardCreditCount > 0
       ? `另有 ${hardCreditCount} 个账号积分耗尽进入硬冷却（次日 04:00 自动恢复）`
@@ -1076,6 +1120,64 @@ export default function ApiService() {
                           className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums text-slate-700 focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
                         />
                         <span className="text-[11px] text-slate-400">ms</span>
+                      </span>
+                    </div>
+                    {/* 账号保留剩余积分（issue #91 per-pool 化，移植 main a64f0157）：
+                        编辑态为 null 时回显后端落库显式值，仍无显式值再回退全局 */}
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="min-w-0">
+                        <span className="block text-xs text-slate-700 dark:text-zinc-200">
+                          账号保留剩余积分
+                        </span>
+                        <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
+                          剩余积分低于或等于该值的账号暂停参与 Trae 池调度；0 = 关闭
+                          {traeReserveCredits === null && traeReserveExplicit === null && reserveCreditsGlobal !== null
+                            ? `（未单独设置，当前跟随全局 ${reserveCreditsGlobal}）`
+                            : ''}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          step={1}
+                          value={traeReserveCredits ?? traeReserveExplicit ?? reserveCreditsGlobal ?? 50}
+                          onChange={(e) => {
+                            // 清空（全选删除）= 回置「跟随全局」而非误落 0（0 = 关闭本池
+                            // 过滤，与「未设置」语义完全不同）：value 为空串时编辑态置 null，
+                            // 显示回退全局值
+                            setTraeReserveCredits(
+                              e.target.value === '' ? null : Math.max(0, Math.round(Number(e.target.value) || 0)),
+                            );
+                            // 编辑置脏（三轮审查 M-1）：保存窗口内到达的回读/复位响应
+                            // 不得覆盖本编辑（守卫读 ref 实时值）
+                            traeReserveDirtyRef.current = true;
+                          }}
+                          className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-right text-xs tabular-nums text-slate-700 focus:border-brand-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                        />
+                        <span className="text-[11px] text-slate-400">积分</span>
+                        {traeReserveExplicit !== null && (
+                          <button
+                            type="button"
+                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            title="清除本池显式值，恢复跟随全局默认"
+                            onClick={() => {
+                              void (async () => {
+                                try {
+                                  const g = await api.apiServer.poolReserveReset('trae');
+                                  setTraeReserveCredits(null);
+                                  setTraeReserveExplicit(null);
+                                  setReserveCreditsGlobal(g);
+                                  toast('success', `Trae 池保留积分已恢复跟随全局（当前全局 ${g}）`);
+                                } catch (err) {
+                                  toast('error', `清除失败：${String(err)}`);
+                                }
+                              })();
+                            }}
+                          >
+                            恢复跟随全局
+                          </button>
+                        )}
                       </span>
                     </div>
                     {/* Trae 池伪流式（issue #241）：开启后客户端流式请求内部走 Trae
