@@ -779,13 +779,16 @@ pub fn run_one(
                 .and_then(Value::as_str)
                 .map(|s| s.to_string());
             if is_success {
+                // reward_present（docker 批审查修复，P3-13 同源）：reward=None 时
+                // 「+0 额度成功」是误导——上游异步确认场景下额度未到账，不区分会让
+                // 前端把「确认中」当纯成功。message 分形态 + 结构化键供前端判定
                 return json!({
                     "uid": uid, "name": name, "status": "success",
                     "reward": reward.map(Value::from).unwrap_or(Value::Null),
-                    // P3-13 契约（2026-12 合并审查 M，macos 侧恢复）：reward 缺席 =
-                    // 服务端「确认中」形态，前端 reward_present===false 判定消费——
-                    // 行内改「确认中」不虚报到账。合并曾按 main 口径删除本键，使
-                    // 前端 pendingReward 分支成死代码、误导文案回归
+                    // P3-13 契约（2026-12 合并审查 M + docker 批审查同点修复）：
+                    // reward 缺席 = 服务端「确认中」形态，前端 reward_present===false
+                    // 判定消费——行内改「确认中」不虚报到账。合并曾按 main 口径删除
+                    // 本键，使前端 pendingReward 分支成死代码、误导文案回归
                     "reward_present": reward.is_some(),
                     "message": if reward.is_some() {
                         format!("签到成功 +{} 额度", reward.unwrap_or(0))
@@ -1247,9 +1250,9 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
     }
 
     // ③ 运维历史（逐账号，kind="checkin"）；skip 是确定性跳过非故障，不算 ok=false。
-    // summary 钳制（2026-12 合并审查 M-1）：与落库 entries 同源防无界膨胀——上游
-    // 异常文案经 post_json 错误路径原样拼入 message（无界来源），运维历史同样是
-    // 滚动保留窗口的全量反序列化敏感面
+    // summary 钳制（2026-12 合并审查 M-1 + docker 批审查同点修复）：与落库 entries
+    // 同源防无界膨胀——上游异常文案经 post_json 错误路径原样拼入 message（无界来源），
+    // 运维历史同样是滚动保留窗口的全量反序列化敏感面
     for o in outcomes {
         let status = o.get("status").and_then(Value::as_str).unwrap_or("fail");
         let ok = status != "fail";
@@ -1258,26 +1261,36 @@ fn persist_outcomes(state: &AppState, outcomes: &[Value], source: &str, skip_on_
             json!({
                 "ts": fs_utils::now_ts(), "kind": "checkin", "uid": o.get("uid"), "ok": ok,
                 "status": o.get("status"), "reward": o.get("reward"),
-                "summary": o.get("message").and_then(Value::as_str).map(clamp_stored_message), "source": source,
+                "summary": o.get("message").and_then(Value::as_str).map(clamp_stored_message),
+                "source": source,
             }),
         );
     }
     persisted
 }
 
-/// 落库/历史存储侧文案钳制（2026-12 合并审查 M-1，恢复被合并删除的
-/// clamp_fail_message 语义）：截断 500 字符 + 控制字符清洗 + 多行单行化——防上游
-/// 异常文案把按日结果表（365 天窗口全量反序列化是看板成本敏感路径）与运维历史
-/// 撑爆、防多行内容干扰日志 grep（日志注入面）。errors 数组保原文供前端展示，
-/// 前端 toast 已另截 80 字符
-fn clamp_stored_message(v: &str) -> String {
-    v.chars()
-        // 换行/制表映射为空格（直接删除会把多行文案在行边界粘连成
-        // "HTTP 401详情：xxx" 式畸形串）；其余控制字符剔除
-        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
-        .filter(|c| !c.is_control())
-        .take(500)
-        .collect()
+/// 落库/历史存储侧文案钳制（2026-12 合并审查 M-1 + docker 批审查同点修复）：500
+/// 字符截断 + 控制字符清洗 + 多行单行化——防上游异常文案把按日结果表（365 天窗口
+/// 全量反序列化是看板成本敏感路径）与运维历史撑爆、防多行内容干扰日志 grep（日志
+/// 注入面）。errors 数组保原文供前端展示，前端 toast 已另截 80 字符。
+/// fail/skip message 与运维 history summary 双点接入
+fn clamp_stored_message(m: &str) -> String {
+    let cleaned: String = m
+        .chars()
+        .map(|c| {
+            if c.is_control() && c != '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let one_line = cleaned.replace(['\n', '\r'], " ");
+    let mut clamped: String = one_line.chars().take(500).collect();
+    if one_line.chars().count() > 500 {
+        clamped.push('…');
+    }
+    clamped
 }
 
 /// 修复④：失败分流（纯函数，run_batch Err/Ok 判定与单测共用）——

@@ -144,10 +144,11 @@ fn backfill_functions(mut list: Vec<ModelOption>) -> (Vec<ModelOption>, bool) {
 /// 2026-12 合并审查更正注释——fallback 是空列表而非内置默认列表）。
 pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
     // 热路径缓存（批次 A）：resolve_target / 目录聚合每请求读取。
-    // 可失败版（2026-12 审查 M）：读库瞬时失败不得折成空 Vec——空列表会让
-    // fetch_official（官网模型同步，整键 kv_set 覆写 api_models）抹掉用户同步
-    // 落库的模型列表（含 rate/context/function 运营字段）；fail-open 沿用旧
-    // 快照/仅内存兜底
+    // 可失败版（2026-12 审查 M）：读库瞬时失败不得折成空 Vec——空列表兜底若被
+    // 写回（整键 kv_set 覆写 api_models，如官网模型同步 fetch_official 成功路径）
+    // 会抹掉用户同步落库的模型列表（含 rate/context/function 运营字段）；本函数
+    // 为纯读取不写回，Err 时 fail-open 沿用旧快照兜底（首启无快照 fallback 空
+    // 列表仅内存返回，不落盘）
     super::config_cache::get_or_load_fallible(
         data_dir,
         "api_models",
@@ -162,11 +163,32 @@ pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
 /// 读失败折空同源，会把用户同步落库的模型列表（含 rate/context/function 运营
 /// 字段）整体抹掉。旧实现 unwrap_or_default 把 ②③ 合并，属 fail-open 漏判。
 fn load_models_uncached_checked(data_dir: &Path) -> Result<Vec<ModelOption>, String> {
-    let list: Vec<ModelOption> = match crate::store::db(data_dir).kv_get_raw_checked("api_models")? {
+    // Err 先 app_log_once 留痕再上抛（docker 批审查修复；第4轮审查 L1 改 once）：
+    // Err 经 config_cache::get_or_load_fallible 仅 eprintln 到 stdout，桌面 GUI 部署
+    // 下不可见；且 Err 不缓存（无负缓存）、无 stale 快照时持续故障逐请求重跑
+    // loader——普通 app_log 会逐请求刷屏 + 文件 IO，与 config_cache/org_index 同
+    // 口径改消息级去重（同错误文本天然去重，不同错误各自留痕）
+    let raw = crate::store::db(data_dir)
+        .kv_get_raw_checked("api_models")
+        .map_err(|e| {
+            fs_utils::app_log_once(
+                data_dir,
+                "models_sync:dir_read_fail",
+                &format!("模型目录读取失败（fail-open 沿用旧快照）: {e}"),
+            );
+            e
+        })?;
+    let list: Vec<ModelOption> = match raw {
         // 无键 = 真空库：空列表触发下方默认写入
         None => Vec::new(),
-        Some(raw) => serde_json::from_str(&raw)
-            .map_err(|e| format!("api_models 存量行损坏（解析失败），放弃默认覆写: {e}"))?,
+        Some(raw) => serde_json::from_str(&raw).map_err(|e| {
+            fs_utils::app_log_once(
+                data_dir,
+                "models_sync:damaged_row",
+                &format!("api_models 存量行损坏（解析失败），放弃默认覆写: {e}"),
+            );
+            format!("api_models 存量行损坏（解析失败），放弃默认覆写: {e}")
+        })?,
     };
     if !list.is_empty() {
         // 历史数据兼容：存量条目 function 为空 → 一次性回填写回（见 backfill_functions）；

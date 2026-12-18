@@ -381,8 +381,8 @@ fn run_checkin_worker(
                     // 当日去重（issue #110，次日 0 点自动解除）；BadJwt=JWT 损坏无法解析
                     // （1373b5c2 合入，重抓凭证前重试必然再失败）；NoJwt=未配置 jwt
                     //（2026-12 合并审查 Low：事件补登记 error_type 后入表，防 UI 重试
-                    // 轮对注定失败的账号白等 30s/90s 再跑一轮）——重试必然同样失败，
-                    // 跳过以免白等
+                    // 轮对注定失败的账号白等 30s/90s 再跑一轮；与 scheduler 侧排除集
+                    // 对齐，补配/重抓后自动解除）——重试必然同样失败，跳过以免白等
                     Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected") | Some("BadJwt")
                     | Some("NoJwt") => false,
                     _ => true,

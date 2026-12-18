@@ -381,7 +381,7 @@ fn fetch_session_usage(
 /// 自愈的空窗消除）
 const RESET_DOWN_STREAK: u32 = 3;
 
-/// 差值计算：返回 (本轮 input 增量, 本轮缓存命中增量, 结果标签, 连击 rc)。
+/// 差值计算：返回 (本轮 input 增量, 本轮缓存命中增量, 结果标签, 新连击 rc)。
 /// 首见建基线不回填（防重启中途会话把此前轮次重复计入）；账单调档回退不采信，
 /// 但快照携带的连击计数达 [`RESET_DOWN_STREAK`] 时判真实重置：按 baseline 语义
 /// 重建基线（本轮不回填）并计 reset 标签——重置后账单从 0 重新累计，旧基线
@@ -389,7 +389,8 @@ const RESET_DOWN_STREAK: u32 = 3;
 /// input 增量与 cache 增量同源同轮（同一账单快照差分），构成回查口径命中率
 /// Δcache/Δinput 的分子分母——不与 SSE 转发口径混算（issue #251 报告者判据
 /// 「取得到就把命中率从 — 升级为真数」，且分母不得借用 SSE prompt_tokens）。
-/// `prev_rc` = 快照携带的连续回退连击（旧快照缺 rc 字段按 0 宽容兼容）。
+/// `prev_rc` = 快照携带的连续回退连击（旧快照缺 rc 字段按 0 宽容兼容）；
+/// 第四个返回值 = 本次累计后的新连击计数，供调用方写回快照（连击达 3 判真实重置）。
 fn compute_delta(prev: Option<(u64, u64, u32)>, cur: Billing) -> (u64, u64, &'static str, u32) {
     match prev {
         None => (0, 0, "baseline", 0),

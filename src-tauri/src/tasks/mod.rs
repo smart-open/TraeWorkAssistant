@@ -293,7 +293,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("豆包", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("豆包", &plan, plan.pending_cooldown));
                 } else {
                     uids_filter = Some(plan.due);
                 }
@@ -360,7 +360,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan, plan.pending_cooldown));
                 } else {
                     opts.uids = plan.due;
                 }
@@ -436,7 +436,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("Qoder", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("Qoder", &plan, plan.pending_cooldown));
                 } else {
                     opts.uids = plan.due;
                 }
@@ -520,7 +520,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 &roster,
             ) {
                 if plan.due.is_empty() {
-                    skip = Some(crate::tasks::random_checkin::skip_payload("CodeArts", &plan));
+                    skip = Some(crate::tasks::random_checkin::skip_payload("CodeArts", &plan, plan.pending_cooldown));
                 } else {
                     opts.user_ids = Some(plan.due);
                 }
@@ -601,7 +601,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     &roster,
                 ) {
                     if plan.due.is_empty() {
-                        skip = Some(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan));
+                        skip = Some(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan, plan.pending_cooldown));
                     } else {
                         uids_filter = Some(plan.due);
                     }
@@ -672,7 +672,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     &uids,
                 ) {
                     if plan.due.is_empty() {
-                        skip = Some(crate::tasks::random_checkin::skip_payload("Trae", &plan));
+                        skip = Some(crate::tasks::random_checkin::skip_payload("Trae", &plan, plan.pending_cooldown));
                     } else {
                         let due: std::collections::HashSet<&str> =
                             plan.due.iter().map(|s| s.as_str()).collect();

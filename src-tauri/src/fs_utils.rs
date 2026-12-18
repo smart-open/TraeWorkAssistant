@@ -249,6 +249,9 @@ pub fn app_log(data_dir: &Path, msg: &str) {
 /// 日志挂在热读取通道上（accounts_load 被几乎所有命令调用、池 checked 读取
 /// 被调度器每 tick 调用），行存续期间每次读取都会触发——不去重会随 10MB
 /// 轮转把真正需要的排查日志挤掉。重启后重置：修复后重新验证时首条必现。
+/// mac 合并注：上游 497f42e2 引入了 2 参（dir, msg 按消息去重）版本，此处保留
+/// 本分支 3 参（dir, key, msg）签名（docs.rs×4、api_server.rs、oauth.rs 等
+/// 既有调用面），上游热路径调用点已适配补 key。
 pub fn app_log_once(data_dir: &Path, key: &str, msg: &str) {
     static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();

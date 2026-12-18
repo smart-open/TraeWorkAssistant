@@ -42,8 +42,8 @@ const CLAIM_REWARD_KEYS: [&str; 10] = [
     "gained", "credits", "amount",
 ];
 
-/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态。
-/// statuses: uid -> success/already/fail。
+/// 单轮结果（供命令层重试编排消费）：per-uid 最终状态。statuses: uid ->
+/// success/already/fail（失败类型经事件 error_type 字段外传，命令层自建表登记）。
 ///（2026-12 合并审查 Low：原 error_types 字段仅写不读——命令层重试编排
 /// commands/checkin.rs 用自建 outcome 从事件流登记 error_type，本结构体的
 /// 该字段为两侧机制半融合残留，已移除）
@@ -435,6 +435,10 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         }
         return;
     }
+    // 取时统一（docker 批审查修复）：now 在分支前取一次——原 PlanLimit 分支内取
+    // 第一次、until 行取第二次，两次之间跨过次日 04:00 翻牌点时 until 会多锁几毫秒，
+    // 与「取早」修复语义相悖（深夜白锁到 10:39）
+    let now = chrono::Utc::now().timestamp();
     let entry = if cooldown_seconds == -1 {
         CooldownEntry { error_type: error_type.into(), until: 9_999_999_999, reason: reason.into(), error_count: 0 }
     } else if error_type == "Server" || error_type == "Client" {
@@ -444,7 +448,7 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         } else {
             CooldownEntry {
                 error_type: error_type.into(),
-                until: chrono::Utc::now().timestamp() + cooldown_seconds,
+                until: now + cooldown_seconds,
                 reason: reason.into(),
                 error_count: 0,
             }
@@ -455,14 +459,13 @@ fn save_cooldown(state: &AppState, uid: &str, error_type: &str, cooldown_seconds
         // 04:00 重置，pool.rs next_0400 同源固定 UTC+8）后仍被挡在冷却外白等；
         // 白天命中 12h 更早维持原时长。DeviceSigned 已单独拨明日 00:05 不受影响
         let secs = if error_type == "PlanLimit" {
-            let now = chrono::Utc::now().timestamp();
             cooldown_seconds.min(crate::api_server::pool::next_0400(now) - now)
         } else {
             cooldown_seconds
         };
         CooldownEntry {
             error_type: error_type.into(),
-            until: chrono::Utc::now().timestamp() + secs,
+            until: now + secs,
             reason: reason.into(),
             error_count: 0,
         }
@@ -730,8 +733,11 @@ pub fn run_round(
                 "type": "account", "index": idx, "user_id": uid, "name": name,
                 "status": "fail", "message": "未配置 jwt",
                 // UI 重试轮据此排除（对齐 BadJwt 口径，2026-12 合并审查 Low）：
-                // 不带 error_type 会让重试轮对注定失败的账号白等 30s/90s
-                "error_type": "NoJwt",
+                // 不带 error_type 会让重试轮对注定失败的账号白等 30s/90s；
+                // cooldown_until 哨兵对齐 BadJwt（永久冷却，补配后自动解除）。
+                // 注意（哨兵口径说明）：uid 为空时上方冷却表无处挂靠不落键，本
+                // 哨兵仅为事件流观测面——UI 重试轮按 error_type 排除，不依赖冷却表
+                "error_type": "NoJwt", "cooldown_until": 9_999_999_999i64,
             }));
             round_names.insert(uid.clone(), name.clone());
             outcome.statuses.insert(uid, "fail");

@@ -38,7 +38,7 @@ function toneOf(days: number): 'red' | 'amber' | 'slate' {
 /** 长期有效哨兵时间戳（2100-01-01，与后端 pack_to_detail / CreditCell 口径一致） */
 const PERPETUAL_TS = 4102444800;
 
-/** 展示行数上限（已知条目配额；未知条目全量展示，合计可略超 30——见下方截断注释） */
+/** 展示行数上限（正常形态合计 ≤ 30；unknown > 25 时为保底真实条目合计可略超，见下） */
 const MAX_ROWS = 30;
 /** 已知到期条目的保底配额：未知/包级条目再多也不得反向挤光全部真实到期预警
  *  （含已过期/即将到期）——真实条目至少展示 5 行 */
@@ -50,8 +50,9 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
   //    被截断的恒是最远的已知到期项，不再误伤置末的「到期未知」；
   // ② 未知条目不占截断名额、全量展示（expire_ts=null 无倒计时语义，溢出无害）；
   // ③ 真实条目保底 REAL_FLOOR：未知/包级条目 ≥30 时反向挤光全部真实到期预警
-  //    的极端形态不得发生。各形态合计仍恒 ≤ MAX_ROWS；超限时补「另有 N 条已知
-  //    到期项未展示」提示
+  //    的极端形态不得发生。注意（注释口径与实现对齐，docker 批审查修复）：unknown
+  //    > 25 时 knownQuota 被 REAL_FLOOR 钳制，合计可超 MAX_ROWS——未知全量展示
+  //    优先级高于上限恒等式，超限时补「另有 N 条已知到期项未展示」提示
   const { sorted, hiddenKnown, shownKnownCount } = useMemo(() => {
     const known = items.filter((i): i is ExpiryItem & { expire_ts: number } => i.expire_ts != null);
     const unknown = items.filter((i) => i.expire_ts == null);

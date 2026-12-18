@@ -162,6 +162,8 @@ export default function BuddyApiService() {
   const [vendorMap, setVendorMap] = useState<Map<string, string>>(new Map());
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   // 当日活跃账号数据源（今日 WB 用量桶的账号维度计数）
   const [usage, setUsage] = useState<UsageDayView[]>([]);
@@ -411,27 +413,38 @@ export default function BuddyApiService() {
       // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
       // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除，
       // 否则保存后 UI 显示跟随全局而旧显式值仍生效。reset 失败仅提示
+      let wbReserveResetOk = true;
       if (wbReserveCredits === null && loadedWbReserveRef.current !== null) {
         try {
           const g = await api.apiServer.poolReserveReset('buddy');
           setReserveCreditsGlobal(g);
           pushToast('success', `Buddy 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
         } catch (err) {
+          wbReserveResetOk = false;
           pushToast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
         }
       }
-      loadedWbReserveRef.current = wbReserveCredits;
+      // 编辑态先落 ref（本次保存即落库真值），回读真值再覆盖。reset 失败时保留
+      // ref 旧值（非 null，DB 亦仍持旧显式值）——下次「编辑态 null」保存仍能检出
+      // 重试清除，不因本句无条件置 null 而永久丢失检测（2026-12 二轮审查 M1 补强，
+      // 与 CodeArts 页同源共病）；回读成功后以 DB 真值覆盖，与保留值一致收敛
+      if (wbReserveResetOk) {
+        loadedWbReserveRef.current = wbReserveCredits;
+      }
       pushToast('success', '账号池选择、资源开关与调度参数已保存（服务运行中即时生效）');
       // 保存后重新拉取池快照（审查残留项修复）：本页保存原样回传加载时的
       // enabled_uids/strategy/groups，页面停留期间若他端（全局 API 管理弹窗等）
-      // 改动了池配置，旧快照回传会覆盖回去——保存成功后立即同步最新快照收窄窗口
-      const readback = await api.apiServer.poolList().catch(() => null);
-      if (readback) {
-        setPool(readback);
-        // 同步显式值快照（对齐 Trae 页 M-3 修复）：他端在保存窗口内改过
-        // wb_reserve_credits 时，loadedWbReserveRef 若仍持旧快照，下次
-        // 「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
-        loadedWbReserveRef.current = readback.wb_reserve_credits ?? null;
+      // 改动了池配置，旧快照回传会覆盖回去——保存成功后立即同步最新快照收窄窗口。
+      // 显式值快照 ref 同步（2026-12 合并审查 M-3 + docker 批审查同点修复）：
+      // 他端在保存窗口内改过 wb_reserve_credits 时，loadedWbReserveRef 若仍持
+      // 旧快照，下次「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
+      // ——回读结果一并同步 ref（回读失败不阻塞保存结果，下次刷新自愈）
+      try {
+        const pf = await api.apiServer.poolList();
+        setPool(pf);
+        loadedWbReserveRef.current = pf.wb_reserve_credits ?? null;
+      } catch {
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
     } catch (err) {
       pushToast('error', `保存失败：${String(err)}`);
@@ -963,10 +976,13 @@ export default function BuddyApiService() {
                         {wbReserveCredits !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
-                            disabled={saving}
+                            // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                            // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                            disabled={reserveResetSaving || saving}
                             onClick={() => {
+                              setReserveResetSaving(true);
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('buddy');
@@ -976,6 +992,8 @@ export default function BuddyApiService() {
                                   pushToast('success', `Buddy 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   pushToast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

@@ -92,11 +92,18 @@ pub(crate) struct DoubaoAccountPool {
     /// 最近一次 KeepAlive 保活时间（池级：保活由豆包客户端对当前登录会话统一滑动续期）
     #[serde(default)]
     pub last_keepalive_at: Option<String>,
-    /// vault 读降级哨兵（2026-12 合并审查 M，仅内存、serde skip 不落盘）：load_pool
-    /// 任一账号的 vault 凭证读取失败时置位。save_pool 清除分支据此拒绝执行——
-    /// 宽松读会把该账号的 session_id 折成 None，而 vault 中真实凭证仍在，放行清除
-    /// 分支会把它当「用户显式清空」误删（load/save 双读在 vault 瞬时故障下不一致）
-    #[serde(skip)]
+    /// vault 读降级哨兵（2026-12 合并审查 M + docker 批审查同点修复，仅内存不入
+    /// 磁盘）：load_pool 任一账号的 vault 凭证读取失败时置位。save_pool 清除分支
+    /// 据此拒绝执行——宽松读会把该账号的 session_id 折成 None，而 vault 中真实凭证
+    /// 仍在，放行清除分支会把它当「用户显式清空」误删（load/save 双读在 vault 瞬时
+    /// 故障下不一致）。
+    /// 必须 serde(default) 而非 skip（对抗审查 High 修复）：三条任务回写链
+    /// （doubao_checkin persist_outcomes / doubao_quota / doubao_session）经
+    /// to_value→from_value 往返池结构——skip 会让哨兵在往返中静默归零，任务链面
+    /// 防线整体失效。default 只保证缺键时取 false；to_value 会带上真值，往返保留。
+    /// 该字段仅存内存 Value 往返（doubao_pool_save 只落 accounts 行与 meta kv），
+    /// 不会持久化到磁盘
+    #[serde(default)]
     pub(crate) vault_degraded: bool,
 }
 
@@ -160,16 +167,32 @@ fn profiles_root(state: &State<AppState>) -> PathBuf {
 /// 保活/对话备份按无 sessionid 跳过），编辑弹框可手动重新录入。
 pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
     let mut pool = crate::store::docs::doubao_pool_load(&crate::store::db(&state.data_dir));
+    // vault 降级哨兵（docker 批审查修复）：任一账号 vault 读失败置位，save_pool
+    // 清除分支见哨兵拒绝执行——防「load 时故障（凭证折 None）、save 时恢复」
+    // 窗口内把 vault 中真实凭证误当「用户显式清空」删除
     for a in pool.accounts.iter_mut() {
-        // 严格版（2026-12 合并审查 M）：区分「无键」与「读失败」——宽松读把读失败
-        // 折成 None，session_id 保持空值，下游 save_pool 清除分支会把 vault 中真实
-        // 凭证当「用户显式清空」误删。读失败置哨兵（fail-secure：该账号保持 None
-        // 跳过回填，保活/巡检按无 sessionid 跳过，与既有 vault 不可用口径一致），
-        // save_pool 清除分支见哨兵拒绝执行
+        // 严格版（2026-12 合并审查 M + docker 批审查同点修复）：区分「无键」与
+        // 「读失败」——宽松读把读失败折成 None，session_id 保持空值，下游 save_pool
+        // 清除分支会把 vault 中真实凭证当「用户显式清空」误删。读失败置哨兵
+        //（fail-secure：该账号保持 None 跳过回填，保活/巡检按无 sessionid 跳过，
+        // 与既有 vault 不可用口径一致），save_pool 清除分支见哨兵拒绝执行
         let sec = match crate::vault::ns_get_checked(&state.data_dir, "doubao", &a.user_id) {
             Ok(s) => s,
-            Err(_) => {
+            Err(e) => {
                 pool.vault_degraded = true;
+                // app_log_once（第4轮审查 L2）：vault 持续故障时本函数被页面刷新/
+                // 保存/保活回写高频调用，逐账号逐调用普通 app_log 会按账号数刷屏；
+                // 消息含 uid+错误文本，同账号同错误只落首条，恢复后再故障重新可见
+                crate::fs_utils::app_log_once(
+                    &state.data_dir,
+                    &format!(
+                        "doubao:vault_read_fail:{}", a.user_id
+                    ),
+                    &format!(
+                        "[doubao] 账号 {} vault 凭证读取失败（保活/对话备份按无 sessionid 降级，保存前请刷新重载）: {e}",
+                        a.user_id
+                    ),
+                );
                 continue;
             }
         };
@@ -199,6 +222,7 @@ pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
             }
         }
     }
+    // vault_degraded 已在读循环内直接置位到 pool.vault_degraded（2026-12 合并审查 M）
     pool
 }
 
@@ -208,6 +232,14 @@ pub(crate) fn load_pool(state: &AppState) -> DoubaoAccountPool {
 /// DB 中未收敛的明文凭证当场清空销毁）——不落库直接返回 Err，凭据仅存内存，
 /// 重新录入会话可恢复。
 pub(crate) fn save_pool(state: &AppState, pool: &DoubaoAccountPool) -> Result<(), String> {
+    // vault 降级哨兵守卫（docker 批审查修复）：本池来自 load_pool 且 vault 读失败过
+    // 时，内存池凭证 None 不可信——清除分支会把 vault 中真实凭证误删。拒绝整次保存
+    //（数据库不动，凭据安全），调用方重新 load_pool 恢复后重试
+    if pool.vault_degraded {
+        return Err(
+            "豆包账号池来自 vault 读取失败的降级加载（凭证完整性不可保证），已拒绝保存以防止凭证被误清除——请刷新页面重新加载后再保存".to_string(),
+        );
+    }
     // vault 同键 RMW 互斥（2026-12 三轮审查 P3）：本函数对 vault ns "doubao"/<uid>
     // 做 ns_get→改→ns_set，与代理 campaign 回写（handler.rs 持 DOUBAO_VAULT_LOCK）
     // 写同一键——此前只有代理侧持锁，save_pool 侧裸奔丢更新。锁序 pool→vault 单向，
@@ -251,7 +283,8 @@ pub(crate) fn save_pool(state: &AppState, pool: &DoubaoAccountPool) -> Result<()
                 // vault.rs 启动迁移已对齐（计数用原始读、save_pool 用回填版）。
                 // load 降级哨兵（2026-12 合并审查 M）：load_pool 期间 vault 瞬时故障
                 // 时，本池的 None 可能是「读失败折空」而非用户清空——fail-closed 拒绝
-                // 整次保存（DB 未改动，凭据仅存调用方内存，下次 save_pool 重试收敛）
+                // 该账号清除（函数顶部守卫已拒整次保存，此为纵深防御兜底，正常流
+                // 不可达；文案口径以顶部守卫为准）
                 if pool.vault_degraded {
                     return Err(
                         "豆包凭证加密存储读取降级（load 阶段 vault 瞬时故障），清空判定不可信，本次保存未落库；凭据仅存内存，请重试".to_string(),
@@ -2226,14 +2259,13 @@ pub fn doubao_chatdata_backup(state: State<AppState>, user_id: String) -> Result
     // remove 仅可能 ENOENT——无旧备份时不落日志，防「旧备份清理失败」误导运维
     //（2026-12 合并审查 Low：首次备份成功路径误报）。非 ENOENT 的清理失败（如文件
     // 占用）在两种形态下都应留痕，否则下次备份失败时无直接归因
-    match std::fs::remove_dir_all(&bak) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+    if let Err(e) = std::fs::remove_dir_all(&bak) {
+        if e.kind() != std::io::ErrorKind::NotFound {
             fs_utils::app_log(
                 &state.data_dir,
                 &format!("doubao: 旧备份清理失败（滞留 {}）: {e}", bak.display()),
             );
         }
-        _ => {}
     }
     fs_utils::app_log(&state.data_dir, &format!("doubao: 对话数据已备份 {user_id}（{files} 文件）"));
     append_history(&state, serde_json::json!({

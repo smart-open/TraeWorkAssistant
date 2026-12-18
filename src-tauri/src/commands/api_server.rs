@@ -1027,16 +1027,24 @@ pub fn api_server_status(
 
 // ==================== 池管理命令 ====================
 
-/// 严格解析（2026-12 合并审查 M2）：JSON 解析失败 / ApiPoolFile 反序列化失败一律
-/// Err 上抛——损坏行折 Default 后被 pool_set / pool_reserve_reset 以 Default 基线
-/// 整键写回，会把可人工取证的原始文本抹掉、四池开关/白名单/TTL 全量丢失，与
-/// models_sync.rs 三态纪律（损坏行 Err 阻断覆写）同型收口。legacy 字段迁移仅在
-/// 解析成功后应用。
-fn parse_pool_file_with_legacy_migration(raw: &str) -> Result<ApiPoolFile, String> {
+/// 解析 api_pool 原始文本 + 应用 Buddy 旧共享值一次性回填（生产共用核，第4轮
+/// 审查 H1 修复）：严格化改造曾把回填逻辑随 #[cfg(test)] 收口一起从生产读取面
+/// 移除——存量旧键（`account_concurrency_limit` / `pool_sticky_ttl_secs`）行解析
+/// 成功但 wb 新字段缺失（serde 静默忽略未知旧键），读取恒落 serde default，下次
+/// pool_set 整键写回即把默认值固化落盘、原配置不可恢复。回填口径（per-pool 拆分
+/// 既定语义）：仅 Buddy 池沿用旧共享值——wb 新字段缺失且旧字段存在时回填（下次
+/// pool_set 保存即落盘固化，读取侧幂等），Trae/Qoder 池直接落 serde default
+///（并发 1 / 池粘性 300s / 会话粘性 1800s）。
+/// 严格解析（2026-12 合并审查 M2 同型收口）：JSON 解析失败 / ApiPoolFile 反序列化
+/// 失败一律 Err 上抛——损坏行折 Default 后被 pool_set / pool_reserve_reset 以
+/// Default 基线整键写回，会把可人工取证的原始文本抹掉、四池开关/白名单/TTL 全量
+/// 丢失，与 models_sync.rs 三态纪律（损坏行 Err 阻断覆写）同型收口。legacy 字段
+/// 回填仅在解析成功后应用。
+fn parse_pool_file_with_legacy_backfill(raw: &str) -> Result<ApiPoolFile, String> {
     let parsed: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| format!("api_pool 存量行 JSON 解析失败（原始文本保留，放弃默认覆写）: {e}"))?;
+        .map_err(|e| format!("api_pool 存量行损坏（非法 JSON），拒绝以默认值整键覆写: {e}"))?;
     let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone())
-        .map_err(|e| format!("api_pool 存量行结构损坏（原始文本保留，放弃默认覆写）: {e}"))?;
+        .map_err(|e| format!("api_pool 存量行结构损坏（字段类型不匹配），拒绝以默认值整键覆写: {e}"))?;
     if parsed.get("wb_account_concurrency_limit").is_none() {
         if let Some(old) = parsed
             .get("account_concurrency_limit")
@@ -1057,14 +1065,17 @@ fn parse_pool_file_with_legacy_migration(raw: &str) -> Result<ApiPoolFile, Strin
 }
 
 /// 严格版读取（R1 fail-closed，审查修复）：区分「无键（Ok(None)）」「读库失败
-///（Err，lock_conn 超时兜底后现实可达）」「存量行损坏（Err，2026-12 合并审查 M2）」
-/// 三态。**全部读改写基线必须走本入口**——读失败或损坏行折成 Default 再整键写回，
-/// 会把 api_pool 全量配置（四池开关/策略/白名单/TTL/并发/伪流式开关）覆盖丢失；
-/// 与 migrate.rs redirect_api_pool_group_ids 同纪律
+///（Err，lock_conn 超时兜底后现实可达）」「存量行损坏（Err，2026-12 合并审查 M2
+/// 同型收口 + docker 批审查修复）」三态。**全部读改写基线必须走本入口**——读失败
+/// 或损坏行折成 Default 再整键写回，会把 api_pool 全量配置（四池开关/策略/白名单/
+/// TTL/并发/伪流式开关）覆盖丢失且原始损坏文本被抹；严格上抛后写回点拒绝落盘，
+/// 原始损坏文本保留可人工取证；与 migrate.rs redirect_api_pool_group_ids 同纪律。
+/// 合法行（含仅旧共享键的存量行）经 Buddy 旧值回填后返回（第4轮审查 H1 修复，
+/// 回归测试 checked_reader_preserves_legacy_shared_values）
 pub(crate) fn load_pool_file_checked(data_dir: &std::path::Path) -> Result<ApiPoolFile, String> {
     match crate::store::db(data_dir).kv_get_raw_checked("api_pool")? {
         None => Ok(ApiPoolFile::default()),
-        Some(raw) => parse_pool_file_with_legacy_migration(&raw),
+        Some(raw) => parse_pool_file_with_legacy_backfill(&raw),
     }
 }
 
@@ -3613,7 +3624,7 @@ pub fn qoder_context_length_set(
 
 #[cfg(test)]
 mod legacy_migration_tests {
-    use super::parse_pool_file_with_legacy_migration;
+    use super::parse_pool_file_with_legacy_backfill;
 
     #[test]
     fn buddy_inherits_legacy_shared_values() {
@@ -3625,7 +3636,7 @@ mod legacy_migration_tests {
             "account_concurrency_limit": 4,
             "pool_sticky_ttl_secs": 900
         }"#;
-        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
+        let pf = parse_pool_file_with_legacy_backfill(raw).unwrap();
         assert_eq!(pf.wb_account_concurrency_limit, 4);
         assert_eq!(pf.wb_pool_sticky_ttl_secs, 900);
         assert_eq!(pf.trae_account_concurrency_limit, 1);
@@ -3645,7 +3656,7 @@ mod legacy_migration_tests {
             "wb_account_concurrency_limit": 2,
             "wb_pool_sticky_ttl_secs": 620
         }"#;
-        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
+        let pf = parse_pool_file_with_legacy_backfill(raw).unwrap();
         assert_eq!(pf.wb_account_concurrency_limit, 2);
         assert_eq!(pf.wb_pool_sticky_ttl_secs, 620);
     }
@@ -3654,16 +3665,16 @@ mod legacy_migration_tests {
     fn invalid_raw_rejected_fail_closed() {
         // 2026-12 合并审查 M2 回归：非法 JSON 不得折 Default（写基线消费方
         // load_pool_file_checked 对 Err 上抛，损坏行原始文本保留可人工取证）
-        assert!(parse_pool_file_with_legacy_migration("not-json").is_err());
+        assert!(parse_pool_file_with_legacy_backfill("not-json").is_err());
         // 结构合法 JSON 但字段形态损坏（数组顶层）同样拒绝
-        assert!(parse_pool_file_with_legacy_migration("[1,2,3]").is_err());
+        assert!(parse_pool_file_with_legacy_backfill("[1,2,3]").is_err());
     }
 
     #[test]
     fn legacy_value_overflow_clamped_to_u32_max() {
         // 旧并发值超出 u32 范围：钳制为 u32::MAX（防 as 转换静默截断）
         let raw = r#"{ "account_concurrency_limit": 99999999999 }"#;
-        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
+        let pf = parse_pool_file_with_legacy_backfill(raw).unwrap();
         assert_eq!(pf.wb_account_concurrency_limit, u32::MAX);
     }
 
@@ -3672,8 +3683,39 @@ mod legacy_migration_tests {
         // issue #213 P3-3：旧版 api_pool.json 缺该字段 → serde default 10（0 =
         // 显式关闭降级，不得因缺字段静默关闭）
         let raw = r#"{ "wb_enabled": true }"#;
-        let pf = parse_pool_file_with_legacy_migration(raw).unwrap();
+        let pf = parse_pool_file_with_legacy_backfill(raw).unwrap();
         assert_eq!(pf.pseudo_ttft_fallback_secs, 10);
+    }
+
+    #[test]
+    fn checked_reader_preserves_legacy_shared_values() {
+        // 第4轮审查 H1 回归：严格版生产读取必须保留 Buddy 旧共享值回填——严格化
+        // 改造曾把回填逻辑随宽松版一起从生产读取面移除，存量旧键行解析成功但 wb
+        // 新字段缺失（serde 静默忽略未知旧键），读取恒落 default，下次 pool_set
+        // 整键写回即把默认值固化落盘、原配置不可恢复
+        let dir = std::env::temp_dir().join(format!(
+            "twa_pool_checked_legacy_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = r#"{
+            "enabled_uids": ["u1"],
+            "strategy": "weighted",
+            "account_concurrency_limit": 4,
+            "pool_sticky_ttl_secs": 900
+        }"#;
+        crate::store::db(&dir).kv_set_raw("api_pool", raw).unwrap();
+        let pf = super::load_pool_file_checked(&dir).expect("合法存量行（含仅旧键）不得 Err");
+        assert_eq!(pf.wb_account_concurrency_limit, 4);
+        assert_eq!(pf.wb_pool_sticky_ttl_secs, 900);
+        // Trae/Qoder 池不沿用旧共享值（per-pool 拆分既定语义）
+        assert_eq!(pf.trae_account_concurrency_limit, 1);
+        assert_eq!(pf.trae_pool_sticky_ttl_secs, 300);
+        // 损坏行仍 Err（fail-closed 不回归）
+        crate::store::db(&dir).kv_set_raw("api_pool", "not-json").unwrap();
+        assert!(super::load_pool_file_checked(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

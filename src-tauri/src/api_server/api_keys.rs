@@ -139,11 +139,12 @@ impl ResolvedKey {
     /// 时同样按混合白名单处理——否则 bind="" + 前缀专一账号落入 legacy 分支，
     /// 专一的归属池锁定被丢弃、buddy 池拿错池 uid 必然 no healthy。
     /// 专一账号检查须与 pool_constraints 的 dedicated 解析同门控（仅 dedicated
-    /// 模式生效，2026-12 合并审查 M）：expire_first + 残留前缀 dedicated_account
-    /// （旧版前端数据/手工改文件）若判混合 → 裸 uid 白名单按绑定池兜底归 buddy、
-    /// 其余池 scoped 空集整体排除 → no healthy。现前端保存切回 expire_first 时
-    /// 会清空 dedicated_account（confirmKeyEdit），残留仅来自旧数据——对齐
-    /// pool_constraints 的模式门控后按 legacy 语义处理（dedicated 字段被忽略）
+    /// 模式生效，2026-12 合并审查 M；docker 批审查同点修复）：expire_first 等
+    /// 非专一模式 + 残留前缀 dedicated_account（旧版前端数据/手工改文件）若判混合
+    /// → 裸 uid 白名单按绑定池兜底归 buddy、其余池 scoped 空集整体排除 → no healthy。
+    /// 现前端保存切回 expire_first 时会清空 dedicated_account（confirmKeyEdit），
+    /// 残留仅来自旧数据——对齐 pool_constraints 的模式门控后按 legacy 语义处理
+    /// （dedicated 字段被忽略）
     pub fn is_mixed_whitelist(&self) -> bool {
         self.org_constrained
             || self.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some())
@@ -491,12 +492,17 @@ struct KeysEntry {
 /// 迁移成功后遗留库仅为**迁移时点的快照**且不再写入——vault 异常时只能恢复
 /// 迁移时点的 Key，迁移后在 vault 中新增/编辑的内容不可从遗留库恢复。
 /// 日志只记条数，不落 Key 值。
+/// 读失败 fail-closed（docker 批审查修复）：registry_load 原用宽松 ns_get，
+/// vault 读失败被折成「无记录」→ 落入下方 legacy 迁移把迁移时点快照写回
+/// vault → 迁移后被删 Key 复活、编辑回滚（鉴权面回退）。三态口径：
+/// Err → fail-closed 空表（save/modify/flush 三写点拒绝），仅 Ok(None) 走迁移；
+/// Ok(Some) 反序列化失败维持既有 fail-closed（M4）。
 fn registry_load(data_dir: &Path) -> (ApiKeysFile, bool) {
     // 严格三态（2026-12 合并审查 M1）：vault 读失败 ≠ 无记录——宽松 ns_get 内部
     // .ok().flatten() 把读失败折成 None 后会走下方 legacy 迁移写回，若 vault 写
     // 通道随即恢复，迁移时点快照会覆盖回 vault（迁移后新增/编辑/删除的注册表被
     // 回滚，被删 Key 复活 = 鉴权面回退）。读失败与解析失败同路径 fail-closed：
-    // 空表 + fail_closed 标记（save/flush 拒绝落盘），vault 原记录原样保留
+    // 空表 + fail_closed 标记（save/flush 拒绝落盘），vault 原记录原样保留待人工排查
     match crate::vault::ns_get_checked(data_dir, VAULT_NS, VAULT_KEY) {
         Err(e) => {
             eprintln!(
@@ -520,7 +526,7 @@ fn registry_load(data_dir: &Path) -> (ApiKeysFile, bool) {
                     return (ApiKeysFile::default(), true);
                 }
             }
-        }
+        },
         // vault 确无记录：走下方 legacy 一次性迁移
         Ok(None) => {}
     }
@@ -547,11 +553,74 @@ fn registry_save(data_dir: &Path, f: &ApiKeysFile) -> Result<(), String> {
     crate::vault::ns_set(data_dir, VAULT_NS, VAULT_KEY, &v)
 }
 
-/// 锁内取条目：缓存未命中时加载（vault 优先 + 遗留迁移）并插入（首读即缓存）
+/// fail-closed 条目自愈（第4轮审查 M2 修复）：vault 读失败置 fail_closed=true 后
+/// 被 KEYS_STATE 缓存且此前无任何恢复路径——进程启动后首次加载恰逢 vault 瞬时
+/// 故障（Windows 文件锁/磁盘抖动）即整进程生命周期注册表恒空表、全部 Key 鉴权
+/// 拒绝，vault 恢复也无法自愈（save/modify/flush 三写点全拒），只能重启。改为：
+/// fail-closed 条目在访问时重探 vault（全局 5s 节流：vault 持续故障时每次重探
+/// 付一次文件打开 IO，鉴权每请求热路径不逐请求排队），成功即替换条目清除标记，
+/// 失败维持 fail-closed 待下个窗口重试
+static FAIL_CLOSED_LAST_RETRY_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const FAIL_CLOSED_RETRY_MIN_INTERVAL_SECS: u64 = 5;
+
+/// 节流窗口判定（纯函数，便于确定性单测）：距上次重探不足最小间隔 = 窗口内；
+/// 时钟回拨（last > now，checked_sub 为 None）视为满窗口允许重探——saturating_sub
+/// 会把回拨钳到 0 变成长期锁死，恰是本修复要消灭的「无法自愈」形态
+fn fail_closed_retry_due(now_secs: u64, last_secs: u64) -> bool {
+    match now_secs.checked_sub(last_secs) {
+        None => true,
+        Some(diff) => diff >= FAIL_CLOSED_RETRY_MIN_INTERVAL_SECS,
+    }
+}
+
+fn retry_fail_closed_entry(
+    reg: &mut std::collections::HashMap<std::path::PathBuf, KeysEntry>,
+    data_dir: &Path,
+) {
+    let needs_retry = reg
+        .get(&data_dir.to_path_buf())
+        .is_some_and(|e| e.fail_closed);
+    if !needs_retry {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let prev = FAIL_CLOSED_LAST_RETRY_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if !fail_closed_retry_due(now, prev) {
+        return;
+    }
+    if FAIL_CLOSED_LAST_RETRY_SECS
+        .compare_exchange(
+            prev,
+            now,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return; // 并发线程已抢先发起本轮重探
+    }
+    let (file, fail_closed) = registry_load(data_dir);
+    if let Some(e) = reg.get_mut(&data_dir.to_path_buf()) {
+        let recovered = e.fail_closed && !fail_closed;
+        e.file = file;
+        e.fail_closed = fail_closed;
+        if recovered {
+            eprintln!("[api_keys] fail-closed 自愈成功：vault 注册表已重新加载，保存/鉴权恢复");
+        }
+    }
+}
+
+/// 锁内取条目：缓存未命中时加载（vault 优先 + 遗留迁移）并插入（首读即缓存）；
+/// 已缓存的 fail-closed 条目先经节流重探自愈（retry_fail_closed_entry）
 fn entry_or_load<'a>(
     reg: &'a mut std::collections::HashMap<std::path::PathBuf, KeysEntry>,
     data_dir: &'a Path,
 ) -> &'a mut KeysEntry {
+    retry_fail_closed_entry(reg, data_dir);
     reg.entry(data_dir.to_path_buf()).or_insert_with(|| {
         let (file, fail_closed) = registry_load(data_dir);
         KeysEntry {
@@ -775,6 +844,68 @@ mod tests {
             "遗留库为迁移时快照，不再被后续编辑覆盖"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_entry_recovers_after_vault_restored() {
+        // 第4轮审查 M2 回归：fail-closed 缓存条目必须在 vault 恢复后自愈——
+        // 原实现无任何重探路径，首读撞上 vault 瞬时故障即整进程生命周期
+        // 注册表恒空表、全部 Key 鉴权拒绝，只能重启
+        let dir = std::env::temp_dir().join(format!("twa_keys_fc_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 种一个「vault 记录存在但不可解析」的形态（数组 ≠ 注册表结构）
+        crate::vault::ns_set(&dir, VAULT_NS, VAULT_KEY, &serde_json::json!([1, 2, 3])).unwrap();
+        // 清掉本 dir 的既有缓存并重置全局节流时间戳（防同进程其他测试/运行残留）
+        KEYS_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dir);
+        FAIL_CLOSED_LAST_RETRY_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        // 首次 load：fail-closed 空表
+        let f1 = load(&dir);
+        assert!(f1.keys.is_empty(), "vault 记录不可解析时必须返回空表");
+
+        // fail-closed 期间保存被拒绝（空表不得整表写回销毁 vault 原始记录）
+        let mut blocked = ApiKeysFile::default();
+        blocked.keys.push(entry("k1", "ck-x", true, 0));
+        assert!(save(&dir, &blocked).is_err(), "fail-closed 期间保存必须被拒绝");
+        // 此调用内部已发起一次重探（vault 仍坏，维持 fail-closed）
+
+        // 修复 vault：写入可解析注册表
+        let mut good = ApiKeysFile::default();
+        good.keys.push(entry("k2", "ck-good", true, 0));
+        registry_save(&dir, &good).unwrap();
+
+        // 窗口重置后 load 重探自愈（节流窗口判定不在此测——真实时钟在并行测试
+        // 负载下两次调用间隔可超 5s 致断言不稳定，窗口语义由
+        // fail_closed_retry_due 纯函数单测锚定）
+        FAIL_CLOSED_LAST_RETRY_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let f3 = load(&dir);
+        assert_eq!(f3.keys.len(), 1, "vault 修复后 fail-closed 条目必须自愈");
+        assert_eq!(f3.keys[0].key, "ck-good");
+
+        // 自愈后保存链路恢复
+        let mut f4 = load(&dir);
+        f4.keys[0].name = "renamed".into();
+        assert!(save(&dir, &f4).is_ok(), "自愈后保存应恢复");
+        let _ = flush_dirty(&dir);
+        assert_eq!(vault_file(&dir).keys[0].name, "renamed");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_retry_due_throttle_window() {
+        // 节流窗口纯函数语义（确定性，无时钟依赖）：间隔 <5s 拦截，≥5s 放行
+        assert!(!fail_closed_retry_due(1000, 999), "1s 前刚重探不得重探");
+        assert!(!fail_closed_retry_due(1000, 996), "4s 窗口内不得重探");
+        assert!(fail_closed_retry_due(1000, 0), "从未重探（0）允许重探");
+        assert!(fail_closed_retry_due(1000, 995), "恰好满 5s 允许重探");
+        assert!(fail_closed_retry_due(1000, 900), "超窗口允许重探");
+        // 时钟回拨（last > now）：saturating_sub 防下溢，按满窗口处理允许重探
+        assert!(fail_closed_retry_due(100, 900), "时钟回拨时允许重探");
     }
 
     fn entry(id: &str, key: &str, enabled: bool, limit: u64) -> ApiKeyEntry {

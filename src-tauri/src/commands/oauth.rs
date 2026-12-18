@@ -142,8 +142,10 @@ pub struct OAuthCallbackInfo {
     /// 交换与 device_map 回写，保证整条登录链路设备同源
     #[serde(default)]
     pub device_id: Option<String>,
-    /// 回调携带的 loginTraceID（即签发会话的 state）：oauth_login 收尾清理会话
-    /// 时做 CAS 比对，防误杀并发新登录会话（2026-12 合并审查）
+    /// 回调解析入口的会话快照 state（本回调对应的 loginTraceID）：oauth_login
+    /// 收尾按它做 CAS 清理（仅当在途会话 state 相同才清，防误杀并发新登录会话，
+    /// 2026-12 合并审查 + docker 批审查同点修复）；None = 回调发起时无在途会话
+    /// （重启后粘贴兜底）
     #[serde(default)]
     pub login_trace_id: Option<String>,
 }
@@ -554,7 +556,7 @@ fn generate_and_persist_login_device(
         &state.data_dir,
         &format!(
             "OAuth: 无未绑定真实凭证，已为登录会话生成合成设备身份（device_id={}，来源 synthetic）",
-            cred.device_id
+            tail8(&cred.device_id)
         ),
     );
     Ok(cred)
@@ -604,7 +606,7 @@ fn delete_pending_login_device(state: &AppState, device_id: &str) {
     if crate::store::db(&state.data_dir).kv_delete(&key).is_err() {
         fs_utils::app_log(
             &state.data_dir,
-            &format!("OAuth: pending 合成身份删除失败（device_id={device_id}），残留键将被下次登录覆盖，无碍"),
+            &format!("OAuth: pending 合成身份删除失败（device_id={}），残留键将被下次登录覆盖，无碍", tail8(device_id)),
         );
     }
 }
@@ -644,6 +646,18 @@ pub(crate) fn remove_account_synthetic_device(state: &AppState, uid: &str) {
 
 /// 负面标记存储键：HashMap<device_id, 首次命中日期 yyyy-MM-dd>
 const DEVICE_SATURATED_KEY: &str = "oauth_device_saturated";
+
+/// device_id 日志脱敏（docker 批审查修复）：完整 id 落日志属隐私面（与 vault key、
+/// token 同级），仅保留尾 8 位排障可用。chars() 迭代截取而非字节切片——device_id
+/// 理论可含多字节字符，`&s[n-8..]` 在 UTF-8 边界外会 panic
+fn tail8(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= 8 {
+        return s.to_string();
+    }
+    let tail: String = s.chars().skip(n - 8).collect();
+    format!("…{tail}")
+}
 
 /// 签到/积分查询命中「设备绑定上限」时调用：识别特征词后把请求设备记入负面标记。
 /// 幂等（先读后判：已标记的设备不再重复告警/写入，超限持续期间不刷屏）；
@@ -702,9 +716,10 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
                     fs_utils::app_log(
                         &state.data_dir,
                         &format!(
-                            "OAuth: 设备绑定上限命中 device={device_id}（派生/伪设备，非本机凭证）——\
+                            "OAuth: 设备绑定上限命中 device={}（派生/伪设备，非本机凭证）——\
                              按绑定统计口径回退标记首个真实凭证 {}",
-                            first.device_id
+                            tail8(device_id),
+                            tail8(&first.device_id)
                         ),
                     );
                 }
@@ -743,7 +758,8 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
             fs_utils::app_log(
                 &state.data_dir,
                 &format!(
-                    "OAuth: 设备 {target} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）"
+                    "OAuth: 设备 {} 服务端绑定已达上限，已负面标记（轮转跳过，新登录走 synthetic 设备身份）",
+                    tail8(&target)
                 ),
             );
         }
@@ -752,7 +768,10 @@ pub(crate) fn note_device_limit_hit(state: &AppState, device_id: &str, message: 
             // 选给新登录，下次命中可重新写入但故障期不可观测
             fs_utils::app_log(
                 &state.data_dir,
-                &format!("OAuth: 设备 {target} 负面标记写入失败（轮转暂不跳过，下次命中重试）: {e}"),
+                &format!(
+                    "OAuth: 设备 {} 负面标记写入失败（轮转暂不跳过，下次命中重试）: {e}",
+                    tail8(&target)
+                ),
             );
         }
     }
@@ -968,7 +987,7 @@ fn writeback_oauth_device(state: &AppState, uid: &str, device_id: &str) {
         let _ = crate::store::docs::device_map_save(&store, &map);
         fs_utils::app_log(
             &state.data_dir,
-            &format!("[OAuth登录] 回写 device_map[{uid}] device_id={device_id}（JWT 与签到设备指纹同源）"),
+            &format!("[OAuth登录] 回写 device_map[{uid}] device_id={}（JWT 与签到设备指纹同源）", tail8(device_id)),
         );
     }
 }
@@ -1151,7 +1170,6 @@ pub fn oauth_parse_callback(
         .or_else(|| params.get("user_id"))
         .or_else(|| params.get("UserID"))
         .cloned();
-
     let user_name = params
         .get("userName")
         .or_else(|| params.get("user_name"))
@@ -1200,24 +1218,30 @@ pub fn oauth_parse_callback(
     let user_name = params.get("userName").cloned().or(user_name);
     let avatar = params.get("avatar").cloned().or(avatar);
 
-    // 审查修复：入口一次性快照整份会话。此前 state/verifier/device_id 分 5 处独立
-    // lock 读取，exchange_code（分钟级网络调用）横跨两个 lock 窗口，重叠登录会话
-    // （oauth_get_login_url 会整体覆盖写入）会让回调透传的 device_id 与实际交换
-    // 设备错配 → device_map 静默污染。快照后本次回调全部读值同源，竞态消除。
-    let session = LAST_OAUTH_STATE
+    // 会话快照单次 lock（2026-12 合并审查 M + docker 批审查 TOCTOU 同点修复）：
+    // 入口一次性快照整份会话，此后 loginTraceID 匹配、authCode 缺失判定、
+    // refreshToken 直传判定、PKCE verifier 取值、fallback_device 选定全部读快照
+    // ——此前 state/verifier/device_id 分多处独立 lock 读取，exchange_code（分钟级
+    // 网络调用）横跨 lock 窗口，重叠登录会话（oauth_get_login_url 会整体覆盖写入）
+    // 会让分支间判定不一致、回调透传 device_id 与实际交换设备错配 → device_map
+    // 静默污染；快照后判定面原子一致。
+    // 已知取舍（对抗审查披露）：快照为 None 时，判定与请求处理期间并发签发的
+    // 新会话不会被本回调感知（旧版二次 lock 反而可拒）——该方向窗口为亚毫秒级、
+    // 直传路径前置显式 UI 动作，实质风险可忽略；换取的是有会话场景下不再被
+    // 并发清空竞窗放行（安全主方向 fail-closed）
+    let snapshot = LAST_OAUTH_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let issued_state = session.as_ref().map(|p| p.state.clone());
-    let issued_verifier = session.as_ref().map(|p| p.pkce_verifier.clone());
-    let issued_device_id = session.as_ref().map(|p| p.device_id.clone());
+        .clone()
+        .map(|p| (p.state, p.pkce_verifier, p.device_id));
+    let issued_state = snapshot.as_ref().map(|(s, _, _)| s.clone());
 
     // CSRF 校验（抓包固化：state 已不适用，native_ide 流程回调不回传 state，改用
     // loginTraceID 双向绑定——授权页把 login_trace_id 原样回传为 loginTraceID）。
     // 本进程签发过登录会话且回调携带 loginTraceID 时两者必须一致；回调不带
     // loginTraceID 或本进程未签发过（重启后粘贴回调）时保持宽容，不阻断正常登录。
     if let Some(cb_trace) = params.get("loginTraceID").or_else(|| params.get("login_trace_id")) {
-        if let Some(expected) = &issued_state {
+        if let Some(expected) = issued_state.as_deref() {
             if !expected.is_empty() && cb_trace != expected {
                 return Err("OAuth loginTraceID 校验失败：回调 URL 与本机发起的登录请求不匹配（可能为伪造或重放），已拒绝".into());
             }
@@ -1266,10 +1290,11 @@ pub fn oauth_parse_callback(
     // exchange_code（分钟级网络调用）独立选定，期间重叠登录会话整体覆盖写入
     // LAST_OAUTH_STATE，绑定数分布变化会让两处选中不同设备 → 实际交换设备与
     // device_map 回写 / 刷新交换设备错配。选择是确定性的，同状态下结果一致，
-    // 去重仅消除窗口期漂移，行为不变（读值取自上方会话快照，与 issued_state/
-    // issued_verifier 同源，不再二次 lock）
-    let fallback_device = issued_device_id
-        .clone()
+    // 去重仅消除窗口期漂移，行为不变（device_id 改读入口快照，同一原子判定面，
+    // 与 issued_state 同源不再二次 lock）
+    let fallback_device = snapshot
+        .as_ref()
+        .map(|(_, _, d)| d.clone())
         .unwrap_or_else(|| fallback_login_device_id(&state));
 
     let mut access_token = params
@@ -1289,7 +1314,9 @@ pub fn oauth_parse_callback(
             let code = auth_code
                 .or_else(|| params.get("code").cloned())
                 .ok_or_else(|| "回调 URL 中缺少 authCodeInfo/refreshToken 参数".to_string())?;
-            let verifier = issued_verifier.as_deref();
+            // PKCE verifier 改读入口快照（TOCTOU 修复同批）：原二次 lock 与并发
+            // 清空竞窗内会漏取 verifier 导致交换失败，快照面与 CSRF 判定一致
+            let verifier: Option<&str> = snapshot.as_ref().and_then(|(_, v, _)| Some(v.as_str()));
             // 会话设备优先（登录 URL 签发时轮转选定）；无在途会话（重启后粘贴回调）
             // 用入口选定的 fallback_device（与回调尾部透传同一台，见上方审查修复注释）
             let device_id = fallback_device.clone();
@@ -1321,7 +1348,9 @@ pub fn oauth_parse_callback(
         // 会话设备透传给 oauth_login：刷新交换与 device_map 回写共用同一台
         //（与 AuthCode 交换共用入口选定值，防分钟级交换窗口内两处漂移）
         device_id: Some(fallback_device),
-        // 会话标识透传给 oauth_login：收尾清理做 CAS 比对（见 oauth_login 尾部）
+        // 入口会话快照 state（loginTraceID）透传给 oauth_login：收尾 CAS 清理
+        //（2026-12 合并审查 + docker 批审查同点修复）——仅当在途会话仍为本回调
+        // 对应会话时才清空，防分钟级交换窗口内误杀并发新签发的登录会话
         login_trace_id: issued_state,
     })
 }
@@ -2487,13 +2516,29 @@ pub fn oauth_login(
 
     // 登录闭环完成：清理本机登录会话（PKCE verifier / loginTraceID / 会话设备），
     // 防止会话状态跨登录残留被重放利用；失败路径不清理（用户可能重试粘贴回调）。
-    // CAS 清理（2026-12 合并审查 Low）：仅当在途会话仍是本次回调对应的会话时清空——
-    // 分钟级交换窗口内前端已签发新登录（覆盖写入）时，无条件置 None 会把新会话
-    // 一并清掉，新回调落入无会话兜底路径
+    // CAS 清理（2026-12 合并审查 Low + docker 批审查同点修复）：仅当在途会话仍是
+    // 本回调对应会话（state 一致）才清空——原无条件清空在分钟级交换窗口内会把
+    // 并发新签发的登录会话一并清掉，新回调落入无会话兜底、失去 CSRF/PKCE 校验防线。
+    // 粘贴兜底路径（回调发起时无会话，login_trace_id=None）同样不清（对抗审查修复）：
+    // 分钟级交换窗口内他人已签发新会话时，原 (Some, None)=>true 分支会把新会话清掉，
+    // 恰好绕过本 CAS 修复目标——粘贴兜底本就无会话可清，残留（若有）由新会话签发
+    // 时覆盖写入（oauth_get_login_url 整体 *guard = Some）自然收敛
     {
         let mut guard = LAST_OAUTH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().map(|p| p.state.clone()) == callback_info.login_trace_id {
+        let same_session = match (&*guard, callback_info.login_trace_id.as_deref()) {
+            (Some(pending), Some(trace)) => pending.state == trace,
+            // 回调发起时无在途会话（重启后粘贴兜底）：无可比对的会话身份，不清理
+            // ——宁留残留（被下次签发覆盖）勿误杀并发新会话
+            (Some(_), None) => false,
+            (None, _) => false,
+        };
+        if same_session {
             *guard = None;
+        } else {
+            fs_utils::app_log(
+                &state.data_dir,
+                "OAuth 登录收尾：在途会话非本回调对应会话（已被新登录覆盖或粘贴兜底），跳过清理（CAS 保护并发会话）",
+            );
         }
     }
 

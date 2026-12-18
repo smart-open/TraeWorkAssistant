@@ -422,13 +422,25 @@ pub fn cli_random_plan(
 }
 
 /// 无到期账号时任务分支返回的 skipped 载荷：
-/// - 仍有未到期账号 → `skipped_pending_random`（tick 不 mark_run、静默，下一 tick 继续）；
-/// - 全部账号终态 → `skipped_all_done`（tick mark_run 关闭当日，防止后续空转 tick）
-pub fn skip_payload(label: &str, plan: &DuePlan) -> Value {
+/// - 当日内冷却可到期（含 PlanLimit 取早后落当日的形态）或未到随机时刻 →
+///   `skipped_pending_random`（tick 不 mark_run、静默，下一 tick 继续）；
+/// - 全部账号终态 → `skipped_all_done`（tick mark_run 关闭当日，防止后续空转 tick）。
+/// 文案三分段归因（docker 批审查修复）：pending 统一计数里「当日可到期 PlanLimit
+/// 待补打」与「未到随机时刻」此前共用「未到随机时刻」文案，运维看日志会把它误归因
+/// 为随机调度时序，实际是冷却到期后的正常补签窗口
+pub fn skip_payload(label: &str, plan: &DuePlan, pending_cooldown: usize) -> Value {
     if plan.pending > 0 {
+        let extra = if pending_cooldown > 0 {
+            format!(
+                "（其中 {} 个为当日冷却到期待补打，非随机时刻未到）",
+                pending_cooldown
+            )
+        } else {
+            String::new()
+        };
         serde_json::json!({
             "ok": true,
-            "skipped": format!("{label}随机签到：{} 个账号已处理，{} 个未到随机时刻", plan.settled, plan.pending),
+            "skipped": format!("{label}随机签到：{} 个账号已处理，{} 个未到随机时刻{}", plan.settled, plan.pending, extra),
             "skipped_pending_random": true,
         })
     } else {
@@ -455,6 +467,9 @@ pub struct DuePlan {
     pub settled: usize,
     /// 其中因风控类失败被当日忽略的账号数
     pub risk_skipped: usize,
+    /// 其中「当日冷却可到期（稍后补签）」的账号数（随机模式）：与「未到随机时刻」
+    /// 分列供 skip_payload 文案三分段归因（docker 批审查修复）
+    pub pending_cooldown: usize,
 }
 
 /// 从账号全集筛出本轮需签到的 uid。
@@ -566,13 +581,37 @@ pub fn filter_due(
         .map(|t| t.timestamp())
         .unwrap_or(i64::MAX);
     // 当日尝试上限计数读取（审查问题2）：日期键不匹配 = 次日首次读取，惰性
-    // 重置（无独立定时任务）；读取失败/损坏按空表处理（宁放行勿误杀合法签到，
-    // fail-open——上限判定是防滥用护栏而非安全闸）
+    // 重置（无独立定时任务）。三态口径（docker 批审查修复，对齐冷却表降级告警）：
+    // 读库失败 = 上限护栏放宽，落告警放行（fail-open 保持——护栏非安全闸，勿误杀
+    // 合法签到）；存量行损坏 = 写侧翻牌重建自愈可修复，落提示放行；None = 首日
+    // 正常静默。原宽松读把三者折叠成空表且无任何痕迹，护栏失效不可观测
     let today = crate::checkin_results::today_key();
-    let attempt_doc: Value = crate::store::db(&st.data_dir)
-        .kv_get_raw(KV_RANDOM_ATTEMPT_KEY)
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let attempt_doc: Value = match crate::store::db(&st.data_dir)
+        .kv_get_raw_checked(KV_RANDOM_ATTEMPT_KEY)
+    {
+        Ok(Some(raw)) => match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                // app_log_once：同读失败分支口径，持续损坏逐 tick 去重防刷屏
+                fs_utils::app_log_once(
+                    &st.data_dir,
+                    "random_checkin:attempt_counts_damaged",
+                    &format!("[随机签到] 提示: 当日尝试计数存量行损坏（{e}），将由写侧翻牌重建自愈，本轮上限护栏按空表放行"),
+                );
+                Value::Null
+            }
+        },
+        Ok(None) => Value::Null,
+        Err(e) => {
+            // app_log_once：随机模式逐 tick 调用，持续读失败按 key 去重防刷屏
+            fs_utils::app_log_once(
+                &st.data_dir,
+                "random_checkin:attempt_counts_read_fail",
+                &format!("[随机签到] 告警: 当日尝试计数读取失败（{e}），上限护栏放宽放行"),
+            );
+            Value::Null
+        }
+    };
     let attempt_fresh_day = attempt_doc.get("date").and_then(Value::as_str) == Some(today.as_str());
     let attempt_counts: serde_json::Map<String, Value> = if attempt_fresh_day {
         attempt_doc
@@ -597,6 +636,7 @@ pub fn filter_due(
                     // 当日内冷却（含 PlanLimit 取早后落在当日的形态）：静默等待，
                     // 冷却到期后由后续 tick 自然补签——不 mark_run、不烧尝试额度
                     plan.pending += 1;
+                    plan.pending_cooldown += 1;
                     continue;
                 }
                 _ => {}
@@ -687,9 +727,10 @@ pub fn filter_due(
             let counts = obj
                 .entry("counts".to_string())
                 .or_insert_with(|| serde_json::json!({}));
-            // counts 非对象（手工改坏）→ 重建空表再写入（2026-12 合并审查 Low）：
-            // 原实现静默跳过且返回 Ok，配合读侧把非对象折空表会让每账号恒从 0
-            // 起计、上限护栏永不生效且无任何痕迹，与上方写失败落 app_log 口径不一致
+            // counts 非对象（手工改坏/旧版本写坏）→ 重建空表再写入（2026-12 合并审查
+            // Low + docker 批审查同点修复）：原实现静默跳过且返回 Ok，配合读侧把非对象
+            // 折空表会让每账号恒从 0 起计、上限护栏永不生效且无痕，与上方写失败落
+            // app_log 口径不一致
             if !counts.is_object() {
                 *counts = serde_json::json!({});
             }

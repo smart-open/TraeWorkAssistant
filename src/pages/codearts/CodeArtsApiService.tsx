@@ -68,6 +68,8 @@ export default function CodeArtsApiService() {
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
   const [cooldownConfirm, setCooldownConfirm] = useState(false);
   const [metaClearConfirm, setMetaClearConfirm] = useState(false);
@@ -368,12 +370,34 @@ export default function CodeArtsApiService() {
           codeartsUids: [...(enabledUids ?? new Set())],
         }),
       );
+      // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
+      // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除。
+      // reset 失败仅提示，不影响本次保存成功的其余字段。
+      // 顺序（2026-12 合并审查 M1，对齐 Buddy 页）：reset 检测必须在 ref=编辑态
+      // 之前、用加载时 ref 判定——原实现 ref=编辑态先落 + 回读覆盖在前，两次
+      // poolList 回读都失败时 ref 停在编辑态 null，reset 被跳过且后续 null 保存
+      // 永不再触发（ref=null 恒假），DB 旧显式值滞留生效而 UI 显示跟随全局，
+      // 静默分叉到刷新
+      let caReserveResetOk = true;
+      if (caReserveCredits === null && loadedCaReserveRef.current !== null) {
+        try {
+          const g = await api.apiServer.poolReserveReset('codearts');
+          loadedCaReserveRef.current = null;
+          setReserveCreditsGlobal(g);
+          toast('success', `CodeArts 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
+        } catch (err) {
+          caReserveResetOk = false;
+          toast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
+        }
+      }
       // 保留积分快照次序（复审 Low-1，对齐 Buddy 页）：编辑态先落 ref（本次保存
-      // 即落库真值），回读真值再覆盖；reset 分支在其后判定——reset 失败时 ref
-      // 保持回读真值（非 null），下次保存仍能检出「编辑态 null + DB 有显式值」
-      // 重试清除。原实现把 ref=编辑态放在 reset 之后无条件覆写，reset 失败后
-      // 检测丢失、DB 旧显式值滞留生效而 UI 显示跟随全局（静默分叉到刷新）
-      loadedCaReserveRef.current = caReserveCredits;
+      // 即落库真值），回读真值再覆盖。reset 失败时保留 ref 旧值（非 null，DB
+      // 亦仍持旧显式值）——下次「编辑态 null」保存仍能检出重试清除，不因本句
+      // 无条件置 null 而永久丢失检测（二轮审查 M1 补强）；回读成功后以 DB 真值
+      // 覆盖，与保留值一致收敛
+      if (caReserveResetOk) {
+        loadedCaReserveRef.current = caReserveCredits;
+      }
       // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款，2026-12 合并审查 Low）：保存成功
       // 后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存原样回传会
       // 静默覆盖他端配置（保留积分编辑态为独立 state，回读不影响）
@@ -389,19 +413,6 @@ export default function CodeArtsApiService() {
       // 「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
       if (readback) loadedCaReserveRef.current = readback.codearts_reserve_credits ?? null;
       toast('success', `账号池已更新（CodeArts 池${caEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
-      // 保留积分：编辑态 null 时 pool_set 的 None = 保留原值，DB 旧显式值清不掉——
-      // 检测「编辑态 null + 加载快照有显式值」时追加 poolReserveReset 真清除。
-      // reset 失败仅提示，不影响本次保存成功的其余字段
-      if (caReserveCredits === null && loadedCaReserveRef.current !== null) {
-        try {
-          const g = await api.apiServer.poolReserveReset('codearts');
-          loadedCaReserveRef.current = null;
-          setReserveCreditsGlobal(g);
-          toast('success', `CodeArts 池保留积分显式值已清除，恢复跟随全局（当前全局 ${g}）`);
-        } catch (err) {
-          toast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
-        }
-      }
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
     } finally {
@@ -962,10 +973,13 @@ export default function CodeArtsApiService() {
                         {caReserveCredits !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
-                            disabled={savingPool}
+                            // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                            // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                            disabled={reserveResetSaving || savingPool}
                             onClick={() => {
+                              setReserveResetSaving(true);
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('codearts');
@@ -975,6 +989,8 @@ export default function CodeArtsApiService() {
                                   toast('success', `CodeArts 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   toast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

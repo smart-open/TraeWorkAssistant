@@ -125,10 +125,9 @@ where
             v
         }
         Err(err) => {
-            // app_log_once 落文件（2026-12 合并审查 Low + 复审 M：仅 eprintln 打包版
-            // 不可见；裸 app_log 在「不缓存失败结果」的语义下每次调用都 miss 重载，
-            // api_models/org_index 等每请求热路径持续故障时逐请求刷屏 + 文件 IO，
-            // 对齐 fs_utils::app_log_once 的热读取通道去重先例）
+            // app_log_once 落文件（2026-12 合并审查 Low + 复审 M；docker 批审查
+            // 修复同点：仅 eprintln 打包版不可见，热路径持续故障逐请求刷屏 + 文件
+            // IO；按 key 去重后首条落 app.log，恢复后再故障重新可见）
             crate::fs_utils::app_log_once(
                 data_dir,
                 &format!("config_cache:{key}:load_fail"),

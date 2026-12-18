@@ -94,8 +94,8 @@ pub fn get(data_dir: &Path) -> OrgIndex {
         "org_index",
         || load_index(data_dir),
         || {
-            // app_log_once（复审同步）：fallback 在首启无快照 + 持续读库故障时
-            // 逐请求触发（鉴权/诊断热路径），不去重会刷屏
+            // app_log_once（复审同步 + docker 批审查同点修复）：fallback 在首启
+            // 无快照 + 持续读库故障时逐请求触发（鉴权/诊断热路径），不去重会刷屏
             crate::fs_utils::app_log_once(
                 data_dir,
                 "org_index:empty_fallback",

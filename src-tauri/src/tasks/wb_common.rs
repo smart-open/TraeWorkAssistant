@@ -1264,9 +1264,10 @@ pub fn refresh_token_once_locked(
                     n2.uid.clone()
                 };
                 // 归属不可验证（new_uid 空：store 条目无 uid 且 JWT 解析失败）同样
-                // fail-closed（2026-12 合并审查 Low：原 `!new_uid.is_empty() &&`
-                // 守卫把空 uid 放行落库，与上方「归属完全不可验证 → 放弃换源」
-                // 处置不对称，跨账号污染防线在 JWT 异常形态下失效）
+                // fail-closed（2026-12 合并审查 Low + docker 批审查同点修复）：原
+                // `!new_uid.is_empty() &&` 守卫把空 uid 静默放行落库，与上方「归属
+                // 完全不可验证 → 放弃换源」处置不对称，跨账号污染防线在 JWT 异常
+                // 形态下失效
                 if new_uid.is_empty() {
                     fs_utils::app_log(
                         &state.data_dir,
@@ -1323,12 +1324,19 @@ pub fn refresh_token_once_locked(
                 }
             }
             // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）。
-            // fail2=Network 透传（2026-12 合并审查 Low）：纯网络故障维持 Auth 会
-            // 误标 needs_relogin，而下轮网络恢复后 alt 源本可自愈——Network 口径
-            // 调用方不标记重登、仅按可重试失败处理
+            // 例外（2026-12 合并审查 Low + docker 批审查同点修复）：fail2=Network
+            // 透传——纯网络故障维持 Auth 会误标 needs_relogin，而下轮网络恢复后
+            // alt 源本可自愈（已核实 wb_checkin/wb_credits 全部消费方对 Network 均按
+            // 可重试处理，透传无副作用）。detail 置 None（第4轮审查 BM1）：原
+            // `d2.or(detail)` 意图透传 alt 失败细节，但 refresh_token_once_ex 的
+            // Network 路径（status==0 与 5xx）detail 恒为 None，d2 必空、实际透传
+            // 的是主路径 Auth 吊销 detail——消费方「稍后自动重试」文案与
+            // refresh_fail_hint（建议重登）同框矛盾依旧。Network 结论下不携带上游
+            // 细节，走干净的可重试文案
             if matches!(fail2, RefreshFail::Network) {
                 return (None, Some(RefreshFail::Network), None);
             }
+            let _ = fail2;
         }
     }
     if let Some(n) = &new {

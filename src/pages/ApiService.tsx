@@ -69,6 +69,8 @@ export default function ApiService() {
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
   // 清除冷却二次确认（重置类操作需确认弹框，禁 window.confirm）
   const [cooldownConfirm, setCooldownConfirm] = useState(false);
@@ -396,20 +398,17 @@ export default function ApiService() {
           traeReserveCredits,
         }),
       );
-      // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款，2026-12 合并审查 Low）：保存成功
-      // 后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存原样回传会
-      // 静默覆盖他端配置
-      let readback: ApiPoolFile | null = null;
+      // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款；docker 批审查 M-3 同点合并去重）：
+      // 保存成功后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存
+      // 原样回传会静默覆盖他端配置；显式值快照以回读真值覆盖（回读失败保持原样，
+      // 不阻塞保存结果，下次刷新自愈）
       try {
-        readback = await api.apiServer.poolList();
-        setPoolFile(readback);
+        const pf = await api.apiServer.poolList();
+        setPoolFile(pf);
+        setTraeReserveExplicit(pf.trae_reserve_credits ?? null);
       } catch {
-        /* 回读失败保留旧快照 */
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
-      // 回读后同步显式值快照（审查 M-3 修复）：他端在保存窗口内改过 trae_reserve_credits
-      // 时，traeReserveExplicit 若仍持旧快照，下次「编辑态 null」保存会误触发
-      // poolReserveReset 清掉外部刚设置的显式值——以回读真值覆盖（回读失败保持原样）
-      if (readback) setTraeReserveExplicit(readback.trae_reserve_credits ?? null);
       // 保留积分显式值快照同步：保存成功后编辑态即落库真值（原实现漏更新，
       // 清空后显示链回落到旧显式值快照，与新落库值不一致直到下次刷新）
       if (traeReserveCredits !== null) {
@@ -1077,10 +1076,13 @@ export default function ApiService() {
                         {traeReserveExplicit !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:opacity-50 disabled:cursor-not-allowed"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="清除本池显式值，恢复跟随全局默认"
-                            disabled={savingPool}
+                            // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                            // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                            disabled={reserveResetSaving || savingPool}
                             onClick={() => {
+                              setReserveResetSaving(true);
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('trae');
@@ -1090,6 +1092,8 @@ export default function ApiService() {
                                   toast('success', `Trae 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   toast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

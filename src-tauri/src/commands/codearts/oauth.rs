@@ -754,16 +754,21 @@ pub async fn codearts_oauth_login(
                 && params.get("error").is_none()
                 && params.get("error_description").is_none()
             {
-                // NoCode 且无 error 参数（2026-12 合并审查 M-2）：无参探针/任意本机
-                // 进程对回环端口的裸 GET——与 TicketMismatch 同为「本机无关输入」，
-                // 不得消耗 done_once 终态令牌或 stop_loopback 杀死进行中的登录会话
-                //（可用性 DoS 面），仅留痕 + 重定向结果页；会话由真实回调或看门狗
-                // 超时自然收敛。合法授权失败（带 error/error_description 参数）仍走
-                // 下方终态分支
-                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调无 code 且无 error 参数（探针/裸请求），忽略该回调");
+                // NoCode 且无 error 参数（2026-12 合并审查 M-2 + docker 批审查同点
+                // 修复，可用性 DoS）：无参探针/本机端口扫描/浏览器预取对回环端口的
+                // 裸 GET 此前落入下方终态分支，消耗 done_once 终态令牌 + stop_loopback
+                // ——任意本机进程即可杀死进行中的登录会话。改为仅留痕 + 重定向结果页：
+                // 不消耗令牌、不停回环、不刷看门狗活动时间戳；会话由真实回调或
+                // 5 分钟空闲看门狗超时自然收敛。合法授权失败（带 error/error_description
+                // 参数）仍走下方终态分支
+                crate::fs_utils::app_log(&st.data_dir, "CodeArts OAuth 回调无 code 且无 error/error_description 参数（探针/扫描/裸请求），忽略该回调");
                 return axum::response::Redirect::temporary(&oauth::portal_result_url(false))
                     .into_response();
             } else {
+                // 带授权端 error/error_description 的真实失败回调（对抗审查修复：
+                // callback_gate 只看 code 参数，error 形态同归 NoCode——若无本判定
+                // 会被上方裸 GET 分支吞掉，用户要等 5 分钟看门狗才见失败）维持原
+                // 终态语义：emit_done(false) 立即反馈 + 停回环
                 let msg = params.get("error_description").cloned().unwrap_or_else(|| "授权未返回 code".into());
                 emit_done(false, "", "", &msg);
             }
