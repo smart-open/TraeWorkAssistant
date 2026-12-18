@@ -1962,7 +1962,13 @@ impl ApiPool {
                     format!("cooldown(until={} remaining={}s)", e.until, e.until - now)
                 } else if let Some(exp) = e.credits_expire_at {
                     if exp > 0 && exp < now {
-                        "credits_expired".to_string()
+                        // 与 selectable 口径一致：快照陈旧时过期值 fail-open 不排除，
+                        // 标注实际可调度，避免排障被「credits_expired」误导
+                        if e.reserve_filter_active(now) {
+                            "credits_expired".to_string()
+                        } else {
+                            "healthy(credits_stale_fail_open)".to_string()
+                        }
                     } else if exp > 0 {
                         if let Some(c) = e.credits {
                             if c <= 0.0 {
@@ -2099,9 +2105,14 @@ fn selectable(
         return false;
     }
     if !skip_credit_filters {
-        // 跳过积分已过期的（expire_time=0 视为无过期时间，不跳过）
+        // 跳过积分已过期的（expire_time=0 视为无过期时间，不跳过）；但仅当积分
+        // 快照新鲜（≤ RESERVE_STALE_SECS）——周期切换（如 CodeArts 官方周期末
+        // 23:59:59 过后、次日 23:40 快照同步前）或快照滞后时旧值已成过去，
+        // 无新鲜度豁免会让真实有余额的账号被陈旧过期值排除最长约 24h（与
+        // reserve 过滤同款 fail-open 口径：陈旧到期值不误杀，保鲜由启动刷新
+        // 与 update_credits_snapshot 拨新自愈）
         if let Some(exp) = e.credits_expire_at {
-            if exp > 0 && exp < now {
+            if exp > 0 && exp < now && e.reserve_filter_active(now) {
                 return false;
             }
         }
@@ -2593,10 +2604,34 @@ mod tests {
         // 空白名单 = 过滤所有账号：调用方须先过滤空集（与 pick_excluding_constrained 同语义）
         let empty: HashSet<String> = HashSet::new();
         assert!(!pool.has_selectable_in(Some(&empty), false));
-        // 过期账号即使命中白名单也不可选
+        // 过期账号即使命中白名单也不可选（快照新鲜）
         let expired = build_pool(&[("uid_a", 100.0, 1_000)]);
         let ok_a: HashSet<String> = ["uid_a".to_string()].into_iter().collect();
         assert!(!expired.has_selectable_in(Some(&ok_a), false));
+    }
+
+    #[test]
+    fn selectable_stale_expired_credits_fail_open() {
+        // 周期切换窗口（如 CodeArts 官方周期末 23:59:59 过后、次日 23:40 快照同步前）：
+        // 旧周期值已过期但快照陈旧（> RESERVE_STALE_SECS 未刷新）→ fail-open 不排除，
+        // 真实有余额的账号不被陈旧过期值卡死调度（与 reserve 过滤同款口径）
+        let pool = build_pool(&[("uid_stale_exp", 100.0, 1_000)]);
+        {
+            let mut entries = safe_lock(&pool.entries);
+            for e in entries.values_mut() {
+                e.credits_fetched_at = Some(now_ts() - RESERVE_STALE_SECS - 60);
+            }
+        }
+        assert!(pool.has_selectable(), "陈旧过期值不应排除真实有余额账号");
+        // 快照新鲜时过期仍排除（原有语义不回归）
+        let fresh = build_pool(&[("uid_fresh_exp", 100.0, 1_000)]);
+        assert!(!fresh.has_selectable(), "新鲜快照的过期值仍应排除");
+        // 拨新拿到未来周期后恢复可选（周期切换自愈闭环）
+        let future = now_ts() + 30 * 86400;
+        pool.update_credits_snapshot(
+            &[("uid_stale_exp".to_string(), (100.0, Some(future)))].into_iter().collect(),
+        );
+        assert!(pool.has_selectable(), "拨新未来周期后恢复可选");
     }
 
     #[test]
