@@ -940,7 +940,26 @@ pub fn classify_wb_error(code: i64, msg: &str) -> ErrKind {
 /// 被 classify_error 有意排除（Trae 4008=频率限流），WB 侧却是硬性配额耗尽 →
 /// 冷却维度分裂。先套 WB 特有判定（与流内 classify_wb_error 同源），未命中回落
 /// 通用分类器（401→SessionDead / 429→SoftRate / 404→NotFound 等状态码口径不变）。
+/// 识别 APISIX/openresty 边缘网关返回的 HTML 401（`401 Authorization Required`
+/// 页面，常伴随 `www-authenticate: invalid_token, error_description="Session has
+/// been revoked"`）。这类 401 是请求形态被上游风控拒绝，而非账号凭证失效——必须
+/// 与真实 token 失效区分，否则会被 classify 为 SessionDead 把健康账号永久禁用。
+fn is_edge_html_401(status: u16, body: &str) -> bool {
+    if status != 401 {
+        return false;
+    }
+    let b = body.to_ascii_lowercase();
+    b.contains("openresty")
+        || b.contains("apisix")
+        || b.contains("<html")
+        || b.contains("authorization required")
+}
+
 fn classify_wb_http_error(status: u16, body: &str) -> ErrKind {
+    // 边缘网关 HTML 401 按可重试（SoftRate）处理，不判 SessionDead。
+    if is_edge_html_401(status, body) {
+        return ErrKind::SoftRate;
+    }
     // 4054 精确码：优先于短语判定（对齐 classify_wb_error 分支顺序）
     if super::retry::contains_code_value(body, "4054") {
         return ErrKind::SoftRate;
@@ -2134,7 +2153,8 @@ pub(crate) fn run_wb_stream(
                         }
                         RetryAction::SwitchKey => {
                             // T2.6：401 → 刷新一次凭证后同号重试（每账号每请求一次）
-                            if status == 401 && !refreshed.contains(&picked.uid) {
+                            // 边缘 HTML 401 不触发刷新（否则无谓轮换 RT），交由下方按可重试换号
+                            if status == 401 && !refreshed.contains(&picked.uid) && !is_edge_html_401(status, &resp_body) {
                                 refreshed.insert(picked.uid.clone());
                                 match wb_upstream::refresh_access_token_for(&state.data_dir, &picked.uid, Some(&creds.token), state.buddy_ai) {
                                     Ok(new_token) => {
@@ -2751,7 +2771,7 @@ pub(crate) fn run_wb_aggregate_inner(
                                 continue;
                             }
                             RetryAction::SwitchKey => {
-                                if status == 401 && !refreshed.contains(&picked.uid) {
+                                if status == 401 && !refreshed.contains(&picked.uid) && !is_edge_html_401(status, &resp_body) {
                                     refreshed.insert(picked.uid.clone());
                                     match wb_upstream::refresh_access_token_for(&state.data_dir, &picked.uid, Some(&creds.token), state.buddy_ai) {
                                         Ok(new_token) => {
@@ -3770,7 +3790,7 @@ pub async fn wb_tool_exec_chat(
                                 continue;
                             }
                             RetryAction::SwitchKey => {
-                                if status == 401 && !refreshed.contains(&picked.uid) {
+                                if status == 401 && !refreshed.contains(&picked.uid) && !is_edge_html_401(status, &resp_body) {
                                     refreshed.insert(picked.uid.clone());
                                     match wb_upstream::refresh_access_token_for(&state.data_dir, &picked.uid, Some(&creds.token), state.buddy_ai) {
                                         Ok(new_token) => {
@@ -4234,6 +4254,21 @@ mod tests {
         ));
         assert!(matches!(
             classify_wb_error(200, "token expired，请稍后重试"),
+            ErrKind::SessionDead
+        ));
+    }
+
+    #[test]
+    fn edge_html_401_not_session_dead() {
+        let html = "<html><head><title>401 Authorization Required</title></head><body><center><h1>401 Authorization Required</h1></center><hr><center>openresty</center><p><em>Powered by APISIX</em></p></body></html>";
+        assert!(is_edge_html_401(401, html));
+        assert!(!is_edge_html_401(400, html));
+        assert!(!is_edge_html_401(401, r#"{"code":401,"message":"token expired"}"#));
+        // 边缘 HTML 401（请求形态被风控拒绝）→ SoftRate，绝不禁用健康账号
+        assert!(matches!(classify_wb_http_error(401, html), ErrKind::SoftRate));
+        // 真实 app JSON 401（token 失效）仍为 SessionDead
+        assert!(matches!(
+            classify_wb_http_error(401, r#"{"code":401,"message":"token expired"}"#),
             ErrKind::SessionDead
         ));
     }
