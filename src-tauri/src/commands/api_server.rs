@@ -2494,6 +2494,71 @@ pub fn wb_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>) -> Ve
     }
 }
 
+/// WB 池逐账号诊断（issue #278 P0-2）：透出 pool::diagnose() 的禁用归因与
+/// 禁用来源（sync_disabled 区分「DB 同步侧禁用」与「网关运行期禁用」），
+/// 前端账号页据此把「备用」徽标升级为「会话失效（红）/ 上游限制（橙）」并
+/// 提供「重新启用」操作。服务未运行时返回空数组
+#[derive(serde::Serialize)]
+pub struct WbPoolAccountDiag {
+    pub uid: String,
+    pub name: String,
+    pub disabled: bool,
+    /// true = DB 同步侧禁用（需重新登录）；false 且 disabled = 仅运行期禁用（可重新启用）
+    pub sync_disabled: bool,
+    pub reason: String,
+}
+
+#[tauri::command(async)]
+pub fn wb_pool_diagnose(
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+) -> Vec<WbPoolAccountDiag> {
+    let guard = safe_lock(&runtime);
+    match guard.as_ref() {
+        Some(rt) => rt
+            .shared
+            .wb_pool
+            .diagnose()
+            .into_iter()
+            .map(|d| WbPoolAccountDiag {
+                uid: d.uid,
+                name: d.name,
+                disabled: d.disabled,
+                sync_disabled: d.sync_disabled,
+                reason: d.reason,
+            })
+            .collect(),
+        None => vec![],
+    }
+}
+
+/// WB 账号「重新启用」（issue #278 P1-3）：清除网关运行期禁用（纯内存态）。
+/// 前端约定：调用前先经 `workbuddy_refresh_token` 探测凭证——刷新成功才调本
+/// 命令（后端仅复位内存态，不触上游）；刷新失败（401/refresh_token 失效）时
+/// 不调用，前端展示失败原因引导重登。
+/// 仅对「仅运行期禁用」条目生效；DB 同步侧禁用（needs_relogin）返回 Ok(false)
+/// 由前端引导走重登链路。
+#[tauri::command(async)]
+pub fn wb_pool_reenable(
+    uid: String,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+) -> Result<bool, String> {
+    let guard = safe_lock(&runtime);
+    let pool = match guard.as_ref() {
+        Some(rt) => &rt.shared.wb_pool,
+        None => return Err("API 服务未运行，无需重新启用".into()),
+    };
+    if pool.clear_runtime_disabled(&uid) {
+        Ok(true)
+    } else {
+        // 区分「同步侧禁用」与「不在池/本就健康」，给前端明确引导
+        match pool.disable_origin(&uid) {
+            None => Err("该账号不在 WB 运行池中".into()),
+            Some(true) => Err("该账号为登录态失效（需重新登录），请先重新登录账号".into()),
+            Some(false) => Ok(false), // 本就健康（或已被其它路径恢复），幂等成功
+        }
+    }
+}
+
 /// 返回运行中 Qoder 池的实时状态（Qoder「资源调度」页可观测，含 per-account
 /// inflight 在途计数）；服务未运行时返回空数组
 #[tauri::command(async)]

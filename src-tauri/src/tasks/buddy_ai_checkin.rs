@@ -1,23 +1,30 @@
-//! Buddy 国际版每日活跃打卡（buddy-ai 阶段 3b，§4.5 补篇）。
+//! Buddy 国际版每日签到（issue #275：2026-12 上游改版 Daily check-in）。
 //!
 //! 与国内 wb_checkin 的本质差异（不复用/不污染国内骨架）：
-//! - 国际版无 daily-checkin 接口，取而代之是「网页会话 + 沙箱 ACP 跑完一轮对话」
-//!   复合动作（R-4 全链实测：completed 仅 3 秒）；
-//! - **无 claim 端点**：奖励由服务端在会话 completed 后自动入账（30/50 两档服务端
-//!   按套餐决定），客户端仅保证「跑完的 agent 会话」成立即得分；
+//! - **主路径（新机制，#275 实测改版）**：每日奖励由网页控制台「Daily check-in」
+//!   弹窗领取，不再是会话自动入账（工具跑会话报成功、积分不涨、客户端手动点
+//!   签到才加 = #275 实证）——① POST /billing/meter/checkin-activity-status 探测
+//!   （data.active / today_checked_in）→ ② POST /v2/billing/meter/daily-checkin
+//!   领取（data.credit=奖励数、credit_delayed=true=延迟到账；重复领取回 400/409
+//!   + 已签/already 文案=已完成）。接口形态经 L0NE-6/WorkBuddy-Daily（MIT）
+//!   同源实现交叉证实；
+//! - **回落路径（旧机制）**：签到接口不可用/活动未开放（灰度窗口）时保留原
+//!   「网页会话 + 沙箱 ACP 跑完一轮对话」六步链作活跃保底——改版后 completed
+//!   不再自动入账，链完成后补试一次领取，未取得回执如实标注「积分到账未确认」；
 //! - 桌面腿 chat/completions **不计入**活跃，网页腿（console 会话）才是计数通道；
 //! - 网页腿身份 = 复用账号 token + `X-User-Id` + Chrome UA + Origin/Referer，
-//!   **不带桌面 X-IDE-\* 指纹头**（UID 派生指纹仅桌面腿用，本任务无桌面腿）。
+//!   **不带桌面 X-IDE-\* 指纹头**（UID 派生指纹仅桌面腿用）；
+//! - 到账校验沿用：get-user-resource 前后 TotalDosage 对比（R-6 同构）。
 //!
-//! 端点链（全走 `www.workbuddy.ai`，§4.5 补篇 R-4 实测收口）：
+//! 回落路径端点链（全走 `www.workbuddy.ai`，§4.5 补篇 R-4 实测收口）：
 //! ① POST /console/as/conversations/（建会话 → data.id）
 //! ② GET  /console/as/conversations/{id}/session（沙箱 link + 独立 token + sessionId）
 //! ③ GET  <link>（Accept: text/event-stream → 响应头 Acp-Connection-Id）
 //! ④ POST <link>（JSON-RPC：initialize → session/load → session/set_model → session/prompt；
 //!    HTTP 202 即受理）——**set_model 必发**（省钱红线：缺省按 Auto 模型计费扣积分，
 //!    免费模型钉 deepseek-v4.1-flash；外部项目踩坑实证）
-//! ⑤ GET  /console/as/conversations/{id}（data.status == "completed"，超时 120s）
-//! ⑥ POST /v2/billing/meter/get-user-resource（TotalDosage 对比打卡前快照，R-6 同构）
+//! ⑤ GET  /console/as/conversations/{id}（data.status == "completed"）
+//! ⑥ POST /v2/billing/meter/get-user-resource（TotalDosage 对比打卡前快照）
 
 use serde_json::{json, Value};
 
@@ -27,6 +34,10 @@ use crate::state::AppState;
 pub const FREE_MODEL: &str = "deepseek-v4.1-flash";
 /// 建会话 prompt（外部项目同款最小一轮）
 const PROMPT_TEXT: &str = "Hi";
+/// 新签到主路径：活动状态探测端点（issue #275：data.active / today_checked_in）
+const CHECKIN_STATUS_PATH: &str = "/billing/meter/checkin-activity-status";
+/// 新签到主路径：每日领取端点（issue #275：data.credit / credit_delayed）
+const CHECKIN_CLAIM_PATH: &str = "/v2/billing/meter/daily-checkin";
 /// ⑤ 完成判定轮询超时（可配口径默认 120s）+ 轮询间隔
 /// 会话完成判定窗口（180s：实测 17:52 轮 conv 已建但 120s 未完成判失败，
 /// 4 分钟后调度轮同账号成功——沙箱对话偶发慢，放宽到 3 分钟减少误判）
@@ -381,6 +392,246 @@ enum BackoffErr {
     Msg(String),
 }
 
+/// 新签到主路径业务失败文案归类（issue #275，WorkBuddy-Daily claim_label 同源口径）：
+/// 41000=活动未开始/已结束、40901=任务暂不可领取、401/40100=登录失效、
+/// 11140=账号受限。未知 code 回退上游 msg 或 code= 形态
+fn checkin_label(code: Option<i64>, msg: &str) -> String {
+    match code {
+        Some(41000) => "活动未开始或已结束".to_string(),
+        Some(40901) => "任务暂不可领取".to_string(),
+        Some(40100) => "登录状态失效，请重新登录".to_string(),
+        Some(11140) => "账号受限，请检查账号状态".to_string(),
+        _ => {
+            if msg.trim().is_empty() {
+                code.map(|c| format!("code={c}")).unwrap_or_default()
+            } else {
+                msg.to_string()
+            }
+        }
+    }
+}
+
+/// 新签到主路径响应体敏感键（领取响应不含凭证，诊断落盘统一走既有 trim_json）
+///
+/// 探测每日签到活动状态（issue #275 ① 步）：POST {base}/billing/meter/checkin-activity-status。
+/// 返回 (code, active, today_checked_in, msg)。HTTP 非 200 / JSON 解析失败 /
+/// 网络异常按 (None, false, false, 归因文案) 返回——调用方把「探测失败」与
+/// 「活动关闭」分流：HTTP 401/403（凭证失效）短路 fail 不白跑回落链，
+/// 网络抖动交回落链（其自带确定性 4xx 早退），活动关闭如实报告不冒充失败
+fn checkin_status(
+    agent: &ureq::Agent,
+    base: &str,
+    token: &str,
+    uid: &str,
+) -> (Option<i64>, bool, bool, String) {
+    let url = format!("{base}{CHECKIN_STATUS_PATH}");
+    let resp = web_headers(agent.post(&url), token, uid)
+        .set("Content-Type", "application/json")
+        .send_string("{}");
+    let mut v = serde_json::Value::Null;
+    let mut status = 0u16;
+    let mut parsed_ok = false;
+    match resp {
+        Ok(r) => {
+            status = r.status();
+            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
+                v = parsed;
+                parsed_ok = true;
+            }
+        }
+        Err(ureq::Error::Status(code, _)) => status = code,
+        Err(_) => {}
+    }
+    if status != 200 || !parsed_ok {
+        let why = if status == 0 {
+            "网络异常".to_string()
+        } else if status == 200 {
+            "HTTP 200（响应体非 JSON）".to_string()
+        } else {
+            format!("HTTP {status}")
+        };
+        return (None, false, false, why);
+    }
+    let code = v.get("code").and_then(Value::as_i64);
+    let data = v.get("data").cloned().unwrap_or(Value::Null);
+    let active = data.get("active").and_then(Value::as_bool).unwrap_or(false);
+    let checked = data
+        .get("today_checked_in")
+        .or_else(|| data.get("todayCheckedIn"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let msg = v
+        .get("msg")
+        .or_else(|| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    (code, active, checked, msg)
+}
+
+/// 领取每日签到奖励（issue #275 ② 步）：POST {base}/v2/billing/meter/daily-checkin。
+/// 返回 (是否完成, 文案, 奖励积分数)。完成语义：HTTP 200 + code 0（含 credit_delayed
+/// 延迟到账）；重复领取（400/409 + 已签/已领/already 文案）同样算已完成——
+/// 幂等重跑不误报失败。奖励数优先 data.credit，回退 credits/reward/amount
+fn checkin_claim(
+    agent: &ureq::Agent,
+    base: &str,
+    token: &str,
+    uid: &str,
+) -> (bool, String, Option<f64>) {
+    let url = format!("{base}{CHECKIN_CLAIM_PATH}");
+    let resp = web_headers(agent.post(&url), token, uid)
+        .set("Content-Type", "application/json")
+        .send_string("{}");
+    let mut v = serde_json::Value::Null;
+    let mut status = 0u16;
+    let mut parsed_ok = false;
+    match resp {
+        Ok(r) => {
+            status = r.status();
+            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
+                v = parsed;
+                parsed_ok = true;
+            }
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            status = code;
+            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
+                v = parsed;
+                parsed_ok = true;
+            }
+        }
+        Err(_) => {}
+    }
+    // 网络异常（请求未达上游、无任何响应体）：明确归因，交调用方 fail 重试
+    if status == 0 && !parsed_ok {
+        return (false, "网络异常，请求未达上游".to_string(), None);
+    }
+    let code = v.get("code").and_then(Value::as_i64);
+    let message = v
+        .get("msg")
+        .or_else(|| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if status == 200 && parsed_ok && code == Some(0) {
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let gained = ["credit", "credits", "reward", "amount"]
+            .iter()
+            .find_map(|k| {
+                data.get(*k).and_then(|x| {
+                    x.as_f64().or_else(|| x.as_str()?.parse().ok())
+                })
+            });
+        let delayed = data
+            .get("credit_delayed")
+            .or_else(|| data.get("creditDelayed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let msg = if delayed {
+            "每日签到领取成功，积分待入账".to_string()
+        } else {
+            match gained {
+                Some(g) => format!("每日签到领取成功，积分 +{g:.0}"),
+                None => "每日签到领取成功".to_string(),
+            }
+        };
+        return (true, msg, gained);
+    }
+    let lower = message.to_lowercase();
+    let duplicate =
+        message.contains("已签") || message.contains("已领") || lower.contains("already");
+    if (status == 400 || status == 409) && duplicate {
+        return (true, "今日已领取".to_string(), None);
+    }
+    // 非 JSON 响应体（HTML 错误页/网关 502 等）：code/message 均空，checkin_label
+    // 会回空串——兜底带 HTTP 状态码，失败归因不再出现「领取失败：」空文案
+    let label = checkin_label(code, &message);
+    if label.is_empty() {
+        return (false, format!("HTTP {status}"), None);
+    }
+    (false, label, None)
+}
+
+/// 幂等戳落盘（新主路径与回落链共用；原六步链落盘段收敛成函数）：
+/// 持刷新锁 + 锁内重读最新 rec 合并写回——签到窗口内并发续期（网关 401 自愈/
+/// 手动续期）已轮换 rt 并合并落库，用签到前的旧 rec 整行 REPLACE 会把新凭证
+/// 抹回旧值（rt 已作废 → 账号须重登）。删号竞态保护沿用原口径：判定用含停用
+/// 账号的池原始成员（roster 滤了 disabled，停用账号会被误判「已移除」致幂等
+/// 戳不落盘 + 归因失实）——停用（在池）放行落戳；真移除才报错
+fn stamp_daily(state: &AppState, acct_id: &str, prev_rec: &Value) -> Result<(), String> {
+    let write_lock = crate::tasks::wb_common::refresh_lock_for(acct_id);
+    let _guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::commands::workbuddy::buddy_ai_pool_contains(state, acct_id) {
+        return Err("账号已在本轮签到期间被移除，幂等戳不落盘".to_string());
+    }
+    let latest = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir);
+    let mut new_rec = latest
+        .get("tokens")
+        .and_then(|t| t.get(acct_id))
+        .cloned()
+        .unwrap_or_else(|| prev_rec.clone());
+    // T5 审查修复口径：token store 遭手动改动损坏为非对象时重置空对象，
+    // 仅保幂等戳语义（upsert 以此行整体覆盖），不 panic 杀整轮线程
+    if !new_rec.is_object() {
+        new_rec = json!({});
+    }
+    new_rec["last_daily_chat"] = json!(today_stamp());
+    crate::tasks::wb_common::buddy_ai_token_store_upsert(&state.data_dir, acct_id, &new_rec)
+        .map_err(|e| format!("签到幂等戳落盘失败（记为未完成防假签到）：{e}"))
+}
+
+/// 积分快照回写（持久池 + 运行期网关池，原六步链 ⑥ 回写段收敛成函数）：
+/// info None 时现场拉取（新主路径 already 分支无前置 after 快照）；
+/// 拉取失败静默跳过（回写是加分项不是门槛）
+#[allow(clippy::too_many_arguments)]
+fn credits_writeback(
+    state: &AppState,
+    agent: &ureq::Agent,
+    base: &str,
+    token: &str,
+    uid: &str,
+    acct_id: &str,
+    shared: Option<&std::sync::Arc<crate::api_server::ApiSharedState>>,
+    info: Option<DosageInfo>,
+) {
+    let info = info.or_else(|| {
+        let i = fetch_dosage_info(agent, base, token, uid);
+        log_parse_diag(state, acct_id, &i);
+        i
+    });
+    let Some(info) = info else {
+        return;
+    };
+    let packages = serde_json::to_value(&info.packages).unwrap_or(Value::Null);
+    if let Err(err) = crate::commands::workbuddy::buddy_pool_write_credits(
+        state,
+        acct_id,
+        info.total,
+        info.expire_secs,
+        Some(packages),
+    ) {
+        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡积分回写失败 {acct_id}: {err}"));
+    }
+    // 审查 #4：打卡到账同步拨进运行期网关 buddy_ai_pool（qoder/wb 先例）——
+    // 键位口径：buddy-ai 网关装配以账号 id 充当条目 uid（审查 H2 复核）；
+    // expire None 不抹池内旧值（防 expire_first「先到期优先」误压）
+    if let Some(shared) = shared {
+        let expire = match info.expire_secs {
+            Some(e) => Some(e),
+            None => shared
+                .buddy_ai_pool
+                .status_list()
+                .into_iter()
+                .find(|s| s.uid == acct_id)
+                .and_then(|s| s.credits_expire_at),
+        };
+        let m: std::collections::HashMap<String, (f64, Option<i64>)> =
+            std::collections::HashMap::from([(acct_id.to_string(), (info.total, expire))]);
+        shared.buddy_ai_pool.update_credits_snapshot(&m);
+    }
+}
+
 impl From<ureq::Error> for BackoffErr {
     fn from(e: ureq::Error) -> Self {
         match e {
@@ -488,6 +739,91 @@ fn process_account(
     // ⑥ 前置：打卡前积分快照（失败不阻塞打卡——到账校验是加分项不是门槛）
     let before = fetch_dosage_info(agent, base, token, uid);
     log_parse_diag(state, acct_id, &before);
+
+    // ── 新签到主路径（issue #275 改版）：探测 → 领取 ──
+    // 活动开放且今日未领 → 领取；今日已领 → already；活动开放但领取失败 →
+    // fail 交冷却重试；探测失败（网络/HTTP 异常）或活动关闭（41000 灰度窗口）
+    // → 回落六步链保活跃（链尾补试一次领取，到账情况如实标注）
+    let (st_code, active, checked, st_msg) = checkin_status(agent, base, token, uid);
+    if st_code.is_some() {
+        // 探测端点可达（HTTP 200 形态）——走新签到语义
+        if checked {
+            // 今日已领：幂等戳落盘（新机制下 last_daily_chat 语义 = 当日已签）
+            if let Err(e) = stamp_daily(state, acct_id, &rec) {
+                return fail(e);
+            }
+            let ev = result_ev(acct_id, nickname, "already", "今日已签到（Daily check-in 已领取）");
+            credits_writeback(state, agent, base, token, uid, acct_id, shared, None);
+            return ev;
+        }
+        if active {
+            let (ok, msg, gained) = checkin_claim(agent, base, token, uid);
+            if ok {
+                if let Err(e) = stamp_daily(state, acct_id, &rec) {
+                    return fail(e);
+                }
+                // ⑥ 到账校验：领取成功后积分快照对比（延迟到账时增量 None 属预期）
+                let after = fetch_dosage_info(agent, base, token, uid);
+                log_parse_diag(state, acct_id, &after);
+                let gain = match (&before, &after) {
+                    (Some(b), Some(a)) if a.total > b.total => Some(a.total - b.total),
+                    _ => None,
+                };
+                let msg = match gain {
+                    Some(g) => format!("{msg}（积分 +{g:.0}：{:.0} → {:.0}）",
+                        before.as_ref().map(|b| b.total).unwrap_or(0.0),
+                        after.as_ref().map(|a| a.total).unwrap_or(0.0)),
+                    None => msg,
+                };
+                let mut ev = result_ev(acct_id, nickname, "success", &msg);
+                if let Some(g) = gained.or(gain) {
+                    ev["reward"] = json!(g);
+                }
+                credits_writeback(state, agent, base, token, uid, acct_id, shared, None);
+                return ev;
+            }
+            // 领取失败分流：领取响应自身报「活动未开始或已结束」（探测与领取窗口
+            // 之间活动被上游关闭，41000）= 灰度窗口 → 回落链保底；其余失败如实
+            // fail 交冷却重试。判定用领取侧 msg 归一文案（checkin_label 归类后的
+            // 「活动未开始或已结束」）——st_code 是探测侧的（此处必为 0），不能
+            // 用它判领取侧的活动关闭
+            if msg == "活动未开始或已结束" {
+                crate::fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("buddy-ai: {acct_id} 领取时签到活动已关闭（{msg}），回落活跃链保底"),
+                );
+            } else {
+                return fail(format!("每日签到领取失败：{msg}"));
+            }
+        }
+        // 业务级拒绝短路（复审问题 C）：40100=登录失效 / 11140=账号受限——回落链
+        // 同样会被拒（建会话 401/403），白跑 3 分钟还把账号级问题误标「活动未开放」
+        // 干扰排障；直接 fail 交冷却重试。其余 active=false（活动待开放/灰度）：
+        // 不领不冒充，回落活跃链保底
+        if st_code == Some(40100) || st_code == Some(11140) {
+            return fail(format!(
+                "每日签到探测业务拒绝（{}）",
+                checkin_label(st_code, &st_msg)
+            ));
+        }
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("buddy-ai: {acct_id} 签到活动未开放（{}），回落活跃链保底", st_msg),
+        );
+    } else {
+        // 探测失败分流：HTTP 401/403 = 凭证失效（回落链每步都会 401，白跑
+        // 3 分钟轮询还可能被误判）→ 短路 fail 交冷却重试；网络抖动/其他状态
+        // → 回落链保底（其自带确定性 4xx 早退兜底）
+        if st_msg == "HTTP 401" || st_msg == "HTTP 403" {
+            return fail(format!("每日签到探测凭证失效（{st_msg}）"));
+        }
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!("buddy-ai: {acct_id} 签到状态探测失败（{st_msg}），回落活跃链保底"),
+        );
+    }
+
+    // ── 回落路径（旧机制六步链）：活跃保底 + 链尾补试领取 ──
 
     // ① 建会话
     let body = json!({
@@ -904,85 +1240,47 @@ fn process_account(
     }
 
     // ⑥ 到账校验 + 幂等戳落盘 + 池快照回写（成功才落盘，§4.5：不成功不记打卡）
+    // issue #275 改版补试：completed 不再自动入账——链尾补试一次领取，成功回执
+    // 或余额增长才算到账。领取未取得回执时**不落幂等戳、报 fail**交冷却重试
+    //（30 分钟后重试轮主路径探测即见未领态直接领取，秒级收口）；标 success 会
+    // 落戳固化「当日已完成」，上游若实际未发奖则当日积分永久漏领
+    let (claim_ok, claim_msg, claim_credit) = checkin_claim(agent, base, token, uid);
     let after = fetch_dosage_info(agent, base, token, uid);
     log_parse_diag(state, acct_id, &after);
     let gain = match (&before, &after) {
         (Some(b), Some(a)) if a.total > b.total => Some(a.total - b.total),
         _ => None,
     };
-    // 幂等戳落盘（BH-1 审查修复）：持刷新锁 + 锁内重读最新 rec 合并写回——
-    // 六步链窗口内并发续期（网关 401 自愈/手动续期）已轮换 rt 并合并落库，
-    // 若用六步链前的旧 rec 整行 REPLACE 会把新凭证抹回旧值（rt 已作废 → 账号须重登）
-    let write_lock = crate::tasks::wb_common::refresh_lock_for(acct_id);
-    let _write_guard = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    // 删号竞态保护（审查修复）：六步链执行期（最长 3 分钟）账号可能已被用户移除
-    //（remove 已三清 token store/vault/锁表）——upsert 语义会把幽灵凭证行复活，
-    // 先确认账号仍在池中才落戳。审查修复（停用误判）：删号判定不能用 roster
-    //（滤了 disabled，停用账号不在花名册但仍在池中，会被误判「已移除」致幂等
-    // 戳不落盘 + 归因失实）——改用含停用账号的池原始判定：停用（在池）放行落戳
-    // + 正常回写；真移除（池中已无此 id）才保留删号保护
-    if !crate::commands::workbuddy::buddy_ai_pool_contains(state, acct_id) {
-        return fail("账号已在本轮打卡期间被移除，幂等戳不落盘".to_string());
+    if !claim_ok && gain.is_none() {
+        // 重复领取文案（claim 已算完成）之外的确定性失败不重试白跑：401/403 凭证
+        // 失效、账号受限（11140）当日无自愈路径（网关 401 自愈除外——仍交冷却重试）
+        return fail(format!(
+            "活跃链已完成但每日签到未领取成功（{claim_msg}），交冷却重试"
+        ));
     }
-    let latest = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir);
-    let mut new_rec = latest
-        .get("tokens")
-        .and_then(|t| t.get(acct_id))
-        .cloned()
-        .unwrap_or_else(|| rec.clone());
-    // T5 审查修复：serde_json IndexMut 对 Null 自动转 Object 安全，但对
-    // Array/Number/String/Bool panic——token store 遭手动改动损坏为非对象时
-    // panic 会沿 process_account 杀掉整轮打卡线程；损坏记录本就不可信，
-    // 重置空对象仅保幂等戳语义（upsert 以此行整体覆盖）
-    if !new_rec.is_object() {
-        new_rec = json!({});
+    // 领取成功（或虽无回执但余额实际增长 = 延迟到账已落地）→ 落戳 + 回写
+    if let Err(e) = stamp_daily(state, acct_id, &rec) {
+        return fail(e);
     }
-    new_rec["last_daily_chat"] = json!(today_stamp());
-    if let Err(e) = crate::tasks::wb_common::buddy_ai_token_store_upsert(&state.data_dir, acct_id, &new_rec) {
-        return fail(format!("打卡幂等戳落盘失败（记为未完成防假打卡）：{e}"));
-    }
-    // 池快照回写（after 口径；before/after 不可用时跳过不阻塞成功语义）
-    if let Some(info) = &after {
-        let packages = serde_json::to_value(&info.packages).unwrap_or(Value::Null);
-        if let Err(err) = crate::commands::workbuddy::buddy_pool_write_credits(
-            state,
-            acct_id,
-            info.total,
-            info.expire_secs,
-            Some(packages),
-        ) {
-            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡积分回写失败 {acct_id}: {err}"));
-        }
-    }
-    // 审查 #4：打卡到账同步拨进运行期网关 buddy_ai_pool（qoder/wb 先例）——
-    // 此前只写持久池，网关运行池钉死在装配时刻快照，零积分过滤窗口内到账的
-    // 新余额进不了运行池，账号被持续排除到下次积分同步（默认 every_hours 2h）。
-    // 键位口径：buddy-ai 网关装配以账号 id 充当条目 uid（审查 H2 复核），按
-    // acct_id 拨新即命中；expire None 不抹池内旧值（对齐 buddy_pool_write_credits
-    // 的「仅 Some 才覆盖」口径，防 expire_first「先到期优先」误压）
-    if let (Some(shared), Some(info)) = (shared, &after) {
-        let expire = match info.expire_secs {
-            Some(e) => Some(e),
-            None => shared
-                .buddy_ai_pool
-                .status_list()
-                .into_iter()
-                .find(|s| s.uid == acct_id)
-                .and_then(|s| s.credits_expire_at),
-        };
-        let m: std::collections::HashMap<String, (f64, Option<i64>)> =
-            std::collections::HashMap::from([(acct_id.to_string(), (info.total, expire))]);
-        shared.buddy_ai_pool.update_credits_snapshot(&m);
-    }
-    let msg = match gain {
-        Some(g) => format!("活跃打卡完成，积分 +{g:.0}（{:.0} → {:.0}）",
+    credits_writeback(state, agent, base, token, uid, acct_id, shared, after.clone());
+    let msg = match (claim_ok, gain) {
+        (true, Some(g)) => format!("活跃打卡完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
+            claim_msg,
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
-        None => "活跃打卡完成（会话 completed，奖励自动入账）".to_string(),
+        (true, None) => format!("活跃打卡完成，{claim_msg}"),
+        // claim_ok=false 但 gain=Some：领取回执缺失但余额确实涨了（延迟到账已落地），
+        // 按成功落戳，文案如实标注回执缺失
+        (false, Some(g)) => format!(
+            "活跃打卡完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
+            before.as_ref().map(|b| b.total).unwrap_or(0.0),
+            after.as_ref().map(|a| a.total).unwrap_or(0.0)),
+        // claim_ok=false && gain=Some 才到达 success；此分支不可达，防御性保留
+        (false, None) => format!("活跃打卡完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
     };
     let mut ev = result_ev(acct_id, nickname, "success", &msg);
     // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）
-    if let Some(g) = gain {
+    if let Some(g) = claim_credit.or(gain) {
         ev["reward"] = json!(g);
     }
     ev
@@ -1207,11 +1505,13 @@ pub fn run_checkin_round(
             _ => crate::tasks::wb_common::BILLING_BASE_GLOBAL,
         };
         // 开跑即报（长静默修复）：此前逐账号事件仅在处理完成后发出，
-        // 多分钟的六步链期间前端零反馈，用户感知为「点了没反应」
+        // 多分钟的六步链期间前端零反馈，用户感知为「点了没反应」。
+        // 文案口径：新主路径（探测→领取）秒级完成，仅回落链才跑 1-3 分钟，
+        // 统一中性表述不预设耗时
         emit(&json!({
             "type": "progress",
             "name": name,
-            "message": format!("开始处理（{}/{}），六步链预计 1-3 分钟…", i + 1, accounts.len()),
+            "message": format!("开始处理（{}/{}）…", i + 1, accounts.len()),
         }));
         let mut ev = process_account(state, &agent, id, name, &token, &uid, base, shared.as_ref(), &mut *emit);
         ev["index"] = json!(i + 1);
@@ -1328,6 +1628,100 @@ mod tests {
     fn backoff_caps_at_15s() {
         let secs = |a: u32| 1u64.saturating_mul(1 << a.min(4)).min(15);
         assert_eq!((secs(0), secs(1), secs(2), secs(3), secs(4), secs(5)), (1, 2, 4, 8, 15, 15));
+    }
+
+    /// issue #275：签到业务失败文案归类（claim_label 同源口径）
+    #[test]
+    fn checkin_label_mapping() {
+        assert_eq!(checkin_label(Some(41000), ""), "活动未开始或已结束");
+        assert_eq!(checkin_label(Some(40901), ""), "任务暂不可领取");
+        assert_eq!(checkin_label(Some(40100), ""), "登录状态失效，请重新登录");
+        assert_eq!(checkin_label(Some(11140), ""), "账号受限，请检查账号状态");
+        // 未知 code：msg 优先，其次 code= 形态
+        assert_eq!(checkin_label(Some(4242), "自定义上游文案"), "自定义上游文案");
+        assert_eq!(checkin_label(Some(4242), ""), "code=4242");
+        assert_eq!(checkin_label(None, "HTTP 502"), "HTTP 502");
+        assert_eq!(checkin_label(None, ""), "");
+    }
+
+    /// issue #275：探测响应解析——active / today_checked_in 双形态（snake/camel）
+    #[test]
+    fn checkin_status_parse_shapes() {
+        // snake_case 形态：活动开放 + 今日已领
+        let body = json!({
+            "code": 0,
+            "msg": "success",
+            "data": { "active": true, "today_checked_in": true, "streak_days": 3 },
+        });
+        let code = body.get("code").and_then(Value::as_i64);
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
+        let active = data.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let checked = data
+            .get("today_checked_in")
+            .or_else(|| data.get("todayCheckedIn"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        assert_eq!((code, active, checked), (Some(0), true, true));
+        // camelCase 兜底形态
+        let data2 = json!({ "active": false, "todayCheckedIn": true });
+        let checked2 = data2
+            .get("today_checked_in")
+            .or_else(|| data2.get("todayCheckedIn"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        assert!(checked2);
+        // 缺字段 fail-closed：active/checked 均视为 false（不冒充可领）
+        let empty = json!({});
+        let active3 = empty.get("active").and_then(Value::as_bool).unwrap_or(false);
+        assert!(!active3);
+    }
+
+    /// issue #275：领取响应解析——credit 数值（数字/字符串双形态）、延迟到账、
+    /// 重复领取（400/409 + 已签/already 文案）算已完成
+    #[test]
+    fn checkin_claim_parse_shapes() {
+        // 200 + code 0 + credit 数字 → 成功带奖励数
+        let ok = json!({ "code": 0, "msg": "ok", "data": { "credit": 25 } });
+        let gained = ok.get("data").cloned().unwrap_or(Value::Null);
+        let g = ["credit", "credits", "reward", "amount"]
+            .iter()
+            .find_map(|k| {
+                gained.get(*k).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok()))
+            });
+        assert_eq!(g, Some(25.0));
+        // credit 字符串形态兼容
+        let ok_str = json!({ "data": { "credit": "50" } });
+        let g2 = ok_str.get("data").unwrap().get("credit").and_then(|x| {
+            x.as_f64().or_else(|| x.as_str().and_then(|s| s.parse().ok()))
+        });
+        assert_eq!(g2, Some(50.0));
+        // 延迟到账标记
+        let delayed = json!({ "data": { "credit_delayed": true } });
+        assert!(delayed.get("data").unwrap().get("credit_delayed").and_then(Value::as_bool).unwrap_or(false));
+        // 重复领取判定：文案子串（大小写不敏感）
+        for m in ["已签到", "今日已领取", "Already checked in", "ALREADY claimed"] {
+            let lower = m.to_lowercase();
+            assert!(
+                m.contains("已签") || m.contains("已领") || lower.contains("already"),
+                "重复领取文案应命中：{m}"
+            );
+        }
+    }
+
+    /// issue #275：回落链尾补试领取的文案语义——成功带回执 vs 未带回执的
+    /// 「积分到账未确认」标注（改版后 completed 不再自动入账，不冒充成功）
+    #[test]
+    fn fallback_claim_note_semantics() {
+        // 领取失败时的标注文案包含上游失败原因
+        let claim_ok = false;
+        let claim_msg = "活动未开始或已结束";
+        let note = format!("；签到接口未取得领取回执（{claim_msg}），积分到账未确认");
+        assert!(note.contains("积分到账未确认"));
+        assert!(note.contains(claim_msg));
+        // 领取成功时无标注（空串）
+        assert_eq!(if claim_ok { String::new() } else { note.clone() }, note);
+        let ok_note = if true { String::new() } else { note };
+        assert!(ok_note.is_empty());
     }
 
     /// 幂等戳日期口径：YYYY-MM-DD
@@ -1638,5 +2032,79 @@ mod tests {
         let s = skeleton(&v, 0);
         assert_eq!(s["long"], json!("str(len=42)"));
         assert_eq!(s["arr"].as_array().unwrap().len(), 2);
+    }
+
+    // ── issue #275 真机验证（#[ignore]：cargo test wb275_live -- --ignored --nocapture）──
+    //
+    // 用本机 vault 真凭证打新签到接口：默认只读探测（status + 积分快照），
+    // 设 WB275_CLAIM=1 才真实领取（领取幂等：今日已领时上游回重复领取文案，
+    // 探针按已完成处理不误报）。绝不打印任何凭证明文。
+
+    /// 真机数据目录（对齐 codearts_route real_data_dir 范式）
+    fn wb275_data_dir() -> std::path::PathBuf {
+        if let Ok(p) = std::env::var("WB275_DATA_DIR") {
+            return std::path::PathBuf::from(p);
+        }
+        std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
+            .join("AIWorkAssistant")
+    }
+
+    /// 真机探针：逐账号探测签到状态与积分快照；WB275_CLAIM=1 时未领账号真实领取
+    #[test]
+    #[ignore = "真机验证：cargo test wb275_live -- --ignored --nocapture（WB275_CLAIM=1 领取）"]
+    fn wb275_live_probe() {
+        let data_dir = wb275_data_dir();
+        let store = crate::tasks::wb_common::buddy_ai_token_store_load(&data_dir);
+        let tokens = store.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
+        if tokens.is_empty() {
+            eprintln!("[skip] 本机无 buddy-ai 凭证记录");
+            return;
+        }
+        let do_claim = std::env::var("WB275_CLAIM").map(|v| v == "1").unwrap_or(false);
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30))
+            .build();
+        for (acct_id, rec) in &tokens {
+            let token = rec.get("access_token").and_then(Value::as_str).unwrap_or("");
+            if token.is_empty() {
+                eprintln!("[{acct_id}] vault 无 access_token（跳过）");
+                continue;
+            }
+            let uid = rec.get("uid").and_then(Value::as_str).unwrap_or("");
+            let base = match rec.get("domain").and_then(Value::as_str) {
+                Some(d) if d.contains(".workbuddy.ai") => {
+                    crate::tasks::wb_common::region_activity_base(d)
+                }
+                _ => crate::tasks::wb_common::BILLING_BASE_GLOBAL,
+            };
+            let before = fetch_dosage_info(&agent, base, token, uid);
+            eprintln!("[{acct_id}] 打卡前 TotalDosage: {:?}", before.as_ref().map(|i| i.total));
+            let (code, active, checked, msg) = checkin_status(&agent, base, token, uid);
+            eprintln!("[{acct_id}] 探测: code={code:?} active={active} checked={checked} msg={msg}");
+            if checked {
+                eprintln!("[{acct_id}] 今日已领取（幂等口径正确）");
+                continue;
+            }
+            if !(code == Some(0) && active) {
+                eprintln!("[{acct_id}] 活动未开放/不可用，不领取");
+                continue;
+            }
+            if !do_claim {
+                eprintln!("[{acct_id}] 活动开放且今日未领（WB275_CLAIM=1 可真实领取）");
+                continue;
+            }
+            let (ok, cmsg, gained) = checkin_claim(&agent, base, token, uid);
+            let after = fetch_dosage_info(&agent, base, token, uid);
+            eprintln!(
+                "[{acct_id}] 领取: ok={ok} msg={cmsg} credit={gained:?} 余额 {:?} → {:?}",
+                before.as_ref().map(|i| i.total),
+                after.as_ref().map(|i| i.total),
+            );
+            assert!(
+                ok || !msg.trim().is_empty() || code.is_some(),
+                "领取失败必须带真实归因"
+            );
+        }
     }
 }

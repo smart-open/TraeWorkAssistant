@@ -5,7 +5,7 @@
  * 历史 Buddy 条目（aiwork-wb-gateway-*）不主动删除，提示可手动清理。
  */
 import { useEffect, useState } from 'react';
-import { Plug } from 'lucide-react';
+import { Plug, Terminal } from 'lucide-react';
 import { api } from '../../lib/tauri';
 import { withMinDelay } from '../../lib/delay';
 import type { CcSwitchStatus, GatewaySettings } from '../../types';
@@ -14,6 +14,7 @@ export default function EcoAccess() {
   const [ccBusy, setCcBusy] = useState<'claude' | 'codex' | null>(null);
   const [ecoNote, setEcoNote] = useState('');
   const [gwModel, setGwModel] = useState<string | undefined>(undefined);
+  const [gwPort, setGwPort] = useState<number | undefined>(undefined);
   const [ccStatus, setCcStatus] = useState<CcSwitchStatus | null>(null);
 
   const refreshStatus = () => {
@@ -27,7 +28,10 @@ export default function EcoAccess() {
   useEffect(() => {
     api.apiServer
       .gatewaySettingsGet()
-      .then((gw: GatewaySettings) => setGwModel(gw.default_model))
+      .then((gw: GatewaySettings) => {
+        setGwModel(gw.default_model);
+        setGwPort(gw.port);
+      })
       .catch(() => {
         /* 后端回退默认模型 */
       });
@@ -93,6 +97,48 @@ export default function EcoAccess() {
         写入后需重启 CC Switch 生效。历史 Buddy 条目（aiwork-wb-gateway-*）不再使用，可手动在
         CC Switch 中清理。
       </p>
+
+      {/* F-38 DSH 引导（backlog 建议排序第 1，issue #273）：DSH（DeepSeek CLI harness）
+          以 deepseek-* 等 Buddy 池专属模型为主力，新用户常因 WB 上游未启用/池内无健康
+          账号而 400/503——引导卡片给出接入前提与排障入口，不做自研桥接 */}
+      <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-zinc-700 dark:bg-zinc-800/40">
+        <div className="mb-1.5 flex items-center gap-1.5">
+          <Terminal size={14} className="text-sky-500" />
+          <span className="text-xs font-medium text-slate-700 dark:text-zinc-200">
+            DSH 接入引导（DeepSeek CLI）
+          </span>
+          <a
+            href="https://github.com/dingminhua/dsh-connect-trae"
+            target="_blank"
+            rel="noreferrer"
+            className="ml-auto text-[11px] text-sky-600 hover:underline dark:text-sky-400"
+          >
+            dingminhua/dsh-connect-trae ↗
+          </a>
+        </div>
+        <ol className="list-decimal space-y-1 pl-5 text-[11px] leading-4 text-slate-500 dark:text-zinc-400">
+          <li>
+            路径 A · 直连 Trae 模型：安装 dsh-connect-trae（按其 README：装即用，把 Trae
+            模型接入 DSH，支持多账号切换与 Work/通用积分只读面板），无需本网关
+          </li>
+          <li>
+            路径 B · 网关接入（deepseek 等多池模型）：在 DSH 的 provider 配置中填本网关：
+            接口地址 <code>http://127.0.0.1:{gwPort ?? 7864}/v1</code>（以「接口配置」页
+            为准）、API Key 用「API Keys 管理」签发的 Key、模型选 deepseek-v4-flash /
+            deepseek-v4-pro 等
+          </li>
+          <li>
+            路径 B 前提（仅网关方式需要）：deepseek 系模型由 Buddy 池提供——请先到
+            「Buddy · 资源调度」页勾选「启用 WB 上游」并将 Buddy 账号入池（否则会报
+            wb_upstream_disabled 或 no healthy account）
+          </li>
+        </ol>
+        <p className="mt-1.5 text-[11px] text-slate-400 dark:text-zinc-500">
+          报错排障（路径 B）：wb_upstream_disabled = WB 上游开关未开；no healthy account =
+          池内账号全冷却/积分耗尽/未入池——按「API 请求日志」中的 hint 归因处理。
+          同族参考：corrinehu/dsh-workbuddy-connect（Buddy 版 shim）。
+        </p>
+      </div>
     </div>
   );
 }

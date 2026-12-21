@@ -914,6 +914,18 @@ export interface PoolStatus {
   refresh_invalid?: boolean;
 }
 
+/** WB 池逐账号诊断（issue #278 P0-2）：wb_pool_diagnose 命令返回项 */
+export interface WbPoolAccountDiag {
+  uid: string;
+  name: string;
+  disabled: boolean;
+  /** 禁用来源：true = DB 同步侧禁用（needs_relogin/refresh_token 失效，需重新登录）；
+   * false 且 disabled = 仅运行期禁用（网关 note_error，可「重新启用」探测恢复） */
+  sync_disabled: boolean;
+  /** 禁用归因：disabled(SessionDead) / disabled(Forbidden) / disabled(refresh_token_invalid) 等 */
+  reason: string;
+}
+
 export interface ApiPoolFile {
   /** Trae 池参与调度开关（默认开）：关闭后 Trae 目录模型不路由 Trae 池 */
   trae_enabled?: boolean;

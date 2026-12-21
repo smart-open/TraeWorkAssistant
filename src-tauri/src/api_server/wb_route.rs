@@ -17,7 +17,7 @@
 //! 转发并释放账号并发槽（usage 记账取断连前已收到的上游 usage 事件，
 //! 不再为残缺流量保持消费上游到 EOF）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -587,6 +587,58 @@ pub(crate) fn note_wb_error(
         // 硬冷却/禁用类：账号整体不可用，连带清其全部账号×模型冷却对
         clear_account_model_cooldowns_for(state, uid);
     }
+}
+
+// ==================== 401 风暴识别（issue #278 P2-5） ====================
+
+/// 401 刷新成功→短时间内再次 401 的抖动检测窗口（秒）：
+/// 刚换上的新 token 立刻又 401，基本排除「凭证过期」——多为上游会话吊销 /
+/// 风控（服务端仍认旧会话状态）。窗口内命中即推送账号状态告警
+const REAUTH_STORM_WINDOW_SECS: i64 = 120;
+
+/// 401 风暴识别共享时间表（uid → 最近一次「401 刷新成功」Unix 秒）。
+/// 模块级单例：note_refresh_ok 写入 / detect_401_storm 消费——审查修复（issue #278
+/// P2-5）：原实现两函数各自声明函数级 static，为两个独立 HashMap，检测侧永远读
+/// 不到写入侧时间戳，告警整体失效
+static REAUTH_REFRESH_OK: std::sync::OnceLock<Mutex<HashMap<String, i64>>> =
+    std::sync::OnceLock::new();
+
+fn reauth_map() -> &'static Mutex<HashMap<String, i64>> {
+    REAUTH_REFRESH_OK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_refresh_ok(uid: &str) {
+    let mut guard = safe_lock(reauth_map());
+    guard.retain(|_, ts| now_ts() - *ts < REAUTH_STORM_WINDOW_SECS * 4);
+    guard.insert(uid.to_string(), now_ts());
+}
+
+/// 刷新成功后的再次 401 → 疑似会话吊销/风控，推送账号状态告警
+/// （复用 notify_account_state 的 per-account × per-event 24h 冷却防重，
+/// 同一风暴不刷屏）。检测通过后清除该 uid 的时间戳——一轮风暴只报一次；
+/// 下次「刷新成功→再 401」重新计窗
+fn detect_401_storm(state: &WbView, uid: &str, name: &str) {
+    let fresh_ts = {
+        let mut guard = safe_lock(reauth_map());
+        guard.remove(uid)
+    };
+    let Some(ts) = fresh_ts else { return };
+    if now_ts() - ts > REAUTH_STORM_WINDOW_SECS {
+        return; // 超窗：属正常凭证过期后的再次失效，不告警
+    }
+    let body = format!(
+        "账号「{}」刷新凭证后 {}s 内再次收到 401，疑似上游会话吊销/风控（重登无效时等待解除或申诉）",
+        name,
+        now_ts() - ts
+    );
+    crate::notify::notify_account_state(
+        crate::notify::global_app(),
+        &state.data_dir,
+        uid,
+        "reauth_storm_401",
+        "账号状态告警",
+        &body,
+    );
 }
 
 // ==================== 审核模板映射热更新（T2.1） ====================
@@ -2167,6 +2219,9 @@ pub(crate) fn run_wb_stream(
                                     Ok(new_token) => {
                                         state.route_pool().update_jwt(&picked.uid, &new_token);
                                         creds.token = new_token;
+                                        // issue #278 P2-5：记录刷新成功时刻，供「短时间内再次
+                                        // 401」风暴识别（下方 refreshed 命中路径触发检测）
+                                        note_refresh_ok(&picked.uid);
                                         continue;
                                     }
                                     Err(e) => {
@@ -2194,6 +2249,11 @@ pub(crate) fn run_wb_stream(
                                 }
                             }
                             let kind = classify_wb_http_error(status, &resp_body);
+                            if status == 401 {
+                                // issue #278 P2-5：刷新成功后窗口内再次 401 → 疑似上游
+                                // 会话吊销/风控，推告警（24h 冷却防重；未刷新过则 no-op）
+                                detect_401_storm(state, &picked.uid, &state.route_pool().name_of(&picked.uid));
+                            }
                             if kind != ErrKind::None {
                                 // issue #159：kind=None（4001 模型配置不匹配）不冷却，对齐流内路径；
                                 // issue #206：SoftRate 记账号×模型冷却对（不钉账号级 until）；
@@ -2784,6 +2844,9 @@ pub(crate) fn run_wb_aggregate_inner(
                                         Ok(new_token) => {
                                             state.route_pool().update_jwt(&picked.uid, &new_token);
                                             creds.token = new_token;
+                                            // issue #278 P2-5：记录刷新成功时刻，供「短时间内
+                                            // 再次 401」风暴识别（下方 classify 前触发检测）
+                                            note_refresh_ok(&picked.uid);
                                             continue;
                                         }
                                         Err(e) => {
@@ -2806,6 +2869,11 @@ pub(crate) fn run_wb_aggregate_inner(
                                     }
                                 }
                                 let kind = classify_wb_http_error(status, &resp_body);
+                                if status == 401 {
+                                    // issue #278 P2-5：刷新成功后窗口内再次 401 → 疑似上游
+                                    // 会话吊销/风控（未刷新过则 no-op）
+                                    detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
+                                }
                                 if kind != ErrKind::None {
                                     // issue #206：SoftRate 记账号×模型冷却对（口径同流式路径）
                                     let upstream = upstream_msg(&resp_body);
@@ -3803,6 +3871,9 @@ pub async fn wb_tool_exec_chat(
                                         Ok(new_token) => {
                                             state.route_pool().update_jwt(&picked.uid, &new_token);
                                             creds.token = new_token;
+                                            // issue #278 P2-5：记录刷新成功时刻，供「短时间内
+                                            // 再次 401」风暴识别（下方 classify 前触发检测）
+                                            note_refresh_ok(&picked.uid);
                                             continue;
                                         }
                                         Err(e) => {
@@ -3834,6 +3905,11 @@ pub async fn wb_tool_exec_chat(
                                     }
                                 }
                                 let kind = classify_wb_http_error(status, &resp_body);
+                                if status == 401 {
+                                    // issue #278 P2-5：刷新成功后窗口内再次 401 → 疑似上游
+                                    // 会话吊销/风控（未刷新过则 no-op）
+                                    detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
+                                }
                                 if kind != ErrKind::None {
                                     // issue #206：SoftRate 记账号×模型冷却对（口径同流式路径）
                                     let upstream = upstream_msg(&resp_body);
