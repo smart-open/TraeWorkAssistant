@@ -3161,6 +3161,21 @@ fn synth_openai(
         return;
     }
     let (choice, message) = synth_choice(completion);
+    // T5.3/F-62 补漏：思考链帧必须先于正文下发。此前 synth_openai 只投影
+    // content/tool_calls，聚合 completion 里明明带 reasoning_content 却被整段
+    // 丢掉——伪流式开关开启（Trae 池默认走该路径）时客户端只看到正文，
+    // 表现为「深度思考不生效」。切片粒度与正文一致（512 字符）。
+    if let Some(t) = message
+        .get("reasoning_content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        for piece in chunk_chars(t) {
+            if !send_data(tx, &chunk(json!({ "reasoning_content": piece }), Value::Null)) {
+                return;
+            }
+        }
+    }
     let tool_calls = message
         .get("tool_calls")
         .and_then(|t| t.as_array())
@@ -4618,6 +4633,33 @@ mod tests {
         assert_eq!(finish["choices"][0]["delta"], json!({}));
         assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
         assert_eq!(finish["object"], json!("chat.completion.chunk"));
+    }
+
+    /// T5.3/F-62 回归：思考链（reasoning_content）必须先于正文切片下发，
+    /// 此前 synth_openai 只投影 content/tool_calls，聚合结果的 reasoning_content
+    /// 被整段丢弃，伪流式开关开启时客户端看不到任何思考过程
+    #[test]
+    fn synth_openai_emits_reasoning_before_content() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想一步",
+                                     "content": "答案"}}],
+            "usage": null,
+        });
+        let frames = collect_frames(move |tx| {
+            synth_openai(tx, &completion, "cid3", "gpt-test");
+        });
+        let datas: Vec<Value> = frames.iter().filter_map(|f| data_payload(f)).collect();
+        let rc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["reasoning_content"] == json!("先想一步"))
+            .expect("必须有 reasoning_content 帧");
+        let content_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["content"] == json!("答案"))
+            .expect("必须有 content 帧");
+        assert!(rc_pos < content_pos, "思考帧必须先于正文帧: {datas:?}");
     }
 
     /// OpenAI tool_calls + usage：tool_calls 逐项帧、usage 帧（choices:[]）、
