@@ -690,7 +690,9 @@ pub struct WbRegionEndpoints {
 /// 服务端才返回 www.workbuddy.cn/login 新登录页；老 UA 下改 platform 无效、
 /// 新 UA 下 platform=CLI 亦回老链接，Origin 无影响。auth API 上游仍是 copilot.tencent.com）
 pub const REGION_CN: WbRegionEndpoints = WbRegionEndpoints {
-    chat_base: "https://copilot.tencent.com",
+    // chat 网关已随 PR #279 迁 www.workbuddy.cn（官方桌面端端点实证）；与
+    // wb_upstream::WB_CHAT_HOST_CN 同源对齐，防阶段 2 接线时双源漂移回旧域
+    chat_base: "https://www.workbuddy.cn",
     auth_base: "https://copilot.tencent.com",
     login_base: "https://www.workbuddy.cn",
     platform: "workbuddy",

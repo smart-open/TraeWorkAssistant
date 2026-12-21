@@ -339,8 +339,11 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
                 }
             }
         }
+        // PR #279 审查补齐：CN chat 主链路已迁 www.workbuddy.cn（官方桌面端
+        // 端点），探活目标同步跟随——探针只描述「chat 同源服务面」可达性，
+        // 打旧域会与真实请求面脱节（旧域在线≠新域可用，反之亦然）
         const PROBE_URL: &str =
-            concat!("https://copilot.tencent.com", "/console/enterprises/personal/models");
+            concat!("https://www.workbuddy.cn", "/console/enterprises/personal/models");
         // G8 审查修复：buddy-ai 国际上游探针目标（无凭证根路径 GET，同款「有
         // HTTP 响应 = 在线」口径；引用 wb_common 常量避免双写漂移）
         const BUDDY_AI_PROBE_URL: &str = crate::tasks::wb_common::BILLING_BASE_GLOBAL;

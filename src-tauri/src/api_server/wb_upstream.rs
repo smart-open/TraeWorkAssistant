@@ -1,9 +1,13 @@
 //! WorkBuddy 上游请求层（T2.1/F-28 + T2.6 双源保活）
 //!
-//! headers 三铁律（§3.9 ①）：
-//! 1. `Origin` + `Referer` 必带，按账号 region 切换（CN=codebuddy.cn 系 /
-//!    Global=workbuddy.ai）；缺 Origin/Referer 被网关拒；
-//! 2. 缺省字段显式 `X-No-*: 1` 占位（User-Id/Enterprise-Id/Department-Info）；
+//! headers 三铁律（§3.9 ①；PR #279 后 CN/Global 形态分叉）：
+//! 1. `Origin` + `Referer` 必带——仅 **Global 区**（buddy-ai，workbuddy.ai 网关
+//!    硬校验）。CN 区对齐官方 WorkBuddy 桌面端（5.8.3 日志实证）：不发
+//!    Origin/Referer 及任何指纹头，头集合仅 authorization/user-agent/x-domain/
+//!    x-product/x-request-id/x-user-id，多带官方不发的头会被判「非真实客户端」
+//!    → 会话吊销（#278）；
+//! 2. 缺省字段显式 `X-No-*: 1` 占位（User-Id/Enterprise-Id/Department-Info，
+//!    仅 Global 区；CN 区缺 x-user-id 时不占位直接不发，对齐官方形态）；
 //! 3. **红线：chat 请求绝不携带 `X-Refresh-Token`**——该头只允许出现在
 //!    refresh 端点（配 `X-Auth-Refresh-Source: workbuddy`），带此头触发安全拦截。
 //!
@@ -248,8 +252,9 @@ pub fn build_chat_headers(c: &WbCreds) -> Vec<(&'static str, String)> {
 /// 都带）。X-Conversation-ID 取调用方传入的 conv_id——make_wb_request 收到
 /// 的与 prepare 注入请求体的是同一份（调用方作用域现成有，免得此处再全量
 /// 反序列化一遍 body），同会话稳定，上游前缀缓存不被打散；空串兜底随机
-/// uuid。另两个头每请求随机。仅 chat 路径附带——生图/目录（wb_images/
-/// wb_catalog 复用 build_chat_headers）非 chat 网关不校验，不扩散。
+/// uuid。仅国际版 chat 路径附带（CN 区官方桌面端不发这些头，见 make_wb_request
+/// 注释；生图/目录 wb_images/wb_catalog 复用 build_chat_headers，非 chat
+/// 网关不校验，不扩散）。
 fn conversation_headers(conv_id: &str) -> Vec<(&'static str, String)> {
     let cid = if conv_id.is_empty() {
         uuid::Uuid::new_v4().simple().to_string()
@@ -284,9 +289,13 @@ pub fn make_wb_request(
     for (k, v) in build_chat_headers(c) {
         req = req.set(k, &v);
     }
-    // dsh-xdpool#58：X-Conversation 三头缺一即 11128（国际版硬校验）
-    for (k, v) in conversation_headers(conv_id) {
-        req = req.set(k, &v);
+    // dsh-xdpool#58：X-Conversation 三头缺一即 11128（**国际版**网关硬校验）。
+    // CN 区不附带——官方 CN 桌面端 chat 形态（PR #279 实证）头集合只有 6 头，
+    // 多带官方不发的头正是「被判非真实客户端 → 会话吊销」（#278）的风控面之一
+    if c.global_region {
+        for (k, v) in conversation_headers(conv_id) {
+            req = req.set(k, &v);
+        }
     }
     match req.send_bytes(body) {
         Ok(r) => Ok(Box::new(r.into_reader())),
