@@ -944,15 +944,22 @@ pub fn classify_wb_error(code: i64, msg: &str) -> ErrKind {
 /// 页面，常伴随 `www-authenticate: invalid_token, error_description="Session has
 /// been revoked"`）。这类 401 是请求形态被上游风控拒绝，而非账号凭证失效——必须
 /// 与真实 token 失效区分，否则会被 classify 为 SessionDead 把健康账号永久禁用。
+/// 判定口径（审查收紧）：**HTML 文档特征与网关指纹必须同现**——单看
+/// `<html`/`authorization required` 会误伤 body 内含这些词的 JSON 401（真实
+/// token 失效被改判 SoftRate，丢失刷新自愈窗口）；单看网关指纹同样不够
+/// （JSON body 引用 "APISIX" 字样的概率不为零）。双特征 AND 才是安全的
+/// 保守判定：漏判（HTML 401 落 SessionDead）仅影响该次故障转移速度，
+/// 误判（JSON 401 落 SoftRate）却会掩盖真实凭证失效，后者代价更高。
 fn is_edge_html_401(status: u16, body: &str) -> bool {
     if status != 401 {
         return false;
     }
     let b = body.to_ascii_lowercase();
-    b.contains("openresty")
-        || b.contains("apisix")
-        || b.contains("<html")
-        || b.contains("authorization required")
+    // HTML 文档特征（401 页面必然出现的标题/结构）
+    let html_doc = b.contains("<html") || b.contains("<!doctype html");
+    // 边缘网关指纹（APISIX/openresty 页脚或标题文案）
+    let gw_fp = b.contains("openresty") || b.contains("apisix");
+    html_doc && (gw_fp || b.contains("authorization required"))
 }
 
 fn classify_wb_http_error(status: u16, body: &str) -> ErrKind {
@@ -4264,6 +4271,22 @@ mod tests {
         assert!(is_edge_html_401(401, html));
         assert!(!is_edge_html_401(400, html));
         assert!(!is_edge_html_401(401, r#"{"code":401,"message":"token expired"}"#));
+        // 审查收紧：HTML 文档特征是硬门槛——JSON body 孤立引用网关指纹/
+        // 关键词不得命中（否则真实 token 失效被改判 SoftRate 丢失刷新自愈窗口）
+        assert!(!is_edge_html_401(
+            401,
+            r#"{"code":401,"message":"Authorization required for this resource (APISIX)"}"#
+        ));
+        assert!(!is_edge_html_401(
+            401,
+            r#"{"code":401,"message":"upstream returned <html> error page"}"#
+        ));
+        // HTML + 标准「401 Authorization Required」标题 = 边缘拒绝页形态
+        // （openresty/nginx 默认页即此结构，无需显式网关页脚）→ 命中
+        assert!(is_edge_html_401(
+            401,
+            "<html><head><title>401 Authorization Required</title></head><body>nginx</body></html>"
+        ));
         // 边缘 HTML 401（请求形态被风控拒绝）→ SoftRate，绝不禁用健康账号
         assert!(matches!(classify_wb_http_error(401, html), ErrKind::SoftRate));
         // 真实 app JSON 401（token 失效）仍为 SessionDead
