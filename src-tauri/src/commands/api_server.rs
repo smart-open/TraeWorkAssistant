@@ -3172,9 +3172,17 @@ pub(crate) fn wb_catalog_sync_impl(
     let acct = accounts
         .first()
         .ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
+    // uid 必须换成上游真实用户 id（X-User-Id 头）：WbSyncAccount.uid 是池键，
+    // 对 WB 账号而言是工具侧哈希 id（wb-xxxx），直接发上游会被 APISIX 判
+    // invalid_token → 目录接口恒 401。积分路径（wb_credits → effective_creds）
+    // 取的是账号池条目的真 uid，同一 token 正常，这正是「积分能刷新、模型目录
+    // 永远同步失败」的差异来源。此处按池键反查真 uid，查不到时退回原值
+    //（旧数据/异常态不引入新的同步失败面，行为与修复前一致）。
+    let upstream_uid = crate::commands::workbuddy::wb_upstream_uid_of(data_dir, &acct.uid)
+        .unwrap_or_else(|| acct.uid.clone());
     crate::api_server::wb_catalog::fetch_and_replace(
         data_dir,
-        &acct.uid,
+        &upstream_uid,
         &acct.token,
         &acct.domain,
         &acct.enterprise_id,
