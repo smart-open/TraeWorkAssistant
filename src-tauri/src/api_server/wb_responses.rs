@@ -499,10 +499,11 @@ pub fn completion_to_responses(
         ("completed", Value::Null)
     };
     let mut output: Vec<Value> = Vec::new();
-    // T5.3/F-62 补漏：思考链投影为 reasoning item（置于 message 之前）。
-    // 此前 completion_to_responses 只投影 content/tool_calls，聚合 completion 里
-    // 的 reasoning_content 被整段丢弃——Responses 协议客户端（Codex CLI 等）
-    // 因此看不到任何思考过程。content 用 reasoning_text 形态（OpenAI 规范）。
+    // T5.3/F-62 补漏（issue #285）：思考链投影为 reasoning item（置于 message 之前）。
+    // 此前只投影 content/tool_calls，聚合 completion 里的 reasoning_content 被整段
+    // 丢弃——Responses 协议客户端（Codex CLI 等）看不到任何思考过程。
+    // content 用 reasoning_text 形态（OpenAI Responses 规范）；请求侧 responses_to_chat
+    // 对回投的 reasoning item 本就跳过（上游自行产生），不会造成历史污染
     if let Some(t) = message
         .get("reasoning_content")
         .and_then(|c| c.as_str())
@@ -741,8 +742,8 @@ mod tests {
         assert_eq!(resp["usage"]["total_tokens"], json!(10));
     }
 
-    /// T5.3/F-62 补漏回归：思考链投影为 reasoning item 且置于 message 之前。
-    /// 修复前 completion_to_responses 只投影 content/tool_calls，聚合结果的
+    /// T5.3/F-62 补漏回归（issue #285）：思考链投影为 reasoning item 且置于 message
+    /// 之前。修复前 completion_to_responses 只投影 content/tool_calls，聚合结果的
     /// reasoning_content 被整段丢弃，Responses 协议客户端（Codex CLI 等）看不到思考
     #[test]
     fn completion_projects_reasoning_before_message() {
@@ -760,6 +761,27 @@ mod tests {
         assert_eq!(out[0]["content"][0]["text"], json!("先想"));
         assert_eq!(out[1]["type"], json!("message"));
         assert_eq!(out[1]["content"][0]["text"], json!("答"));
+    }
+
+    /// T5.3/F-62 补漏回归（issue #285）：reasoning + tool_calls 组合（深度思考模型
+    /// 驱动编码代理最常见的载荷），reasoning item 必须排在 function_call 之前——
+    /// 排序仅由 push 位置保证，须测试锁定
+    #[test]
+    fn completion_projects_reasoning_before_function_call() {
+        let v = json!({
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想",
+                                     "content": null,
+                                     "tool_calls": [{"id": "call_1", "type": "function",
+                                                     "function": {"name": "shell", "arguments": "{}"}}]}}],
+            "usage": null,
+        });
+        let resp = completion_to_responses(&v, "resp_3", "m", &HashSet::new());
+        let out = resp["output"].as_array().unwrap();
+        assert_eq!(out[0]["type"], json!("reasoning"), "思考项必须排第一: {out:?}");
+        assert_eq!(out[1]["type"], json!("function_call"));
+        assert_eq!(out[1]["call_id"], json!("call_1"));
     }
 
     #[test]

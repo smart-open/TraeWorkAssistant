@@ -399,6 +399,13 @@ pub fn stream_forward_ex(
     let mut resp_msg_open = false;
     let mut resp_text = String::new();
     let mut resp_output_index: i64 = -1;
+    // 思考项状态（T5.3/F-62 补漏，issue #285）：reasoning item 先于 message 打开；
+    // 各项打开时锁定 output_index——交错打开（text→reasoning）时后续项的
+    // index 不受影响，收尾 done 帧与 completed 数组序都按锁定 index 对齐
+    let mut resp_reasoning_open = false;
+    let mut resp_reasoning_text = String::new();
+    let mut resp_reasoning_index: i64 = -1;
+    let mut resp_msg_index: i64 = -1;
 
     macro_rules! resp_ensure_created {
         () => {
@@ -496,20 +503,46 @@ pub fn stream_forward_ex(
                 crate::api_server::routes::Protocol::Responses => {
                     // 未产出任何 chunk 也补 created，保证事件序列完整
                     resp_ensure_created!();
-                    let mut output: Vec<Value> = Vec::new();
+                    // 已打开项按流中 output_index 升序组装（issue #285：reasoning
+                    // 先于 message；交错打开时数组序仍与 output_index 一致），
+                    // 收尾 done 帧用各自锁定 index，tool 项续接 output.len()
+                    let mut opened: Vec<(i64, Value)> = Vec::new();
+                    if resp_reasoning_open {
+                        opened.push((resp_reasoning_index, json!({
+                            "id": format!("{}_rs_0", chat_id),
+                            "type": "reasoning",
+                            "status": "completed",
+                            "summary": [],
+                            "content": [{"type": "reasoning_text", "text": &resp_reasoning_text}],
+                        })));
+                    }
                     if resp_msg_open {
-                        output.push(json!({
+                        opened.push((resp_msg_index, json!({
                             "id": format!("{}_msg_0", chat_id),
                             "type": "message",
                             "status": "completed",
                             "role": "assistant",
                             "content": [{"type": "output_text", "text": resp_text, "annotations": []}],
-                        }));
+                        })));
+                    }
+                    opened.sort_by_key(|(i, _)| *i);
+                    let mut output: Vec<Value> = Vec::new();
+                    for (idx, item) in opened {
+                        if item.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
+                            resp_send(tx, "response.reasoning_text.done", json!({
+                                "type": "response.reasoning_text.done",
+                                "item_id": format!("{}_rs_0", chat_id),
+                                "output_index": idx,
+                                "content_index": 0,
+                                "text": &resp_reasoning_text,
+                            }));
+                        }
                         resp_send(tx, "response.output_item.done", json!({
                             "type": "response.output_item.done",
-                            "output_index": 0,
-                            "item": output[0],
+                            "output_index": idx,
+                            "item": item,
                         }));
+                        output.push(item);
                     }
                     // 工具调用缓冲统一在文本项之后完整输出
                     for (i, (_k, (tid, name, args))) in tool_buf.iter().enumerate() {
@@ -891,14 +924,44 @@ pub fn stream_forward_ex(
                                 // 不得再走「未发送数据」换号重试路径（否则客户端收到重复流）
                                 sent_any = true;
                             }
+                            // 思考增量 → reasoning 输出项 + reasoning_text.delta
+                            //（T5.3/F-62 补漏，issue #285：置于 message 之前，与
+                            // Anthropic 侧 thinking 块及伪流式 synth 口径一致）
+                            if let Some(t) = delta.get("reasoning_content").and_then(|c| c.as_str()).filter(|s| !s.is_empty()) {
+                                if !resp_reasoning_open {
+                                    resp_reasoning_open = true;
+                                    resp_output_index += 1;
+                                    resp_reasoning_index = resp_output_index;
+                                    resp_send(tx, "response.output_item.added", json!({
+                                        "type": "response.output_item.added",
+                                        "output_index": resp_reasoning_index,
+                                        "item": {
+                                            "id": format!("{}_rs_0", chat_id),
+                                            "type": "reasoning",
+                                            "status": "in_progress",
+                                            "summary": [],
+                                            "content": [],
+                                        },
+                                    }));
+                                }
+                                resp_reasoning_text.push_str(t);
+                                resp_send(tx, "response.reasoning_text.delta", json!({
+                                    "type": "response.reasoning_text.delta",
+                                    "item_id": format!("{}_rs_0", chat_id),
+                                    "output_index": resp_reasoning_index,
+                                    "content_index": 0,
+                                    "delta": t,
+                                }));
+                            }
                             // 文本增量 → message 输出项 + output_text.delta
                             if let Some(t) = delta.get("content").and_then(|c| c.as_str()).filter(|s| !s.is_empty()) {
                                 if !resp_msg_open {
                                     resp_msg_open = true;
                                     resp_output_index += 1;
+                                    resp_msg_index = resp_output_index;
                                     resp_send(tx, "response.output_item.added", json!({
                                         "type": "response.output_item.added",
-                                        "output_index": resp_output_index,
+                                        "output_index": resp_msg_index,
                                         "item": {
                                             "id": format!("{}_msg_0", chat_id),
                                             "type": "message",
@@ -912,7 +975,7 @@ pub fn stream_forward_ex(
                                 resp_send(tx, "response.output_text.delta", json!({
                                     "type": "response.output_text.delta",
                                     "item_id": format!("{}_msg_0", chat_id),
-                                    "output_index": resp_output_index,
+                                    "output_index": resp_msg_index,
                                     "content_index": 0,
                                     "delta": t,
                                 }));
@@ -1716,6 +1779,63 @@ mod tests {
         assert!(sent_any);
         assert!(!failed_inline);
         assert!(usage.is_none(), "上游未下发 usage 时不得伪造");
+    }
+
+    /// 回归（T5.3/F-62 补漏，issue #285）：真流式 Responses 出口必须把
+    /// reasoning_content 投影为 reasoning item 且先于 message——流中
+    /// output_item.added/reasoning_text.delta 事件序与收尾 completed 的 output
+    /// 数组序均按 output_index 对齐（0=reasoning，1=message）
+    #[test]
+    fn stream_forward_responses_projects_reasoning_before_message() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(256);
+        let lines = lines(&[
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"先想\"}}]}",
+            "",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"答案\"}}]}",
+            "",
+            "data: [DONE]",
+            "",
+        ]);
+        let (err, sent_any, failed_inline, _usage) = stream_forward_ex(
+            lines, &tx, crate::api_server::routes::Protocol::Responses, "resp_10", "m", &HashSet::new(), None,
+        );
+        assert!(err.is_none());
+        assert!(sent_any);
+        assert!(!failed_inline);
+        drop(tx);
+        let mut body = String::new();
+        while let Ok(frame) = rx.try_recv() {
+            body.push_str(&String::from_utf8_lossy(&frame.unwrap()));
+        }
+        // 流中：reasoning item 先打开，增量与收尾事件就位
+        let rs_added = body.find("\"type\":\"reasoning\"").expect("必须有 reasoning item");
+        let msg_added = body.find("\"type\":\"message\"").expect("必须有 message item");
+        assert!(rs_added < msg_added, "reasoning item 必须先于 message 打开: {body}");
+        assert!(body.contains("event: response.reasoning_text.delta"));
+        assert!(body.contains("\"delta\":\"先想\""));
+        assert!(body.contains("event: response.reasoning_text.done"));
+        // 收尾：completed 的 output 数组序与 output_index 一致
+        let completed = body.rsplit_once("event: response.completed").expect("必须有 completed").1;
+        let out = completed.split("\"output\":").nth(1).expect("completed 必须带 output");
+        let rs_in_out = out.find("\"type\":\"reasoning\"").unwrap();
+        let msg_in_out = out.find("\"type\":\"message\"").unwrap();
+        assert!(rs_in_out < msg_in_out, "completed 数组 reasoning 必须先于 message");
+        // 收尾 done 事件帧：reasoning 占 index 0，message 占 index 1
+        let dones: Vec<usize> = body
+            .match_indices("event: response.output_item.done")
+            .map(|(p, _)| p)
+            .collect();
+        assert_eq!(dones.len(), 2, "收尾应发 reasoning 与 message 两个 done 事件");
+        let first_done = &body[dones[0]..];
+        let second_done = &body[dones[1]..];
+        assert!(
+            first_done.contains("\"type\":\"reasoning\"") && first_done.contains("\"output_index\":0"),
+            "reasoning done 事件 index 必须为 0: {first_done}"
+        );
+        assert!(
+            second_done.contains("\"type\":\"message\"") && second_done.contains("\"output_index\":1"),
+            "message done 事件 index 必须为 1: {second_done}"
+        );
     }
 
     /// 流内失败标记对 Anthropic 协议同样生效（event: error 就地下发）
