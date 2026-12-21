@@ -499,6 +499,23 @@ pub fn completion_to_responses(
         ("completed", Value::Null)
     };
     let mut output: Vec<Value> = Vec::new();
+    // T5.3/F-62 补漏：思考链投影为 reasoning item（置于 message 之前）。
+    // 此前 completion_to_responses 只投影 content/tool_calls，聚合 completion 里
+    // 的 reasoning_content 被整段丢弃——Responses 协议客户端（Codex CLI 等）
+    // 因此看不到任何思考过程。content 用 reasoning_text 形态（OpenAI 规范）。
+    if let Some(t) = message
+        .get("reasoning_content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        output.push(json!({
+            "id": format!("rs_{}", resp_id),
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": t}],
+        }));
+    }
     if let Some(t) = message.get("content").and_then(|c| c.as_str()) {
         if !t.is_empty() {
             output.push(json!({
@@ -722,6 +739,27 @@ mod tests {
         assert_eq!(resp["output"][0]["content"][0]["text"], json!("hi"));
         assert_eq!(resp["usage"]["input_tokens"], json!(7));
         assert_eq!(resp["usage"]["total_tokens"], json!(10));
+    }
+
+    /// T5.3/F-62 补漏回归：思考链投影为 reasoning item 且置于 message 之前。
+    /// 修复前 completion_to_responses 只投影 content/tool_calls，聚合结果的
+    /// reasoning_content 被整段丢弃，Responses 协议客户端（Codex CLI 等）看不到思考
+    #[test]
+    fn completion_projects_reasoning_before_message() {
+        let v = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想",
+                                     "content": "答"}}],
+            "usage": null,
+        });
+        let resp = completion_to_responses(&v, "resp_2", "glm-5.3", &HashSet::new());
+        let out = resp["output"].as_array().unwrap();
+        assert_eq!(out[0]["type"], json!("reasoning"), "思考项必须排第一: {out:?}");
+        assert_eq!(out[0]["content"][0]["type"], json!("reasoning_text"));
+        assert_eq!(out[0]["content"][0]["text"], json!("先想"));
+        assert_eq!(out[1]["type"], json!("message"));
+        assert_eq!(out[1]["content"][0]["text"], json!("答"));
     }
 
     #[test]
