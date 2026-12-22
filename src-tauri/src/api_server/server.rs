@@ -361,8 +361,16 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
                 }
             }
         }
-        const PROBE_URL: &str =
-            concat!("https://copilot.tencent.com", "/console/enterprises/personal/models");
+        // PR #279 审查补齐：CN chat 主链路已迁 www.workbuddy.cn（官方桌面端
+        // 端点），探活目标同步跟随——探针只描述「chat 同源服务面」可达性，
+        // 打旧域会与真实请求面脱节（旧域在线≠新域可用，反之亦然）。
+        // 分区 B 审查 Low-3：引用 CN_CHAT_HOST_AUTHORITY 常量拼接（同
+        // BUDDY_AI_PROBE_URL 引常量模式），防下次迁域漏改第三处字面量。
+        // concat! 不接受常量路径，用 let 拼接
+        let probe_url = format!(
+            "https://{}/console/enterprises/personal/models",
+            crate::tasks::wb_common::CN_CHAT_HOST_AUTHORITY
+        );
         // G8 审查修复：buddy-ai 国际上游探针目标（无凭证根路径 GET，同款「有
         // HTTP 响应 = 在线」口径；引用 wb_common 常量避免双写漂移）
         const BUDDY_AI_PROBE_URL: &str = crate::tasks::wb_common::BILLING_BASE_GLOBAL;
@@ -398,12 +406,12 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let ok = probe_ok(PROBE_URL);
+            let ok = probe_ok(&probe_url);
             state.wb_probe_ts_ms.store(now, Ordering::Relaxed);
             state.wb_probe_ok.store(if ok { 1 } else { 0 }, Ordering::Relaxed);
             if !ok {
                 // 失败明示（§2.2 接口稳定性）：记日志不静默
-                eprintln!("[wb-probe] 上游健康检测失败: {PROBE_URL}");
+                eprintln!("[wb-probe] 上游健康检测失败: {probe_url}");
             }
             // G8：Intl 上游独立探测（同频控节奏串行第二请求，探活流量仍可忽略）；
             // 未启用 buddy-ai 池也照探——开关随时可热开，探针只描述上游可达性。

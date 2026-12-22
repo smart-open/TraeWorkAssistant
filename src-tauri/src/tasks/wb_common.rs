@@ -688,11 +688,20 @@ pub struct WbRegionEndpoints {
     pub client_version: &'static str,
 }
 
+/// CN chat 网关域名（不含 scheme）：PR #279 迁 www.workbuddy.cn（官方桌面端
+/// 端点实证）。单一事实源——REGION_CN.chat_base、server.rs 探活 PROBE_URL、
+/// wb_upstream::WB_CHAT_HOST_CN 均应引用/对齐本常量，迁域只改这一处
+pub const CN_CHAT_HOST_AUTHORITY: &str = "www.workbuddy.cn";
+
 /// CN 区（2026-10-18 实测：platform=workbuddy + WorkBuddy 桌面 UA 两者同时满足，
 /// 服务端才返回 www.workbuddy.cn/login 新登录页；老 UA 下改 platform 无效、
 /// 新 UA 下 platform=CLI 亦回老链接，Origin 无影响。auth API 上游仍是 copilot.tencent.com）
 pub const REGION_CN: WbRegionEndpoints = WbRegionEndpoints {
-    chat_base: "https://copilot.tencent.com",
+    // chat 网关已随 PR #279 迁 www.workbuddy.cn（官方桌面端端点实证）；与
+    // wb_upstream::WB_CHAT_HOST_CN 同源对齐，防阶段 2 接线时双源漂移回旧域。
+    // 字面量而非 concat! 引 CN_CHAT_HOST_AUTHORITY：const 求值上下文引用需
+    // 稳定路径，此处由单测（region_cn_chat_base_matches_authority）锁定一致
+    chat_base: "https://www.workbuddy.cn",
     auth_base: "https://copilot.tencent.com",
     login_base: "https://www.workbuddy.cn",
     platform: "workbuddy",
@@ -1348,6 +1357,26 @@ pub fn refresh_token_once_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== CN chat 域名单一事实源锁定 ====================
+
+    /// CN_CHAT_HOST_AUTHORITY 是 CN chat 域名的单一事实源：REGION_CN.chat_base、
+    /// wb_upstream::WB_CHAT_HOST_CN、server.rs 探活 URL 三处引用/字面量必须与本
+    /// 常量对齐——迁域只改常量，漏改任一字面量即被本测试拦下（审查 R4：注释
+    /// 声称有此测试但实际缺失，半成品补齐）
+    #[test]
+    fn region_cn_chat_base_matches_authority() {
+        // concat! 不接受常量路径（E0393，server.rs 探活 URL 同款教训），测试运行时用 format!
+        let expected = format!("https://{}", CN_CHAT_HOST_AUTHORITY);
+        assert_eq!(
+            REGION_CN.chat_base, expected,
+            "REGION_CN.chat_base 必须与 CN_CHAT_HOST_AUTHORITY 同源对齐"
+        );
+        assert_eq!(
+            crate::api_server::wb_upstream::WB_CHAT_HOST_CN, expected,
+            "wb_upstream::WB_CHAT_HOST_CN 必须与 CN_CHAT_HOST_AUTHORITY 同源对齐"
+        );
+    }
 
     // ==================== 客户端指纹伪装（issue #48） ====================
 

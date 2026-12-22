@@ -1507,7 +1507,8 @@ pub fn reload_pools_if_running(
 /// WorkBuddy 池「应由哪些账号组成」的指纹（纯计算，无副作用、不落日志含凭证）。
 ///
 /// 与 pool.rs `config_fingerprint()` 必须同口径：每条
-/// `uid | disabled | refresh_invalid | credits_expire_at` 排序后 SHA256 前 8 字节。
+/// `uid | sync_disabled(needs_relogin) | refresh_invalid(恒 0) | credits_expire_at`
+/// 排序后 SHA256 前 8 字节。
 /// 刻意不含积分余额——余额随请求高频变动，纳入会让巡检每 60s 误判重载，
 /// 反而把刚回写的运行期余额覆盖回旧库值。
 /// 读失败显式上抛（审查修复）：宽松版折 Default 后 db_fp 必 ≠ rt_fp，会把
@@ -2355,6 +2356,72 @@ pub fn wb_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>) -> Ve
     match guard.as_ref() {
         Some(rt) => rt.shared.wb_pool.status_list(),
         None => vec![],
+    }
+}
+
+/// WB 池逐账号诊断（issue #278 P0-2）：透出 pool::diagnose() 的禁用归因与
+/// 禁用来源（sync_disabled 区分「DB 同步侧禁用」与「网关运行期禁用」），
+/// 前端账号页据此把「备用」徽标升级为「会话失效（红）/ 上游限制（橙）」并
+/// 提供「重新启用」操作。服务未运行时返回空数组
+#[derive(serde::Serialize)]
+pub struct WbPoolAccountDiag {
+    pub uid: String,
+    pub name: String,
+    pub disabled: bool,
+    /// true = DB 同步侧禁用（需重新登录）；false 且 disabled = 仅运行期禁用（可重新启用）
+    pub sync_disabled: bool,
+    pub reason: String,
+}
+
+#[tauri::command(async)]
+pub fn wb_pool_diagnose(
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+) -> Vec<WbPoolAccountDiag> {
+    let guard = safe_lock(&runtime);
+    match guard.as_ref() {
+        Some(rt) => rt
+            .shared
+            .wb_pool
+            .diagnose()
+            .into_iter()
+            .map(|d| WbPoolAccountDiag {
+                uid: d.uid,
+                name: d.name,
+                disabled: d.disabled,
+                sync_disabled: d.sync_disabled,
+                reason: d.reason,
+            })
+            .collect(),
+        None => vec![],
+    }
+}
+
+/// WB 账号「重新启用」（issue #278 P1-3）：清除网关运行期禁用（纯内存态）。
+/// 前端约定（审查 M-2 契约备案）：调用前先经 `workbuddy_refresh_token` 探测
+/// 凭证——刷新成功才调本命令（后端仅复位内存态，不触上游、不做服务端凭证
+/// 复核：直接 invoke 绕过探测把真失效账号复位的后果 = 下次派单 401 →
+/// note_refresh_invalid 重新禁用，自愈闭环兜底，不加二次上游校验的复杂度）；
+/// 刷新失败（401/refresh_token 失效）时不调用，前端展示失败原因引导重登。
+/// 仅对「仅运行期禁用」条目生效；DB 同步侧禁用（needs_relogin）返回 Err
+/// 由前端引导走重登链路。
+#[tauri::command(async)]
+pub fn wb_pool_reenable(
+    uid: String,
+    runtime: State<'_, Mutex<Option<ApiServerRuntime>>>,
+) -> Result<bool, String> {
+    let guard = safe_lock(&runtime);
+    let pool = match guard.as_ref() {
+        Some(rt) => &rt.shared.wb_pool,
+        None => return Err("API 服务未运行，无需重新启用".into()),
+    };
+    // 审查 L-1 修复：改用单锁复合入口（查询归因 + 条件复位一次完成），
+    // 消除两次加锁间 sync_from_wb 重建条目导致的「不在池中」误报竞态
+    match pool.reenable_runtime_disabled(&uid) {
+        Ok(true) => Ok(true),
+        Ok(false) => Ok(false), // 本就健康（或已被其它路径恢复），幂等成功
+        Err("not_in_pool") => Err("该账号不在 WB 运行池中".into()),
+        Err("sync_disabled") => Err("该账号为登录态失效（需重新登录），请先重新登录账号".into()),
+        Err(_) => Err("重新启用失败（未知归因）".into()),
     }
 }
 

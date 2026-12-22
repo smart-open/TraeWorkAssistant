@@ -1161,6 +1161,17 @@ pub fn aggregate<L: Iterator<Item = String>>(
             .collect();
         message["tool_calls"] = json!(calls);
     }
+    // issue #280 聚合侧补齐（macos_main 审查修复，对齐 sse.rs collect_plain）：
+    // 安静 EOF 半截内容 finish_reason 标 length，不再伪装 stop 自然结束——
+    // qoder/codearts/custom 三池的非流式出口客户端由此可识别截断并续写。
+    // 上游真实发过 finish（如 length/content_filter/tool_calls）时不覆盖；
+    // 有工具时仍按原 finish（空则 length），tool_calls 语义保留在 message 内。
+    // 须在 resp 构造前赋值（resp 的 finish_reason 内联消费 finish）
+    let eof_truncated =
+        !saw_done && (!content.is_empty() || !reasoning.is_empty() || !tools.is_empty());
+    if eof_truncated && finish.is_empty() {
+        finish = "length".to_string();
+    }
     let mut resp = json!({
         "id": chat_id,
         "object": "chat.completion",
@@ -1177,8 +1188,6 @@ pub fn aggregate<L: Iterator<Item = String>>(
     // 且零观测）。解析器本身无 read-error 概念（行源无错误通道，读错误经 P2-2
     // 槽在调用方合并——届时成功分支不会到达，本旗标自然失效），此处 !saw_done
     // 即纯安静 EOF
-    let eof_truncated =
-        !saw_done && (!content.is_empty() || !reasoning.is_empty() || !tools.is_empty());
     (Some(resp), None, eof_truncated)
 }
 

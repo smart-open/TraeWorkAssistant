@@ -462,6 +462,8 @@ fn main() {
             commands::api_server::pool_reserve_reset,
             commands::api_server::pool_status,
             commands::api_server::wb_pool_status,
+            commands::api_server::wb_pool_diagnose,
+            commands::api_server::wb_pool_reenable,
             commands::api_server::qoder_pool_status,
             commands::api_server::codearts_pool_status,
             commands::api_server::buddy_ai_pool_status,
