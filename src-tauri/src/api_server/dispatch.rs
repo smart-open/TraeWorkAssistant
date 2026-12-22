@@ -901,10 +901,20 @@ pub fn resolve_target(
         .get(&canonical)
         .and_then(|l| l.enabled)
         .map_or(false, |e| !e);
-    // Trae 透传语义收窄：Qoder 目录命中的模型不再默认透传 Trae（透传会让
-    // Trae 上游报「模型不存在」；显式在 Trae 列表中的仍按双源处理）
+    // custom 上游组（v3 第四源）：先于 Trae 透传判定收集（透传收窄需感知组是否非空；
+    // P1 find_enabled_all，与 buddy/qoder 判定并列全量收集后按序筛选同构；命中信息由
+    // 执行路径重新按 data_dir 读取一致性由 config_cache 5s TTL 保证，此处仅做源存在性
+    // 与健康判定）
+    let custom_group = super::custom_models::find_enabled_all(&state.data_dir, model);
+    // Trae 透传语义收窄：Qoder/CodeArts 目录命中的模型不再默认透传 Trae（透传会让
+    // Trae 上游报「模型不存在」；显式在 Trae 列表中的仍按双源处理）。
+    // 纯 custom 模型同理：custom 组非空 = 该模型已有 custom 上游，不再默认透传
+    // Trae——透传按候选序优先截胡会让纯 custom 场景主链路误发 Trae 上游
     let trae_hit = !trae_model_disabled
-        && ((buddy_hit.is_none() && qoder_hit.is_none() && codearts_hit.is_none())
+        && ((buddy_hit.is_none()
+            && qoder_hit.is_none()
+            && codearts_hit.is_none()
+            && custom_group.is_empty())
             || trae_list.iter().any(|m| canonical_id(&m.id) == canonical));
     let sources = ModelSources {
         buddy: buddy_hit,
@@ -916,10 +926,8 @@ pub fn resolve_target(
         trae_final,
         qoder: qoder_hit,
         codearts: codearts_hit,
-        // v3 第四源：custom 上游组（P1 find_enabled_all，与 buddy/qoder 判定并列
-        // 全量收集后按序筛选同构；命中信息由执行路径重新按 data_dir 读取一致性
-        // 由 config_cache 5s TTL 保证，此处仅做源存在性与健康判定）
-        custom: super::custom_models::find_enabled_all(&state.data_dir, model),
+        // v3 第四源：custom 上游组
+        custom: custom_group,
     };
 
     let wb_enabled = state.wb_enabled.load(std::sync::atomic::Ordering::Relaxed);
@@ -2118,6 +2126,31 @@ mod tests {
         .unwrap();
         let r = f.resolve_no_session("my-relay-model").unwrap();
         assert_eq!(r.pool, TargetPool::Custom);
+        assert_eq!(r.model, "my-relay-model");
+    }
+
+    /// 纯 custom 模型（无同名 trae/buddy/qoder/codearts 源）不被 Trae 透传分支
+    /// 截胡：custom 组非空时透传语义收窄（该模型不再默认认 Trae 源），Priority
+    /// 策略下链内 custom 位健康即落 Custom——透传不截胡优先级
+    #[test]
+    fn t91_custom_only_model_priority_not_hijacked_by_trae() {
+        let mut p = policy_default();
+        p.strategy = DispatchStrategy::Priority;
+        p.priority = vec!["trae".into(), "custom".into()];
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&p));
+        f.seed_healthy(true); // Trae 池健康：透传源若不收窄则按链序优先截胡
+        super::super::custom_models::upsert(
+            &f.dir,
+            serde_json::from_value(json!({
+                "name": "my-relay-model",
+                "base_url": "https://relay.example.invalid",
+                "enabled": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let r = f.resolve_no_session("my-relay-model").unwrap();
+        assert_eq!(r.pool, TargetPool::Custom, "纯 custom 模型不得被 Trae 透传截胡");
         assert_eq!(r.model, "my-relay-model");
     }
 
