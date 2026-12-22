@@ -1094,11 +1094,15 @@ pub fn aggregate<L: Iterator<Item = String>>(
     let mut usage: Option<Value> = None;
     // index → (id, name, args)
     let mut tools: BTreeMap<i64, (String, String, String)> = BTreeMap::new();
+    let mut saw_done = false;
 
     loop {
         match parser.next_event() {
             None => break,
-            Some(WbEvent::Done) => break,
+            Some(WbEvent::Done) => {
+                saw_done = true;
+                break;
+            }
             Some(WbEvent::Error { code, msg }) => return (None, Some((code, msg))),
             Some(WbEvent::Chunk { delta, finish: f, usage: u, .. }) => {
                 if let Some(x) = u {
@@ -1148,6 +1152,21 @@ pub fn aggregate<L: Iterator<Item = String>>(
                 }
             }
         }
+    }
+
+    // issue #280 回提（非流式聚合出口补齐，口径同 Trae 池 sse.rs collect_plain）：
+    // 安静 EOF——未收到 [DONE]、也无 finish 信号（finish 缺省空），但已产出有效
+    // payload（文本/推理/工具）→ 上游半截截断，finish 标 length 触发客户端续写，
+    // 不得以缺省 stop 伪装自然结束。业务 Error 事件已在循环内提前 return，
+    // 天然优先于截断判定；读错误由行源折叠为 EOF 后才到达本函数（take_read_error
+    // 哨兵在流式出口/路由层接线），此处不可见。零内容安静 EOF 维持 stop，空响应
+    // 口径由调用方空完成判定兜底。finish 赋值必须在下方 resp json! 构造之前，
+    // 否则成 dead_code
+    if !saw_done
+        && finish.is_empty()
+        && (!content.is_empty() || !reasoning.is_empty() || !tools.is_empty())
+    {
+        finish = "length".to_string();
     }
 
     let mut message = json!({"role": "assistant", "content": content});
@@ -1633,6 +1652,74 @@ mod tests {
             None,
         );
         assert!(resp.is_none());
+        assert_eq!(err.unwrap(), (9, "boom".to_string()));
+    }
+
+    // ==================== issue #280 回提：非流式聚合安静 EOF 截断判定 ====================
+
+    #[test]
+    fn aggregate_quiet_eof_partial_content_marks_length() {
+        // 安静 EOF（无 [DONE]/无 finish 信号/无业务错误）但已产出有效 payload →
+        // 半截截断标 length 触发客户端续写，不得以缺省 stop 伪装自然结束；
+        // 文本/推理/工具三种 payload 形态同口径
+        let cases: [&[&str]; 3] = [
+            &[ "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}", "" ],
+            &[ "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想一半\"}}]}", "" ],
+            &[ "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"get\",\"arguments\":\"{}\"}}]}}]}", "" ],
+        ];
+        for src in cases {
+            let (resp, err) = aggregate(lines(&src), "c1", None);
+            assert!(err.is_none(), "安静 EOF 无错误不得报错: {err:?}");
+            let resp = resp.expect("有 payload 聚合应正常返回");
+            assert_eq!(
+                resp["choices"][0]["finish_reason"], "length",
+                "安静 EOF 有 payload 必须标 length: {resp}"
+            );
+        }
+        // 对照：零内容安静 EOF 维持缺省 stop（空响应口径由调用方空完成判定兜底）
+        let (resp, err) = aggregate(lines(&["", ""]), "c1", None);
+        assert!(err.is_none());
+        let resp = resp.expect("零内容安静 EOF 返回空 completion（现状口径）");
+        assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn aggregate_normal_done_keeps_upstream_finish_reason() {
+        // 对照组：正常收到 finish 信号 + [DONE] → 上游 finish 透传，不得被
+        // 安静 EOF 截断判定改写
+        for (upstream, expect) in [("stop", "stop"), ("length", "length")] {
+            let finish_frame =
+                format!("data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{upstream}\"}}]}}");
+            let src = [
+                "data: {\"choices\":[{\"delta\":{\"content\":\"完整\"}}]}",
+                "",
+                finish_frame.as_str(),
+                "",
+                "data: [DONE]",
+                "",
+            ];
+            let (resp, err) = aggregate(lines(&src), "c1", None);
+            assert!(err.is_none());
+            let resp = resp.expect("完整流应正常返回");
+            assert_eq!(
+                resp["choices"][0]["finish_reason"], expect,
+                "正常 [DONE] 的上游 finish 必须透传: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_error_overrides_quiet_eof_length() {
+        // error 优先于截断判定：已产出内容后流内错误帧提前 return，不得产出
+        // length 标记的伪成功响应
+        let src = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"部分\"}}]}",
+            "",
+            "data: {\"error\":{\"message\":\"boom\",\"code\":9}}",
+            "",
+        ];
+        let (resp, err) = aggregate(lines(&src), "c1", None);
+        assert!(resp.is_none(), "业务 error 不得伪装 length 成功响应");
         assert_eq!(err.unwrap(), (9, "boom".to_string()));
     }
 

@@ -3120,7 +3120,8 @@ fn synth_choice(completion: &Value) -> (Value, Value) {
     (choice, message)
 }
 
-/// 上游 finish_reason → OpenAI 流式收尾帧语义（stop / tool_calls）
+/// 上游 finish_reason → OpenAI 流式收尾帧语义（stop / tool_calls / length /
+/// content_filter 透传）
 fn synth_finish_stream(choice: &Value, message: &Value) -> &'static str {
     let has_tool_calls = message
         .get("tool_calls")
@@ -3131,6 +3132,11 @@ fn synth_finish_stream(choice: &Value, message: &Value) -> &'static str {
     } else {
         match choice.get("finish_reason").and_then(|f| f.as_str()) {
             Some("tool_calls") | Some("function_call") => "tool_calls",
+            // issue #280 回提：截断/过滤语义透传，不再压缩成 stop——伪流式收尾
+            // 与非流式聚合出口同口径：length 触发客户端续写、content_filter
+            // 保留过滤语义（Anthropic 出口经 finish_to_stop 映射 max_tokens/refusal）
+            Some("length") => "length",
+            Some("content_filter") => "content_filter",
             _ => "stop",
         }
     }
@@ -4672,6 +4678,52 @@ mod tests {
         assert_eq!(finish["choices"][0]["delta"], json!({}));
         assert_eq!(finish["choices"][0]["finish_reason"], json!("stop"));
         assert_eq!(finish["object"], json!("chat.completion.chunk"));
+    }
+
+    // ==================== issue #280 回提：伪流式收尾截断语义透传 ====================
+
+    /// synth_finish_stream 四态映射：length / content_filter 透传不再压缩成 stop，
+    /// tool_calls / stop 保持既有映射；词表外非标值维持缺省 stop
+    #[test]
+    fn synth_finish_stream_passthrough_truncation_semantics() {
+        let plain_msg = json!({"role": "assistant", "content": "文"});
+        for (upstream, expect) in [
+            ("length", "length"),
+            ("content_filter", "content_filter"),
+            ("tool_calls", "tool_calls"),
+            ("stop", "stop"),
+        ] {
+            let choice = json!({"index": 0, "finish_reason": upstream});
+            assert_eq!(
+                synth_finish_stream(&choice, &plain_msg),
+                expect,
+                "finish_reason={upstream} 必须映射 {expect}"
+            );
+        }
+        let choice = json!({"index": 0, "finish_reason": "weird"});
+        assert_eq!(synth_finish_stream(&choice, &plain_msg), "stop", "词表外值维持缺省 stop");
+    }
+
+    /// 端到端：聚合结果 finish_reason="length"（安静 EOF 半截截断，wb_sse::aggregate
+    /// 新口径）经 synth_openai 伪流式投影，收尾帧必须携带 length 触发客户端续写，
+    /// 不得压缩成 stop
+    #[test]
+    fn synth_openai_passthrough_length_finish_reason() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "length",
+                         "message": {"role": "assistant", "content": "半截"}}],
+            "usage": null,
+        });
+        let frames = collect_frames(move |tx| {
+            synth_openai(tx, &completion, "cid6", "gpt-test");
+        });
+        let finish = frames
+            .iter()
+            .filter_map(|f| data_payload(f))
+            .find(|d| d["choices"][0]["finish_reason"].is_string())
+            .expect("必须有收尾帧");
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("length"));
+        assert!(frames.last().unwrap() == "data: [DONE]\n\n", "末帧 [DONE]");
     }
 
     /// OpenAI tool_calls + usage：tool_calls 逐项帧、usage 帧（choices:[]）、
