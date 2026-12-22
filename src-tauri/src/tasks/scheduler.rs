@@ -91,10 +91,11 @@ const TASKS: &[SchedTask] = &[
     // 官方源 tab 数据源）：默认 daily 23:50 错峰积分快照 23:40；模式/时刻由
     // codearts_settings.usage_sync_mode/usage_sync_hhmm 独立维护（环境配置页任务配置）
     SchedTask { key: "codearts-usage-sync", name: "CodeArts 官方用量数据同步", hhmm: "23:50", kind: "credits" },
-    // Buddy 国际版每日活跃打卡（阶段 3b，§4.5 补篇）：网页会话 + 沙箱 ACP 跑完一轮
-    // → completed 后服务端自动入账 30/50 积分（无 claim 端点）；默认 09:20 可改
+    // Buddy 国际版每日签到（阶段 3b，§4.5 补篇，用户口径改名）：主路径「活动探测 →
+    // Daily check-in 领取」秒级完成，探测失败/活动未开放时回落网页会话 + 沙箱 ACP
+    // 跑完一轮 → 服务端自动入账 30/50 积分；默认 09:20 可改
     //（settings.buddy_ai_checkin_hhmm）；开关独立（buddy_ai_checkin_enabled，默认关）
-    SchedTask { key: "buddy-ai-checkin", name: "Buddy 国际版每日活跃打卡", hhmm: "09:20", kind: "fix" },
+    SchedTask { key: "buddy-ai-checkin", name: "Buddy 国际版每日签到", hhmm: "09:20", kind: "fix" },
     // Buddy 国际版凭证兜底续期（2026-10-16 六页对齐批 3，对齐国内 wb-renew）：
     // lazy 48h——AT 到期前 48h 内才真正刷新；开关独立（默认开，环境配置页可关）
     SchedTask { key: "buddy-ai-renew", name: "Buddy 国际版凭证兜底续期", hhmm: "10:35", kind: "fix" },
@@ -417,7 +418,7 @@ fn tick(app: &AppHandle, st: &AppState) {
         };
         match outcome {
             Ok(v) => {
-                let summary = summarize(&v, t.key);
+                let summary = summarize(&v);
                 // skipped_busy（审查修复：qoder-checkin 轮次锁被 UI 路径持有的幂等跳过）
                 // 与 skipped_empty_pool（审查 #15：buddy-ai 空池空轮）不 mark_run——
                 // 跳过≠完成，mark_run 会固化「当日已跑」关闭当日重试链，UI 轮次的
@@ -934,7 +935,7 @@ fn run_task(
         "trae-renew" => crate::commands::accounts::renew_due_accounts_impl(st),
         // WorkBuddy token 兜底续期：与 `--task-run wb-renew` 同款（lazy 24h）
         "wb-renew" => Ok(super::wb_checkin::run_renew_only(st, 24)),
-        // Buddy 国际版每日活跃打卡（阶段 3b）：抢轮次锁与 UI 路径互斥（skipped_busy
+        // Buddy 国际版每日签到（阶段 3b）：抢轮次锁与 UI 路径互斥（skipped_busy
         // 幂等跳过同 wb-checkin）；失败返 Err 交 30 分钟冷却重试（401 可经网关自愈，
         // 不判永久剔除，见下方 T7/BL-5 定调注释）。
         // 审查修复（第6项）：瞬时失效之外还存在不可自愈的永久失效（封禁/会话失效/
@@ -980,7 +981,7 @@ fn run_task(
                 }
             }
             let Ok(_round) = crate::commands::workbuddy::try_acquire_buddy_ai_round() else {
-                return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过", "skipped_busy": true }));
+                return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 签到任务在执行中，本轮跳过", "skipped_busy": true }));
             };
             // 审查修复（第6项）：门禁置于轮次锁之后（对齐「通过开关与轮次锁检查后」）。
             // skipped_fail_streak 不设 skipped_busy → 走 tick 通用 mark_run 分支记
@@ -992,7 +993,7 @@ fn run_task(
             if prev_streak >= BUDDY_AI_CHECKIN_FAIL_STREAK_LIMIT {
                 return Ok(json!({
                     "ok": true,
-                    "skipped": "连续多轮全部失败（疑似凭证永久失效），当日暂停打卡，次日自动恢复",
+                    "skipped": "连续多轮全部失败（疑似凭证永久失效），当日暂停签到，次日自动恢复",
                     "skipped_fail_streak": true,
                 }));
             }
@@ -1022,7 +1023,7 @@ fn run_task(
                 crate::fs_utils::app_log(
                     &st.data_dir,
                     &format!(
-                        "buddy-ai: 定时打卡失败明细——{}",
+                        "buddy-ai: 定时签到失败明细——{}",
                         events
                             .iter()
                             .filter(|e| e.get("status").and_then(Value::as_str) == Some("fail"))
@@ -1045,7 +1046,7 @@ fn run_task(
             let retryable = failed;
             if retryable > 0 {
                 return Err(format!(
-                    "buddy-ai 打卡：{ok_count} 成功 / {already_count} 已完成 / {retryable} 失败（稍后自动重试）"
+                    "buddy-ai 签到：{ok_count} 成功 / {already_count} 已完成 / {retryable} 失败（稍后自动重试）"
                 ));
             }
             Ok(done)
@@ -1644,13 +1645,13 @@ fn attach_random_pending(v: &mut Value, pending: usize, label: &str) {
     }
 }
 
-/// 结果 JSON → 单行摘要（签到/打卡轮次取 ok/already/failed 计数，其余截断展示；
-/// buddy-ai 活跃打卡用「已打」，国内各平台签到仍用「已签」）
-fn summarize(v: &Value, task_key: &str) -> String {
+/// 结果 JSON → 单行摘要（签到轮次取 ok/already/failed 计数，其余截断展示；
+/// buddy-ai 与国内各平台统一用「已签」）
+fn summarize(v: &Value) -> String {
     if v.is_object() {
         let get = |k: &str| v.get(k).and_then(Value::as_i64);
         if let (Some(o), Some(a), Some(f)) = (get("ok"), get("already"), get("failed")) {
-            let unit = if task_key == "buddy-ai-checkin" { "已打" } else { "已签" };
+            let unit = "已签";
             // 审查修复：skip（体验版未满足资格，issue #223）单列展示——否则
             // skip-only 轮次推送「成功 0，已签 0，失败 0」全 0 数字误导
             let mut s = format!("成功 {o}，{unit} {a}，失败 {f}");

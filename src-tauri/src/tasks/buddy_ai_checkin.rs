@@ -611,7 +611,7 @@ fn credits_writeback(
         info.expire_secs,
         Some(packages),
     ) {
-        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡积分回写失败 {acct_id}: {err}"));
+        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 签到积分回写失败 {acct_id}: {err}"));
     }
     // 审查 #4：打卡到账同步拨进运行期网关 buddy_ai_pool（qoder/wb 先例）——
     // 键位口径：buddy-ai 网关装配以账号 id 充当条目 uid（审查 H2 复核）；
@@ -723,7 +723,7 @@ fn process_account(
         .unwrap_or_default();
     let last = rec.get("last_daily_chat").and_then(Value::as_str).unwrap_or("");
     if last == today_stamp() {
-        return result_ev(acct_id, nickname, "already", "今日已完成活跃打卡");
+        return result_ev(acct_id, nickname, "already", "今日已完成签到");
     }
     // 审查修复（P1）：六步链用锁内读到的最新凭证——轮次开始快照的 token 可能在
     // 锁内读段前后已被续期/401 自愈轮换，继续用旧值整链 401 且被调度器判
@@ -1188,7 +1188,7 @@ fn process_account(
                 if first_poll_err.is_none() {
                     crate::fs_utils::app_log(
                         &state.data_dir,
-                        &format!("buddy-ai: 打卡轮询异常（conv={conv_id}）：{e}"),
+                        &format!("buddy-ai: 签到轮询异常（conv={conv_id}）：{e}"),
                     );
                     first_poll_err = Some(e.clone());
                 }
@@ -1264,19 +1264,19 @@ fn process_account(
     }
     credits_writeback(state, agent, base, token, uid, acct_id, shared, after.clone());
     let msg = match (claim_ok, gain) {
-        (true, Some(g)) => format!("活跃打卡完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
+        (true, Some(g)) => format!("签到完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
             claim_msg,
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
-        (true, None) => format!("活跃打卡完成，{claim_msg}"),
+        (true, None) => format!("签到完成，{claim_msg}"),
         // claim_ok=false 但 gain=Some：领取回执缺失但余额确实涨了（延迟到账已落地），
         // 按成功落戳，文案如实标注回执缺失
         (false, Some(g)) => format!(
-            "活跃打卡完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
+            "签到完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
         // claim_ok=false && gain=Some 才到达 success；此分支不可达，防御性保留
-        (false, None) => format!("活跃打卡完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
+        (false, None) => format!("签到完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
     };
     let mut ev = result_ev(acct_id, nickname, "success", &msg);
     // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）
@@ -1430,11 +1430,11 @@ pub fn run_checkin_round(
         let reason = lock_fail.as_ref().map(|f| f.describe()).unwrap_or_default();
         crate::fs_utils::app_log(
             &state.data_dir,
-            &format!("[buddy-ai] 打卡未执行（{reason}），本轮幂等跳过"),
+            &format!("[buddy-ai] 签到未执行（{reason}），本轮幂等跳过"),
         );
         let done = json!({
             "type": "done", "ok": 0, "already": 0, "failed": 0,
-            "skipped": "其他进程正在执行打卡，本轮跳过",
+            "skipped": "其他进程正在执行签到，本轮跳过",
             "skipped_busy": true,
         });
         emit(&done);
@@ -1610,7 +1610,7 @@ pub fn run_checkin_round(
         }
         root["results"] = Value::Array(merged);
         if let Err(err) = crate::store::docs::buddy_ai_checkin_results_save(&db, &root) {
-            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡结果落库失败: {err}"));
+            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 签到结果落库失败: {err}"));
         }
     }
 
@@ -2079,7 +2079,7 @@ mod tests {
                 _ => crate::tasks::wb_common::BILLING_BASE_GLOBAL,
             };
             let before = fetch_dosage_info(&agent, base, token, uid);
-            eprintln!("[{acct_id}] 打卡前 TotalDosage: {:?}", before.as_ref().map(|i| i.total));
+            eprintln!("[{acct_id}] 签到前 TotalDosage: {:?}", before.as_ref().map(|i| i.total));
             let (code, active, checked, msg) = checkin_status(&agent, base, token, uid);
             eprintln!("[{acct_id}] 探测: code={code:?} active={active} checked={checked} msg={msg}");
             if checked {

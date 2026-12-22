@@ -142,7 +142,7 @@ export default function BuddyAiOverview() {
     {
       key: 'client',
       title: '安装 WorkBuddy AI 客户端',
-      desc: '主客户端：打卡/积分/调度全功能。路径未自动识别时可在「环境配置」人工指定。',
+      desc: '主客户端：签到/积分/调度全功能。路径未自动识别时可在「环境配置」人工指定。',
       done: !!wbLocate?.exe,
       actionLabel: wbLocate?.exe ? '打开客户端' : '去配置',
       view: 'buddyai-settings',
@@ -159,10 +159,10 @@ export default function BuddyAiOverview() {
     },
     {
       key: 'checkin',
-      title: '完成首次打卡',
-      desc: '验证打卡链路是否跑通（凭证有效、接口可达），成功才落幂等戳。',
+      title: '完成首次签到',
+      desc: '验证签到链路是否跑通（凭证有效、接口可达），成功才落幂等戳。',
       done: records.some((r) => r.date === today && r.status !== 'fail'),
-      actionLabel: '去打卡',
+      actionLabel: '去签到',
       view: 'buddyai-checkin',
     },
     {
@@ -188,7 +188,7 @@ export default function BuddyAiOverview() {
   const completed = required.filter((s) => s.done).length;
   const allDone = completed === required.length;
 
-  // 近 30 天打卡趋势（P2 数据源：buddy_ai_checkin_results 表；缺日补零，镜像国内堆叠口径）
+  // 近 30 天签到趋势（P2 数据源：buddy_ai_checkin_results 表；缺日补零，镜像国内堆叠口径）
   const localDateStr = (dt: Date) =>
     `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   const trend = useMemo(() => {
@@ -223,7 +223,7 @@ export default function BuddyAiOverview() {
     [accounts],
   );
 
-  // 今日打卡状态提示（调度开启 + 时刻；历史结果见下方近 30 天趋势图）
+  // 今日签到状态提示（调度开启 + 时刻；历史结果见下方近 30 天趋势图）
   const checkinHint = useMemo(
     () => (checkinEnabled ? `每日 ${settings?.buddy_ai_checkin_hhmm?.trim() || '09:20'} 自动执行` : '未开启定时'),
     [checkinEnabled, settings?.buddy_ai_checkin_hhmm],
@@ -233,7 +233,7 @@ export default function BuddyAiOverview() {
     <div className="animate-fade-in">
       <PageHeader
         title="BuddyAI · 概述"
-        desc="Buddy 国际版（workbuddy.ai）运行总览 · 独立池/独立记账 · 打卡调度与积分"
+        desc="Buddy 国际版（workbuddy.ai）运行总览 · 独立池/独立记账 · 签到调度与积分"
         actions={
           <button onClick={() => void refresh()} className="btn-outline" disabled={refreshing}>
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
@@ -253,7 +253,7 @@ export default function BuddyAiOverview() {
         <StatCard
           label="登录账号"
           value={usable > 0 ? usable : '未登录'}
-          hint={`凭证可用 ${usable}/${total}，可参与打卡与调度`}
+          hint={`凭证可用 ${usable}/${total}，可参与签到与调度`}
           tone={usable > 0 ? 'violet' : 'slate'}
         />
         <StatCard
@@ -277,10 +277,10 @@ export default function BuddyAiOverview() {
         />
       </div>
 
-      {/* 近 30 天打卡结果（镜像国内 Buddy 概述堆叠图；数据源 buddy_ai_checkin_results） */}
+      {/* 近 30 天签到结果（镜像国内 Buddy 概述堆叠图；数据源 buddy_ai_checkin_results） */}
       <div className="card mt-5 p-4">
         <div className="mb-3 flex items-center justify-between">
-          <span className="text-sm font-medium">近 30 天打卡结果</span>
+          <span className="text-sm font-medium">近 30 天签到结果</span>
           <span className="flex items-center gap-3 text-[11px] text-slate-400">
             <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-emerald-500" />成功</span>
             <span className="inline-flex items-center gap-1"><span className="h-2 w-2 rounded-full bg-sky-500" />已完成</span>
@@ -395,7 +395,7 @@ export default function BuddyAiOverview() {
         </ol>
         {allDone && (
           <div className="border-t border-slate-100 bg-emerald-50/60 px-4 py-3 text-sm text-emerald-700 dark:border-zinc-800 dark:bg-emerald-500/10 dark:text-emerald-300">
-            全部配置已完成，每日打卡与积分同步交给自动化即可！
+            全部配置已完成，每日签到与积分同步交给自动化即可！
           </div>
         )}
       </div>

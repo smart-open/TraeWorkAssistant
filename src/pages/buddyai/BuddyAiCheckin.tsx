@@ -9,10 +9,10 @@ import { withMinDelay } from '../../lib/delay';
 import type { BuddyAiAccountView, WbCheckinRecord } from '../../types';
 
 /**
- * BuddyAI · 活跃打卡页（布局对齐国内 Buddy「签到与成长」，以每日活跃打卡替代签到逻辑）。
+ * BuddyAI · 每日签到页（布局对齐国内 Buddy「签到与成长」，以每日签到承载原活跃打卡逻辑）。
  *
- * 一键打卡卡（账号表 + 底部说明左/「开始打卡」按钮右下，对齐国内一键签到卡）→
- * 实时进度卡（条件渲染：汇总徽标 + 逐账号结果行）→ 活动打卡日历（整行）。
+ * 一键签到卡（账号表 + 底部说明左/「一键签到」按钮右下，对齐国内一键签到卡）→
+ * 实时进度卡（条件渲染：汇总徽标 + 逐账号结果行）→ 签到日历（整行）。
  * 定时开关与时刻在「环境配置 → 任务配置」统一配置（与国内口径一致），本页仅保留
  * 账号间隔微调。国际版机制（issue #275 改版后）：「活动探测 → Daily check-in
  * 领取」两步新接口秒级完成；探测失败/活动未开放时回落「网页会话 + 沙箱 ACP
@@ -28,7 +28,7 @@ export default function BuddyAiCheckin() {
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
-  // 整轮完成汇总徽标（对齐国内口径，用打卡用语：「完成：成功 x · 已打 y · 失败 z」）
+  // 整轮完成汇总徽标（对齐国内口径，用签到用语：「完成：成功 x · 已签 y · 失败 z」）
   const [doneInfo, setDoneInfo] = useState<string | null>(null);
   const [accounts, setAccounts] = useState<BuddyAiAccountView[]>([]);
   const [records, setRecords] = useState<WbCheckinRecord[]>([]);
@@ -48,7 +48,7 @@ export default function BuddyAiCheckin() {
           return [] as BuddyAiAccountView[];
         }),
         api.buddyai.checkinResults(90).catch((err) => {
-          pushToast('error', `打卡记录加载失败：${String(err).slice(0, 120)}`);
+          pushToast('error', `签到记录加载失败：${String(err).slice(0, 120)}`);
           return [] as WbCheckinRecord[];
         }),
       ]);
@@ -109,7 +109,7 @@ export default function BuddyAiCheckin() {
     wdRef.current = setTimeout(() => {
       if (!runningRef.current) return;
       setRunning(false);
-      pushToast('warn', '打卡超过 240 秒无进度事件，已解除按钮锁定；结果以列表与日志为准');
+      pushToast('warn', '签到超过 240 秒无进度事件，已解除按钮锁定；结果以列表与日志为准');
     }, 240_000);
   };
   useEffect(() => {
@@ -126,18 +126,18 @@ export default function BuddyAiCheckin() {
       }
       armWatchdog();
       if (parsed.type === 'start') {
-        setLines([`开始打卡（共 ${parsed.total} 个账号）…`]);
+        setLines([`开始签到（共 ${parsed.total} 个账号）…`]);
         setDoneInfo(null);
       } else if (parsed.type === 'done') {
         setLines((prev) => [
           ...prev,
-          `整轮完成：成功 ${parsed.ok} / 已打 ${parsed.already} / 失败 ${parsed.failed}` +
+          `整轮完成：成功 ${parsed.ok} / 已签 ${parsed.already} / 失败 ${parsed.failed}` +
             // FH-2 配套：初始化失败等异常路径的 done 带失败原因，必须可见
             (parsed.message ? ` — ${parsed.message}` : ''),
         ]);
-        setDoneInfo(`完成：成功 ${parsed.ok} · 已打 ${parsed.already} · 失败 ${parsed.failed}`);
+        setDoneInfo(`完成：成功 ${parsed.ok} · 已签 ${parsed.already} · 失败 ${parsed.failed}`);
         if (Number(parsed.failed) > 0) {
-          pushToast('error', `打卡存在失败（${parsed.failed} 个账号），详见执行进度`);
+          pushToast('error', `签到存在失败（${parsed.failed} 个账号），详见执行进度`);
         }
         void load();
       } else if (parsed.type === 'progress') {
@@ -165,7 +165,7 @@ export default function BuddyAiCheckin() {
       await api.buddyai.checkinStart();
     } catch (err) {
       setRunning(false);
-      pushToast('error', `发起打卡失败：${String(err).slice(0, 120)}`);
+      pushToast('error', `发起签到失败：${String(err).slice(0, 120)}`);
     }
   };
 
@@ -174,14 +174,14 @@ export default function BuddyAiCheckin() {
     `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   const today = localDateStr(new Date());
 
-  // 今日每账号状态（records 终态优先，未打卡/停用兜底）
+  // 今日每账号状态（records 终态优先，未签到/停用兜底）
   const todayByUid = useMemo(() => {
     const m = new Map<string, WbCheckinRecord>();
     for (const r of records) if (r.date === today) m.set(r.user_id, r);
     return m;
   }, [records, today]);
 
-  // 打卡日历（月历热图）：全成功=绿 / 部分成功=琥珀 / 有失败=玫瑰 / 无记录=灰
+  // 签到日历（月历热图）：全成功=绿 / 部分成功=琥珀 / 有失败=玫瑰 / 无记录=灰
   const calCells = useMemo(() => {
     const first = new Date(calMonth.y, calMonth.m, 1);
     const daysInMonth = new Date(calMonth.y, calMonth.m + 1, 0).getDate();
@@ -210,15 +210,15 @@ export default function BuddyAiCheckin() {
   return (
     <div className="animate-fade-in">
       <PageHeader
-        title="BuddyAI · 活跃打卡"
-        desc="一键打卡 · 打卡日历 · 定时任务在环境配置页统一配置"
+        title="BuddyAI · 每日签到"
+        desc="一键签到 · 签到日历 · 定时任务在环境配置页统一配置"
       />
 
-      {/* 一键打卡卡（对齐国内一键签到卡：header 徽标行 + 圆角边框表格 + 按钮右下） */}
+      {/* 一键签到卡（对齐国内一键签到卡：header 徽标行 + 圆角边框表格 + 按钮右下） */}
       <div className="card p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <span className="text-sm font-medium">一键打卡</span>
+            <span className="text-sm font-medium">一键签到</span>
             {running && <Badge tone="blue">执行中</Badge>}
             {checkinEnabled ? (
               <Badge tone="green">每日 {checkinHhmm} 自动执行</Badge>
@@ -227,7 +227,7 @@ export default function BuddyAiCheckin() {
             )}
           </div>
           {accounts.length > 0 && !running && (
-            <span className="text-xs text-slate-400">已打卡账号自动跳过</span>
+            <span className="text-xs text-slate-400">已签到账号自动跳过</span>
           )}
         </div>
 
@@ -236,7 +236,7 @@ export default function BuddyAiCheckin() {
             <thead className="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-900">
               <tr>
                 <th className="px-3 py-1.5 text-left">账号</th>
-                <th className="px-3 py-1.5 text-left">打卡状态</th>
+                <th className="px-3 py-1.5 text-left">签到状态</th>
                 <th className="px-3 py-1.5 text-left">完成时间</th>
                 <th className="px-3 py-1.5 text-right">获取积分</th>
                 <th className="px-3 py-1.5 text-right">可用总积分</th>
@@ -262,9 +262,9 @@ export default function BuddyAiCheckin() {
                         {a.disabled ? (
                           <Badge tone="slate">已停用</Badge>
                         ) : rec?.status === 'success' ? (
-                          <Badge tone="green">已打</Badge>
+                          <Badge tone="green">已签</Badge>
                         ) : rec?.status === 'already' ? (
-                          <Badge tone="blue">已打（本轮已打）</Badge>
+                          <Badge tone="blue">已签（本轮已签）</Badge>
                         ) : rec?.status === 'fail' ? (
                           <Badge tone="red">失败</Badge>
                         ) : !a.has_credential ? (
@@ -272,7 +272,7 @@ export default function BuddyAiCheckin() {
                         ) : a.needs_relogin ? (
                           <Badge tone="red">需重登</Badge>
                         ) : (
-                          <Badge tone="slate">未打</Badge>
+                          <Badge tone="slate">未签</Badge>
                         )}
                       </td>
                       <td className="px-3 py-1.5 text-xs tabular-nums text-slate-500">{rec?.time || '—'}</td>
@@ -294,12 +294,12 @@ export default function BuddyAiCheckin() {
           </table>
         </div>
 
-        {/* 操作区：说明文字左（含账号间隔微调）、开始打卡按钮右下（对齐国内） */}
+        {/* 操作区：说明文字左（含账号间隔微调）、一键签到按钮右下（对齐国内） */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
             <span>
               {running
-                ? '打卡进行中，逐账号结果见下方实时进度…'
+                ? '签到进行中，逐账号结果见下方实时进度…'
                 : '自动领取 Daily check-in 每日奖励（上游改版后领取即到账，无需跑会话）；幂等：每账号当日领取一次，重复触发自动跳过'}
             </span>
             <label className="flex items-center gap-1.5 text-slate-500">
@@ -323,7 +323,7 @@ export default function BuddyAiCheckin() {
             onClick={() => void startCheckin()}
           >
             {running ? <Loader2 size={15} className="animate-spin" /> : <PlayCircle size={15} />}
-            {running ? '打卡中…' : '开始打卡'}
+            {running ? '签到中…' : '一键签到'}
           </button>
         </div>
       </div>
@@ -351,10 +351,10 @@ export default function BuddyAiCheckin() {
         </div>
       )}
 
-      {/* 活动打卡日历（整行；对齐国内「活动签到日历」交互：月历热图 + 月份切换） */}
+      {/* 签到日历（整行；对齐国内「活动签到日历」交互：月历热图 + 月份切换） */}
       <div className="card mt-4 p-4">
         <div className="mb-3 flex items-center justify-between">
-          <span className="text-sm font-medium">活动打卡日历</span>
+          <span className="text-sm font-medium">签到日历</span>
           <div className="flex items-center gap-1">
             <button
               className="btn-ghost p-1"
@@ -394,7 +394,7 @@ export default function BuddyAiCheckin() {
                   : 'bg-amber-500/15 text-amber-500'
               : 'text-slate-400';
             return (
-              <div key={c.date} className={`rounded-md px-1 py-1.5 ${cls}`} title={st ? `成功 ${st.s} · 失败 ${st.f}` : '无打卡记录'}>
+              <div key={c.date} className={`rounded-md px-1 py-1.5 ${cls}`} title={st ? `成功 ${st.s} · 失败 ${st.f}` : '无签到记录'}>
                 <div className="tabular-nums">{c.day}</div>
                 {st ? (
                   <div className="mt-0.5 flex justify-center gap-0.5">
@@ -408,7 +408,7 @@ export default function BuddyAiCheckin() {
           })}
         </div>
         <p className="mt-2 text-[11px] leading-4 text-slate-400">
-          <span className="text-emerald-500">●</span> 当日有打卡成功　
+          <span className="text-emerald-500">●</span> 当日有签到成功　
           <span className="text-amber-500">●</span> 仅跳过/已完成　
           <span className="text-rose-500">●</span> 有失败
         </p>
