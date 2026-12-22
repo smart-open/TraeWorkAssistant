@@ -270,6 +270,10 @@ pub enum DispatchError {
     /// 响应层硬编码 "buddy"，buddy-ai/qoder 的模型级 429 在用量看板与
     /// app_log 中归因失真
     ModelCooling(i64, TargetPool),
+    /// issue #289：模型级冷却 + 最近归因（Qoder 池）。.2 = (成因 kind, 摘要,
+    /// 时刻)——响应文案据此区分「上游排队/限流」「上游 5xx」「首字超时」，
+    /// 用户不再对着裸 429 猜工具是否坏了；归因缺失（旧条目/探测前）时 None
+    ModelCoolingWithCause(i64, TargetPool, Option<(String, String, String)>),
     /// 首选（唯一可用）池耗尽：无健康账号 / 全冷却。
     /// .1 = 候选链摘要（issue #186：逐池失败原因，形如
     /// `buddy=no_healthy_account,trae=no_healthy_account`，仅 resolve_target
@@ -1256,13 +1260,20 @@ pub fn resolve_target(
                                 .unwrap_or(0);
                             DispatchError::ModelCooling(secs, TargetPool::BuddyAi)
                         }
-                        // Qoder 模型级冷却同构映射（审查修复）：单源排队冷却显式 429
+                        // Qoder 模型级冷却同构映射（审查修复）：单源排队冷却显式 429。
+                        // issue #289：冷却最近归因随错误透传——响应文案据此区分
+                        // 「上游排队/限流」「上游 5xx」「首字超时」，用户不再裸猜
                         (TargetPool::Qoder, FallbackReason::ModelCooldown) => {
-                            let secs = super::qoder_route::model_cooling_remaining_secs(
-                                &sources.qoder.clone().unwrap_or_default(),
+                            let model = sources.qoder.clone().unwrap_or_default();
+                            let secs = super::qoder_route::model_cooling_remaining_secs(&model)
+                                .unwrap_or(0) as i64;
+                            let attribution =
+                                super::qoder_route::model_cooling_attribution(&model);
+                            DispatchError::ModelCoolingWithCause(
+                                secs,
+                                TargetPool::Qoder,
+                                attribution.map(|a| (a.kind.to_string(), a.detail, a.at)),
                             )
-                            .unwrap_or(0) as i64;
-                            DispatchError::ModelCooling(secs, TargetPool::Qoder)
                         }
                         // CodeArts 模型级冷却同构映射：独立静态表（与 WB 池隔离）
                         (TargetPool::CodeArts, FallbackReason::ModelCooldown) => {
@@ -4051,6 +4062,121 @@ mod tests {
             !text.contains("no healthy account"),
             "不得误报「无健康账号」: {text}"
         );
+    }
+
+    /// issue #289：ModelCooling 429 必须附带标准 `Retry-After` 头（秒）——
+    /// 秒数此前只在 message 里，标准 HTTP 客户端/Agent CLI 不解析响应体，
+    /// 1 秒级重试风暴打爆预检（#289 日志实证：0ms 429 每秒多条）。
+    /// Anthropic 协议同样带头；负值 rem 钳到 0。
+    #[tokio::test]
+    async fn t289_model_cooling_carries_retry_after_header() {
+        let f = fixture(&[], None, None);
+        for (rem, proto, label) in [
+            (50_i64, super::super::routes::Protocol::OpenAi, "openai"),
+            (
+                -3_i64,
+                super::super::routes::Protocol::Anthropic,
+                "anthropic",
+            ),
+        ] {
+            let resp = super::super::routes::dispatch_error_response(
+                &f.state,
+                DispatchError::ModelCooling(rem, TargetPool::Qoder),
+                proto,
+                "DeepSeek-Flash",
+                true,
+                "k1",
+                12,
+            );
+            assert_eq!(resp.status().as_u16(), 429, "{label}");
+            let v = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .expect("Retry-After 头必须存在")
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                v,
+                rem.max(0).to_string(),
+                "{label}: Retry-After 应为钳位后的剩余秒数"
+            );
+            // 消费 body（响应已构造完成，头断言在上）
+            let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        }
+    }
+
+    /// issue #289 审查补漏：PoolCooling（CodeArts 池级冷却）同为 "retry after Ns"
+    /// 形态的 429，也必须附带标准 `Retry-After` 头（秒），与 ModelCooling 同治。
+    #[tokio::test]
+    async fn t289c_pool_cooling_carries_retry_after_header() {
+        let f = fixture(&[], None, None);
+        let resp = super::super::routes::dispatch_error_response(
+            &f.state,
+            DispatchError::PoolCooling(TargetPool::CodeArts, 37),
+            super::super::routes::Protocol::OpenAi,
+            "DeepSeek-Flash",
+            false,
+            "k1",
+            8,
+        );
+        assert_eq!(resp.status().as_u16(), 429);
+        let v = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .expect("PoolCooling 也必须带 Retry-After 头")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(v, "37", "Retry-After 应为池冷却剩余秒数");
+        let _ = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    }
+
+    /// issue #289：ModelCoolingWithCause 429 文案三要素齐全——归因（成因+时刻）、
+    /// 自动恢复语义、以及 issue #158 P0-1 的「无跨池回退 + per_model 配置指引」
+    ///（审查发现：初版实现丢失该指引，单源用户不知道怎么配置自动切池）；归因
+    /// 缺失（None）时退化为基础说明，指引仍在。
+    #[tokio::test]
+    async fn t289b_model_cooling_with_cause_message_has_fallback_guidance() {
+        let f = fixture(&[], None, None);
+        for cause in [
+            Some(("queued".to_string(), "上游排队/限流（code=10605）".to_string(), "12:00:00".to_string())),
+            None,
+        ] {
+            let resp = super::super::routes::dispatch_error_response(
+                &f.state,
+                DispatchError::ModelCoolingWithCause(50, TargetPool::Qoder, cause.clone()),
+                super::super::routes::Protocol::OpenAi,
+                "DeepSeek-Flash",
+                true,
+                "k1",
+                12,
+            );
+            assert_eq!(resp.status().as_u16(), 429);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("retry after 50s"), "{text}");
+            assert!(
+                text.contains("per_model"),
+                "必须保留 per_model 备用池配置指引: {text}"
+            );
+            assert!(
+                text.contains("无跨池回退"),
+                "必须保留无跨池回退语义: {text}"
+            );
+            match &cause {
+                Some((kind, detail, at)) => {
+                    let _ = kind; // kind 中文映射已由生产代码覆盖，此处验关键字段
+                    assert!(text.contains("最近探测"), "{text}");
+                    assert!(text.contains(at), "{text}");
+                    assert!(text.contains(detail), "{text}");
+                    assert!(text.contains("换账号无效"), "{text}");
+                }
+                None => {
+                    assert!(text.contains("上游模型级故障冷却中"), "{text}");
+                }
+            }
+        }
     }
 
     // ---------- issue #26 全局模型白名单 ----------

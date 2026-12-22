@@ -2581,6 +2581,15 @@ pub fn codearts_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>)
     }
 }
 
+/// issue #289：模型级冷却快照（资源总览可观测）——当前冷却中的模型、剩余秒数、
+/// 成因（queued 上游排队限流 / server 上游 5xx / timeout 首字超时）与最近探测
+/// 时刻。冷却表为进程级内存态（重启清零、不落盘），快照直接读静态表，服务未
+/// 运行时残留条目随窗口自然过期，无需运行时判空。
+#[tauri::command(async)]
+pub fn api_server_model_cooldowns() -> Vec<crate::api_server::qoder_route::ModelCooldownSnapshot> {
+    crate::api_server::qoder_route::model_cooldown_snapshots()
+}
+
 /// 手动同步 CodeArts 模型目录（资源调度页「立即同步」按钮；与 scheduler/CLI 同款）。
 #[tauri::command]
 pub async fn codearts_catalog_sync(state: State<'_, AppState>) -> Result<usize, String> {

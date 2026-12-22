@@ -29,6 +29,7 @@ import type {
   CustomModel,
   DispatchNode,
   DispatchPolicy,
+  ModelCooldownSnapshot,
   QoderAccountView,
   TagView,
   WorkBuddyAccountView,
@@ -499,6 +500,16 @@ export default function ResourceSummary() {
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
   const [healthLoading, setHealthLoading] = useState(true);
   const [reloadSeq, setReloadSeq] = useState(0);
+  // issue #289：模型级冷却快照（15s 轮询；内存态随窗口到期/重启消失，空数组即全恢复）
+  const [modelCooldowns, setModelCooldowns] = useState<ModelCooldownSnapshot[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const load = () => api.apiServer.modelCooldowns().then((v) => { if (active) setModelCooldowns(v); }).catch(() => {});
+    load();
+    const timer = window.setInterval(load, 15_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -542,6 +553,30 @@ export default function ResourceSummary() {
         <div role="alert" className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-300">
           <p>节点状态数据不完整，相关池显示未知：{loadErrors.join('；')}</p>
           <button type="button" className="btn-outline mt-2" onClick={() => setReloadSeq((n) => n + 1)}>重试加载状态</button>
+        </div>
+      )}
+      {/* 模型级冷却态（issue #289）：仅在有冷却中的模型时渲染。429「cooling down」
+          即此处成因——上游模型级故障（排队/5xx），换账号无效，到期自动探测恢复 */}
+      {modelCooldowns.length > 0 && (
+        <div className="card p-4" role="status">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <Blocks size={16} className="text-amber-500" />
+            <span className="text-sm font-medium text-slate-800 dark:text-zinc-100">模型冷却中</span>
+            <Badge tone="amber">{modelCooldowns.length} 个模型</Badge>
+            <span className="ml-auto text-[11px] text-slate-400">上游模型级故障冷却（换账号无效）；到期自动放行探测，恢复即解除，无需操作</span>
+          </div>
+          <div className="space-y-1.5">
+            {modelCooldowns.map((c) => (
+              <div key={c.model} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs" title={c.detail}>
+                <span className="font-mono text-slate-700 dark:text-zinc-200">{c.model}</span>
+                <Badge tone={c.kind === 'queued' ? 'amber' : c.kind === 'server' ? 'red' : 'slate'}>
+                  {c.kind === 'queued' ? '上游排队/限流' : c.kind === 'server' ? '上游 5xx 异常' : c.kind === 'timeout' ? '首字超时' : '成因未知'}
+                </Badge>
+                <span className="tabular-nums text-slate-500 dark:text-zinc-400">剩余约 {c.remaining_secs}s</span>
+                {c.at && <span className="text-slate-400 dark:text-zinc-500">最近探测 {c.at}</span>}
+              </div>
+            ))}
+          </div>
         </div>
       )}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
