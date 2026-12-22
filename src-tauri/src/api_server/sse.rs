@@ -1617,6 +1617,19 @@ pub fn aggregate_anthropic<R: Read + Send>(
         }
     }
 
+    // issue #280 回提（审查修复）：Anthropic 聚合出口的安静 EOF 截断判定——口径同
+    // collect_plain / wb_sse::aggregate：未收到 done/turn_completion 且无业务错误、
+    // 无读错误哨兵，但已产出有效 payload（文本/推理/工具）→ 上游半截截断，
+    // stop_reason 标 max_tokens（经 anthropic_stop_reason 映射）触发客户端续写，
+    // 不得以缺省 end_turn 伪装自然结束。业务 error 优先（上方提前 return）；
+    // 零内容安静 EOF 维持 end_turn，空响应口径由空完成判定兜底
+    if !saw_done
+        && error_info.is_none()
+        && (!segments.is_empty() || !tools.is_empty())
+    {
+        finish_reason = "length".to_string();
+    }
+
     if let Some((code, msg)) = &error_info {
         return (None, Some((*code, msg.clone())));
     }
@@ -2795,6 +2808,47 @@ mod tests {
         let resp = resp.expect("聚合结果");
         assert_eq!(resp["stop_reason"], "tool_use");
         assert!(resp["content"].as_array().expect("blocks").iter().any(|b| b["type"] == "tool_use"));
+    }
+
+    // ==================== issue #280 回提（审查修复）：Anthropic 聚合安静 EOF 截断判定 ====================
+
+    #[test]
+    fn aggregate_anthropic_quiet_eof_partial_content_marks_max_tokens() {
+        // 安静 EOF（无 done/无业务错误）但已产出有效 payload → 半截截断，
+        // stop_reason 标 max_tokens 触发客户端续写，不得以缺省 end_turn 伪装自然结束
+        let input = "event: output\ndata: {\"response\":\"半截\"}\n\n";
+        let (resp, err) = aggregate_anthropic(std::io::Cursor::new(input), "msg_t", "m", None);
+        assert!(err.is_none(), "安静 EOF 无错误不得报错: {err:?}");
+        let resp = resp.expect("有 payload 聚合应正常返回");
+        assert_eq!(
+            resp["stop_reason"], "max_tokens",
+            "安静 EOF 有 payload 必须标 max_tokens: {resp}"
+        );
+    }
+
+    #[test]
+    fn aggregate_anthropic_normal_done_keeps_upstream_stop_reason() {
+        // 对照组：正常收到 done → 上游 stop_reason 透传，不得被安静 EOF 判定改写
+        let input = concat!(
+            "event: output\ndata: {\"response\":\"完整\"}\n\n",
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+        );
+        let (resp, err) = aggregate_anthropic(std::io::Cursor::new(input), "msg_t", "m", None);
+        assert!(err.is_none());
+        let resp = resp.expect("完整流应正常返回");
+        assert_eq!(resp["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn aggregate_anthropic_error_overrides_quiet_eof_max_tokens() {
+        // error 优先于截断判定：已产出内容后流内错误帧不得产出 max_tokens 伪成功响应
+        let input = concat!(
+            "event: output\ndata: {\"response\":\"部分\"}\n\n",
+            "event: error\ndata: {\"code\":7,\"message\":\"boom\"}\n\n",
+        );
+        let (resp, err) = aggregate_anthropic(std::io::Cursor::new(input), "msg_t", "m", None);
+        assert!(resp.is_none(), "业务 error 不得伪装 max_tokens 成功响应");
+        assert_eq!(err.unwrap(), (7, "boom".to_string()));
     }
 
     #[test]
