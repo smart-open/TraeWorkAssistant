@@ -281,9 +281,11 @@ export default function ApiService() {
         .catch(() => setTraePseudoEnabled(null));
     } catch {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
-      if (manual) toast('error', '加载账号池失败，请重试');
+      // （过期请求不弹：已被更新加载/保存回读取代的失败属背景噪声）
+      if (manual && seq === poolLoadSeq.current) toast('error', '加载账号池失败，请重试');
     } finally {
-      setRefreshingPool(false);
+      // 仅当前序号才收 refreshingPool（过期请求早退时不抢最新请求的进行中态）
+      if (seq === poolLoadSeq.current) setRefreshingPool(false);
     }
   };
 
@@ -424,11 +426,11 @@ export default function ApiService() {
       // 保存成功后回读池文件快照（docker 批审查修复，H-3/M-3 同款）：pool_set 内部
       // 会归一化部分字段，页面持有的 poolFile 快照可能与落库值出现偏差；失败不阻塞
       // 保存结果，下次刷新自愈
+      // 回读纳 poolLoadSeq 守卫：与并发 loadPool 乱序 resolve 时旧快照不得
+      // 覆盖新快照（poolFile 是下次保存整包 payload 的来源）；乱序丢弃后由
+      // 下次带守卫的 loadPool 自愈
+      const rseq = ++poolLoadSeq.current;
       try {
-        // 回读纳 poolLoadSeq 守卫：与并发 loadPool 乱序 resolve 时旧快照不得
-        // 覆盖新快照（poolFile 是下次保存整包 payload 的来源）；乱序丢弃后由
-        // 下次带守卫的 loadPool 自愈
-        const rseq = ++poolLoadSeq.current;
         const pf = await api.apiServer.poolList();
         if (rseq === poolLoadSeq.current) {
           setPoolFile(pf);
@@ -436,6 +438,13 @@ export default function ApiService() {
         }
       } catch {
         /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      } finally {
+        // 审查修复（loading 永挂）：回读发起即令在途 loadPool 过期，其 finally
+        // 守卫（seq!==current 不收口）会跳过收 refreshingPool——若回读是最新
+        // 发起者且无人再触发 loadPool（刷新按钮已被 refreshingPool 禁用），进行
+        // 中态永挂；此处「回读仍是最新发起者」时兜底收口（已被更新的加载取代时
+        // 不抢，交给最新者收口）
+        if (rseq === poolLoadSeq.current) setRefreshingPool(false);
       }
       toast('success', `账号池已更新（Trae 池${traeEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
     } catch (err) {
@@ -994,7 +1003,12 @@ export default function ApiService() {
                           missing={!a.has_refresh_token}
                         />
                         {/* 运行时健康徽标：禁用/积分耗尽/冷却原因/零积分/在途·就绪（三池共用） */}
-                        <PoolHealthBadges s={poolItem} running tokenInvalid={a.refresh_token_invalid} />
+                        <PoolHealthBadges
+                          s={poolItem}
+                          running
+                          tokenInvalid={a.refresh_token_invalid}
+                          creditsFetchedAt={a.credits_fetched_at ?? null}
+                        />
                       </div>
                     </label>
                   );

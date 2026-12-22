@@ -256,15 +256,6 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
                 .unwrap_or_else(|| "<non-string panic payload>".to_string());
             eprintln!("[wb-probe] 启动目录替换块 panic（{msg}），跳过动态替换，继续探针循环");
         }
-        // 探测目标：WB 上游对话主域名（CN）的轻量 GET 路径
-        // PR #279 审查补齐：CN chat 主链路已迁 www.workbuddy.cn（官方桌面端
-        // 端点），探活目标同步跟随——探针只描述「chat 同源服务面」可达性，
-        // 打旧域会与真实请求面脱节（旧域在线≠新域可用，反之亦然）
-        const PROBE_URL: &str =
-            concat!("https://www.workbuddy.cn", "/console/enterprises/personal/models");
-        // G8 审查修复：buddy-ai 国际上游探针目标（无凭证根路径 GET，同款「有
-        // HTTP 响应 = 在线」口径；引用 wb_common 常量避免双写漂移）
-        const BUDDY_AI_PROBE_URL: &str = crate::tasks::wb_common::BILLING_BASE_GLOBAL;
         loop {
             // 5min 基础间隔 + 0-60s 抖动（多实例同时启动时错峰；零新增依赖，纳秒派生）
             let jitter = std::time::SystemTime::now()
@@ -276,49 +267,77 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
             let Some(state) = weak.upgrade() else {
                 return;
             };
-            let agent = ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(10))
-                .build();
-            // 无凭证探活判定（CN/Intl 共用）：任何 HTTP 响应（含 401）= 服务在线。
-            // UA 沿用原 CN 探针口径——部分 WAF 对缺 UA 连接直接重置（Err）会被
-            // 误判不可达，保留 WB_UA 与既有判定行为零差异
-            let probe_ok = |url: &str| {
-                match agent
-                    .get(url)
-                    .set("User-Agent", super::wb_upstream::WB_UA)
-                    .call()
-                {
-                    Ok(_) => true,
-                    Err(ureq::Error::Status(_, _)) => true,
-                    Err(_) => false,
+            // 探测目标：WB 上游对话主域名（CN）的轻量 GET 路径
+            // PR #279 审查补齐：CN chat 主链路已迁 www.workbuddy.cn（官方桌面端
+            // 端点），探活目标同步跟随——探针只描述「chat 同源服务面」可达性，
+            // 打旧域会与真实请求面脱节（旧域在线≠新域可用，反之亦然）
+            const PROBE_URL: &str =
+                concat!("https://www.workbuddy.cn", "/console/enterprises/personal/models");
+            // G8 审查修复：buddy-ai 国际上游探针目标（无凭证根路径 GET，同款「有
+            // HTTP 响应 = 在线」口径；引用 wb_common 常量避免双写漂移）
+            const BUDDY_AI_PROBE_URL: &str = crate::tasks::wb_common::BILLING_BASE_GLOBAL;
+            // 探针循环体整块包 catch_unwind（954d87d1 审查回提，对齐启动替换块的
+            // panic 隔离壳）：probe_ok/fetch 深层 panic 会让探针线程静默死亡，
+            // wb_probe_ok/buddy_ai_probe_ok 永久停更且无日志；捕获后记日志，继续
+            // 探针循环。服务停止 return 退出路径在包裹外（upgrade/return 不动），
+            // 强引用仍随外层块结束释放
+            let probe_round = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build();
+                // 无凭证探活判定（CN/Intl 共用）：任何 HTTP 响应（含 401）= 服务在线。
+                // UA 沿用原 CN 探针口径——部分 WAF 对缺 UA 连接直接重置（Err）会被
+                // 误判不可达，保留 WB_UA 与既有判定行为零差异
+                let probe_ok = |url: &str| {
+                    match agent
+                        .get(url)
+                        .set("User-Agent", super::wb_upstream::WB_UA)
+                        .call()
+                    {
+                        Ok(_) => true,
+                        Err(ureq::Error::Status(_, _)) => true,
+                        Err(_) => false,
+                    }
+                };
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let ok = probe_ok(PROBE_URL);
+                state.wb_probe_ts_ms.store(now, Ordering::Relaxed);
+                state.wb_probe_ok.store(if ok { 1 } else { 0 }, Ordering::Relaxed);
+                if !ok {
+                    // 失败明示（§2.2 接口稳定性）：记日志不静默
+                    eprintln!("[wb-probe] 上游健康检测失败: {PROBE_URL}");
                 }
-            };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let ok = probe_ok(PROBE_URL);
-            state.wb_probe_ts_ms.store(now, Ordering::Relaxed);
-            state.wb_probe_ok.store(if ok { 1 } else { 0 }, Ordering::Relaxed);
-            if !ok {
-                // 失败明示（§2.2 接口稳定性）：记日志不静默
-                eprintln!("[wb-probe] 上游健康检测失败: {PROBE_URL}");
-            }
-            // G8：Intl 上游独立探测（同频控节奏串行第二请求，探活流量仍可忽略）；
-            // 未启用 buddy-ai 池也照探——开关随时可热开，探针只描述上游可达性。
-            // 审查复审修复：探测前重采样时间戳——CN 探针 HTTP 超时（10s）会让
-            // 沿用的 now 最多回溯 10s，/status 时间戳展示失真
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            let intl_ok = probe_ok(BUDDY_AI_PROBE_URL);
-            state.buddy_ai_probe_ts_ms.store(now, Ordering::Relaxed);
-            state
-                .buddy_ai_probe_ok
-                .store(if intl_ok { 1 } else { 0 }, Ordering::Relaxed);
-            if !intl_ok {
-                eprintln!("[buddy-ai-probe] 国际上游健康检测失败: {BUDDY_AI_PROBE_URL}");
+                // G8：Intl 上游独立探测（同频控节奏串行第二请求，探活流量仍可忽略）；
+                // 未启用 buddy-ai 池也照探——开关随时可热开，探针只描述上游可达性。
+                // 审查复审修复：探测前重采样时间戳——CN 探针 HTTP 超时（10s）会让
+                // 沿用的 now 最多回溯 10s，/status 时间戳展示失真
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let intl_ok = probe_ok(BUDDY_AI_PROBE_URL);
+                state.buddy_ai_probe_ts_ms.store(now, Ordering::Relaxed);
+                state
+                    .buddy_ai_probe_ok
+                    .store(if intl_ok { 1 } else { 0 }, Ordering::Relaxed);
+                if !intl_ok {
+                    eprintln!("[buddy-ai-probe] 国际上游健康检测失败: {BUDDY_AI_PROBE_URL}");
+                }
+            }));
+            if let Err(payload) = probe_round {
+                // panic payload 提取对齐启动替换块既有模式（&str/String 两形态，
+                // 其余 panic 值记占位符）
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "<non-string panic payload>".to_string());
+                eprintln!(
+                    "[wb-probe] 探针轮 panic（已捕获，继续探针循环）: {msg}"
+                );
             }
         }
     });

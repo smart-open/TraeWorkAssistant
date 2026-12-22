@@ -210,7 +210,9 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                         TodayStatus {
                             status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                             message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
-                            fail_kind: String::new(),
+                            // wb 行按 RefreshFail 类型落结构化归因（permanent_auth，
+                            // M16 回提配套）；buddy-ai 行无该字段 → 空串口径不变
+                            fail_kind: r.get("fail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
                             // wb 行 time 恒 now_ts() 全格式；buddy-ai 行 time 仅
                             // "%H:%M:%S"（buddy_ai_checkin 落库口径）——按长度分流，
                             // 仅时刻拼当日 date 补全（行已按 date==today 过滤）
@@ -337,9 +339,16 @@ fn is_day_permanent_failure(platform: &str, r: &TodayStatus) -> bool {
         // qoder/codearts：permanent_auth（pat_rejected / expired_needs_relogin /
         // auth_dead / token 永久失效等，落库 fail_kind 可直接判定）
         PLAT_QODER | PLAT_CODEARTS => r.fail_kind == "permanent_auth",
-        // WorkBuddy：凭证级失效（对齐 wb-checkin 分支 failed_permanent 事件过滤
-        // 口径；buddy-ai 不设永久类——其全部失败走 Err 冷却重试，401 自愈可成功）
-        PLAT_WB => r.message.contains("需重新登录") || r.message.contains("无可用凭证"),
+        // WorkBuddy：显式结构化归因优先（签到行按 RefreshFail 类型落 fail_kind=
+        // permanent_auth，M16 回提配套——刷新接口 401/403 拒绝等凭证级失效）；
+        // fail_kind 缺失（90 天滚动历史旧行/旧版本数据）回退 message 子串口径：
+        // 仅凭证级失效（需重新登录/无可用凭证）终态，刷新瞬时失败文案无子串
+        // 可自愈重试（对齐 wb-checkin 调度分支 event_permanent 口径）
+        PLAT_WB => {
+            r.fail_kind == "permanent_auth"
+                || r.message.contains("需重新登录")
+                || r.message.contains("无可用凭证")
+        }
         // trae 结果表无 message 无法分类（由随机模式失败重试节流兜底，见
         // failed_recently）；其余不设永久类
         _ => false,
@@ -909,6 +918,27 @@ mod tests {
         assert!(!is_day_permanent_failure(PLAT_QODER, &TodayStatus {
             status: "success".into(), message: String::new(), fail_kind: "permanent_auth".into(), updated_at: String::new(),
         }));
+    }
+
+    /// WB 结构化归因优先（M16 回提配套回归）：签到行按 RefreshFail 类型落
+    /// fail_kind=permanent_auth 判永久；刷新瞬时失败（无 fail_kind、M16 瞬时
+    /// 文案无子串）非终态、当日保留重试窗口——不再依赖 message 子串反推
+    #[test]
+    fn wb_permanent_auth_fail_kind_wins_over_message() {
+        let s = |msg: &str, fk: &str| TodayStatus {
+            status: "fail".into(),
+            message: msg.into(),
+            fail_kind: fk.into(),
+            updated_at: String::new(),
+        };
+        // 刷新接口明确 401/403 拒绝（凭证级失效）：fail_kind=permanent_auth 终态，
+        // 即使文案不含「需重新登录」子串也判永久
+        assert!(is_settled(PLAT_WB, &s("刷新失败（HTTP 401）：invalid_grant", "permanent_auth")));
+        // 刷新瞬时失败（网络/5xx）：无 fail_kind、M16 瞬时文案无子串 → 可重试
+        assert!(!is_settled(PLAT_WB, &s("刷新暂时失败（网络/响应异常或他方进程刷新中），稍后自动重试", "")));
+        // 旧行（无 fail_kind）回退子串口径：既有 permanent 文案用例不回归
+        assert!(is_settled(PLAT_WB, &s("登录态失效且刷新失败，需重新登录", "")));
+        assert!(!is_settled(PLAT_WB, &s("网络不可达: head 失败", "")));
     }
 
     /// 失败重试节流（审查修复）：30 分钟窗口内失败暂缓、窗口外/缺失/解析失败不节流

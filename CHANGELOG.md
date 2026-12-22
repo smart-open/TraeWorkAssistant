@@ -6,6 +6,27 @@
 
 ---
 
+## [1.7.7] · 2026-12-22 · 语义移植 main 14b13249 => 96a8ffc5（思考链透传完善 + 安静 EOF 截断 + 模型冷却归因可观测 + WB 签到显式 permanent + 前端守卫补齐）
+
+> 跳过桌面/OS 专属项：Tauri 2.12.7 升级与 tao teardown 退出兜底（714f6487，桌面壳专属）。升版 3.9.14 不适用（本分支版本自管）。
+
+### 新功能
+- **模型冷却归因与 Retry-After（issue #289）**：Qoder 模型级冷却 429 补标准 `Retry-After` 头（Agent CLI 等标准客户端自动退避，消除秒级重试风暴）；冷却表补归因（上游排队/限流 / 上游 5xx / 首字超时），429 文案区分上游现象与工具故障；池级冷却同步带头；「资源总览」新增模型冷却卡片（15s 轮询，到期自动探测恢复）。
+- **WB 目录同步 401 根治（issue #287，PR #286）**：目录同步 `X-User-Id` 改用上游真 uid（池键 wb-xxx ≠ 上游 uid），自动反查顺延选号，缺真 uid 的旧条目不再恒 401；非 200 诊断补 uid_hint。
+- **思考链透传（issue #285，PR #284 + c0e4207a 审查完善）**：`reasoning_content` 三出口补齐——伪流式 512 切片下发、Responses 聚合投影 reasoning item、真流式 reasoning 增量先于 message（锁定 output_index 防交错漂移）。
+
+### 修复与加强
+- **安静 EOF 截断语义（issue #280）**：非流式聚合（OpenAI/Anthropic）与伪流式收尾对「有 payload 但未见 done」的安静截断按 `length` / `max_tokens` 收尾，不再伪装自然结束。
+- **Trae 透传收窄**：纯 custom 模型组不再被 Trae 透传分支截胡。
+- **WB 签到显式 permanent 字段（M16 回提配套）**：刷新失败按 `RefreshFail` 类型在事件产出点定格 `permanent` + `fail_kind=permanent_auth`，调度器与随机签到结构化优先、子串仅兜底——刷新瞬时失败不再被文案反推成当日永久失败丢失自愈窗口（调度判定与 wb_checkin 单源化）。
+- **防御加固五项（954d87d1）**：探针循环 catch_unwind panic 恢复；relay 有界通道（64）背压防内存放大；日志去重上限与 saturating_add 溢出钳制（本分支已有等价实现）。
+- **前端保存链守卫补齐（d3a87ed7）**：五页保存回读纳入刷新序号守卫、reset 在途禁用保存、CodeArts loadPool+回读双序号、Qoder 补 refreshSeqRef；积分徽标对齐后端新鲜度口径（陈旧快照 fail-open 不判死，杜绝「界面不就绪、实际取得到号」反向盲点）。
+
+### 验证
+- `cargo test --workspace`（1269+13 通过 / 0 失败 / 16 忽略）/ `cargo check` 零警告 / `npx tsc --noEmit` 零错误 / `vitest` 95 用例全过。
+
+---
+
 ## [1.7.6] · 2026-12-21 · 语义移植 main a64f0157 => 14b13249（Buddy 国际版签到改版 + WB 池禁用归因与 401 循环治理 + 截断语义保留 + CodeArts 逐包到期）
 
 > 跳过桌面/OS 专属项：DSH 接入引导（生态接入页 `EcoAccess.tsx`，本分支无该组件）、豆包。

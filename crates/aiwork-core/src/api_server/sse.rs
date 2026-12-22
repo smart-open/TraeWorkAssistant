@@ -811,6 +811,20 @@ fn collect_plain<R: Read + Send>(reader: R) -> PlainCollect {
             }
         }
     }
+    // issue #280 回提（非流式聚合出口补齐）：安静 EOF——未收到 done/turn_completion
+    // 且无业务错误、无读错误哨兵，但已产出有效 payload（文本/推理/工具）→ 上游
+    // 半截截断，finish_reason 标 length 触发客户端续写，不得以缺省 stop 伪装自然
+    // 结束；口径同流式出口（stream_convert 系列被掐内容帧收尾标 length）。
+    // read_error 哨兵路径（上方留存分支）语义不动且优先于本判定：交
+    // aggregate/aggregate_text 上抛换号；零内容安静 EOF 维持 stop，空响应口径
+    // 由空完成哨兵兜底
+    if !saw_done
+        && out.error_info.is_none()
+        && out.read_error.is_none()
+        && (!out.content.is_empty() || !out.reasoning.is_empty() || !out.tools.is_empty())
+    {
+        out.finish_reason = "length".to_string();
+    }
     out
 }
 
@@ -1626,6 +1640,19 @@ pub fn aggregate_anthropic<R: Read + Send>(
                 _ => {}
             }
         }
+    }
+
+    // issue #280 回提（审查修复）：Anthropic 聚合出口的安静 EOF 截断判定——口径同
+    // collect_plain / wb_sse::aggregate：未收到 done/turn_completion 且无业务错误、
+    // 无读错误哨兵，但已产出有效 payload（文本/推理/工具）→ 上游半截截断，
+    // stop_reason 标 max_tokens（经 anthropic_stop_reason 映射）触发客户端续写，
+    // 不得以缺省 end_turn 伪装自然结束。业务 error 优先（上方提前 return）；
+    // 零内容安静 EOF 维持 end_turn，空响应口径由空完成判定兜底
+    if !saw_done
+        && error_info.is_none()
+        && (!segments.is_empty() || !tools.is_empty())
+    {
+        finish_reason = "length".to_string();
     }
 
     if let Some((code, msg)) = &error_info {
@@ -2758,6 +2785,77 @@ mod tests {
         assert!(resp["choices"][0]["message"]["tool_calls"].is_array());
     }
 
+    // ==================== issue #280 回提：非流式聚合安静 EOF 截断判定 ====================
+
+    #[test]
+    fn nonstream_quiet_eof_partial_content_marks_length() {
+        // 安静 EOF（无 done/无业务错误/无读错误哨兵）但已产出有效 payload →
+        // 半截截断标 length 触发客户端续写，不得以缺省 stop 伪装自然结束；
+        // 文本/推理/工具三种 payload 形态同口径
+        let cases = [
+            "event: output\ndata: {\"response\":\"半截\"}\n\n",
+            "event: output\ndata: {\"reasoning_content\":\"想一半\"}\n\n",
+            "event: output\ndata: {\"response\":\"\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}\n\n",
+        ];
+        for input in cases {
+            let (resp, err) = aggregate(std::io::Cursor::new(input), "c1", None);
+            assert!(err.is_none(), "安静 EOF 无错误不得报错: {err:?}");
+            let resp = resp.expect("有 payload 聚合应正常返回");
+            assert_eq!(
+                resp["choices"][0]["finish_reason"], "length",
+                "安静 EOF 有 payload 必须标 length: {resp}"
+            );
+        }
+        // 对照：零内容安静 EOF 维持缺省 stop（空响应口径由空完成哨兵兜底）
+        let (resp, err) = aggregate(std::io::Cursor::new(": keepalive\n\n"), "c1", None);
+        assert!(err.is_none());
+        let resp = resp.expect("零内容安静 EOF 返回空 completion（现状口径）");
+        assert_eq!(resp["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn nonstream_normal_done_keeps_upstream_finish_reason() {
+        // 对照组：正常收到 done → 上游 finish 透传，不得被安静 EOF 截断判定改写
+        for (upstream, expect) in [("stop", "stop"), ("length", "length")] {
+            let input = format!(
+                "event: output\ndata: {{\"response\":\"完整\"}}\n\nevent: done\ndata: {{\"finish_reason\":\"{upstream}\"}}\n\n"
+            );
+            let (resp, err) = aggregate(std::io::Cursor::new(input), "c1", None);
+            assert!(err.is_none());
+            let resp = resp.expect("完整流应正常返回");
+            assert_eq!(
+                resp["choices"][0]["finish_reason"], expect,
+                "正常 done 的上游 finish 必须透传: {resp}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonstream_error_paths_override_quiet_eof_length() {
+        // error 优先于截断判定：业务 error 上抛；传输掐断（读错误哨兵）同样
+        // 优先——半截内容交调用方丢弃换号，不得按 length 成功交付
+        let (resp, err) = aggregate(
+            std::io::Cursor::new(
+                "event: output\ndata: {\"response\":\"部分\"}\n\nevent: error\ndata: {\"code\":7,\"message\":\"boom\"}\n\n",
+            ),
+            "c1",
+            None,
+        );
+        assert!(resp.is_none(), "业务 error 不得伪装 length 成功响应");
+        assert_eq!(err.unwrap(), (7, "boom".to_string()));
+
+        let reader = CutAfterReader {
+            data: b"event: output\ndata: {\"response\":\"partial\"}\n\n".to_vec(),
+            pos: 0,
+            err: "http2 stream error RST_STREAM",
+        };
+        let (resp, err) = aggregate(reader, "c1", None);
+        assert!(resp.is_none(), "读错误哨兵路径不得按 length 成功交付");
+        let (code, msg) = err.expect("传输掐断必须上抛哨兵");
+        assert_eq!(code, crate::api_server::TRANSPORT_CUT_CODE);
+        assert!(crate::api_server::is_transport_cut(code, &msg));
+    }
+
     #[test]
     fn anthropic_tool_stream_forces_tool_use_stop_reason() {
         // Anthropic 出口：工具块 + 上游误标 stop → message_delta.stop_reason 必须 tool_use
@@ -2798,6 +2896,47 @@ mod tests {
         let resp = resp.expect("聚合结果");
         assert_eq!(resp["stop_reason"], "tool_use");
         assert!(resp["content"].as_array().expect("blocks").iter().any(|b| b["type"] == "tool_use"));
+    }
+
+    // ==================== issue #280 回提（审查修复）：Anthropic 聚合安静 EOF 截断判定 ====================
+
+    #[test]
+    fn aggregate_anthropic_quiet_eof_partial_content_marks_max_tokens() {
+        // 安静 EOF（无 done/无业务错误）但已产出有效 payload → 半截截断，
+        // stop_reason 标 max_tokens 触发客户端续写，不得以缺省 end_turn 伪装自然结束
+        let input = "event: output\ndata: {\"response\":\"半截\"}\n\n";
+        let (resp, err) = aggregate_anthropic(std::io::Cursor::new(input), "msg_t", "m", None);
+        assert!(err.is_none(), "安静 EOF 无错误不得报错: {err:?}");
+        let resp = resp.expect("有 payload 聚合应正常返回");
+        assert_eq!(
+            resp["stop_reason"], "max_tokens",
+            "安静 EOF 有 payload 必须标 max_tokens: {resp}"
+        );
+    }
+
+    #[test]
+    fn aggregate_anthropic_normal_done_keeps_upstream_stop_reason() {
+        // 对照组：正常收到 done → 上游 stop_reason 透传，不得被安静 EOF 判定改写
+        let input = concat!(
+            "event: output\ndata: {\"response\":\"完整\"}\n\n",
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
+        );
+        let (resp, err) = aggregate_anthropic(std::io::Cursor::new(input), "msg_t", "m", None);
+        assert!(err.is_none());
+        let resp = resp.expect("完整流应正常返回");
+        assert_eq!(resp["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn aggregate_anthropic_error_overrides_quiet_eof_max_tokens() {
+        // error 优先于截断判定：已产出内容后流内错误帧不得产出 max_tokens 伪成功响应
+        let input = concat!(
+            "event: output\ndata: {\"response\":\"部分\"}\n\n",
+            "event: error\ndata: {\"code\":7,\"message\":\"boom\"}\n\n",
+        );
+        let (resp, err) = aggregate_anthropic(std::io::Cursor::new(input), "msg_t", "m", None);
+        assert!(resp.is_none(), "业务 error 不得伪装 max_tokens 成功响应");
+        assert_eq!(err.unwrap(), (7, "boom".to_string()));
     }
 
     #[test]

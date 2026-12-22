@@ -266,7 +266,8 @@ impl InterruptibleLines {
     /// （正常流式出包不受限）；转发线程 detach（受 Agent 300s 读超时兜底
     /// 自然退出，不无限泄漏）。
     pub fn from_reader<R: Read + Send + 'static>(reader: R) -> Result<Self, ()> {
-        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<std::io::Result<String>>(RELAY_CHANNEL_CAP);
         relay_lines(reader, tx);
         // 首字（可为空行/注释行，均视为"已开始产出"）
         match rx.recv_timeout(FIRST_BYTE_TIMEOUT) {
@@ -403,7 +404,8 @@ pub fn lines_with_first_byte_timeout_tracked<R: Read + Send + 'static>(
     reader: R,
     read_slot: ReadErrSlot,
 ) -> Result<Box<dyn Iterator<Item = String> + Send>, FirstByteFail> {
-    let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    let (tx, rx) =
+        std::sync::mpsc::sync_channel::<std::io::Result<String>>(RELAY_CHANNEL_CAP);
     relay_lines(reader, tx);
     match rx.recv_timeout(FIRST_BYTE_TIMEOUT) {
         Ok(Ok(first)) => Ok(chain_rest(first, rx, read_slot)),
@@ -421,7 +423,14 @@ pub fn lines_with_first_byte_timeout_interruptible<R: Read + Send + 'static>(
     InterruptibleLines::from_reader(reader)
 }
 
-/// reader → channel 行转发线程（首字超时/竞速共用）
+/// relay 行通道容量（2026-12 审查 B1）：有界 sync_channel 让转发线程在上游
+/// TCP 读上自然背压——此前无界 channel 在客户端停滞消费时可把整条响应缓冲
+/// 进内存（上界=单响应字节数，EOF 自退非无限泄漏）；接收端 Drop 后 send 返回
+/// Err，「send 失败即退」处理不变
+const RELAY_CHANNEL_CAP: usize = 64;
+
+/// reader → channel 行转发线程（首字超时/竞速共用）。通道有界（容量
+/// RELAY_CHANNEL_CAP），客户端停滞消费时在上游 TCP 读上自然背压
 ///
 /// 读错误（对端 FIN 后 read 恒 Err、h2 RST_STREAM 等）转发一次后立即退出：
 /// 不 break 则对恒错误 reader 全速空转（Err → send → Err → …），若下游
@@ -432,7 +441,7 @@ pub fn lines_with_first_byte_timeout_interruptible<R: Read + Send + 'static>(
 /// 转发线程退出 → Disconnected → 消费者自然收尾，语义不变。
 fn relay_lines<R: Read + Send + 'static>(
     reader: R,
-    tx: std::sync::mpsc::Sender<std::io::Result<String>>,
+    tx: std::sync::mpsc::SyncSender<std::io::Result<String>>,
 ) {
     std::thread::spawn(move || {
         let br = BufReader::new(reader);
@@ -527,7 +536,8 @@ pub fn lines_with_first_byte_hedged<T>(
     const POLL: Duration = Duration::from_millis(20);
     let hedge_delay = Duration::from_millis(hedge_delay_ms.clamp(1000, 8000));
     let started = Instant::now();
-    let (tx1, rx1) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    let (tx1, rx1) =
+        std::sync::mpsc::sync_channel::<std::io::Result<String>>(RELAY_CHANNEL_CAP);
     relay_lines(primary, tx1);
     // 主/对冲两侧各自持一个读错误槽：胜者槽随 RaceOutcome 带出，败者槽
     // 随竞速 Drop（败者死亡已由 primary_failed/hedge_failed 记账，不缺观测）
@@ -576,7 +586,8 @@ pub fn lines_with_first_byte_hedged<T>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(FirstByteFail::Timeout),
         };
     };
-    let (tx2, rx2) = std::sync::mpsc::channel::<std::io::Result<String>>();
+    let (tx2, rx2) =
+        std::sync::mpsc::sync_channel::<std::io::Result<String>>(RELAY_CHANNEL_CAP);
     relay_lines(backup, tx2);
 
     // 阶段二：竞速。主请求维持原 10s 上限（started+FIRST_BYTE_TIMEOUT），
@@ -1322,7 +1333,7 @@ mod tests {
     fn relay_lines_exits_on_persistent_read_error() {
         // issue #164：恒错误 reader 下转发线程必须有限步退出（不 break 则
         // Err → send → Err → … 全速空转，与吞 Err 的消费者互相泵错误）
-        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<String>>(RELAY_CHANNEL_CAP);
         relay_lines(AlwaysErrRead, tx);
         let (lines, errs) = wait_relay_disconnected(&rx);
         assert_eq!(lines, 0, "读错误 reader 不应产出行");
@@ -1333,7 +1344,7 @@ mod tests {
     fn relay_lines_exits_after_midstream_cut() {
         // 流中途掐断（先产出再恒 Err）：错误转发一次后线程退出 →
         // Disconnected，chain_rest / InterruptibleLines 折叠 EOF 自然收尾
-        let (tx, rx) = std::sync::mpsc::channel::<std::io::Result<String>>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<String>>(RELAY_CHANNEL_CAP);
         relay_lines(CutAfterFirstRead { n: 0 }, tx);
         let (lines, errs) = wait_relay_disconnected(&rx);
         assert_eq!(lines, 2, "掐断前产出的行应已转发（数据行 + 尾随空行）");

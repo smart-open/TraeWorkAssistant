@@ -440,6 +440,12 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         "qoder_pool_status" => to_json(api_server_cmd::qoder_pool_status()),
         "buddy_ai_pool_status" => to_json(api_server_cmd::buddy_ai_pool_status()),
         "codearts_pool_status" => to_json(api_server_cmd::codearts_pool_status()),
+        // 模型级冷却快照（issue #289，资源总览可观测）：冷却中的模型、剩余秒数、
+        // 成因（queued 上游排队限流 / server 上游 5xx / timeout 首字超时）与最近
+        // 探测时刻。进程级内存态，重启清零；无冷却返回 []
+        "api_server_model_cooldowns" => {
+            to_json(api_server_cmd::api_server_model_cooldowns())
+        }
         // CodeArts 模型目录同步（阶段2；同步调用，返回入目录模型数）
         "codearts_catalog_sync" => {
             api_server_cmd::codearts_catalog_sync(state).and_then(to_json)

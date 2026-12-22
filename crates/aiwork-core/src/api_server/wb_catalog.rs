@@ -873,10 +873,25 @@ pub fn fetch_and_replace(
     let body: Value = match req.call() {
         Ok(r) => r.into_json().map_err(|e| format!("目录响应解析失败: {e}"))?,
         Err(ureq::Error::Status(code, r)) => {
-            // 诊断增强：附响应体摘要，区分 401/403 鉴权拒绝与端点变更
+            // 诊断增强：附响应体摘要，区分 401/403 鉴权拒绝与端点变更。
+            // 同时带上实际出站的 uid/区域（脱敏只记前缀与长度）——401 的两类
+            // 常见根因（token 过期 / X-User-Id 用了本地池键）只看状态码无法区分，
+            // 带上出站身份可直接判定，不必再靠抓包复现。
             let text = r.into_string().unwrap_or_default();
             let excerpt: String = text.chars().take(200).collect();
-            return Err(format!("目录接口 HTTP {code}: body 摘要: {excerpt}"));
+            let uid_hint = if uid.is_empty() {
+                "<空>".to_string()
+            } else if uid.starts_with("wb-") {
+                // 本地池键形态：绝不可能是上游 X-User-Id
+                format!("{uid}(疑似本地池键，非上游 uid！)")
+            } else {
+                format!("{}…(len={})", uid.chars().take(8).collect::<String>(), uid.chars().count())
+            };
+            return Err(format!(
+                "目录接口 HTTP {code}: body 摘要: {excerpt} [出站: uid={uid_hint} region={} domain={}]",
+                if global_region { "global" } else { "cn" },
+                if domain.is_empty() { "<空>" } else { domain }
+            ));
         }
         Err(e) => return Err(format!("目录请求失败: {e}")),
     };

@@ -1456,7 +1456,8 @@ fn synth_choice(completion: &Value) -> (Value, Value) {
     (choice, message)
 }
 
-/// 上游 finish_reason → OpenAI 流式收尾帧语义（stop / tool_calls）
+/// 上游 finish_reason → OpenAI 流式收尾帧语义（stop / tool_calls / length /
+/// content_filter 透传）
 fn synth_finish_stream(choice: &Value, message: &Value) -> &'static str {
     let has_tool_calls = message
         .get("tool_calls")
@@ -1467,6 +1468,11 @@ fn synth_finish_stream(choice: &Value, message: &Value) -> &'static str {
     } else {
         match choice.get("finish_reason").and_then(|f| f.as_str()) {
             Some("tool_calls") | Some("function_call") => "tool_calls",
+            // issue #280 回提：截断/过滤语义透传，不再压缩成 stop——伪流式收尾
+            // 与非流式聚合出口同口径：length 触发客户端续写、content_filter
+            // 保留过滤语义（Anthropic 出口经 finish_to_stop 映射 max_tokens/refusal）
+            Some("length") => "length",
+            Some("content_filter") => "content_filter",
             _ => "stop",
         }
     }
@@ -1497,6 +1503,22 @@ fn synth_openai(
         return;
     }
     let (choice, message) = synth_choice(completion);
+    // T5.3/F-62 补漏（issue #285）：思考链帧必须先于正文下发。此前 synth_openai
+    // 只投影 content/tool_calls，聚合 completion（sse::aggregate 已提取 reasoning_content）
+    // 里的思考段被整段丢弃——伪流式开启时客户端只看到正文，表现为「深度思考不生效」。
+    // 切片粒度与正文一致（512 字符），顺序与真实流式（reasoning 先于 content/tool_calls）
+    // 及 Anthropic 侧 thinking block 投影口径一致
+    if let Some(t) = message
+        .get("reasoning_content")
+        .and_then(|c| c.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        for piece in chunk_chars(t) {
+            if !send_data(tx, &chunk(json!({ "reasoning_content": piece }), Value::Null)) {
+                return;
+            }
+        }
+    }
     let tool_calls = message
         .get("tool_calls")
         .and_then(|t| t.as_array())
@@ -1721,6 +1743,27 @@ fn synth_responses(
             "item": item,
         })) {
             return;
+        }
+        // 思考增量（512 切片多帧，审查 #285：与 message 文本增量口径一致；
+        // item 全文已随 added/done 下发，delta 补齐 Responses 规范的增量事件语义）
+        if item.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
+            if let Some(text) = item
+                .pointer("/content/0/text")
+                .and_then(|t| t.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                for piece in chunk_chars(text) {
+                    if !send("response.reasoning_text.delta", &json!({
+                        "type": "response.reasoning_text.delta",
+                        "item_id": item.get("id").cloned().unwrap_or(json!("")),
+                        "output_index": i,
+                        "content_index": 0,
+                        "delta": piece,
+                    })) {
+                        return;
+                    }
+                }
+            }
         }
         // message 文本增量（512 切片多帧）
         if item.get("type").and_then(|v| v.as_str()) == Some("message") {
@@ -4070,6 +4113,23 @@ pub async fn wb_tool_exec_chat(
                     "output_index": i,
                     "item": item,
                 }));
+                // reasoning 思考增量（整段一次，审查 #285：与该循环 message
+                // 整段一次的口径一致；item 全文已随 added/done 下发）
+                if item.get("type").and_then(|v| v.as_str()) == Some("reasoning") {
+                    if let Some(text) = item
+                        .pointer("/content/0/text")
+                        .and_then(|t| t.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        send("response.reasoning_text.delta", &json!({
+                            "type": "response.reasoning_text.delta",
+                            "item_id": item.get("id").cloned().unwrap_or(json!("")),
+                            "output_index": i,
+                            "content_index": 0,
+                            "delta": text,
+                        }));
+                    }
+                }
                 // message 文本增量（整段一次下发，聚合投影无逐 token 流）
                 if item.get("type").and_then(|v| v.as_str()) == Some("message") {
                     if let Some(text) = item
@@ -4379,6 +4439,124 @@ mod tests {
             "收口不得带 message_delta（stop_reason 无错误枚举，严格 SDK 拒验）：{f4}"
         );
         assert!(rx3.try_recv().is_err(), "Anthropic 臂应恰好两包");
+    }
+
+    // ==================== issue #285/#280 回提：伪流式思考链与截断语义回归 ====================
+
+    /// 伪流式帧收集辅助（issue #285 回归用）：跑 synth 闭包 → 收帧 → 解析 data JSON
+    fn collect_synth_frames(f: impl FnOnce(&SseTx)) -> Vec<Value> {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(256);
+        f(&tx);
+        drop(tx);
+        let mut datas = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            let text = String::from_utf8_lossy(&frame.unwrap()).to_string();
+            for line in text.lines() {
+                if let Some(d) = line.strip_prefix("data: ") {
+                    if let Ok(v) = serde_json::from_str::<Value>(d) {
+                        datas.push(v);
+                    }
+                }
+            }
+        }
+        datas
+    }
+
+    /// T5.3/F-62 回归（issue #285）：思考链（reasoning_content）必须先于正文切片下发，
+    /// 此前 synth_openai 只投影 content/tool_calls，聚合结果的 reasoning_content
+    /// 被整段丢弃，伪流式开关开启时客户端看不到任何思考过程
+    #[test]
+    fn synth_openai_emits_reasoning_before_content() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想一步",
+                                     "content": "答案"}}],
+            "usage": null,
+        });
+        let datas = collect_synth_frames(|tx| {
+            synth_openai(tx, &completion, "cid3", "gpt-test");
+        });
+        let rc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["reasoning_content"] == json!("先想一步"))
+            .expect("必须有 reasoning_content 帧");
+        let content_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["content"] == json!("答案"))
+            .expect("必须有 content 帧");
+        assert!(rc_pos < content_pos, "思考帧必须先于正文帧: {datas:?}");
+    }
+
+    /// T5.3/F-62 回归（issue #285）：reasoning + tool_calls 组合（深度思考模型驱动
+    /// 编码代理最常见的伪流式载荷），思考帧必须先于 tool_calls 帧下发——该顺序
+    /// 仅由分支位置保证，须测试锁定防止后续重构移动 reasoning 下发位置
+    #[test]
+    fn synth_openai_reasoning_precedes_tool_calls() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant",
+                                     "reasoning_content": "先想再调工具",
+                                     "content": "",
+                                     "tool_calls": [{"index": 0, "id": "call_r", "type": "function",
+                                                     "function": {"name": "shell", "arguments": "{}"}}]}}],
+            "usage": null,
+        });
+        let datas = collect_synth_frames(|tx| {
+            synth_openai(tx, &completion, "cid4", "gpt-test");
+        });
+        let rc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["reasoning_content"] == json!("先想再调工具"))
+            .expect("必须有 reasoning_content 帧");
+        let tc_pos = datas
+            .iter()
+            .position(|d| d["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("必须有 tool_calls 帧");
+        assert!(rc_pos < tc_pos, "思考帧必须先于 tool_calls 帧: {datas:?}");
+    }
+
+    /// synth_finish_stream 四态映射：length / content_filter 透传不再压缩成 stop，
+    /// tool_calls / stop 保持既有映射；词表外非标值维持缺省 stop
+    #[test]
+    fn synth_finish_stream_passthrough_truncation_semantics() {
+        let plain_msg = json!({"role": "assistant", "content": "文"});
+        for (upstream, expect) in [
+            ("length", "length"),
+            ("content_filter", "content_filter"),
+            ("tool_calls", "tool_calls"),
+            ("stop", "stop"),
+        ] {
+            let choice = json!({"index": 0, "finish_reason": upstream});
+            assert_eq!(
+                synth_finish_stream(&choice, &plain_msg),
+                expect,
+                "finish_reason={upstream} 必须映射 {expect}"
+            );
+        }
+        let choice = json!({"index": 0, "finish_reason": "weird"});
+        assert_eq!(synth_finish_stream(&choice, &plain_msg), "stop", "词表外值维持缺省 stop");
+    }
+
+    /// 端到端：聚合结果 finish_reason="length"（安静 EOF 半截截断，wb_sse::aggregate
+    /// 新口径）经 synth_openai 伪流式投影，收尾帧必须携带 length 触发客户端续写，
+    /// 不得压缩成 stop
+    #[test]
+    fn synth_openai_passthrough_length_finish_reason() {
+        let completion = json!({
+            "choices": [{"index": 0, "finish_reason": "length",
+                         "message": {"role": "assistant", "content": "半截"}}],
+            "usage": null,
+        });
+        let frames = collect_synth_frames(|tx| {
+            synth_openai(tx, &completion, "cid6", "gpt-test");
+        });
+        let finish = frames
+            .iter()
+            .find(|d| d["choices"][0]["finish_reason"].is_string())
+            .expect("必须有收尾帧");
+        assert_eq!(finish["choices"][0]["finish_reason"], json!("length"));
     }
 
     #[test]

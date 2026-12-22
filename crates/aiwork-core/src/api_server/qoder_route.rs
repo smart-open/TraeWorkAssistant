@@ -67,17 +67,32 @@ fn safe_lock<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
 
 // ==================== 模型级冷却（审查修复，镜像 wb_route::model_cooldowns） ====================
 
-/// Qoder 模型级冷却表：model → (冷却截止时刻, 连续失败次数)。排队/超限类错误
-/// （ErrMeta 分类 Queued）是模型级现象（换账号同样排队），与账号无关，故进程级
-/// 静态表语义等价；挂 ApiSharedState 需改 server.rs（他人负责），静态 OnceLock
-/// 最小改动。失败次数仅由 Server 渐进冷却维护（issue #90 修复①），成功即随
-/// 条目清除。
+/// 冷却归因（issue #289）：最近一次记入冷却的上游错误形态 + 摘要 + 时刻。
+/// 429 文案与资源总览冷却态据此区分「上游排队/限流饱和」与「上游 5xx 异常」
+/// 与「首字超时」，用户不再对着裸 429 猜工具是否坏了。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CooldownAttribution {
+    /// 成因：queued（上游排队/限流，模型级现象换号无效）/ server（上游 5xx）/
+    /// timeout（首字超时竞速失败）
+    pub kind: &'static str,
+    /// 摘要（上游 code/msg 截断或固定说明）
+    pub detail: String,
+    /// 记入时刻（UTC+8，与 app 日志同区）
+    pub at: String,
+}
+
+/// Qoder 模型级冷却表：model → (冷却截止时刻, 连续失败次数, 最近归因)。排队/超限
+/// 类错误（ErrMeta 分类 Queued）是模型级现象（换账号同样排队），与账号无关，故
+/// 进程级静态表语义等价；挂 ApiSharedState 需改 server.rs（他人负责），静态
+/// OnceLock 最小改动。失败次数仅由 Server 渐进冷却维护（issue #90 修复①），
+/// 成功即随条目清除。归因随最近一次 note 更新（issue #289）。
 /// 备忘（审查 G6）：键为裸 model 名、无区域前缀，v1 恒 CN 区解析无歧义；
 /// 接线 Global 区时需加区域前缀（如 "global:{model}"）。表不做主动回收，
 /// 残留条目随冷却窗口自然过期，重启即清零。
-static QODER_MODEL_COOLDOWNS: OnceLock<Mutex<HashMap<String, (Instant, u32)>>> = OnceLock::new();
+static QODER_MODEL_COOLDOWNS: OnceLock<Mutex<HashMap<String, (Instant, u32, Option<CooldownAttribution>)>>> =
+    OnceLock::new();
 
-fn cooldown_map() -> &'static Mutex<HashMap<String, (Instant, u32)>> {
+fn cooldown_map() -> &'static Mutex<HashMap<String, (Instant, u32, Option<CooldownAttribution>)>> {
     QODER_MODEL_COOLDOWNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -91,26 +106,39 @@ const SERVER_COOLDOWN_MAX_SECS: u64 = 600;
 /// 审查修复：此前写死 4（30<<4=480），上限常量 600 永远触不到，注释与实际值自相矛盾
 const SERVER_COOLDOWN_MAX_SHIFT: u32 = 5;
 
+/// issue #289：归因摘要截断——上游 msg 可能很长（多行/含信封细节），进冷却表/
+/// 429 响应体/快照前统一截到 160 字符，防止响应体膨胀与长尾内存驻留
+fn trunc_attr_detail(s: &str) -> String {
+    s.chars().take(160).collect()
+}
+
 /// 记录模型级冷却：按本次排队退避时长（已钳制）设定截止时刻，保留既有连续
-/// 失败计数（排队退避与 Server 渐进冷却共用一张表）。冷却窗口内后续请求由
-/// dispatch 健康预检快速回退（多源）/显式 429（单源），执行路径跳过同号退避，
-/// 不再每请求空转 5s×3~30s×3。
+/// 失败计数（排队退避与 Server 渐进冷却共用一张表），并更新最近归因（#289）。
+/// 冷却窗口内后续请求由 dispatch 健康预检快速回退（多源）/显式 429（单源），
+/// 执行路径跳过同号退避，不再每请求空转 5s×3~30s×3。
 /// 备忘（审查 G6）：键为裸 model 名、无区域前缀（v1 恒 CN 区）；接线 Global
 /// 区时需加区域前缀，见 QODER_MODEL_COOLDOWNS 定义处备忘。
-fn note_model_cooldown(model: &str, secs: u64) {
+fn note_model_cooldown(model: &str, secs: u64, attribution: CooldownAttribution) {
     cooldown_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(model.to_string())
         // 取较大者：既有 Server 渐进冷却窗口（可能远长于排队建议值）不得被
         // 本次建议值缩短（issue #90 修复①配套语义，queued_cooldown 测试固化）
-        .and_modify(|(until, _)| {
+        .and_modify(|(until, _, attr)| {
             let candidate = Instant::now() + Duration::from_secs(secs);
             if candidate > *until {
                 *until = candidate;
             }
+            *attr = Some(attribution.clone());
         })
-        .or_insert_with(|| (Instant::now() + Duration::from_secs(secs), 0));
+        .or_insert_with(|| {
+            (
+                Instant::now() + Duration::from_secs(secs),
+                0,
+                Some(attribution),
+            )
+        });
 }
 
 /// Server 类错误（上游 5xx / 业务 504「上游服务异常」）模型级渐进冷却
@@ -120,12 +148,23 @@ fn note_model_cooldown(model: &str, secs: u64) {
 /// 调用次数递增，5 账号一次请求即可把窗口推到 480s，把「跨片段渐进」放大成
 /// 「单请求轮换放大」，恢复探测被拉长到 8 分钟。按片段计数后：同请求内换号
 /// （窗口未过期）不递增，探测节奏 = 冷却窗口（30s→60s→…→10min），成功即清。
-fn note_model_server_cooldown(model: &str) {
+/// issue #289：kind 区分成因——"server"（5xx/业务 504）/"timeout"（首字超时
+/// 竞速双败）/FP 收尾的 "server"（非指纹主导的混合失败），归因随条目落库，
+/// 429 文案与总览卡片据此区分；窗口递增/封顶逻辑不受 kind 影响。
+fn note_model_server_cooldown(model: &str, kind: &'static str) {
+    let attribution = CooldownAttribution {
+        kind,
+        detail: match kind {
+            "timeout" => "上游首字超时（竞速双败/首字等待超限）".to_string(),
+            _ => "上游 5xx/业务 504（上游服务异常）".to_string(),
+        },
+        at: now_cn_timestamp(),
+    };
     cooldown_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry(model.to_string())
-        .and_modify(|(until, fails)| {
+        .and_modify(|(until, fails, attr)| {
             // 既有窗口已过期 = 新一次失败片段 → 递增；未过期 = 同片段内的
             // 换号/并发失败，保持既有截止时刻。
             //
@@ -142,6 +181,7 @@ fn note_model_server_cooldown(model: &str) {
                         *until = cand;
                     }
                 }
+                *attr = Some(attribution.clone());
                 return;
             }
             *fails = fails.saturating_add(1);
@@ -152,11 +192,13 @@ fn note_model_server_cooldown(model: &str) {
                 << (*fails).saturating_sub(1).min(SERVER_COOLDOWN_MAX_SHIFT))
             .min(SERVER_COOLDOWN_MAX_SECS);
             *until = Instant::now() + Duration::from_secs(delay);
+            *attr = Some(attribution.clone());
         })
         .or_insert_with(|| {
             (
                 Instant::now() + Duration::from_secs(SERVER_COOLDOWN_BASE_SECS),
                 1,
+                Some(attribution),
             )
         });
 }
@@ -171,6 +213,54 @@ pub fn model_cooling_remaining_secs(model: &str) -> Option<u64> {
     } else {
         Some(left.as_secs())
     }
+}
+
+/// issue #289：模型冷却最近归因（仅在冷却有效期内返回）。dispatch ModelCooling
+/// 429 文案与资源总览冷却态据此展示「上游排队/5xx/首字超时」成因与时刻。
+pub fn model_cooling_attribution(model: &str) -> Option<CooldownAttribution> {
+    let map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    let (until, _, attr) = map.get(model)?;
+    if until.saturating_duration_since(Instant::now()).is_zero() {
+        return None;
+    }
+    attr.clone()
+}
+
+/// issue #289：全部模型冷却快照（资源总览可观测）——返回冷却有效期内的条目：
+/// (model, 剩余秒数, 成因 kind, 摘要, 时刻)。Qoder 冷却表为进程级静态（OnceLock），
+/// 无需运行时句柄，服务未运行时残留条目随窗口自然过期；前端定时轮询渲染。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelCooldownSnapshot {
+    pub model: String,
+    pub remaining_secs: u64,
+    pub kind: String,
+    pub detail: String,
+    pub at: String,
+}
+
+pub fn model_cooldown_snapshots() -> Vec<ModelCooldownSnapshot> {
+    let now = Instant::now();
+    let map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.iter()
+        .filter_map(|(model, (until, _, attr))| {
+            let left = until.saturating_duration_since(now);
+            if left.is_zero() {
+                return None;
+            }
+            let attr = attr.clone().unwrap_or(CooldownAttribution {
+                kind: "unknown",
+                detail: "早期条目无归因记录".to_string(),
+                at: String::new(),
+            });
+            Some(ModelCooldownSnapshot {
+                model: model.clone(),
+                remaining_secs: left.as_secs(),
+                kind: attr.kind.to_string(),
+                detail: attr.detail,
+                at: attr.at,
+            })
+        })
+        .collect()
 }
 
 /// 请求成功后清除该模型冷却（同 wb_route::clear_model_failure 语义）；连续
@@ -996,7 +1086,7 @@ pub(crate) fn run_qoder_stream(
             // 仅非指纹主导（真 5xx/超时占多数）才补记冷却，让后续请求走预检
             // 快速失败/跨池回退，不再重演整轮轮换（issue #156）
             if exhaust_tag != "CHANNEL_FINGERPRINT_BLOCK" {
-                note_model_server_cooldown(model);
+                note_model_server_cooldown(model, "server");
             }
             state.logger.log_request(
                 "qoder", "POST", "/v1/chat/completions", model, true, 503, "none",
@@ -1285,7 +1375,7 @@ pub(crate) fn run_qoder_stream(
                             // 端先报 Timeout(4028)（issue 贴图），且一次慢响应毒化
                             // 整池。补模型级冷却后，后续请求走 dispatch 预检快速
                             // 失败/跨池回退，不再重演整轮轮换
-                            note_model_server_cooldown(model);
+                            note_model_server_cooldown(model, "timeout");
                             self_noted_server_cooldown = true; // M2：本请求自记，放行继续轮换
                             break;
                         }
@@ -1443,7 +1533,17 @@ pub(crate) fn run_qoder_stream(
                                         {
                                             break;
                                         }
-                                        note_model_cooldown(model, secs);
+                                        note_model_cooldown(
+                                            model,
+                                            secs,
+                                            CooldownAttribution {
+                                                kind: "queued",
+                                                detail: trunc_attr_detail(&format!(
+                                                    "上游排队/限流（code={code} msg={msg}）"
+                                                )),
+                                                at: now_cn_timestamp(),
+                                            },
+                                        );
                                         queue_same += 1;
                                         if !sleep_interruptible(Duration::from_secs(secs), Some(tx)) {
                                             // 审查 M5：断连为请求终局，补记失败终态用量
@@ -1474,7 +1574,7 @@ pub(crate) fn run_qoder_stream(
                                     // 模型级渐进冷却——仅在内容未流出时记账（sent_any=true
                                     // 说明模型实际在服务，尾部错误帧不代表模型故障）
                                     if kind == UpstreamKind::Server && !sent_any {
-                                        note_model_server_cooldown(model);
+                                        note_model_server_cooldown(model, "server");
                                         self_noted_server_cooldown = true; // M2：本请求自记
                                     }
                                     // issue #90 修复②：last_error 带模型名 + 时刻（此前只有
@@ -1643,7 +1743,18 @@ pub(crate) fn run_qoder_stream(
                                 {
                                     break;
                                 }
-                                note_model_cooldown(model, secs);
+                                note_model_cooldown(
+                                    model,
+                                    secs,
+                                    CooldownAttribution {
+                                        kind: "queued",
+                                        detail: trunc_attr_detail(&format!(
+                                            "上游排队/限流（status={status} msg={}）",
+                                            classified.message
+                                        )),
+                                        at: now_cn_timestamp(),
+                                    },
+                                );
                                 queue_same += 1;
                                 if !sleep_interruptible(Duration::from_secs(secs), Some(tx)) {
                                     return; // 客户端断连：提前退出
@@ -1663,7 +1774,7 @@ pub(crate) fn run_qoder_stream(
                             // 渐进冷却——否则 504 只逐账号轮换硬打，dispatch 预检
                             // 永不触发跨池回退（issue #90 主诉场景）
                             if classified.kind == UpstreamKind::Server {
-                                note_model_server_cooldown(model);
+                                note_model_server_cooldown(model, "server");
                                 self_noted_server_cooldown = true; // M2：本请求自记
                             }
                             *safe_lock(&state.last_error) = Some(format!(
@@ -1885,7 +1996,7 @@ pub async fn qoder_aggregate_chat(
                 // 拦截）时模型本身可用，不记 Server 冷却——冷却误伤且跨池回退拦不住
                 // 同指纹；仅非指纹主导（真 5xx/超时占多数）补记，后续请求预检快速失败
                 if exhaust_tag != "CHANNEL_FINGERPRINT_BLOCK" {
-                    note_model_server_cooldown(&model);
+                    note_model_server_cooldown(&model, "server");
                 }
                 // issue #158 P1：池级指纹拦截短记忆（对齐流式/trae/buddy 池）——
                 // 空完成主导（指纹拦截）才标记，TTL 600s 内同池新请求激进清洗起步
@@ -2098,7 +2209,7 @@ pub async fn qoder_aggregate_chat(
                                 // 补记模型级 Server 冷却——只 note 账号时，后续请求
                                 // 仍逐账号重演 10s 首字等待；补模型级冷却后走
                                 // dispatch 预检快速失败/跨池回退
-                                note_model_server_cooldown(&model);
+                                note_model_server_cooldown(&model, "timeout");
                                 self_noted_server_cooldown = true; // M2：本请求自记
                                 break;
                             }
@@ -2255,7 +2366,17 @@ pub async fn qoder_aggregate_chat(
                                             {
                                                 break;
                                             }
-                                            note_model_cooldown(&model, secs);
+                                            note_model_cooldown(
+                                                &model,
+                                                secs,
+                                                CooldownAttribution {
+                                                    kind: "queued",
+                                                    detail: trunc_attr_detail(&format!(
+                                                        "上游排队/限流（code={code} msg={msg}）"
+                                                    )),
+                                                    at: now_cn_timestamp(),
+                                                },
+                                            );
                                             queue_same += 1;
                                             // 统一走 sleep_interruptible(None)（移植 7883d1c）：
                                             // 分段等待封装统一，语义等同整段 sleep
@@ -2275,7 +2396,7 @@ pub async fn qoder_aggregate_chat(
                                         }
                                         // issue #90 修复①：同流式分支（非流式无部分流出概念）
                                         if kind == UpstreamKind::Server {
-                                            note_model_server_cooldown(&model);
+                                            note_model_server_cooldown(&model, "server");
                                             self_noted_server_cooldown = true; // M2：本请求自记
                                         }
                                     }
@@ -2371,7 +2492,18 @@ pub async fn qoder_aggregate_chat(
                                     {
                                         break;
                                     }
-                                    note_model_cooldown(&model, secs);
+                                    note_model_cooldown(
+                                        &model,
+                                        secs,
+                                        CooldownAttribution {
+                                            kind: "queued",
+                                            detail: trunc_attr_detail(&format!(
+                                                "上游排队/限流（status={status} msg={}）",
+                                                classified.message
+                                            )),
+                                            at: now_cn_timestamp(),
+                                        },
+                                    );
                                     queue_same += 1;
                                     // 统一走 sleep_interruptible(None)：分段等待封装统一
                                     sleep_interruptible(Duration::from_secs(secs), None);
@@ -2388,7 +2520,7 @@ pub async fn qoder_aggregate_chat(
                                 }
                                 // issue #90 修复①：同流式 HTTP 分支（5xx 换号前记模型级冷却）
                                 if classified.kind == UpstreamKind::Server {
-                                    note_model_server_cooldown(&model);
+                                    note_model_server_cooldown(&model, "server");
                                     self_noted_server_cooldown = true; // M2：本请求自记
                                 }
                                 *safe_lock(&state.last_error) = Some(format!(
@@ -2554,15 +2686,15 @@ mod tests {
         );
         assert!(model_cooling_remaining_secs(&model).is_none());
         // 片段 1：基准 30s
-        note_model_server_cooldown(&model);
+        note_model_server_cooldown(&model, "server");
         let r1 = model_cooling_remaining_secs(&model).unwrap();
         assert!(r1 > 28 && r1 <= 30, "首次失败应为 30s 基准，实际 {r1}");
         // 同片段内连续记账（一次请求逐账号换号场景，窗口未过期）：
         // 不递增片段数，窗口仅延长（剩余仍 ≈30s，绝不翻倍）
         for _ in 0..4 {
-            note_model_server_cooldown(&model);
+            note_model_server_cooldown(&model, "server");
         }
-        let (_, fails) = *cooldown_map()
+        let (_, fails, _) = *cooldown_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&model)
@@ -2572,8 +2704,11 @@ mod tests {
         cooldown_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(model.clone(), (Instant::now() - Duration::from_secs(1), 1));
-        note_model_server_cooldown(&model);
+            .insert(
+                model.clone(),
+                (Instant::now() - Duration::from_secs(1), 1, None),
+            );
+        note_model_server_cooldown(&model, "server");
         let r2 = model_cooling_remaining_secs(&model).unwrap();
         assert!(r2 > 55 && r2 <= 60, "过期后新片段应翻倍至 60s，实际 {r2}");
         // 连续失败片段至封顶：窗口恒 ≤ 600s
@@ -2582,13 +2717,16 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&model)
-                .copied()
+                .cloned()
                 .unwrap();
             cooldown_map()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(model.clone(), (Instant::now() - Duration::from_secs(1), cur.1));
-            note_model_server_cooldown(&model);
+                .insert(
+                    model.clone(),
+                    (Instant::now() - Duration::from_secs(1), cur.1, cur.2),
+                );
+            note_model_server_cooldown(&model, "server");
         }
         let capped = model_cooling_remaining_secs(&model).unwrap();
         assert!(capped <= SERVER_COOLDOWN_MAX_SECS, "冷却窗口应封顶 600s，实际 {capped}");
@@ -2607,11 +2745,19 @@ mod tests {
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         // 两次 Server 失败 → 窗口 60s
-        note_model_server_cooldown(&model);
-        note_model_server_cooldown(&model);
+        note_model_server_cooldown(&model, "server");
+        note_model_server_cooldown(&model, "server");
         let before = model_cooling_remaining_secs(&model).unwrap();
         // 排队退避建议 5s：不得把 60s 窗口缩短
-        note_model_cooldown(&model, 5);
+        note_model_cooldown(
+            &model,
+            5,
+            CooldownAttribution {
+                kind: "queued",
+                detail: "test".to_string(),
+                at: now_cn_timestamp(),
+            },
+        );
         let after = model_cooling_remaining_secs(&model).unwrap();
         assert!(
             after >= before.saturating_sub(1),
@@ -2631,14 +2777,22 @@ mod tests {
             SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         // 排队退避先落条目：fails = 0、窗口 5s
-        note_model_cooldown(&model, 5);
+        note_model_cooldown(
+            &model,
+            5,
+            CooldownAttribution {
+                kind: "queued",
+                detail: "test".to_string(),
+                at: now_cn_timestamp(),
+            },
+        );
         // Server 失败（移植 7883d1c）：fails=0 的排队短窗不足以覆盖 5xx——
         // 窗口抬到基准 30s 但不递增计数（同片段语义）；也不得下溢
         // （曾为 `*fails - 1`：debug panic / release 冷却被错误推到上限）
-        note_model_server_cooldown(&model);
+        note_model_server_cooldown(&model, "server");
         let r = model_cooling_remaining_secs(&model).unwrap();
         assert!(r > 28 && r <= 30, "fails=0 排队短窗应被 Server 失败抬到基准 30s，实际 {r}");
-        let (_, fails) = *cooldown_map()
+        let (_, fails, _) = *cooldown_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&model)
@@ -2648,10 +2802,57 @@ mod tests {
         cooldown_map()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(model.clone(), (Instant::now() - Duration::from_secs(1), 0));
-        note_model_server_cooldown(&model);
+            .insert(
+                model.clone(),
+                (Instant::now() - Duration::from_secs(1), 0, None),
+            );
+        note_model_server_cooldown(&model, "server");
         let r2 = model_cooling_remaining_secs(&model).unwrap();
         assert!(r2 > 28 && r2 <= 30, "fails=0 → 过期后新片段取 30s 基准，实际 {r2}");
+        clear_model_cooldown(&model);
+    }
+
+    /// issue #289：冷却归因随 note 更新、随窗口过期失效——note_model_cooldown
+    /// （queued）与 note_model_server_cooldown（server）各自落归因；同条目交叉
+    /// note 时归因取最近写入者；窗口到期后 model_cooling_attribution 返回 None
+    #[test]
+    fn cooldown_attribution_tracks_latest_note_and_expires() {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let model = format!(
+            "t289-attr-{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(model_cooling_attribution(&model).is_none());
+        // queued 归因
+        note_model_cooldown(
+            &model,
+            30,
+            CooldownAttribution {
+                kind: "queued",
+                detail: "上游排队/限流（code=10605）".to_string(),
+                at: "2026-12-22 12:00:00".to_string(),
+            },
+        );
+        let a = model_cooling_attribution(&model).expect("冷却期内应返回归因");
+        assert_eq!(a.kind, "queued");
+        assert!(a.detail.contains("10605"));
+        assert_eq!(a.at, "2026-12-22 12:00:00");
+        // server 归因覆盖（同条目最近写入者）
+        note_model_server_cooldown(&model, "server");
+        let a2 = model_cooling_attribution(&model).unwrap();
+        assert_eq!(a2.kind, "server");
+        // 窗口人为过期：归因随冷却失效
+        cooldown_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&model)
+            .unwrap()
+            .0 = Instant::now() - Duration::from_secs(1);
+        assert!(
+            model_cooling_remaining_secs(&model).is_none(),
+            "过期后无冷却"
+        );
+        assert!(model_cooling_attribution(&model).is_none(), "过期后归因不可见");
         clear_model_cooldown(&model);
     }
 

@@ -578,6 +578,17 @@ fn append_results(state: &AppState, events: &[Value]) {
         if let Some(r) = ev.get("reward").filter(|r| !r.is_null()) {
             rec["reward"] = r.clone();
         }
+        // 失败记录行显式 permanent 字段（M16 回提配套）：刷新路径按 RefreshFail
+        // 类型在事件产出点定格，下游不再按 message 子串反推。同时落结构化归因
+        // fail_kind=permanent_auth（对齐 qoder/codearts 口径），随机签到
+        // is_day_permanent_failure 直接判型；success/already 不设字段
+        if ev.get("status").and_then(Value::as_str) == Some("fail") {
+            let perm = ev.get("permanent").and_then(Value::as_bool).unwrap_or(false);
+            rec["permanent"] = json!(perm);
+            if perm {
+                rec["fail_kind"] = json!("permanent_auth");
+            }
+        }
         // 待入账记录（issue #180）：存 pending 标记 + 签到前余额，供 T+1 差值回填
         if ev.get("reward_pending").and_then(Value::as_bool) == Some(true) {
             rec["reward_pending"] = json!(true);
@@ -650,6 +661,28 @@ fn backfill_pending_reward(
 }
 
 // ── 签到主流程 ─────────────────────────────────────────────────────────────
+
+/// 刷新失败 → 是否凭证级永久失效（重新登录才可解）：仅 Auth（refresh 接口 4xx/401/
+/// 403 明确拒绝）与 NoRefreshToken（无刷新令牌，永不自愈）归永久；Network（含 5xx/
+/// 超时/断网）/BadResponse/Busy 属瞬时失败，保留当日重试窗口。刷新路径的永久性
+/// 归类走本类型判定，替代下游对错误文案的子串反推（M16 回提配套）。
+pub(crate) fn refresh_fail_permanent(f: Option<&wb_common::RefreshFail>) -> bool {
+    matches!(
+        f,
+        Some(wb_common::RefreshFail::Auth) | Some(wb_common::RefreshFail::NoRefreshToken)
+    )
+}
+
+/// WB 失败事件 → 当日永久失败判定：显式 `permanent` 字段优先（刷新路径按
+/// RefreshFail 类型在事件产出点定格，下游不再依赖 message 子串反推）；缺字段
+/// 回退 message 子串口径（兼容旧事件与非刷新类错误，不扩大改动面）。
+pub(crate) fn event_permanent(e: &Value) -> bool {
+    if let Some(p) = e.get("permanent").and_then(Value::as_bool) {
+        return p;
+    }
+    let m = e.get("message").and_then(Value::as_str).unwrap_or("");
+    m.contains("需重新登录") || m.contains("无可用凭证")
+}
 
 /// 凭证缺失失败事件（issue #153 修复 2 回归收口）。vault_down 为 vault 暂态
 /// 故障，必须携带显式 `permanent: false`——调度器 `is_permanent_failure` 以
@@ -751,10 +784,7 @@ fn process_account(state: &AppState, agent: &ureq::Agent, acct: &Value, opts: &C
                 // 2026-11-21 审查修复（对齐下方 with_retry M16 口径）：瞬时失败（Network/
                 // BadResponse/Busy）文案不得含「需重新登录」——is_permanent_failure 无结构化
                 // 字段时退化文案匹配会把瞬时刷新失败固化成「当日已跑」放弃重试
-                let auth_dead = matches!(
-                    fail_reason,
-                    Some(wb_common::RefreshFail::Auth) | Some(wb_common::RefreshFail::NoRefreshToken)
-                );
+                let auth_dead = refresh_fail_permanent(fail_reason.as_ref());
                 if auth_dead {
                     // issue #118：透传上游 error/error_description，便于区分会话失效与账号封禁
                     let mut reason = format!("签到 refresh 失败: {message}");
@@ -876,8 +906,13 @@ fn process_account(state: &AppState, agent: &ureq::Agent, acct: &Value, opts: &C
         );
     }
     let mut ev = json!({ "user_id": aid, "name": base_ev["name"], "status": status_txt, "message": message });
+    // 5ab953b4 对齐：全部 fail 事件显式携带 permanent（业务失败缺省 false）——
+    // 否则调度器 is_permanent_failure 对无字段事件退化 message 子串匹配，上游
+    // 回显文案恰含「需重新登录/无可用凭证」字样时会被误判当日永久失败
     if let Some(p) = permanent_ev {
         ev["permanent"] = json!(p);
+    } else if status_txt == "fail" {
+        ev["permanent"] = json!(false);
     }
     if let Some(r) = reward {
         ev["reward"] = json!(r);
@@ -983,10 +1018,7 @@ where
         // 登录态问题（前者标 needs_relogin，后者无 rt 永不自愈同样标记，审查 #11）；
         // Network/BadResponse/Busy 属瞬时失败（下次调度自然重试），如实报瞬时失败，
         // 不再渲染成「登录态失效」误导用户去重登
-        let auth_dead = matches!(
-            fail_reason,
-            Some(wb_common::RefreshFail::Auth) | Some(wb_common::RefreshFail::NoRefreshToken)
-        );
+        let auth_dead = refresh_fail_permanent(fail_reason.as_ref());
         if auth_dead {
             // issue #118：透传上游错误细节，便于区分会话失效与账号封禁
             let mut reason = format!("refresh 失败: {msg}");
@@ -1502,7 +1534,7 @@ pub fn run_growth_round(state: &AppState, flags: &GrowthOpts, uids: &[String], e
             ]);
             emit(&json!({
                 "type": "growth", "index": i + 1, "user_id": aid, "name": name,
-                "status": "fail", "message": "需重新登录，已跳过",
+                "status": "fail", "permanent": true, "message": "需重新登录，已跳过",
             }));
             continue;
         }
@@ -1551,6 +1583,46 @@ mod wb_checkin_tests {
     use super::*;
 
     // ── issue #210：旅行三态判定 ──
+
+    // ── 5ab953b4：刷新失败永久性显式判定（M16 回提配套回归）──
+
+    #[test]
+    fn transient_refresh_failures_are_not_permanent() {
+        use wb_common::RefreshFail;
+        assert!(!refresh_fail_permanent(Some(&RefreshFail::Network)), "网络故障/5xx/超时属瞬时失败，应保留重试");
+        assert!(!refresh_fail_permanent(Some(&RefreshFail::BadResponse)), "响应结构异常属瞬时失败，应保留重试");
+        assert!(!refresh_fail_permanent(Some(&RefreshFail::Busy)), "他方进程刷新中属瞬时竞争，应保留重试");
+        assert!(!refresh_fail_permanent(None), "无类型信息默认可重试");
+    }
+
+    #[test]
+    fn auth_dead_refresh_failures_are_permanent() {
+        use wb_common::RefreshFail;
+        assert!(refresh_fail_permanent(Some(&RefreshFail::Auth)), "refresh 接口 4xx 拒绝 = 凭证级失效");
+        assert!(refresh_fail_permanent(Some(&RefreshFail::NoRefreshToken)), "无刷新令牌无法自愈，需重新登录");
+    }
+
+    #[test]
+    fn event_permanent_prefers_explicit_field_over_message() {
+        // 瞬时刷新失败事件：permanent=false；文案可含上游细节（hint 有「重新登录」
+        // 字样但不含子串口径词），显式字段优先 → 判可重试
+        let transient = json!({
+            "status": "fail", "permanent": false,
+            "message": "刷新暂时失败（网络/响应异常或他方进程刷新中），稍后自动重试；上游: invalid_grant（服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复）",
+        });
+        assert!(!event_permanent(&transient), "瞬时刷新失败不得凭文案判永久");
+        // 刷新接口明确 401/403 拒绝事件：permanent=true → 永久
+        let dead = json!({"status": "fail", "permanent": true, "message": "登录态失效且刷新失败，需重新登录"});
+        assert!(event_permanent(&dead));
+        // 字段与子串冲突时以字段为准（子串仅兜底）
+        let conflict = json!({"status": "fail", "permanent": false, "message": "需重新登录，已跳过"});
+        assert!(!event_permanent(&conflict), "显式字段优先于文案子串");
+        // 旧事件（无 permanent 字段）回退子串口径：凭证级失效 → 永久（既有口径不回归）
+        assert!(event_permanent(&json!({"status": "fail", "message": "需重新登录，已跳过"})));
+        assert!(event_permanent(&json!({"status": "fail", "message": "无可用凭证（no_credential）"})));
+        // 旧事件普通业务失败 → 可重试
+        assert!(!event_permanent(&json!({"status": "fail", "message": "网络不可达: head 失败"})));
+    }
 
     #[test]
     fn deep_travel_dig_finds_fields_wrapped_in_business_containers() {

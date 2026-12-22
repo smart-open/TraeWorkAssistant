@@ -8,7 +8,7 @@ import { withMinDelay } from '../../lib/delay';
 import { copyText } from '../../lib/clipboard';
 import { buildModelCopySnippet } from '../../components/api/clientExamples';
 import { gatewayBaseUrl } from '../../lib/gateway';
-import { PoolHealthBadges } from '../../components/api/PoolHealthBadges';
+import { PoolHealthBadges, rfc3339ToUnixSecs } from '../../components/api/PoolHealthBadges';
 import type {
   ApiPoolFile,
   CodeartsAccountView,
@@ -64,9 +64,12 @@ export default function CodeArtsApiService() {
   // 在位」→ 追加 poolReserveReset 真清除（pool_set 的 None = 保留原值语义下清空
   // 输入永远清不掉 DB 旧值）
   const loadedCaReserveRef = useRef<number | null>(null);
-  // 池快照乱序守卫：loadPool 与保存回读共用单调序号，后启动者使在途者失效
-  //（Buddy 页 M-3 同款；两路结果乱序 resolve 时旧快照不得覆盖新快照）
-  const refreshSeqRef = useRef(0);
+  // 池快照序号（审查修复③，双守卫）：loadPool 与保存回读两路 poolFile 写者共用
+  // poolLoadSeq 时间轴，每次发起自增，仅最新发起者可写——回读发起晚于 poolSet
+  // 落库必新于在途加载快照（自增即令其过期），堵「旧快照晚到覆盖新值」；
+  // poolSaveSeq 单独约束保存回读：被后续保存取代的回读不得落池
+  const poolLoadSeq = useRef(0);
+  const poolSaveSeq = useRef(0);
   const [poolFile, setPoolFile] = useState<ApiPoolFile | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
@@ -228,11 +231,11 @@ export default function CodeArtsApiService() {
 
   const loadPool = async (manual = false) => {
     setRefreshingPool(true);
-    const seq = ++refreshSeqRef.current;
+    const seq = ++poolLoadSeq.current;
     try {
       const pool = await withMinDelay(api.apiServer.poolList());
       // 乱序守卫：期间有更新的 loadPool/保存回读启动则本次作废（finally 照常收尾）
-      if (seq !== refreshSeqRef.current) return;
+      if (seq !== poolLoadSeq.current) return;
       setPoolFile(pool);
       setEnabledUids(new Set(pool.codearts_enabled_uids ?? []));
       setPoolGroups(new Set(pool.codearts_group_ids ?? []));
@@ -256,9 +259,11 @@ export default function CodeArtsApiService() {
         .catch(() => {});
     } catch {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
-      if (manual) toast('error', '加载账号池失败，请重试');
+      // （过期请求不弹：已被更新加载/保存回读取代的失败属背景噪声）
+      if (manual && seq === poolLoadSeq.current) toast('error', '加载账号池失败，请重试');
     } finally {
-      setRefreshingPool(false);
+      // 仅当前序号才收 refreshingPool（过期请求早退时不抢最新请求的进行中态）
+      if (seq === poolLoadSeq.current) setRefreshingPool(false);
     }
   };
 
@@ -381,18 +386,26 @@ export default function CodeArtsApiService() {
       // 必须在上方 ref=编辑态 之后执行（对抗审查修复：回读在前会被编辑态覆盖，
       // M-3 防误清他端值在本页失效；对齐 Buddy 页先本地后回读顺序，回读最后写入
       // 收敛 DB 真值。try/catch 吞错：回读失败不阻塞保存结果，下次刷新自愈）
+      // 序号守卫（审查修复③，双守卫）：回读发起即自增 poolLoadSeq——在途手动
+      // 加载的快照发起早于 poolSet 落库，晚于回读 resolve 时不得用旧快照覆盖
+      // 落库后真值；poolSaveSeq 保证仅最新一次保存的回读可落池
+      const lseq = ++poolLoadSeq.current;
+      const sseq = ++poolSaveSeq.current;
       try {
-        // 回读纳 refreshSeqRef 守卫：与并发 loadPool 乱序 resolve 时旧快照不得
-        // 覆盖新快照（poolFile 是下次保存整包 payload 的来源）；乱序丢弃后由
-        // 下次带守卫的 loadPool 自愈
-        const rseq = ++refreshSeqRef.current;
         const pf = await api.apiServer.poolList();
-        if (rseq === refreshSeqRef.current) {
+        if (lseq === poolLoadSeq.current && sseq === poolSaveSeq.current) {
           setPoolFile(pf);
           loadedCaReserveRef.current = pf.codearts_reserve_credits ?? null;
         }
       } catch {
         /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      } finally {
+        // 审查修复（loading 永挂，对齐 ApiService 页）：回读发起即令在途
+        // loadPool 过期，其 finally 守卫（seq!==current 不收口）会跳过收
+        // refreshingPool——若回读是最新发起者且无人再触发 loadPool（刷新按钮
+        // 已被 refreshingPool 禁用），进行中态永挂；此处「回读仍是最新发起者」
+        // 时兜底收口（已被更新的加载取代时不抢，交给最新者收口）
+        if (lseq === poolLoadSeq.current) setRefreshingPool(false);
       }
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
@@ -760,7 +773,11 @@ export default function CodeArtsApiService() {
                           </span>
                         )}
                         {/* 运行时健康徽标：禁用/积分耗尽/冷却原因/零积分/在途·就绪 */}
-                        <PoolHealthBadges s={poolItem} running={running} />
+                        <PoolHealthBadges
+                          s={poolItem}
+                          running={running}
+                          creditsFetchedAt={rfc3339ToUnixSecs(a.credits_fetched_at)}
+                        />
                       </div>
                     </label>
                   );

@@ -938,6 +938,27 @@ pub fn workbuddy_accounts_import(state: &AppState, payload: serde_json::Value) -
     }))
 }
 
+// ── API 网关 WB 上游取号（T2.1）───────────────────────────────────────────
+
+/// 按池键（wb-xxxx 工具侧 id）反查上游真实用户 id（X-User-Id 用）。
+///
+/// WB 账号的身份有两层：池键 `id`（wb-<sha256 前12位>，本地稳定键，用于 token
+/// store / 白名单 / 指纹）与上游 `uid`（如 729e4cf4-…，真正的 X-User-Id）。
+/// 请求上游时必须用后者；用池键会被 APISIX 判 invalid_token（目录接口 401）。
+/// 缺 uid 的旧条目返回 None，调用侧退回原值。
+pub(crate) fn wb_upstream_uid_of(data_dir: &std::path::Path, pool_key: &str) -> Option<String> {
+    // 直读 wb_accounts 表（不经 AppState）：调用方 cmd / 调度器两条路径都只有
+    // data_dir/state，避免为此把 AppState 穿透进 wb_catalog_sync_impl
+    let pool: WbPool =
+        serde_json::from_value(crate::store::docs::wb_pool_load(&crate::store::db(data_dir)))
+            .unwrap_or_default();
+    pool.accounts
+        .iter()
+        .find(|a| a.id == pool_key)
+        .map(|a| a.uid.trim().to_string())
+        .filter(|u| !u.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -973,6 +994,53 @@ mod tests {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(format!(r#"{{"sub":"u-1","iss":"{iss}"}}"#).as_bytes());
         format!("aaa.{payload}.bbb")
+    }
+
+    /// 回归（目录同步 401）：wb_upstream_uid_of 必须按池键反查到上游真 uid，
+    /// 而不是把池键（wb-xxxx）当 X-User-Id 发上游。此前 wb_catalog_sync_impl
+    /// 直接拿 WbSyncAccount.uid（= 池键）当 uid，APISIX 判 invalid_token →
+    /// 模型目录永远同步失败，而同一 token 的积分刷新（走 effective_creds 取
+    /// 真 uid）却正常。缺 uid 的旧条目返回 None，调用侧退回原值（行为不变）。
+    #[test]
+    fn wb_upstream_uid_of_maps_pool_key_to_real_uid() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-uid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pool = WbPool {
+            accounts: vec![
+                WorkBuddyAccount {
+                    id: "wb-cbec8f8cdb81".into(),
+                    uid: "729e4cf4-cf98-411e-bbc3-9141d6e9c6a6".into(),
+                    ..Default::default()
+                },
+                WorkBuddyAccount {
+                    // 缺 uid 的旧条目：反查应返回 None 而不是空串
+                    id: "wb-legacy000000".into(),
+                    uid: "   ".into(),
+                    ..Default::default()
+                },
+            ],
+        };
+        let v = serde_json::to_value(&pool).unwrap();
+        crate::store::docs::wb_pool_save(&crate::store::db(&dir), &v).unwrap();
+
+        assert_eq!(
+            super::wb_upstream_uid_of(&dir, "wb-cbec8f8cdb81").as_deref(),
+            Some("729e4cf4-cf98-411e-bbc3-9141d6e9c6a6"),
+            "池键必须映射到上游真 uid"
+        );
+        assert_eq!(super::wb_upstream_uid_of(&dir, "wb-legacy000000"), None);
+        assert_eq!(super::wb_upstream_uid_of(&dir, "wb-不存在"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// §4.7 国际凭证判定：domain 真源命中 / JWT iss 兜底命中 / CN 形态放行

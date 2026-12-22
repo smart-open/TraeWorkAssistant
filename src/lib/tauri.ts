@@ -69,6 +69,7 @@ import type {
   SanitizeTier,
   PseudoStreamSwitches,
   RetryBudgets,
+  ModelCooldownSnapshot,
   TagView,
   TraeExpiredEntsResult,
   TraeLongContextView,
@@ -746,6 +747,10 @@ export const api = {
     buddyAiPoolStatus: () => invoke<PoolStatus[]>('buddy_ai_pool_status'),
     /** CodeArts（华为云码道）池实时状态 */
     codeArtsPoolStatus: () => invoke<PoolStatus[]>('codearts_pool_status'),
+    /** 模型级冷却快照（issue #289，资源总览可观测）：冷却中的模型、剩余秒数、
+     * 成因（queued 上游排队限流 / server 上游 5xx / timeout 首字超时）与最近探测
+     * 时刻。进程级内存态，重启清零；无冷却返回 [] */
+    modelCooldowns: () => invoke<ModelCooldownSnapshot[]>('api_server_model_cooldowns'),
     /** 手动同步 Qoder 模型目录（复用每日调度任务入口；返回采纳模型数） */
     qoderCatalogSync: () => invoke<number>('api_qoder_catalog_sync'),
     /** 手动同步 CodeArts 模型目录（复用每日调度任务入口；返回采纳模型数） */

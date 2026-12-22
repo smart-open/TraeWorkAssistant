@@ -702,6 +702,14 @@ pub fn codearts_pool_status() -> Vec<PoolStatus> {
     }
 }
 
+/// issue #289：模型级冷却快照（资源总览可观测）——当前冷却中的模型、剩余秒数、
+/// 成因（queued 上游排队限流 / server 上游 5xx / timeout 首字超时）与最近探测
+/// 时刻。冷却表为进程级内存态（重启清零、不落盘），快照直接读静态表，服务未
+/// 运行时残留条目随窗口自然过期，无需运行时判空。
+pub fn api_server_model_cooldowns() -> Vec<crate::api_server::qoder_route::ModelCooldownSnapshot> {
+    crate::api_server::qoder_route::model_cooldown_snapshots()
+}
+
 /// 手动同步 CodeArts 模型目录（资源调度页「立即同步」按钮；与 scheduler/CLI 同款）。
 pub fn codearts_catalog_sync(state: &AppState) -> Result<usize, String> {
     let out = crate::tasks::codearts_catalog::run_task(state)?;
@@ -1450,15 +1458,31 @@ pub async fn api_models_sync(state: &AppState) -> Result<Vec<models_sync::ModelO
 }
 
 /// WB 上游模型目录同步实现（手动同步命令与调度器 wb-catalog-sync 共用）：
-/// 取首个含凭证的 WB 账号拉取并替换目录；无凭证账号时 Err（调度侧转为静默跳过）
+/// 取首个可反查到真上游 uid 的账号拉取并替换目录；空列表时 Err（调度侧据此转静默跳过不计失败）
 pub(crate) fn wb_catalog_sync_impl(state: &AppState) -> Result<usize, String> {
     let accounts = crate::api_server::runtime::wb_upstream_accounts(state);
-    let acct = accounts
-        .first()
-        .ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
+    // uid 必须换成上游真实用户 id（X-User-Id 头）：WbSyncAccount.uid 是池键，
+    // 对 WB 账号而言是工具侧哈希 id（wb-xxxx），直接发上游会被 APISIX 判
+    // invalid_token → 目录接口恒 401。积分路径（wb_credits → effective_creds）
+    // 取的是账号池条目的真 uid，同一 token 正常，这正是「积分能刷新、模型目录
+    // 永远同步失败」的差异来源。此处按池键反查真 uid，并顺延选号：首个账号
+    // 若为缺真 uid 的旧条目（反查 None），直接用它仍恒 401，故顺延到第一个
+    // 能反查到真 uid 的账号。全部反查失败时退回首账号原值——旧数据/异常态
+    // 不引入新的同步失败面，行为与修复前一致（401 诊断会标注「疑似本地池键」）。
+    let chosen = accounts.iter().find_map(|a| {
+        crate::commands::workbuddy::wb_upstream_uid_of(&state.data_dir, &a.uid)
+            .map(|real| (a, real))
+    });
+    let (acct, upstream_uid) = match chosen {
+        Some(pair) => pair,
+        None => {
+            let a = accounts.first().ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
+            (a, a.uid.clone())
+        }
+    };
     crate::api_server::wb_catalog::fetch_and_replace(
         &state.data_dir,
-        &acct.uid,
+        &upstream_uid,
         &acct.token,
         &acct.domain,
         &acct.enterprise_id,
@@ -1467,24 +1491,15 @@ pub(crate) fn wb_catalog_sync_impl(state: &AppState) -> Result<usize, String> {
 }
 
 /// 从 WB 上游模型目录接口同步 wb_model_catalog.json（T5.1/F-37，动态替换；
-/// 网关启动时已自动做一次，此命令供手动刷新）。取任一含凭证的 WB 账号。
+/// 网关启动时已自动做一次，此命令供手动刷新）。与调度器 wb-catalog-sync 共用
+/// wb_catalog_sync_impl（真 uid 反查 + 顺延选号，80aa03aa/37f3d30b 修复两入口
+/// 必须同源——此前手动入口内联旧逻辑仍发池键恒 401，与定时路径行为分叉）。
 pub async fn api_wb_catalog_sync(state: &AppState) -> Result<usize, String> {
     // 阻塞网络请求放入阻塞线程池，避免卡住异步运行时
-    let data_dir = state.data_dir.clone();
-    let accounts = crate::api_server::runtime::wb_upstream_accounts(state);
-    tokio::task::spawn_blocking(move || {
-        let acct = accounts.first().ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
-        crate::api_server::wb_catalog::fetch_and_replace(
-            &data_dir,
-            &acct.uid,
-            &acct.token,
-            &acct.domain,
-            &acct.enterprise_id,
-            acct.global_region,
-        )
-    })
-    .await
-    .map_err(|e| format!("同步任务执行失败: {e}"))?
+    let state2 = state.clone();
+    tokio::task::spawn_blocking(move || wb_catalog_sync_impl(&state2))
+        .await
+        .map_err(|e| format!("同步任务执行失败: {e}"))?
 }
 
 /// 列出 wb_model_catalog.json 中的 WB 模型（Buddy API 服务页展示模型 id/倍率/档位）
