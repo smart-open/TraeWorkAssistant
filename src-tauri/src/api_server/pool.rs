@@ -1599,7 +1599,15 @@ impl ApiPool {
     pub fn note_error_retry_after(&self, uid: &str, kind: ErrKind, retry_after: Option<u64>) {
         if kind == ErrKind::SoftRate {
             if let Some(secs) = retry_after {
-                self.note_error_until(uid, kind, Some(now_ts() + secs.max(1) as i64));
+                // 源头钳制 + saturating_add（2026-12 审查，防畸形超大 Retry-After）：
+                // 裸加法 debug 下 overflow panic（请求线程死亡）、release 回绕负值
+                // 语义反转；上限对齐 note_error_short/clamp_unfreeze 的 7d 口径，
+                // 正常值行为不变（[now+60s, now+7d] 钳制仍由 note_error_until 兜底）
+                self.note_error_until(
+                    uid,
+                    kind,
+                    Some(now_ts().saturating_add(secs.max(1).min(7 * 24 * 3600) as i64)),
+                );
                 return;
             }
         }

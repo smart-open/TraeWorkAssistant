@@ -375,25 +375,6 @@ pub(crate) fn vault_key_io_err(op: &str, path: &Path, e: std::io::Error) -> Stri
     format!("{op} vault 密钥失败: {e}")
 }
 
-/// 同一错误消息只落一次日志（issue #153 修复 3）：vault 故障期 ns_get 会被
-/// 每账号每次 ensure_fresh 高频触发，相同失败原因会把 app_log 刷爆——进程内
-/// 按消息去重，仅首条落盘；不同消息（不同 key/不同故障）各自首条仍落。
-/// 去重键拼入 data_dir（审查修复）：多 data_dir 场景（便携多目录/单测并行）
-/// 各自独立去重，首个目录的失败不再吞掉其他目录的同文本日志
-fn log_once(data_dir: &Path, msg: &str) {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    let key = format!("{}|{msg}", data_dir.display());
-    if seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key)
-    {
-        crate::fs_utils::app_log(data_dir, msg);
-    }
-}
-
 /// 读取（或首次生成）受保护的主密码（per-data_dir：主密码落 `<data_dir>/conf/`）。
 /// 平台分派收口 `platform::secret`（F-75 M0-0.4）——
 /// Windows 走 `conf/vault_key.bin` 双格式自适应（issue #139：`V2:`+64hex 文本优先、
@@ -590,8 +571,9 @@ fn with_open<T>(
             // 他进程重写过快照：缓存的是陈旧 client，缺他进程新写的键。
             // 丢弃重开（读侧也重载——陈旧读会让 ensure_fresh 拿到已消耗的
             // refresh_token，与写侧覆盖同等致命）
-            log_once(
+            crate::fs_utils::app_log_once(
                 data_dir,
+                &format!("{}|snapshot-reload", data_dir.display()),
                 "[vault] 快照已被其他进程更新，缓存已重载（检测到多进程并发访问 vault）",
             );
             *entry = None;
@@ -711,7 +693,18 @@ pub fn ns_get(data_dir: &Path, ns: &str, key: &str) -> Option<serde_json::Value>
         }
     })
     .inspect_err(|e| {
-        log_once(data_dir, &format!("[vault] ns_get {ns}:{key} 失败: {e}"));
+        // 去重 key 拼错误归类（审查 Low 修复）：同 ns:key 先后出现不同错误时
+        // 各留首条（对齐原 log_once「同消息同 key」语义），而非吞掉错误变化
+        let e_kind = match e {
+            e if e.contains("os error") || e.contains("IO") => "io",
+            e if e.contains("解析") || e.contains("格式") => "parse",
+            _ => "other",
+        };
+        crate::fs_utils::app_log_once(
+            data_dir,
+            &format!("{}|ns_get|{ns}|{key}|{e_kind}", data_dir.display()),
+            &format!("[vault] ns_get {ns}:{key} 失败: {e}"),
+        );
     })
     .ok()
     .flatten()
@@ -801,8 +794,10 @@ pub fn doubao_captured_get(data_dir: &Path) -> Option<serde_json::Value> {
                     "vault: 豆包抓包凭证已从旧 ns doubao/captured 搬迁至 doubao_captured/credentials",
                 );
             }
-            Err(e) => log_once(
+            Err(e) => crate::fs_utils::app_log_once(
                 data_dir,
+                // 去重 key 拼错误归类（审查 Low 修复）：不同错误文本各留首条
+                &format!("{}|vault|migrate|{}", data_dir.display(), if e.contains("锁") { "lock" } else { "other" }),
                 &format!("vault: 豆包抓包凭证旧 ns 搬迁失败（保留旧条目，下次读取重试）: {e}"),
             ),
         }

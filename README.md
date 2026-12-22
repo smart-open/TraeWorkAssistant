@@ -6,7 +6,7 @@
 
 **Windows / macOS 桌面端 + Docker Web 版** 多账号签到与管理一站式工作台
 
-![Version](https://img.shields.io/badge/version-3.9.13-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tauri](https://img.shields.io/badge/Tauri-2-orange) ![React](https://img.shields.io/badge/React-18-61dafb) ![Rust](https://img.shields.io/badge/Rust-1.85+-de3502) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Docker-lightgrey)
+![Version](https://img.shields.io/badge/version-3.9.14-blue) ![License](https://img.shields.io/badge/license-MIT-green) ![Tauri](https://img.shields.io/badge/Tauri-2-orange) ![React](https://img.shields.io/badge/React-18-61dafb) ![Rust](https://img.shields.io/badge/Rust-1.90+-de3502) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Docker-lightgrey)
 
 **GitHub**：[github.com/smart-open](https://github.com/smart-open) · **个人博客**：[blog.sopenai.cn](https://blog.sopenai.cn/)
 
@@ -183,7 +183,7 @@ flowchart LR
 
 ## 开发
 
-前置：Node.js 18+、Rust 1.85+（`Cargo.toml` rust-version）、WebView2 Runtime、VS Build Tools (C++)
+前置：Node.js 18+、Rust 1.90+（`Cargo.toml` rust-version，tauri 2.12 起）、WebView2 Runtime、VS Build Tools (C++)
 
 ```powershell
 npm install

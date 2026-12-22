@@ -234,6 +234,10 @@ export default function ApiService() {
   // 轮询序号（审查 P2 竞态防护）：3s 轮询响应慢于间隔时两轮并发，后发先至的
   // 陈旧响应会覆盖新状态——仅当本轮仍是最新发起时才写 state
   const refreshSeq = useRef(0);
+  // 池快照序号（审查修复④）：loadPool 与保存回读两路 poolFile 写者共用独立时间轴
+  // （与 refreshSeq 的状态轮询互不相干），每次发起自增，仅最新发起者可写——堵
+  // 「旧快照晚到覆盖新值」（含保存回读与手动刷新交错）
+  const poolLoadSeq = useRef(0);
   const refreshStatus = useCallback(async () => {
     const seq = ++refreshSeq.current;
     try {
@@ -262,9 +266,12 @@ export default function ApiService() {
   }, [status?.running, refreshStatus]);
 
   const loadPool = async (manual = false) => {
+    const seq = ++poolLoadSeq.current;
     setRefreshingPool(true);
     try {
       const pool = await withMinDelay(api.apiServer.poolList());
+      // 过期加载早退（序号守卫）：新加载已发起，旧快照不得覆盖新数据
+      if (seq !== poolLoadSeq.current) return;
       setPoolFile(pool);
       setEnabledUids(new Set(pool.enabled_uids));
       setPoolGroups(new Set(pool.group_ids ?? []));
@@ -288,7 +295,8 @@ export default function ApiService() {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
       if (manual) toast('error', '加载账号池失败，请重试');
     } finally {
-      setRefreshingPool(false);
+      // 仅当前序号才收 refreshingPool（过期请求早退时不抢最新请求的进行中态）
+      if (seq === poolLoadSeq.current) setRefreshingPool(false);
     }
   };
 
@@ -398,17 +406,6 @@ export default function ApiService() {
           traeReserveCredits,
         }),
       );
-      // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款；docker 批审查 M-3 同点合并去重）：
-      // 保存成功后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存
-      // 原样回传会静默覆盖他端配置；显式值快照以回读真值覆盖（回读失败保持原样，
-      // 不阻塞保存结果，下次刷新自愈）
-      try {
-        const pf = await api.apiServer.poolList();
-        setPoolFile(pf);
-        setTraeReserveExplicit(pf.trae_reserve_credits ?? null);
-      } catch {
-        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
-      }
       // 保留积分显式值快照同步：保存成功后编辑态即落库真值（原实现漏更新，
       // 清空后显示链回落到旧显式值快照，与新落库值不一致直到下次刷新）
       if (traeReserveCredits !== null) {
@@ -425,6 +422,27 @@ export default function ApiService() {
         } catch (err) {
           toast('error', `清除保留积分显式值失败（其余配置已保存）：${String(err)}`);
         }
+      }
+      // 保存成功后回读池文件快照（docker 批审查修复，H-3/M-3 同款）：页面常驻期间
+      // 他端改过池配置（含 *_reserve_credits 显式值）时，本页旧快照下次保存会原样
+      // 回传覆盖——回读保鲜 poolFile 并同步显式值快照（防下次「编辑态 null」保存
+      // 误触发 poolReserveReset 清掉他端新值；try/catch 吞错：回读失败不阻塞保存
+      // 结果，下次刷新自愈）
+      // 序号守卫（审查修复④）：回读发起即自增 poolLoadSeq——在途手动加载的快照
+      // 发起早于 poolSet 落库，晚于回读 resolve 时不得用旧快照覆盖落库后真值
+      const seq = ++poolLoadSeq.current;
+      try {
+        const pf = await api.apiServer.poolList();
+        if (seq === poolLoadSeq.current) {
+          setPoolFile(pf);
+          setTraeReserveExplicit(pf.trae_reserve_credits ?? null);
+          // 回读接管刷新收口（审查修复，对齐 BuddyAi 页范式）：本序号自增已令
+          // 在途 loadPool 过期，其 finally 守卫不再清 refreshingPool，由本回读负责
+          setRefreshingPool(false);
+        }
+      } catch {
+        if (seq === poolLoadSeq.current) setRefreshingPool(false);
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
       toast('success', `账号池已更新（Trae 池${traeEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
     } catch (err) {
@@ -712,7 +730,7 @@ export default function ApiService() {
                 <button
                   className="btn-ghost flex items-center gap-1 text-xs"
                   onClick={() => void savePool()}
-                  disabled={savingPool}
+                  disabled={savingPool || reserveResetSaving}
                   title="保存账号池"
                 >
                   <Save size={13} className={savingPool ? 'animate-pulse' : ''} />
@@ -890,6 +908,7 @@ export default function ApiService() {
                           s={poolItem}
                           running={running}
                           tokenInvalid={a.refresh_token_invalid}
+                          creditsFetchedAt={a.credits_fetched_at ?? null}
                         />
                       </div>
                     </label>

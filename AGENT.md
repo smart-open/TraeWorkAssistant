@@ -1,4 +1,4 @@
-# AGENT.md — AI Work 助手 (ai-work-assistant) v3.9.13
+# AGENT.md — AI Work 助手 (ai-work-assistant) v3.9.14
 
 > 项目级别速查手册。给后续会话（人或 AI）秒接上下文用。任何会改契约的提交请同步更新本文档。
 > 注：品牌已由 Trae Work Assistant 迁移为 **AI Work 助手（ai-work-assistant）**，本机仓库目录暂为 `trae-work-assistant`，后续可整体重命名。
@@ -151,6 +151,7 @@ ai-work-assistant/
 | 设备 | `device_reset(userId)` | 删 `device_map.json[ uid ]` |
 | JWT | `jwt_parse(jwt)` / `refresh_jwt(userId)` | 解析 / 自动刷新（需 refresh_token） |
 | API | `api_server_start()` / `api_server_stop()` / `api_server_status()` | API 网关启停（端口/默认模型由设置页提供；鉴权统一走 API Keys 列表） |
+| API | `api_server_model_cooldowns()` → `ModelCooldownSnapshot[]` | Qoder 池模型级冷却快照（issue #289，资源总览冷却态卡片）：冷却中模型 / 剩余秒数 / 成因（queued 上游排队限流 / server 上游 5xx / timeout 首字超时 / unknown 早期条目）/ 最近探测摘要与时刻。进程级内存态（重启清零、不落盘），窗口到期条目自动消失；无冷却返回 []（3.9.14 起） |
 | API | `pool_list` / `pool_set` / `pool_status` | 账号池管理；`pool_set` 扩展 `strategy`（expire_first/credit_first/random/**weighted/p2c**）/ `group_ids` / `wb_enabled`（T2.1 WB 上游开关）/ `wb_default_thinking`（T5.3）/ `wb_tool_exec`（T5.5，默认开）/ `wb_bg_downgrade`（T5.6③）/ `qoder_enabled`（p3-3 Qoder 上游开关，默认关，Qoder 环境配置页·网关上游）/ `qoder_hedge_threshold_ms`（F-80-余 v2 Qoder 对冲阈值，默认 8000，0=关）/ `qoder_sticky_enabled`（F-80-余 v2 Qoder 会话粘性，默认关）/ `trae_enabled`（Trae 池开关，默认开，Trae 资源调度页）；**per-pool 调度参数八参（三池不共享，None=保留原值；旧共用参数 `account_concurrency_limit` / `pool_sticky_ttl_secs` 已退役——存量迁移仅 Buddy 池沿用旧共享值：读取侧检测 Buddy 新字段缺失且旧字段存在时回填（`load_pool_file_with_legacy_migration` 纯函数幂等，pool_set 保存后落盘固化），Trae/Qoder 池直接落默认值 1/300/1800，serde 忽略旧 JSON 键）**：`trae_account_concurrency_limit` + `trae_pool_sticky_ttl_secs` + `trae_sticky_ttl_secs` + `trae_hedge_threshold_ms`（Trae 池参数含竞速对冲阈值默认 8000/0=关，Trae 资源调度页）/ `wb_account_concurrency_limit` + `wb_pool_sticky_ttl_secs`（+ 既有 `wb_sticky_ttl_secs`，Buddy 资源调度页）/ `qoder_account_concurrency_limit` + `qoder_pool_sticky_ttl_secs` + `qoder_sticky_ttl_secs`（Qoder 资源调度页）——保存即热应用（三池 set_concurrency_limit / 三份池粘性 TTL 原子量 / 三 sticky store 各自 set_explicit_ttl）；未传字段保留原值；三池三页各自管理自己的开关与参数 |
 | API | `api_debug_toggle` / `api_debug_status` | API 请求日志开关 |
 | API | `api_models_list()` / `api_models_sync()` | 模型列表读取（data/api_models.json）/ 官网同步（不消耗积分，最多试 3 账号） |
@@ -456,7 +457,7 @@ ai-work-assistant/
 ## 14. 已知约束
 
 - 仅 Windows（代理证书安装 + MachineGuid 重置只在 Windows 验证）。
-- **PowerShell 运行时依赖已移除**：切换/保存/备份/恢复/保活全链路由 `switcher` 模块进程内直调（仅 Windows，sysinfo 0.33 锁定版——0.38+ 需 rustc 1.88 超出项目 MSRV 1.85）。
+- **PowerShell 运行时依赖已移除**：切换/保存/备份/恢复/保活全链路由 `switcher` 模块进程内直调（仅 Windows，sysinfo 0.33 锁定版；tauri 2.12.7 抬 MSRV 至 1.90 后 0.38+ 的 rustc 1.88 门槛已不构成约束，锁版理由为最小修复面）。
 - **环境检测零子进程（2026-10-07）**：版本号直读 PE 版本资源（`pe_version.rs`，按 mtime+size 缓存，读不到才回退 powershell）、运行态走 `switcher::proc::any_running`（sysinfo 快照 + 2s TTL）、`app_locate` 兜底两级（注册表/进程）带 3s TTL——切换板块时概览页与顶栏会重复探测，缓存即为此设计。**注意：关闭/强杀轮询（`commands/process.rs`、`switcher::proc::list_procs`）需实时快照，勿接入上述缓存。**
 - **Buddy 积分 SWR 语义（2026-10-08）**：`workbuddy_credits_fetch` 在非 `fresh` 且缓存过期时返回旧值 + `refreshing:true`，刷新转入后台线程（同刻仅一轮，日志 `[wb-credits] 后台刷新完成…`）；`stale:true` 仍**专指** F-59「刷新失败回退」，两者勿混用；前端按 `refreshing` 决定是否重取（`BuddyOverview`）。
 - `profiles_dir` 路径为 `data_dir.join("data").join("profiles")`，注意 `data/` 子目录。

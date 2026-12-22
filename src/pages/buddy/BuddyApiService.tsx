@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Save, Coins, ToggleLeft, Activity, Gauge } from 'lucide-react';
 import PageHeader from '../../components/PageHeader';
 import { Badge, Spinner, StatCard } from '../../components/ui';
-import { PoolHealthBadges } from '../../components/api/PoolHealthBadges';
+import { PoolHealthBadges, rfc3339ToUnixSecs } from '../../components/api/PoolHealthBadges';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
@@ -188,11 +188,16 @@ export default function BuddyApiService() {
   });
   // 伪流式回读序号门控（macos_main 合并审查 Medium，与 BuddyAiApiService 同法）
   const pseudoSeqRef = useRef(0);
+  // refresh 序号守卫（保存回读与用户点刷新/挂载 effect 并发时序保护，对齐
+  // BuddyAi/Qoder 页范式）：保存成功后的池快照回读发起即自增，仅最新发起者可写
+  // state——旧 refresh 晚到不得覆盖落库后真值
+  const refreshSeqRef = useRef(0);
   // 模型目录定时同步配置（wb_catalog_sync_enabled/hhmm 存 app Settings，独立部分保存）
   const [catSync, setCatSync] = useState({ enabled: true, hhmm: '05:45' });
   const [savingCatSync, setSavingCatSync] = useState(false);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     try {
       const [st, pf, accs, cat, wbp, wbg, unified, tags] = await Promise.all([
@@ -205,6 +210,9 @@ export default function BuddyApiService() {
         api.apiServer.unifiedModels().catch(() => []),
         api.tags.list().catch(() => [] as TagView[]),
       ]);
+      // 过期响应丢弃（序号守卫，对齐 BuddyAi/Qoder 页范式）：保存回读自增
+      // refreshSeqRef 后，在途旧 refresh 晚到不得整包覆盖落库后真值
+      if (seq !== refreshSeqRef.current) return;
       setStatus(st);
       setTagDefs(tags);
       setPool(pf);
@@ -254,7 +262,8 @@ export default function BuddyApiService() {
     } catch (err) {
       pushToast('error', `读取资源状态失败：${String(err)}`);
     } finally {
-      setRefreshing(false);
+      // 仅当前序号才收 refreshing（保存回读自增后过期 refresh 不抢收口，由回读负责）
+      if (seq === refreshSeqRef.current) setRefreshing(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -439,11 +448,20 @@ export default function BuddyApiService() {
       // 他端在保存窗口内改过 wb_reserve_credits 时，loadedWbReserveRef 若仍持
       // 旧快照，下次「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
       // ——回读结果一并同步 ref（回读失败不阻塞保存结果，下次刷新自愈）
+      // 序号守卫（对齐 BuddyAi/Qoder 页范式）：回读发起即自增 refreshSeqRef——
+      // 在途 refresh 的快照发起早于 poolSet 落库，晚于回读 resolve 时不得用旧
+      // 快照覆盖落库后真值；回读同时接管 refreshing 收口（本自增已令在途
+      // refresh 的 finally 守卫失效）
+      const rseq = ++refreshSeqRef.current;
       try {
         const pf = await api.apiServer.poolList();
-        setPool(pf);
-        loadedWbReserveRef.current = pf.wb_reserve_credits ?? null;
+        if (rseq === refreshSeqRef.current) {
+          setPool(pf);
+          loadedWbReserveRef.current = pf.wb_reserve_credits ?? null;
+          setRefreshing(false);
+        }
       } catch {
+        if (rseq === refreshSeqRef.current) setRefreshing(false);
         /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
     } catch (err) {
@@ -602,7 +620,11 @@ export default function BuddyApiService() {
                     </button>
                   </>
                 )}
-                <button className="btn-outline" onClick={() => void saveFlags()} disabled={saving || !pool}>
+                <button
+                  className="btn-outline"
+                  onClick={() => void saveFlags()}
+                  disabled={saving || reserveResetSaving || !pool}
+                >
                   {saving ? <Spinner /> : <Save size={15} />} 保存
                 </button>
               </div>
@@ -739,6 +761,7 @@ export default function BuddyApiService() {
                         s={poolItem}
                         running={status?.running ?? false}
                         tokenInvalid={a.needs_relogin}
+                        creditsFetchedAt={rfc3339ToUnixSecs(a.credits_fetched_at)}
                       />
                       <span className="shrink-0 text-right tabular-nums text-xs text-slate-500">
                         {a.credits_balance != null ? `${a.credits_balance.toFixed(2)} 积分` : '余额未知'}

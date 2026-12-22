@@ -1695,6 +1695,9 @@ pub async fn codearts_aggregate_chat(
     guard: InflightGuard,
 ) -> Response {
     let model_out = model.clone();
+    // issue #289（审查修复）：执行期 429 补 Retry-After 需在收尾查冷却表，
+    // 而 model 已被闭包 move——克隆一份留在闭包外供 Err 收尾借用
+    let model_err_tail = model.clone();
     let result = super::stream_runtime().spawn_blocking(move || {
         let mut guard = guard;
         let key_name = super::api_keys::key_name_for(&state.data_dir, &key_id);
@@ -2019,10 +2022,19 @@ pub async fn codearts_aggregate_chat(
                 }
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             };
-            match proto {
+            // issue #289（审查修复）：执行期 429（池级/模型级冷却早退与上游限流
+            // 经 "upstream {status}" 前缀解析透传）补标准 Retry-After 头——与
+            // dispatch 层 PoolCooling/ModelCooling 429 同治；冷却表有值取剩余秒数，
+            // 其他 429 形态兜底 30s
+            let resp = match proto {
                 Protocol::Anthropic => anthropic_error(status, "api_error", &msg),
                 _ => openai_error(status, "upstream_error", &msg),
+            };
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let secs = model_cooling_remaining_secs(&model_err_tail).unwrap_or(30);
+                return super::routes::attach_retry_after(resp, secs);
             }
+            resp
         }
         Err(e) => openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error",
             &format!("task join error: {e}")),

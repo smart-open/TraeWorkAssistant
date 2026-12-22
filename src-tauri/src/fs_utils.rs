@@ -245,22 +245,32 @@ pub fn app_log(data_dir: &Path, msg: &str) {
     }
 }
 
+/// 去重集上限（2026-12 审查修复，长驻进程防内存单调涨）：key 含动态变量
+///（serde 行号/DB 错误文本）会绕过按 key 去重、逐条新变体无限新增；集满后
+/// 未见过的新 key 一并静默跳过——防逐请求刷屏 + 省文件 IO 本意不变，进程
+/// 重启自然重置
+const APP_LOG_ONCE_MAX_SEEN: usize = 1024;
+
 /// 进程级一次留痕（第六轮审查修复）：同 key 只落第一条日志。损坏行留痕类
 /// 日志挂在热读取通道上（accounts_load 被几乎所有命令调用、池 checked 读取
 /// 被调度器每 tick 调用），行存续期间每次读取都会触发——不去重会随 10MB
 /// 轮转把真正需要的排查日志挤掉。重启后重置：修复后重新验证时首条必现。
 /// mac 合并注：上游 497f42e2 引入了 2 参（dir, msg 按消息去重）版本，此处保留
 /// 本分支 3 参（dir, key, msg）签名（docs.rs×4、api_server.rs、oauth.rs 等
-/// 既有调用面），上游热路径调用点已适配补 key。
+/// 既有调用面），上游热路径调用点已适配补 key；vault::log_once 已并入此实现
+/// （上游 954d87d1 A2 同步），去重 key 拼入 data_dir，多 data_dir 场景独立去重。
+/// 2026-12 上游加固并入：去重集上限 + 锁内只做集合判定、文件 IO 移出锁外
+///（MutexGuard 若以临时值活在 if 条件里，按 Rust 临时作用域规则会存活到整个
+/// if 语句结束，锁会罩住落盘）。
 pub fn app_log_once(data_dir: &Path, key: &str, msg: &str) {
     static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     let set = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if !set
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key.to_string())
-    {
+    let should_log = {
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.len() < APP_LOG_ONCE_MAX_SEEN && guard.insert(key.to_string())
+    };
+    if !should_log {
         return;
     }
     app_log(data_dir, msg);

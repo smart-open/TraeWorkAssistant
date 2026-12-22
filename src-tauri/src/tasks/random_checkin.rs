@@ -158,6 +158,11 @@ pub struct TodayStatus {
     pub message: String,
     /// qoder/codearts 结构化失败归因（其余平台空串）
     pub fail_kind: String,
+    /// wb 显式永久性标记（M16 回提配套：失败行按 RefreshFail 类型在产出点落
+    /// permanent 字段）。Some 值优先于 message 子串回退判定——签到业务失败文案
+    /// 透传上游文本可能恰好含「需重新登录/无可用凭证」子串，若仅靠子串回退会把
+    /// 可重试业务失败误判当日终态；None（buddy-ai 行/旧版本无该字段）回退子串口径
+    pub permanent: Option<bool>,
     /// 结果行更新时间（"YYYY-MM-DD HH:MM:SS"）。全平台接入（审查修复：此前仅
     /// trae 填充，其余平台空串使 failed_recently 恒 false、随机窗口内每 60s
     /// 真实重签）：trae/doubao 取自带时间戳字段，wb/qoder/codearts 取结果行
@@ -190,6 +195,7 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                             status: a.status.clone(),
                             message: String::new(),
                             fail_kind: String::new(),
+                            permanent: None,
                             updated_at: a.updated_at.clone(),
                         },
                     );
@@ -216,7 +222,12 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                         TodayStatus {
                             status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                             message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
-                            fail_kind: String::new(),
+                            // wb 行按 RefreshFail 类型落结构化归因（permanent_auth，
+                            // M16 回提配套）；buddy-ai 行无该字段 → 空串口径不变
+                            fail_kind: r.get("fail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
+                            // wb 失败行落显式 permanent 字段（M16 回提配套）；
+                            // buddy-ai 行无该字段 → None 回退子串口径
+                            permanent: r.get("permanent").and_then(Value::as_bool),
                             // wb 行 time 恒 now_ts() 全格式；buddy-ai 行 time 仅
                             // "%H:%M:%S"（buddy_ai_checkin 落库口径）——按长度分流，
                             // 仅时刻拼当日 date 补全（行已按 date==today 过滤）
@@ -251,6 +262,7 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                         status: r.get("status").and_then(Value::as_str).unwrap_or("").to_string(),
                         message: r.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
                         fail_kind: r.get("fail_kind").and_then(Value::as_str).unwrap_or("").to_string(),
+                        permanent: None,
                         // 行 time 恒 now_ts() 全格式（qoder/codearts 落库口径）
                         updated_at: r.get("time").and_then(Value::as_str).unwrap_or("").to_string(),
                     },
@@ -269,6 +281,7 @@ pub fn today_outcomes(st: &AppState, platform: &str) -> HashMap<String, TodaySta
                             status: a.status.clone(),
                             message: a.message.clone().unwrap_or_default(),
                             fail_kind: String::new(),
+                            permanent: None,
                             updated_at: a.updated_at.clone(),
                         },
                     );
@@ -370,9 +383,21 @@ fn is_day_permanent_failure(platform: &str, r: &TodayStatus) -> bool {
         // qoder/codearts：permanent_auth（pat_rejected / expired_needs_relogin /
         // auth_dead / token 永久失效等，落库 fail_kind 可直接判定）
         PLAT_QODER | PLAT_CODEARTS => r.fail_kind == "permanent_auth",
-        // WorkBuddy：凭证级失效（对齐 wb-checkin 分支 failed_permanent 事件过滤
-        // 口径；buddy-ai 不设永久类——其全部失败走 Err 冷却重试，401 自愈可成功）
-        PLAT_WB => r.message.contains("需重新登录") || r.message.contains("无可用凭证"),
+        // WorkBuddy：显式结构化归因优先（签到行按 RefreshFail 类型落 fail_kind=
+        // permanent_auth，M16 回提配套——刷新接口 401/403 拒绝等凭证级失效）；
+        // 行级显式 permanent 字段次之（调度器 event_permanent 同款优先级：签到
+        // 业务失败文案透传上游文本可能恰好含「需重新登录」子串，显式 false 必须
+        // 压过子串误报，与调度模式口径一致）；两者均缺失（90 天滚动历史旧行/
+        // 旧版本数据）才回退 message 子串口径：仅凭证级失效（需重新登录/无可用
+        // 凭证）终态，刷新瞬时失败文案无子串可自愈重试
+        PLAT_WB => {
+            if let Some(p) = r.permanent {
+                return p;
+            }
+            r.fail_kind == "permanent_auth"
+                || r.message.contains("需重新登录")
+                || r.message.contains("无可用凭证")
+        }
         // trae 结果表无 message 无法分类（由随机模式失败重试节流兜底，见
         // failed_recently）；豆包确定性拒绝在复查轮自愈为 skip；其余不设永久类
         _ => false,
@@ -848,7 +873,7 @@ mod tests {
     /// 风控类失败判定：各平台信号命中、非 fail 不误判、识别不了不误判
     #[test]
     fn risk_control_classification() {
-        let fail = |m: &str| TodayStatus { status: "fail".into(), message: m.into(), fail_kind: String::new(), updated_at: String::new() };
+        let fail = |m: &str| TodayStatus { status: "fail".into(), message: m.into(), fail_kind: String::new(), permanent: None, updated_at: String::new() };
         // 豆包：429 / 710022004 / 风控文案
         assert!(is_risk_control_failure(PLAT_DOUBAO, &fail("签到提交：HTTP 429")));
         assert!(is_risk_control_failure(PLAT_DOUBAO, &fail("接口返回异常 code=710022004")));
@@ -860,7 +885,7 @@ mod tests {
         assert!(!is_risk_control_failure(PLAT_WB, &fail("刷新失败（HTTP 401）：invalid_grant（服务端会话已失效）")));
         assert!(!is_risk_control_failure(PLAT_WB, &fail("需重新登录")));
         // Qoder：fail_kind=blocked_need_trust（风控信任未建立）
-        let q = TodayStatus { status: "fail".into(), message: "被拦截".into(), fail_kind: "blocked_need_trust".into(), updated_at: String::new() };
+        let q = TodayStatus { status: "fail".into(), message: "被拦截".into(), fail_kind: "blocked_need_trust".into(), permanent: None, updated_at: String::new() };
         assert!(is_risk_control_failure(PLAT_QODER, &q));
         // Qoder：503 RISK_DEPENDENCY_UNAVAILABLE 暂态失败（文案含「风控」但
         // fail_kind 无 blocked 标记）不是风控终态——固定模式下走调度器退避冷却
@@ -869,6 +894,7 @@ mod tests {
             status: "fail".into(),
             message: "服务端风控依赖暂不可用（503 RISK_DEPENDENCY_UNAVAILABLE），稍后将自动重试".into(),
             fail_kind: String::new(),
+            permanent: None,
             updated_at: String::new(),
         };
         assert!(!is_risk_control_failure(PLAT_QODER, &q503));
@@ -881,6 +907,7 @@ mod tests {
             status: "fail".into(),
             message: "上游限流（HTTP 429），稍后自动重试".into(),
             fail_kind: "blocked".into(),
+            permanent: None,
             updated_at: String::new(),
         };
         assert!(is_risk_control_failure(PLAT_CODEARTS, &c429));
@@ -888,6 +915,7 @@ mod tests {
             status: "fail".into(),
             message: "claim 服务端错误（HTTP 503）".into(),
             fail_kind: "blocked".into(),
+            permanent: None,
             updated_at: String::new(),
         };
         assert!(!is_risk_control_failure(PLAT_CODEARTS, &c5xx));
@@ -897,6 +925,7 @@ mod tests {
             status: "fail".into(),
             message: "活动列表不可用（HTTP 502）".into(),
             fail_kind: "blocked".into(),
+            permanent: None,
             updated_at: String::new(),
         };
         assert!(!is_risk_control_failure(PLAT_CODEARTS, &c502b));
@@ -907,6 +936,7 @@ mod tests {
             status: "fail".into(),
             message: "[codearts-transient] CodeArts 续期失败（HTTP 429）：upstream busy".into(),
             fail_kind: "blocked".into(),
+            permanent: None,
             updated_at: String::new(),
         };
         assert!(!is_risk_control_failure(PLAT_CODEARTS, &c429r));
@@ -916,7 +946,7 @@ mod tests {
         // Trae：无 message，恒不判定（保守不误杀）
         assert!(!is_risk_control_failure(PLAT_TRAE, &fail("任意失败")));
         // 非 fail 状态不判定
-        let ok = TodayStatus { status: "success".into(), message: "HTTP 429".into(), fail_kind: String::new(), updated_at: String::new() };
+        let ok = TodayStatus { status: "success".into(), message: "HTTP 429".into(), fail_kind: String::new(), permanent: None, updated_at: String::new() };
         assert!(!is_risk_control_failure(PLAT_DOUBAO, &ok));
     }
 
@@ -944,7 +974,7 @@ mod tests {
         let cs = |m: &str, fk: &str| TodayStatus {
             status: "fail".into(),
             message: m.into(),
-            fail_kind: fk.into(),
+            fail_kind: fk.into(), permanent: None,
             updated_at: String::new(),
         };
         // blocked + 限流（活动列表/claim 429 真实形态）= 风控终态
@@ -979,7 +1009,7 @@ mod tests {
         let s = |_plat: &str, msg: &str, fk: &str| TodayStatus {
             status: "fail".into(),
             message: msg.into(),
-            fail_kind: fk.into(),
+            fail_kind: fk.into(), permanent: None,
             updated_at: String::new(),
         };
         // qoder/codearts：permanent_auth 终态；普通失败非终态
@@ -994,8 +1024,50 @@ mod tests {
         assert!(!is_settled(PLAT_BUDDY_AI, &s(PLAT_BUDDY_AI, "需重新登录", "")));
         // 非 fail 不判定
         assert!(!is_day_permanent_failure(PLAT_QODER, &TodayStatus {
-            status: "success".into(), message: String::new(), fail_kind: "permanent_auth".into(), updated_at: String::new(),
+            status: "success".into(), message: String::new(), fail_kind: "permanent_auth".into(), permanent: None, updated_at: String::new(),
         }));
+    }
+
+    /// WB 结构化归因优先（M16 回提配套回归）：签到行按 RefreshFail 类型落
+    /// fail_kind=permanent_auth 判永久；刷新瞬时失败（无 fail_kind、M16 瞬时
+    /// 文案无子串）非终态、当日保留重试窗口——不再依赖 message 子串反推
+    #[test]
+    fn wb_permanent_auth_fail_kind_wins_over_message() {
+        let s = |msg: &str, fk: &str| TodayStatus {
+            status: "fail".into(),
+            message: msg.into(),
+            fail_kind: fk.into(), permanent: None,
+            updated_at: String::new(),
+        };
+        // 刷新接口明确 401/403 拒绝（凭证级失效）：fail_kind=permanent_auth 终态，
+        // 即使文案不含「需重新登录」子串也判永久
+        assert!(is_day_permanent_failure(PLAT_WB, &s("刷新失败（HTTP 401）：invalid_grant", "permanent_auth")));
+        // 刷新瞬时失败（网络/5xx）：无 fail_kind、M16 瞬时文案无子串 → 可重试
+        assert!(!is_day_permanent_failure(PLAT_WB, &s("刷新暂时失败（网络/响应异常或他方进程刷新中），稍后自动重试", "")));
+        // 旧行（无 fail_kind）回退子串口径：既有 permanent 文案用例不回归
+        assert!(is_day_permanent_failure(PLAT_WB, &s("登录态失效且刷新失败，需重新登录", "")));
+        assert!(!is_day_permanent_failure(PLAT_WB, &s("网络不可达: head 失败", "")));
+        // 显式 permanent 字段优先于子串回退（调度器 event_permanent 同款优先级）：
+        // 签到业务失败文案透传上游文本可能恰好含永久子串，显式 false 必须压过
+        // 子串误报，与调度模式口径一致（两模式不分叉）
+        let sp = |msg: &str, fk: &str, perm: Option<bool>| TodayStatus {
+            status: "fail".into(),
+            message: msg.into(),
+            fail_kind: fk.into(),
+            permanent: perm,
+            updated_at: String::new(),
+        };
+        assert!(!is_day_permanent_failure(
+            PLAT_WB,
+            &sp("签到失败：需重新登录后重试（code=10002）", "", Some(false))
+        ));
+        assert!(is_day_permanent_failure(
+            PLAT_WB,
+            &sp("登录态失效且刷新失败，需重新登录", "", Some(true))
+        ));
+        // 同 uid 同日多轮追加时以最后一行为准（today_outcomes 覆盖语义）：
+        // 末行显式 false（重试后瞬时失败）压过早行 fail_kind=permanent_auth，
+        // permanent 字段优先序与该语义一致
     }
 
     /// 失败重试节流（审查修复）：30 分钟窗口内失败暂缓、窗口外/缺失/解析失败不节流
@@ -1005,6 +1077,7 @@ mod tests {
             status: "fail".into(),
             message: "网络超时".into(),
             fail_kind: String::new(),
+            permanent: None,
             updated_at: (chrono::Local::now() - chrono::Duration::seconds(secs_ago))
                 .format("%Y-%m-%d %H:%M:%S")
                 .to_string(),
@@ -1014,19 +1087,19 @@ mod tests {
         // 未来时间戳（时钟回拨）不节流
         assert!(!failed_recently(&mk(-120)));
         // updated_at 缺失/解析失败不节流（宁多勿漏）
-        let no_ts = TodayStatus { status: "fail".into(), message: "x".into(), fail_kind: String::new(), updated_at: String::new() };
+        let no_ts = TodayStatus { status: "fail".into(), message: "x".into(), fail_kind: String::new(), permanent: None, updated_at: String::new() };
         assert!(!failed_recently(&no_ts));
-        let bad_ts = TodayStatus { status: "fail".into(), message: "x".into(), fail_kind: String::new(), updated_at: "not-a-time".into() };
+        let bad_ts = TodayStatus { status: "fail".into(), message: "x".into(), fail_kind: String::new(), permanent: None, updated_at: "not-a-time".into() };
         assert!(!failed_recently(&bad_ts));
         // 非 fail 不节流
-        let ok = TodayStatus { status: "success".into(), message: String::new(), fail_kind: String::new(), updated_at: mk(60).updated_at };
+        let ok = TodayStatus { status: "success".into(), message: String::new(), fail_kind: String::new(), permanent: None, updated_at: mk(60).updated_at };
         assert!(!failed_recently(&ok));
     }
 
     /// 终态判定：成功/已签/跳过/风控失败终态；普通失败非终态
     #[test]
     fn is_settled_rules() {
-        let s = |st: &str, m: &str| TodayStatus { status: st.into(), message: m.into(), fail_kind: String::new(), updated_at: String::new() };
+        let s = |st: &str, m: &str| TodayStatus { status: st.into(), message: m.into(), fail_kind: String::new(), permanent: None, updated_at: String::new() };
         assert!(is_settled(PLAT_WB, &s("success", "")));
         assert!(is_settled(PLAT_WB, &s("already", "")));
         assert!(is_settled(PLAT_WB, &s("skip", "体验版未满足资格")));
@@ -1039,7 +1112,7 @@ mod tests {
     /// 封禁词仍判终态；「频率」「频繁」在 WB/buddy-ai 与豆包侧均不收入终态词表
     #[test]
     fn frequency_limit_wording_not_terminal() {
-        let fail = |m: &str| TodayStatus { status: "fail".into(), message: m.into(), fail_kind: String::new(), updated_at: String::new() };
+        let fail = |m: &str| TodayStatus { status: "fail".into(), message: m.into(), fail_kind: String::new(), permanent: None, updated_at: String::new() };
         // WB/buddy-ai：429/频率/频繁 纯限流 → 可重试非终态
         assert!(!is_risk_control_failure(PLAT_WB, &fail("请求过于频繁（HTTP 429）")));
         assert!(!is_risk_control_failure(PLAT_WB, &fail("操作频率超限，请稍后再试")));

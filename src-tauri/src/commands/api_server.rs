@@ -2447,6 +2447,15 @@ pub fn codearts_pool_status(runtime: State<'_, Mutex<Option<ApiServerRuntime>>>)
     }
 }
 
+/// issue #289：模型级冷却快照（资源总览可观测）——当前冷却中的模型、剩余秒数、
+/// 成因（queued 上游排队限流 / server 上游 5xx / timeout 首字超时）与最近探测
+/// 时刻。冷却表为进程级内存态（重启清零、不落盘），快照直接读静态表，服务未
+/// 运行时残留条目随窗口自然过期，无需运行时判空。
+#[tauri::command(async)]
+pub fn api_server_model_cooldowns() -> Vec<crate::api_server::qoder_route::ModelCooldownSnapshot> {
+    crate::api_server::qoder_route::model_cooldown_snapshots()
+}
+
 /// 手动同步 CodeArts 模型目录（资源调度页「立即同步」按钮；与 scheduler/CLI 同款）。
 #[tauri::command]
 pub async fn codearts_catalog_sync(state: State<'_, AppState>) -> Result<usize, String> {
@@ -3032,17 +3041,32 @@ pub async fn api_wb_catalog_sync(state: State<'_, AppState>) -> Result<usize, St
 
 /// WB 上游模型目录同步实现（手动命令与调度器 wb-catalog-sync 共用）：
 /// accounts 由调用方取好（wb_upstream_accounts，避免双读 pool/token store），
-/// 取首个含凭证账号拉取并替换目录；空列表时 Err（调度侧据此转静默跳过不计失败）
+/// 取首个可反查到真上游 uid 的账号拉取并替换目录；空列表时 Err（调度侧据此转静默跳过不计失败）
 pub(crate) fn wb_catalog_sync_impl(
     data_dir: &std::path::Path,
     accounts: &[crate::api_server::pool::WbSyncAccount],
 ) -> Result<usize, String> {
-    let acct = accounts
-        .first()
-        .ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
+    // uid 必须换成上游真实用户 id（X-User-Id 头）：WbSyncAccount.uid 是池键，
+    // 对 WB 账号而言是工具侧哈希 id（wb-xxxx），直接发上游会被 APISIX 判
+    // invalid_token → 目录接口恒 401。积分路径（wb_credits → effective_creds）
+    // 取的是账号池条目的真 uid，同一 token 正常，这正是「积分能刷新、模型目录
+    // 永远同步失败」的差异来源。此处按池键反查真 uid，并顺延选号：首个账号
+    // 若为缺真 uid 的旧条目（反查 None），直接用它仍恒 401，故顺延到第一个
+    // 能反查到真 uid 的账号。全部反查失败时退回首账号原值——旧数据/异常态
+    // 不引入新的同步失败面，行为与修复前一致（401 诊断会标注「疑似本地池键」）。
+    let chosen = accounts.iter().find_map(|a| {
+        crate::commands::workbuddy::wb_upstream_uid_of(data_dir, &a.uid).map(|real| (a, real))
+    });
+    let (acct, upstream_uid) = match chosen {
+        Some(pair) => pair,
+        None => {
+            let a = accounts.first().ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
+            (a, a.uid.clone())
+        }
+    };
     crate::api_server::wb_catalog::fetch_and_replace(
         data_dir,
-        &acct.uid,
+        &upstream_uid,
         &acct.token,
         &acct.domain,
         &acct.enterprise_id,

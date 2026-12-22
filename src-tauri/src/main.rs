@@ -466,6 +466,7 @@ fn main() {
             commands::api_server::wb_pool_reenable,
             commands::api_server::qoder_pool_status,
             commands::api_server::codearts_pool_status,
+            commands::api_server::api_server_model_cooldowns,
             commands::api_server::buddy_ai_pool_status,
             commands::api_server::qoder_catalog_sync,
             commands::api_server::codearts_catalog_sync,
@@ -1188,14 +1189,20 @@ fn main() {
             // 兜底强制退出（Python 版为独立进程 kill 瞬退、无此问题；Rust 进程内化后，
             // 析构阶段的 WebView2 销毁/异步运行时 drop 可能卡死——实测退出停留在
             // 「正在停止进程内代理」后进程挂死，用户重复点关闭 9 次）。上方清理均为
-            // 同步快操作且已完成，2 秒后无条件 process::exit 保证必然退出。
+            // 同步快操作且已完成，清理完立即无条件 process::exit 保证必然退出。
+            // issue #288：立即退出同时消灭 tao 0.35 teardown 期 panic 面旧窗口——
+            // 原先延迟 2 秒退出的间隔里 tao 事件循环继续泵消息，命中
+            // runner.rs:371 cannot move state from Destroyed（panic 跨 FFI unwind
+            // → abort → 0xc0000409）；tao 已升 0.37.3 修复该 panic，本兜底改为
+            // 立即退出后该残余面（含未来版本回归）彻底不存在。
+            // 注意：上方代理 stop() 为信号式（device_proxy 仅 send shutdown 不等
+            // accept_loop 收尾），立即退出意味着 in-flight 代理连接随进程硬断；
+            // 后续如需「退出前落盘」类异步收尾，不能挂在 stop 之后，须改为
+            // 显式等待退出完成或调整本兜底时机。
             if let Some(state) = app_handle.try_state::<AppState>() {
-                fs_utils::app_log(&state.data_dir, "应用退出：清理完成，2 秒内强制退出（兜底防析构卡死）");
+                fs_utils::app_log(&state.data_dir, "应用退出：清理完成，立即强制退出（兜底防析构卡死/tao teardown panic）");
             }
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                std::process::exit(0);
-            });
+            std::process::exit(0);
         }
         // F-75：mac 点击 Dock 图标重新打开（Reopen 变体带 #[cfg(target_os = "macos")]，
         // Windows 编译不存在该变体，匹配须整体门控）。无边框窗口（decorations:false）

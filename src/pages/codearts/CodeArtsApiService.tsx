@@ -7,7 +7,7 @@ import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
 import { copyText } from '../../lib/clipboard';
 import { buildModelCopySnippet } from '../../components/api/clientExamples';
-import { PoolHealthBadges } from '../../components/api/PoolHealthBadges';
+import { PoolHealthBadges, rfc3339ToUnixSecs } from '../../components/api/PoolHealthBadges';
 import type {
   ApiServiceStatus,
   ApiPoolFile,
@@ -200,6 +200,12 @@ export default function CodeArtsApiService() {
 
   // 轮询序号（竞态防护）：3s 轮询响应慢于间隔时两轮并发，后发先至的陈旧响应会覆盖新状态
   const refreshSeq = useRef(0);
+  // 池快照序号（审查修复③，双守卫）：loadPool 与保存回读两路 poolFile 写者共用
+  // poolLoadSeq 时间轴，每次发起自增，仅最新发起者可写——回读发起晚于 poolSet
+  // 落库必新于在途加载快照（自增即令其过期），堵「旧快照晚到覆盖新值」；
+  // poolSaveSeq 单独约束保存回读：被后续保存取代的回读不得落池
+  const poolLoadSeq = useRef(0);
+  const poolSaveSeq = useRef(0);
   const refreshStatus = useCallback(async () => {
     const seq = ++refreshSeq.current;
     try {
@@ -236,9 +242,12 @@ export default function CodeArtsApiService() {
   }, []);
 
   const loadPool = async (manual = false) => {
+    const seq = ++poolLoadSeq.current;
     setRefreshingPool(true);
     try {
       const pool = await withMinDelay(api.apiServer.poolList());
+      // 过期加载早退（序号守卫）：新加载已发起，旧快照不得覆盖新数据
+      if (seq !== poolLoadSeq.current) return;
       setPoolFile(pool);
       setEnabledUids(new Set(pool.codearts_enabled_uids ?? []));
       setPoolGroups(new Set(pool.codearts_group_ids ?? []));
@@ -264,7 +273,8 @@ export default function CodeArtsApiService() {
       // 初始化加载失败静默保留空列表；手动点击刷新失败需给出提示
       if (manual) toast('error', '加载账号池失败，请重试');
     } finally {
-      setRefreshingPool(false);
+      // 仅当前序号才收 refreshingPool（过期请求早退时不抢最新请求的进行中态）
+      if (seq === poolLoadSeq.current) setRefreshingPool(false);
     }
   };
 
@@ -398,20 +408,30 @@ export default function CodeArtsApiService() {
       if (caReserveResetOk) {
         loadedCaReserveRef.current = caReserveCredits;
       }
-      // H-3 回读（与 Buddy/Qoder/BuddyAi 页同款，2026-12 合并审查 Low）：保存成功
-      // 后回读池快照——本页常驻期间他端可能改过池配置，旧快照下次保存原样回传会
-      // 静默覆盖他端配置（保留积分编辑态为独立 state，回读不影响）
-      let readback: ApiPoolFile | null = null;
+      // 保存成功后回读池文件快照（docker 批审查修复，H-3/M-3 同款）：页面常驻期间
+      // 他端改过池配置（含 poolFile.enabled_uids 透传项与 *_reserve_credits 显式值）
+      // 时，本页旧快照下次保存会原样回传覆盖——回读保鲜 poolFile 并同步显式值快照。
+      // 必须在上方 ref=编辑态 之后执行（对抗审查修复：回读在前会被编辑态覆盖，
+      // M-3 防误清他端值在本页失效；对齐 Buddy 页先本地后回读顺序，回读最后写入
+      // 收敛 DB 真值。try/catch 吞错：回读失败不阻塞保存结果，下次刷新自愈）
+      // 序号守卫（审查修复③，双守卫）：回读发起即自增 poolLoadSeq——在途手动
+      // 加载的快照发起早于 poolSet 落库，晚于回读 resolve 时不得用旧快照覆盖
+      // 落库后真值；poolSaveSeq 保证仅最新一次保存的回读可落池
+      const lseq = ++poolLoadSeq.current;
+      const sseq = ++poolSaveSeq.current;
       try {
-        readback = await api.apiServer.poolList();
-        setPoolFile(readback);
+        const pf = await api.apiServer.poolList();
+        if (lseq === poolLoadSeq.current && sseq === poolSaveSeq.current) {
+          setPoolFile(pf);
+          loadedCaReserveRef.current = pf.codearts_reserve_credits ?? null;
+          // 回读接管刷新收口（审查修复，对齐 BuddyAi 页范式）：lseq 自增已令
+          // 在途 loadPool 过期，其 finally 守卫不再清 refreshingPool，由本回读负责
+          setRefreshingPool(false);
+        }
       } catch {
-        /* 回读失败保留旧快照 */
+        if (lseq === poolLoadSeq.current && sseq === poolSaveSeq.current) setRefreshingPool(false);
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
-      // M-3（对齐 Trae 页）：回读后同步显式值快照——他端在保存窗口内改过
-      // codearts_reserve_credits 时，loadedCaReserveRef 若仍持旧快照，下次
-      // 「编辑态 null」保存会误触发 poolReserveReset 清掉外部显式值
-      if (readback) loadedCaReserveRef.current = readback.codearts_reserve_credits ?? null;
       toast('success', `账号池已更新（CodeArts 池${caEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
@@ -618,7 +638,7 @@ export default function CodeArtsApiService() {
               <button
                 className="btn-ghost flex items-center gap-1 text-xs"
                 onClick={() => void savePool()}
-                disabled={savingPool}
+                disabled={savingPool || reserveResetSaving}
                 title="保存账号池"
               >
                 <Save size={13} className={savingPool ? 'animate-pulse' : ''} />
@@ -778,7 +798,11 @@ export default function CodeArtsApiService() {
                           </span>
                         )}
                         {/* 运行时健康徽标：禁用/积分耗尽/冷却原因/零积分/在途·就绪 */}
-                        <PoolHealthBadges s={poolItem} running={running} />
+                        <PoolHealthBadges
+                          s={poolItem}
+                          running={running}
+                          creditsFetchedAt={rfc3339ToUnixSecs(a.credits_fetched_at)}
+                        />
                       </div>
                     </label>
                   );

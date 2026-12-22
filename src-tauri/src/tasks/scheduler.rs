@@ -1096,9 +1096,10 @@ fn run_task(
             let failed_permanent = events
                 .iter()
                 .filter(|e| {
-                    let m = e.get("message").and_then(Value::as_str).unwrap_or("");
                     e.get("status").and_then(Value::as_str) == Some("fail")
-                        && (m.contains("需重新登录") || m.contains("无可用凭证"))
+                        // 永久性按事件显式 permanent 字段归类（wb_checkin 产出点按
+                        // RefreshFail 类型定格）；缺字段旧事件回退 message 子串口径
+                        && super::wb_checkin::event_permanent(e)
                 })
                 .count() as i64;
             let retryable = (failed - failed_permanent).max(0);
@@ -1167,8 +1168,9 @@ fn run_task(
             let failed_permanent = events
                 .iter()
                 .filter(|e| {
-                    let m = e.get("message").and_then(Value::as_str).unwrap_or("");
-                    is_growth_fail(e) && (m.contains("需重新登录") || m.contains("无可用凭证"))
+                    // 永久性按事件显式 permanent 字段归类（with_retry 按刷新类型
+                    // 定格）；缺字段旧事件回退 message 子串口径
+                    is_growth_fail(e) && super::wb_checkin::event_permanent(e)
                 })
                 .count() as i64;
             let retryable = (failed - failed_permanent).max(0);

@@ -9,6 +9,12 @@ import type { PoolStatus } from '../../types';
  * credits / credits_expire_at（零积分 / 积分过期）、inflight（在途并发）。
  * 可选口径对齐后端 pool::selectable——任一不可选条件命中即不显示「就绪」，
  * 杜绝「界面就绪、实际取不到号」的可观测盲点。
+ *
+ * B2 审查修复（口径背离）：后端对「积分已过期」仅在快照新鲜（reserve_filter_active
+ * ≤24h，src-tauri pool.rs）时才过滤，陈旧/缺失快照 fail-open 实际放行——前端同步
+ * 该口径：creditsFetchedAt 非新鲜时不判死，「就绪」按后端实际放行语义显示，杜绝
+ * 「界面不就绪、实际取得到号」的反向盲点。零积分过滤后端无新鲜度门槛（c<=0 无条件
+ * 排除），前端保持无条件判定。
  */
 
 /** 冷却原因中文映射（ErrKind.as_str 大驼峰 + consecutive_errors / hard_credit 小写蛇形） */
@@ -31,23 +37,45 @@ export function cooldownReasonLabel(reason: string | null | undefined): string {
   return REASON_LABELS[reason.toLowerCase()] ?? reason;
 }
 
+/** rfc3339 快照采集时间 → Unix 秒（无效/缺失返回 null = 快照未知，与后端 None 同口径 fail-open） */
+export function rfc3339ToUnixSecs(v: string | null | undefined): number | null {
+  if (!v) return null;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? null : Math.floor(t / 1000);
+}
+
 export function PoolHealthBadges({
   s,
   running,
   tokenInvalid = false,
+  creditsFetchedAt,
 }: {
   s?: PoolStatus;
   running: boolean;
   /** 凭证已失效（RefreshTokenBadge 已示，避免「已禁用」徽标重复） */
   tokenInvalid?: boolean;
+  /** 积分快照采集时刻（Unix 秒，数据源对齐 PoolEntry.credits_fetched_at：Trae 视图
+   *  为文件级 Unix 秒，WB/Qoder/CodeArts 视图为 rfc3339 串，经 rfc3339ToUnixSecs 归一）。
+   *  缺失/未传 = 快照未知 → fail-open 不判死（与后端 None 口径一致） */
+  creditsFetchedAt?: number | null;
 }) {
   if (!s) return null;
   const nowSec = Math.floor(Date.now() / 1000);
   const creditsExhausted = s.credits != null && s.credits <= 0;
   const creditsExpired =
     s.credits_expire_at != null && s.credits_expire_at > 0 && s.credits_expire_at < nowSec;
+  // 快照新鲜度门槛（对齐 pool.rs reserve_filter_active：非负且 ≤24h 视为新鲜，
+  // 缺失/未来时间戳视为陈旧 fail-open）——陈旧快照不判死
+  const snapshotFresh =
+    creditsFetchedAt != null &&
+    creditsFetchedAt <= nowSec &&
+    nowSec - creditsFetchedAt <= 24 * 3600;
   const selectable =
-    !s.disabled && !s.cooling && !s.hard_credit && !creditsExhausted && !creditsExpired;
+    !s.disabled &&
+    !s.cooling &&
+    !s.hard_credit &&
+    !creditsExhausted &&
+    !(creditsExpired && snapshotFresh);
   return (
     <>
       {s.disabled && !tokenInvalid && <Badge tone="red">已禁用</Badge>}

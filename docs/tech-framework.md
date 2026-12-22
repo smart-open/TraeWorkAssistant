@@ -79,7 +79,7 @@ Store         store/（SQLite 存储层——全量状态库 aiwork.sqlite：kv 
 - 日志页实时代理输出最新置顶（unshift），最多 200 行；`ProxyLogsTab` 详情弹窗用 useRef 递增请求 ID 防竞态。
 - 图表经 `useIsDark()` 随主题动态适配；弹窗 Modal 支持 Esc 关闭 + body 滚动锁（不支持 `window.confirm`）。
 - 版本号运行时经 `getVersion()` 读取（Cargo.toml 单一来源），前端不硬编码。
-- 侧边栏应用 Tab（`Sidebar.tsx::APP_TABS`）：trae / buddy / **qoder** / doubao 四项，Qoder 项 title 标注「Qoder CN（IDE / Work / CLI）」，下设六页菜单（overview/accounts/checkin/credits/api-service/settings）。
+- 侧边栏应用 Tab（`Sidebar.tsx::APP_TABS`）：trae / buddy / **qoder** / doubao 四项，Qoder 项 title 标注「Qoder CN（包含 IDE）」，下设六页菜单（overview/accounts/checkin/credits/api-service/settings）。
 - 积分看板三平台化（`pages/dashboard/Dashboard.tsx`）：`platform: 'trae' | 'buddy' | 'qoder'` 作为 `PlatformScope` 下传 `CreditsTab` / `ExpiryTab`，各 Tab 内 `scope === 'qoder'` 分支渲染；Qoder 曲线数据由 `adapters.ts` 的 `qoderSnapshotsToPoints` / `qoderEarnedByDate` 做**本地快照差分**（上游无逐日接口），网关用量取 `gateway.qoder` 池 stats。
 - 签到档期日历为纯模型 + 卡片组件（`components/checkinCalendarModel.ts` → `CheckinCalendarCard`），Qoder 双活动（0:00 每日签到 + 10:00 登录奖励）逐日聚合，已推广到 Trae / Buddy 签到页复用。
 
@@ -309,7 +309,7 @@ event:error         流内错误（code:1005 → PlanLimit 等）
 |---|---|---|
 | Windows | 10 / 11 | `winver` |
 | Node.js | ≥ 18（建议 22） | `node -v` |
-| Rust | ≥ 1.85 stable（MSVC，Cargo.toml rust-version，edition 2021） | `rustc --version` |
+| Rust | ≥ 1.90 stable（MSVC，Cargo.toml rust-version，edition 2021；tauri 2.12 起要求 1.90） | `rustc --version` |
 | VS Build Tools | 「使用 C++ 的桌面开发」+ Windows SDK | 链接错误多因缺失此项 |
 | WebView2 | Win11 自带 / Win10 装 Evergreen Bootstrapper | — |
 

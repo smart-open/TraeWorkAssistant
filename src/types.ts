@@ -930,6 +930,20 @@ export interface WbPoolAccountDiag {
   reason: string;
 }
 
+/** 模型级冷却快照（issue #289）：api_server_model_cooldowns 命令返回项。
+ * 数据源为 Qoder 池模型级冷却表（WB/BuddyAI/CodeArts 池冷却在各自运行态，
+ * 暂未纳入本快照）。冷却为进程级内存态（重启清零），窗口到期后该条目自动从快照消失。 */
+export interface ModelCooldownSnapshot {
+  model: string;
+  remaining_secs: number;
+  /** 成因：queued 上游排队/限流（模型级现象换号无效）/ server 上游 5xx / timeout 首字超时 / unknown 早期条目 */
+  kind: string;
+  /** 最近探测摘要（上游 code/msg 截断或固定说明） */
+  detail: string;
+  /** 记入时刻（UTC+8，与 app 日志同区；unknown 条目可能为空） */
+  at: string;
+}
+
 export interface ApiPoolFile {
   /** Trae 池参与调度开关（默认开）：关闭后 Trae 目录模型不路由 Trae 池 */
   trae_enabled?: boolean;

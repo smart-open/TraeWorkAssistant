@@ -352,20 +352,30 @@ export default function BuddyAiApiService() {
         api.apiServer.poolSet(pool.enabled_uids, pool.strategy, pool.group_ids, next),
         400,
       );
-      // 保存后回读池快照（第4轮审查 H-1 / H-3 同点，2026-12 合并审查去重）：payload
-      // 无条件整包回传加载时的 enabled_uids/strategy/group_ids，页面停留期间他端
-      //（全局 API 管理弹窗等）改动 Trae 池白名单/策略/分组时，旧快照回传会静默回退
-      // 且无自愈——成功后立即同步最新快照收窄窗口。仅保鲜 pool state（flags/ref/
-      // 编辑态不动，回读不覆盖用户输入本意）
-      try {
-        setPool(await api.apiServer.poolList());
-      } catch {
-        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
-      }
       pushToast(
         'success',
         next.buddyAiEnabled ? 'buddy-ai 国际档已开启（独立池参与调度）' : '已保存 buddy-ai 调度配置',
       );
+      // 保存后回读池快照（第4轮审查 H-1，对齐其余四页）：payload 无条件整包回传
+      // 加载时的 enabled_uids/strategy/group_ids，页面停留期间他端（全局 API 管理
+      // 弹窗等）改动 Trae 池白名单/策略/分组时，旧快照回传会静默回退且无自愈——
+      // 成功后立即同步最新快照收窄窗口。仅保鲜 pool state（flags/ref/编辑态不动，
+      // 回读不覆盖用户输入本意）
+      // 序号守卫（审查修复①）：回读发起即自增 refreshSeqRef——在途刷新的池快照
+      // 发起早于 poolSet 落库，晚于回读 resolve 时不得用旧快照覆盖落库后真值
+      // （UI-DB 分叉）；同时接管 loading 收口：被本回读取代的刷新不会再走
+      // finally 清 loading，由回读负责收口
+      const rseq = ++refreshSeqRef.current;
+      try {
+        const pf = await api.apiServer.poolList();
+        if (rseq === refreshSeqRef.current) {
+          setPool(pf);
+          setLoading(false);
+        }
+      } catch {
+        if (rseq === refreshSeqRef.current) setLoading(false);
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      }
       return true;
     } catch (err) {
       if (seq === saveSeqRef.current) {

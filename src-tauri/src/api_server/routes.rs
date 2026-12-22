@@ -404,13 +404,29 @@ fn inject_trae_outbound(
 /// 模型级冷却快速失败（T2.7/F-34：优先级高于 Key 级）。
 /// 审查 #21：剩余秒数按调用方档位视图取——此前固定走 CN wb 档便捷包装，
 /// buddy-ai 模型冷却时（独立冷却表有值）客户端拿到 "retry after 0s"
+/// issue #289：429 附带标准 `Retry-After` 头——秒数此前只在 message 里，
+/// 标准 HTTP 客户端/Agent CLI 不解析响应体，1 秒级重试风暴打爆预检
+///（#289 日志实证：0ms 429 每秒多条）；带头后标准客户端按剩余秒数退避。
 fn model_cooling_response(view: &wb_route::WbView, model: &str, proto: Protocol) -> Response {
     let rem = wb_route::model_cooling_remaining(view, model).unwrap_or(0);
     let msg = format!("model {} cooling down, retry after {}s", model, rem);
-    match proto {
+    let resp = match proto {
         Protocol::Anthropic => anthropic_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &msg),
         _ => openai_error(StatusCode::TOO_MANY_REQUESTS, "model_cooldown", &msg),
+    };
+    attach_retry_after(resp, rem.max(0) as u64)
+}
+
+/// issue #289：为 429 类响应附加 `Retry-After` 头（秒）。头部构造失败忽略
+///（HeaderValue 解析仅在非法值失败，秒级数值恒合法）。
+/// pub(crate)：qoder/codearts 非流式聚合 Err 收尾的执行期 429 透传路径
+///（"upstream {status}" 前缀解析）经本函数补头，与 dispatch 层 429 同治。
+pub(crate) fn attach_retry_after(mut resp: Response, secs: u64) -> Response {
+    if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, v);
     }
+    resp
 }
 
 /// 调度错误矩阵 → 按客户端协议格式化响应（§4.3/§4.5；统一调度分流点专用）。
@@ -426,6 +442,16 @@ pub(crate) fn dispatch_error_response(
     key_str: &str,
     duration_ms: u64,
 ) -> Response {
+    // issue #289：ModelCooling 429 附带标准 `Retry-After` 头（秒）——秒数此前
+    // 只在 message 里，标准客户端不解析响应体导致 1 秒级重试风暴（#289 实证）；
+    // rem 在下方 match 消耗 err 前提取。PoolCooling（CodeArts 池级冷却）同为
+    // "retry after Ns" 形态的 429，同类同治（审查修复）
+    let model_cooling_rem = match &err {
+        DispatchError::ModelCooling(rem, _) => Some((*rem).max(0) as u64),
+        DispatchError::ModelCoolingWithCause(rem, _, _) => Some((*rem).max(0) as u64),
+        DispatchError::PoolCooling(_, secs) => Some((*secs).max(0) as u64),
+        _ => None,
+    };
     // 单次 match：错误 → (状态码, 池标识, 消息, OpenAI 侧错误码, Anthropic 侧错误码)
     let (status, pool_str, msg, oa_code, anthro_code): (StatusCode, &str, String, &'static str, &'static str) =
         match err {
@@ -496,6 +522,33 @@ pub(crate) fn dispatch_error_response(
             ),
             // 池内全账号软冷却（上游限流）：429 + 退避秒数（可重试），与 503
             // 「无健康账号」（配置/凭据问题）语义分离——限流瞬时，退避重试即可
+            // issue #289：带归因变体（Qoder 池）——文案追加最近一次探测的成因/
+            // 摘要/时刻，区分「上游排队/限流」「上游 5xx」「首字超时」与工具故障；
+            // issue #158 P0-1 的「无跨池回退 + per_model 配置指引」必须保留（审查
+            // 发现：初版实现只在归因里打转，丢了自助指引，单源用户不知道怎么切池）
+            DispatchError::ModelCoolingWithCause(rem, pool, cause) => {
+                let cause_note = cause
+                    .as_ref()
+                    .map(|(kind, detail, at)| {
+                        let kind_cn = match kind.as_str() {
+                            "queued" => "上游排队/限流（模型级现象，换账号无效）",
+                            "server" => "上游服务异常",
+                            "timeout" => "上游首字超时",
+                            _ => "上游异常",
+                        };
+                        format!("最近探测 {at}：{kind_cn}，{detail}；")
+                    })
+                    .unwrap_or_else(|| "上游模型级故障冷却中；".to_string());
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    pool.as_str(),
+                    format!(
+                        "model {model} cooling down, retry after {rem}s（{cause_note}冷却到期后自动放行探测，上游恢复即自动解除；当前无跨池回退可用：该模型仅此上游或无后续可用源，如需自动切池，可在 API 服务页「资源总览」的 per_model 模型绑定池中为该模型配置备用上游池）"
+                    ),
+                    "model_cooldown",
+                    "rate_limit_error",
+                )
+            }
             DispatchError::PoolCooling(pool, secs) => (
                 StatusCode::TOO_MANY_REQUESTS,
                 pool.as_str(),
@@ -514,9 +567,15 @@ pub(crate) fn dispatch_error_response(
         pool_str, "POST", proto.log_path(), model, stream, status.as_u16(), "-",
         duration_ms, &key_name, "", Some(&msg),
     );
-    match proto {
+    // issue #289：ModelCooling 429 附带标准 `Retry-After` 头（秒）；rem 已在
+    // 函数头提取（err 被 match 消耗前）
+    let resp = match proto {
         Protocol::Anthropic => anthropic_error(status, anthro_code, &msg),
         _ => openai_error(status, oa_code, &msg),
+    };
+    match model_cooling_rem {
+        Some(secs) => attach_retry_after(resp, secs),
+        None => resp,
     }
 }
 
