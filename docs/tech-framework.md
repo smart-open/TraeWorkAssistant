@@ -11,7 +11,7 @@
 | 层 | 选型 | 理由 |
 |---|---|---|
 | UI | React 18 + TypeScript 5 + Vite 5 + Tailwind 3 + Zustand 4 + Recharts 2 + lucide-react | Web 技术栈还原设计稿；Zustand 单一状态源；Recharts 图表 |
-| 外壳 | Tauri 2.x（Rust 1.85+ MSVC，Cargo.toml rust-version） | 包体 8~15MB（远小于 Electron），可调用系统 API（注册表/证书/计划任务/DPAPI） |
+| 外壳 | Tauri 2.x（Rust 1.90+ MSVC，Cargo.toml rust-version） | 包体 8~15MB（远小于 Electron），可调用系统 API（注册表/证书/计划任务/DPAPI） |
 | 核心逻辑 | Rust（`src-tauri/src/tasks/` 直调模块） | 原 Python 脚本已全部重写为 Rust 后台任务（trae_checkin / wb_* / doubao_* / qoder_* / device_proxy），无子进程、无解释器依赖 |
 | 登录态切换 | Rust `switcher/` 模块（七应用档案表 × 4 快照布局驱动，进程内直调） | 原 `trae-switch-bridge.ps1` 已全量 Rust 化：sysinfo 进程管理 + windows-registry + lnk 解析，无外部运行时 |
 | API 网关 | Rust axum（内嵌，复用 Tauri tokio runtime） | OpenAI / Anthropic 双协议端点 + SSE 转换 + 账号池调度（六池），无独立进程 |
@@ -305,7 +305,7 @@ event:error         流内错误（code:1005 → PlanLimit 等）
 |---|---|---|
 | Windows | 10 / 11 | `winver` |
 | Node.js | ≥ 18（建议 22） | `node -v` |
-| Rust | ≥ 1.85 stable（MSVC，Cargo.toml rust-version，edition 2021） | `rustc --version` |
+| Rust | ≥ 1.90 stable（MSVC，Cargo.toml rust-version，edition 2021；tauri 2.12 起要求 1.90） | `rustc --version` |
 | VS Build Tools | 「使用 C++ 的桌面开发」+ Windows SDK | 链接错误多因缺失此项 |
 | WebView2 | Win11 自带 / Win10 装 Evergreen Bootstrapper | — |
 

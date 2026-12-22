@@ -1,9 +1,10 @@
 [package]
 name = "ai-work-assistant"
-version = "3.9.13"
+version = "3.9.14"
 description = "AI Work 助手 - 多账号签到与管理桌面端"
 edition = "2021"
-rust-version = "1.85"
+# issue #288：tauri 2.12.7（tao 0.37.3）要求 MSRV 1.90，rust-version 随之抬升
+rust-version = "1.90"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -80,7 +81,8 @@ flate2 = "1"
 tower-service = "0.3"
 webpki-roots = "0.26"
 # switcher（PS 桥 Rust 化）：进程枚举/优雅关闭/TerminateProcess。
-# 锁定 0.33：0.38+ 要求 rustc 1.88+，超出本项目 rust-version 1.85（0.33 MSRV 1.74）
+# 锁定 0.33.1：升级会带入行为变化面（2026-12-22 审查：tauri 2.12.7 抬 MSRV 至
+# 1.90 后 0.38+ 的 rustc 1.88 门槛已不再是约束，但为最小修复面保持锁版不动）
 sysinfo = "=0.33.1"
 # 6 层设备标识重置随机源（machineid hex32 / deviceId 15 位数字 / MachineGuid GUID）
 uuid = { version = "1", features = ["v4"] }
