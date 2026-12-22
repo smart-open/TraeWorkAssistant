@@ -105,6 +105,21 @@ pub fn exe_matches(path: &std::path::Path, prof: &AppProfile) -> bool {
     }
 }
 
+/// CodeBuddy 系 roaming 登录真源目录多候选解析（issue #290）。
+/// 官方品牌改名 WorkBuddy Code 后，%APPDATA% 目录暂未变（本机实测 1.122.1），
+/// 但防官方后续迁移：候选按序取首个在盘目录，全部不在盘回落首个候选
+/// （保持旧行为——全新装快照/恢复时目录尚不存在，与旧单值语义一致）。
+fn cb_storage_dir(appdata: &str, candidates: &[&str]) -> PathBuf {
+    let dirs = candidates
+        .iter()
+        .map(|c| PathBuf::from(format!("{appdata}\\{c}\\User\\globalStorage")))
+        .collect::<Vec<_>>();
+    dirs.iter()
+        .find(|d| d.is_dir())
+        .cloned()
+        .unwrap_or_else(|| dirs[0].clone())
+}
+
 /// 档案表（PS switch 块逐项对译；参数顺序见各分支注释）
 pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
@@ -196,23 +211,36 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
             graceful_wait_secs: 5,
             // F2-1 进程解耦：CodeBuddy 登录真源在自身 state.vscdb（%APPDATA%\CodeBuddy CN），
             // 不消费共享 auth 文件——切/存 CodeBuddy 不关停在跑的 WorkBuddy
-            proc_names: &["CodeBuddy", "CodeBuddy CN"],
-            proc_patterns: &["CodeBuddy*"],
-            exe_names: &["CodeBuddy.exe", "CodeBuddy CN.exe"],
-            lnk_patterns: &["*CodeBuddy*"],
-            reg_patterns: &["*CodeBuddy*"],
+            // issue #290（2026-12-22 品牌改名实测）：官方把 CodeBuddy 改名 WorkBuddy Code，
+            // 国内桌面快捷方式/注册表 DisplayName 已改「WorkBuddy Code CN」——发现级
+            // （lnk/注册表）旧模式恒 miss；exe/进程/安装目录暂未变（本机实测 1.122.1），
+            // 新名候选全部追加防官方后续把 exe/进程/目录一并改名（全新安装新目录形态
+            // 时旧候选全 miss → 四级探测全灭，即 #290「无法切换」最合理成因）
+            proc_names: &["CodeBuddy", "CodeBuddy CN", "WorkBuddy Code CN"],
+            proc_patterns: &["CodeBuddy*", "WorkBuddy Code CN*"],
+            exe_names: &["CodeBuddy.exe", "CodeBuddy CN.exe", "WorkBuddy Code CN.exe"],
+            lnk_patterns: &["*CodeBuddy*", "*WorkBuddy Code CN*"],
+            // 审查修复（2026-12-22）：reg 必须带 * 通配（locate.rs glob_match_ci
+            // 无通配 = 逐字全等，对 "… (User)" DisplayName 形态恒 miss）
+            reg_patterns: &["*CodeBuddy*", "*WorkBuddy Code CN*"],
             // 2026-10-16（双客户端并存实测）：CN exe 必须优先——国际版 exe 读
             // %APPDATA%\CodeBuddy，启动它看不到恢复到 %APPDATA%\CodeBuddy CN 的
-            // 登录态；国际路径仅作老单安装布局的兜底（国际版切换走 CodeBuddyAI 档案）
+            // 登录态；国际路径仅作老单安装布局的兜底（国际版切换走 CodeBuddyAI 档案）。
+            // 审查修复（2026-12-22）：国内两候选（旧/新目录）必须整体先于国际两候选，
+            // 否则 CN 迁移新目录后第 2 级会先命中在盘的国际旧 exe（错端启动）
             exe_candidates: vec![
                 PathBuf::from(format!("{local}\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe")),
+                PathBuf::from(format!("{local}\\Programs\\WorkBuddy Code CN\\WorkBuddy Code CN.exe")),
                 PathBuf::from(format!("{local}\\Programs\\CodeBuddy\\CodeBuddy.exe")),
+                PathBuf::from(format!("{local}\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe")),
             ],
             // F1-1 L3 层：CodeBuddy CN（VS Code fork）登录真源实测在自身 roaming 的
-            // state.vscdb secret storage，不在共享 auth 文件——快照/恢复必须覆盖此处
-            cb_global_storage_dir: Some(PathBuf::from(format!(
-                "{appdata}\\CodeBuddy CN\\User\\globalStorage"
-            ))),
+            // state.vscdb secret storage，不在共享 auth 文件——快照/恢复必须覆盖此处。
+            // roaming 目录多候选按存在性解析（cb_storage_dir，#290 防官方迁移 %APPDATA%）
+            cb_global_storage_dir: Some(cb_storage_dir(
+                &appdata,
+                &["CodeBuddy CN", "WorkBuddy Code CN"],
+            )),
             icube_items: &[],
             force_agent_window: false,
             // 审查修复（M5）：proc_names 含 "CodeBuddy"——并存布局下该映像属
@@ -287,23 +315,38 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
             settings_path_key: "codebuddy_ai_path",
             graceful_wait_secs: 5,
             // 精确匹配国际客户端进程（"CodeBuddy"）；不得命中国内 "CodeBuddy CN"
-            proc_names: &["CodeBuddy"],
+            proc_names: &["CodeBuddy", "WorkBuddy Code"],
             // 审查修复（W5）：proc_patterns 是 exe 发现第 5 级（running_exe_of）
             // 的通配组，sysinfo 映像名带 .exe——原 "CodeBuddy AI*" 匹配不到国际
             // 客户端映像 "CodeBuddy.exe"，第 5 级发现恒失效。补精确 glob 项；
-            // 老单布局下它可能命中国内同名映像，由 image_ark 在消费点仲裁
-            proc_patterns: &["CodeBuddy.exe", "CodeBuddy AI*"],
-            exe_names: &["CodeBuddy.exe"],
-            lnk_patterns: &["CodeBuddy.lnk", "*CodeBuddy AI*"],
-            reg_patterns: &["CodeBuddy"],
-            exe_candidates: vec![PathBuf::from(format!(
-                "{local}\\Programs\\CodeBuddy\\CodeBuddy.exe"
-            ))],
+            // 老单布局下它可能命中国内同名映像，由 image_ark 在消费点仲裁。
+            // #290 新名 "WorkBuddy Code*" 精确锚国际（CN 端是 "WorkBuddy Code CN"，
+            // 前缀含空格不会被 "WorkBuddy Code*" 命中）
+            proc_patterns: &["CodeBuddy.exe", "CodeBuddy AI*", "WorkBuddy Code.exe"],
+            exe_names: &["CodeBuddy.exe", "WorkBuddy Code.exe"],
+            // #290：lnk 新名 "WorkBuddy Code.lnk" 不能用裸 "*WorkBuddy*"（误命中
+            // 国内 WorkBuddy 桌面 5.12.3 快捷方式）；"*WorkBuddy Code*" 会同时命中
+            // 国内 "WorkBuddy Code CN.lnk"，但目标 exe "CodeBuddy CN.exe" 不在
+            // exe_names 白名单内被 exe_matches 过滤，故宽模式安全（reg 同理：
+            // 宽 glob 命中国际卸载项 DisplayName，CN 卸载项的 DisplayIcon
+            // "CodeBuddy CN.exe" 被白名单滤掉）。
+            // 审查修复（2026-12-22）：reg_patterns 必须带 * 通配——locate.rs 注册表级
+            // glob_match_ci 无通配 = 逐字全等，"WorkBuddy Code"/"CodeBuddy" 对
+            // DisplayName "… (User)" 形态恒 miss（既有 "CodeBuddy" 老项同病一并修）；
+            // 宽 glob "*CodeBuddy*" 命中 CN 旧卸载项也被白名单滤掉，安全
+            lnk_patterns: &["CodeBuddy.lnk", "*CodeBuddy AI*", "*WorkBuddy Code*"],
+            reg_patterns: &["*CodeBuddy*", "*WorkBuddy Code*"],
+            exe_candidates: vec![
+                PathBuf::from(format!("{local}\\Programs\\CodeBuddy\\CodeBuddy.exe")),
+                PathBuf::from(format!("{local}\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe")),
+            ],
             // 国际客户端登录真源 = %APPDATA%\CodeBuddy\User\globalStorage 的 vscdb
-            //（2026-10-16 本机实测存在），与国内 CodeBuddy CN 的 roaming 隔离
-            cb_global_storage_dir: Some(PathBuf::from(format!(
-                "{appdata}\\CodeBuddy\\User\\globalStorage"
-            ))),
+            //（2026-10-16 本机实测存在），与国内 CodeBuddy CN 的 roaming 隔离。
+            // #290 防官方迁移：新名 roaming 候选次之
+            cb_global_storage_dir: Some(cb_storage_dir(
+                &appdata,
+                &["CodeBuddy", "WorkBuddy Code"],
+            )),
             icube_items: &[],
             force_agent_window: false,
             // 审查修复（M5）：映像名 "CodeBuddy" 在老单布局下归国内，国际 exe
@@ -419,7 +462,24 @@ mod tests {
         ))));
 
         let cb = profile_for(TargetApp::CodeBuddy, &data);
-        assert_eq!(cb.proc_names, &["CodeBuddy", "CodeBuddy CN"]);
+        // issue #290（2026-12-22 品牌改名）：新名指纹与旧名并存，防串台约束 =
+        // CN 档案只锚 "WorkBuddy Code CN" 精确片段（裸 "WorkBuddy" 会误命中
+        // WorkBuddy 桌面 5.12.3；裸 "WorkBuddy Code" 会命中国际版）
+        assert_eq!(
+            cb.proc_names,
+            &["CodeBuddy", "CodeBuddy CN", "WorkBuddy Code CN"]
+        );
+        assert_eq!(
+            cb.exe_names,
+            &["CodeBuddy.exe", "CodeBuddy CN.exe", "WorkBuddy Code CN.exe"]
+        );
+        assert_eq!(cb.exe_candidates.len(), 4);
+        assert!(cb
+            .lnk_patterns
+            .contains(&"*WorkBuddy Code CN*"));
+        assert!(cb
+            .reg_patterns
+            .contains(&"*WorkBuddy Code CN*"));
         assert!(cb.cb_global_storage_dir.is_some());
         // M5/W5（2026-10-16 双客户端并存实测）：CodeBuddy 系共用映像名 "CodeBuddy"
         // 的归属仲裁——国内档案 owner_is_self=false（国际在盘时跳过）、国际档案
@@ -427,7 +487,12 @@ mod tests {
         assert!(cb.image_ark.is_some());
         assert!(!cb.image_ark.as_ref().unwrap().owner_is_self);
         let cbai = profile_for(TargetApp::CodeBuddyAI, &data);
-        assert_eq!(cbai.proc_patterns, &["CodeBuddy.exe", "CodeBuddy AI*"]);
+        assert_eq!(
+            cbai.proc_patterns,
+            &["CodeBuddy.exe", "CodeBuddy AI*", "WorkBuddy Code.exe"]
+        );
+        assert_eq!(cbai.exe_candidates.len(), 2);
+        assert_eq!(cbai.exe_names, &["CodeBuddy.exe", "WorkBuddy Code.exe"]);
         assert!(cbai.image_ark.is_some());
         assert!(cbai.image_ark.as_ref().unwrap().owner_is_self);
         assert!(db.image_ark.is_none());

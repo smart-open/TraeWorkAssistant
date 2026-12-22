@@ -290,31 +290,53 @@ fn app_profile(target_app: Option<&str>) -> AppProfile {
         },
         // CodeBuddy AI 国际客户端档案：用户实测与 codebuddy 同目录
         //（%LOCALAPPDATA%\Programs\CodeBuddy\CodeBuddy.exe），独立档案仅为
-        // BuddyAI 应用上下文语义清晰（徽标/打开文案标注 AI，避免与国内页共用探测口径混淆）
+        // BuddyAI 应用上下文语义清晰（徽标/打开文案标注 AI，避免与国内页共用探测口径混淆）。
+        // issue #290（2026-12-22 品牌改名）：国际端桌面快捷方式/注册表 DisplayName 已改
+        // 「WorkBuddy Code」——新名候选追加；reg 宽片段 "WorkBuddy Code" 安全：
+        // 国内 "WorkBuddy Code CN" 卸载项的 DisplayIcon "CodeBuddy CN.exe" 不在
+        // reg_exe_names 内被过滤，WorkBuddy 桌面 5.12.3 无 "CodeBuddy" exe 同理
         "codebuddy_ai" => AppProfile {
             display: "CodeBuddy AI",
-            reg_patterns: &["CodeBuddy"],
-            reg_exe_names: &["CodeBuddy.exe"],
-            exe_candidates: &["%LOCALAPPDATA%\\Programs\\CodeBuddy\\CodeBuddy.exe"],
-            proc_names: &["CodeBuddy"],
+            reg_patterns: &["CodeBuddy", "WorkBuddy Code"],
+            reg_exe_names: &["CodeBuddy.exe", "WorkBuddy Code.exe"],
+            exe_candidates: &[
+                "%LOCALAPPDATA%\\Programs\\CodeBuddy\\CodeBuddy.exe",
+                "%LOCALAPPDATA%\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe",
+            ],
+            proc_names: &["CodeBuddy", "WorkBuddy Code"],
             user_data_dir: format!("{home}\\.codebuddy"),
             settings_key: Some("codebuddy_ai_path"),
         },
         // CodeBuddy IDE 独立探测（顶栏安装徽标/打开客户端）：默认路径同 WorkBuddy 的 Electron 惯例。
         // 本机实测（2026-09-12）：安装形态为 CodeBuddy CN（带空格），exe/进程名均为 "CodeBuddy CN"，
-        // 注册表 DisplayName=CodeBuddy CN (User)，故 exe/进程/注册表候选同时覆盖不带 CN 的通用形态
+        // 注册表 DisplayName=CodeBuddy CN (User)，故 exe/进程/注册表候选同时覆盖不带 CN 的通用形态。
+        // issue #290（2026-12-22 品牌改名实测）：官方改名 WorkBuddy Code——注册表
+        // DisplayName 已变「WorkBuddy Code CN (User)」、桌面快捷方式已变
+        // 「WorkBuddy Code CN.lnk」，exe/进程/安装目录暂未变（1.122.1 实测）；
+        // 新名候选全量追加（reg/proc/exe/exe_candidates），防全新安装迁移新目录
+        // 形态时四级探测全灭。防串台：reg 片段必须 "WorkBuddy Code CN" 精确锚定，
+        // 不能用裸 "WorkBuddy"（误命中 WorkBuddy 桌面 5.12.3 卸载项）
         "codebuddy" => AppProfile {
             display: "CodeBuddy",
-            reg_patterns: &["CodeBuddy"],
-            reg_exe_names: &["CodeBuddy.exe", "CodeBuddy CN.exe"],
+            reg_patterns: &["CodeBuddy", "WorkBuddy Code CN"],
+            reg_exe_names: &[
+                "CodeBuddy.exe",
+                "CodeBuddy CN.exe",
+                "WorkBuddy Code CN.exe",
+                "WorkBuddy Code.exe",
+            ],
             // 2026-10-16（双客户端并存实测）：CN exe 优先——国际版 CodeBuddy.exe 读
             // %APPDATA%\CodeBuddy，环境探测/重置/「打开 CodeBuddy」若选它会操作错端；
-            // 国际路径仅作老单安装布局兜底（国际版走 codebuddy_ai 档案）
+            // 国际路径仅作老单安装布局兜底（国际版走 codebuddy_ai 档案）。
+            // 审查修复（2026-12-22）：国内两候选必须整体先于国际两候选（同 switcher
+            // 档案口径——CN 迁移新目录后不得先命中在盘的国际旧 exe）
             exe_candidates: &[
                 "%LOCALAPPDATA%\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe",
+                "%LOCALAPPDATA%\\Programs\\WorkBuddy Code CN\\WorkBuddy Code CN.exe",
                 "%LOCALAPPDATA%\\Programs\\CodeBuddy\\CodeBuddy.exe",
+                "%LOCALAPPDATA%\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe",
             ],
-            proc_names: &["CodeBuddy", "CodeBuddy CN"],
+            proc_names: &["CodeBuddy", "CodeBuddy CN", "WorkBuddy Code CN", "WorkBuddy Code"],
             // W7 审查注记（2026-10-16 并存实测）：proc_names 仅第 4 级探测消费，而
             // CN 在盘时 exe_candidates 首位必先命中——"CodeBuddy" 映像名在并存布局
             // 下归属国际版的交叉仅影响 CN exe 缺失的极端现场（此时机器只装了国际
@@ -493,24 +515,38 @@ pub fn codebuddy_env_check(state: State<AppState>) -> CodeBuddyEnvCheck {
 /// 审查修复（W8，2026-10-16 双客户端并存实测）：CN 拆分形态在盘时只认 "CodeBuddy CN"——
 /// 映像名 "CodeBuddy" 被国际版客户端与国内老单安装共用，并存时国际进程在跑会让
 /// 国内环境检测误报 running=true；CN 不在盘（老单安装布局）保持两形态全认。
+/// issue #290（2026-12-22 品牌改名）：新名 "WorkBuddy Code"/"WorkBuddy Code CN"
+/// 进程候选同步加入（官方暂未改 exe/进程名，防御性布防；改名落地后无需再动）。
 fn is_running_codebuddy() -> bool {
     if codebuddy_cn_installed() {
-        crate::switcher::proc::any_running(&["CodeBuddy CN"])
+        crate::switcher::proc::any_running(&["CodeBuddy CN", "WorkBuddy Code CN"])
     } else {
-        crate::switcher::proc::any_running(&["CodeBuddy CN", "CodeBuddy"])
+        crate::switcher::proc::any_running(&[
+            "CodeBuddy CN",
+            "CodeBuddy",
+            "WorkBuddy Code CN",
+            "WorkBuddy Code",
+        ])
     }
 }
 
 /// CN 拆分形态安装判定（exe 候选首位同款路径）：用于区分共用映像名 "CodeBuddy"
 /// 的归属——在盘 = 并存布局，国际进程属国际版；不在盘 = 老单布局，归国内。
+/// issue #290：新目录形态（Programs\WorkBuddy Code CN）同判在盘
 fn codebuddy_cn_installed() -> bool {
+    let exe_names = ["CodeBuddy CN.exe", "WorkBuddy Code CN.exe"];
+    let dir_names = ["CodeBuddy CN", "WorkBuddy Code CN"];
     std::env::var("LOCALAPPDATA")
         .map(|l| {
-            std::path::Path::new(&l)
-                .join("Programs")
-                .join("CodeBuddy CN")
-                .join("CodeBuddy CN.exe")
-                .is_file()
+            dir_names.iter().any(|d| {
+                exe_names.iter().any(|e| {
+                    std::path::Path::new(&l)
+                        .join("Programs")
+                        .join(d)
+                        .join(e)
+                        .is_file()
+                })
+            })
         })
         .unwrap_or(false)
 }
