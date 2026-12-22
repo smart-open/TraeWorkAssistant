@@ -244,19 +244,27 @@ pub fn app_log(data_dir: &Path, msg: &str) {
     }
 }
 
-/// 同一消息进程内只落一次日志（对齐 vault::log_once 口径，docker 批审查修复）：
-/// 供每请求热路径（config_cache 重载失败、org_index 读库失败）使用——「不缓存
-/// 失败结果」语义下持续故障会逐请求刷屏 + 文件 IO；仅首条落盘，恢复后再次
-/// 故障（进程重启或消息含变化变量）重新可见
+/// 去重集上限（2026-12 审查修复，长驻进程防内存单调涨）：消息含动态变量
+///（serde 行号/DB 错误文本）会绕过按消息去重、逐条新变体无限新增；集满后
+/// 未见过的新消息一并静默跳过——防逐请求刷屏 + 省文件 IO 本意不变，进程
+/// 重启自然重置
+const APP_LOG_ONCE_MAX_SEEN: usize = 1024;
+
+/// 同一消息进程内只落一次日志（vault::log_once 已并入此实现、共享同一去重集，
+/// docker 批审查修复）：供每请求热路径（config_cache 重载失败、org_index 读库
+/// 失败）使用——「不缓存失败结果」语义下持续故障会逐请求刷屏 + 文件 IO；仅
+/// 首条落盘，恢复后再次故障（进程重启或消息含变化变量）重新可见
 pub fn app_log_once(data_dir: &Path, msg: &str) {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(msg.to_string())
-    {
+    // 锁内只做集合判定/插入，文件 IO 移出锁外：MutexGuard 若以临时值活在 if
+    // 条件里，按 Rust 临时作用域规则会存活到整个 if 语句结束，锁会罩住落盘
+    let should_log = {
+        let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+        guard.len() < APP_LOG_ONCE_MAX_SEEN && guard.insert(msg.to_string())
+    };
+    if should_log {
         app_log(data_dir, msg);
     }
 }

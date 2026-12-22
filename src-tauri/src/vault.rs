@@ -316,22 +316,6 @@ fn vault_key_io_err(op: &str, path: &Path, e: std::io::Error) -> String {
     format!("{op} vault 密钥失败: {e}")
 }
 
-/// 同一错误消息只落一次日志（issue #153 修复 3）：vault 故障期 ns_get 会被
-/// 每账号每次 ensure_fresh 高频触发，相同失败原因会把 app_log 刷爆——进程内
-/// 按消息去重，仅首条落盘；不同消息（不同 key/不同故障）各自首条仍落
-fn log_once(data_dir: &Path, msg: &str) {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(msg.to_string())
-    {
-        crate::fs_utils::app_log(data_dir, msg);
-    }
-}
-
 /// 解析密钥文件（issue #139 双格式自适应）：
 /// - `V2:` 前缀 + 64 位 hex → 32 字节（服务端 docker_main 格式，conf 目录共享场景）；
 /// - 其余内容按 DPAPI blob 解密（桌面版原生格式）。
@@ -433,7 +417,7 @@ fn with_open<T>(
             // 他进程重写过快照：缓存的是陈旧 client，缺他进程新写的键。
             // 丢弃重开（读侧也重载——陈旧读会让 ensure_fresh 拿到已消耗的
             // refresh_token，与写侧覆盖同等致命）
-            log_once(
+            crate::fs_utils::app_log_once(
                 data_dir,
                 "[vault] 快照已被其他进程更新，缓存已重载（检测到多进程并发访问 vault）",
             );
@@ -537,7 +521,7 @@ pub fn ns_get(data_dir: &Path, ns: &str, key: &str) -> Option<serde_json::Value>
         }
     })
     .inspect_err(|e| {
-        log_once(data_dir, &format!("[vault] ns_get {ns}:{key} 失败: {e}"));
+        crate::fs_utils::app_log_once(data_dir, &format!("[vault] ns_get {ns}:{key} 失败: {e}"));
     })
     .ok()
     .flatten()
