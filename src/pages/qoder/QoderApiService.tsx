@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Save, Coins, ToggleLeft, Activity, Layers } from 'lucide-react';
 import PageHeader from '../../components/PageHeader';
 import { Badge, Spinner, StatCard } from '../../components/ui';
-import { PoolHealthBadges } from '../../components/api/PoolHealthBadges';
+import { PoolHealthBadges, rfc3339ToUnixSecs } from '../../components/api/PoolHealthBadges';
 import QoderContextLengthModal from '../../components/api/QoderContextLengthModal';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
@@ -79,6 +79,10 @@ export default function QoderApiService() {
   // 上下文长度列表请求序号（审查修复）：refresh 与弹框保存后的后台对齐共用，
   // 仅应用最后一次发起的结果——防并发 refresh 的旧快照回退刚保存的值
   const ctxListSeq = useRef(0);
+  // refresh 序号守卫（审查修复⑤，对齐 BuddyAi 页 refreshSeqRef 范式）：保存成功后
+  // 经 refresh() 回读与用户点「刷新」/挂载 effect 并发时，两个 Promise.all 乱序
+  // resolve，旧快照（含旧 pool、旧调度参数）覆盖新快照——仅最新发起的刷新可写 state
+  const refreshSeqRef = useRef(0);
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
   // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
@@ -93,6 +97,7 @@ export default function QoderApiService() {
   const [qoderPool, setQoderPool] = useState<PoolStatus[]>([]);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setRefreshing(true);
     const ctxSeq = ++ctxListSeq.current;
     try {
@@ -108,6 +113,8 @@ export default function QoderApiService() {
         api.tags.list().catch(() => [] as TagView[]),
         api.apiServer.qoderContextLengthList().catch(() => null),
       ]);
+      // 过期响应丢弃（序号守卫）：新刷新已发起，旧快照不得覆盖新数据
+      if (seq !== refreshSeqRef.current) return;
       setStatus(st);
       setPool(pf);
       // 失败保留旧值（列内按跟随上游展示，入口禁用）；
@@ -159,7 +166,9 @@ export default function QoderApiService() {
     } catch (err) {
       pushToast('error', `读取资源状态失败：${String(err)}`);
     } finally {
-      setRefreshing(false);
+      // 仅当前序号才收 refreshing（过期请求早退时不抢最新请求的进行中态；
+      // 最新发起者——含保存回读触发的 refresh——负责收口）
+      if (seq === refreshSeqRef.current) setRefreshing(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -460,7 +469,11 @@ export default function QoderApiService() {
                     </button>
                   </>
                 )}
-                <button className="btn-outline" onClick={() => void saveFlags()} disabled={saving || !pool}>
+                <button
+                  className="btn-outline"
+                  onClick={() => void saveFlags()}
+                  disabled={saving || reserveResetSaving || !pool}
+                >
                   {saving ? <Spinner /> : <Save size={15} />} 保存
                 </button>
               </div>
@@ -612,6 +625,7 @@ export default function QoderApiService() {
                         s={poolItem}
                         running={running}
                         tokenInvalid={a.needs_relogin}
+                        creditsFetchedAt={rfc3339ToUnixSecs(a.credits_fetched_at)}
                       />
                       <span className="shrink-0 text-right tabular-nums text-xs text-slate-500">
                         {a.credits_balance != null ? `${a.credits_balance.toFixed(2)} credits` : '余额未知'}

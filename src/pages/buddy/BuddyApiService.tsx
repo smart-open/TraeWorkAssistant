@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Save, Coins, ToggleLeft, Activity, Gauge } from 'lucide-react';
 import PageHeader from '../../components/PageHeader';
 import { Badge, Spinner, StatCard } from '../../components/ui';
-import { PoolHealthBadges } from '../../components/api/PoolHealthBadges';
+import { PoolHealthBadges, rfc3339ToUnixSecs } from '../../components/api/PoolHealthBadges';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store';
 import { withMinDelay } from '../../lib/delay';
@@ -580,7 +580,11 @@ export default function BuddyApiService() {
                     </button>
                   </>
                 )}
-                <button className="btn-outline" onClick={() => void saveFlags()} disabled={saving || !pool}>
+                <button
+                  className="btn-outline"
+                  onClick={() => void saveFlags()}
+                  disabled={saving || reserveResetSaving || !pool}
+                >
                   {saving ? <Spinner /> : <Save size={15} />} 保存
                 </button>
               </div>
@@ -717,6 +721,7 @@ export default function BuddyApiService() {
                         s={poolItem}
                         running={status?.running ?? false}
                         tokenInvalid={a.needs_relogin}
+                        creditsFetchedAt={rfc3339ToUnixSecs(a.credits_fetched_at)}
                       />
                       <span className="shrink-0 text-right tabular-nums text-xs text-slate-500">
                         {a.credits_balance != null ? `${a.credits_balance.toFixed(2)} 积分` : '余额未知'}

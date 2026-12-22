@@ -323,9 +323,19 @@ export default function BuddyAiApiService() {
       // 弹窗等）改动 Trae 池白名单/策略/分组时，旧快照回传会静默回退且无自愈——
       // 成功后立即同步最新快照收窄窗口。仅保鲜 pool state（flags/ref/编辑态不动，
       // 回读不覆盖用户输入本意）
+      // 序号守卫（审查修复①）：回读发起即自增 refreshSeqRef——在途刷新的池快照
+      // 发起早于 poolSet 落库，晚于回读 resolve 时不得用旧快照覆盖落库后真值
+      // （UI-DB 分叉）；同时接管 loading 收口：被本回读取代的刷新不会再走
+      // finally 清 loading，由回读负责收口
+      const rseq = ++refreshSeqRef.current;
       try {
-        setPool(await api.apiServer.poolList());
+        const pf = await api.apiServer.poolList();
+        if (rseq === refreshSeqRef.current) {
+          setPool(pf);
+          setLoading(false);
+        }
       } catch {
+        if (rseq === refreshSeqRef.current) setLoading(false);
         /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
       return true;
