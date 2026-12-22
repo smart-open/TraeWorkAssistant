@@ -713,7 +713,9 @@ pub struct WbRegionEndpoints {
 /// 服务端才返回 www.workbuddy.cn/login 新登录页；老 UA 下改 platform 无效、
 /// 新 UA 下 platform=CLI 亦回老链接，Origin 无影响。auth API 上游仍是 copilot.tencent.com）
 pub const REGION_CN: WbRegionEndpoints = WbRegionEndpoints {
-    chat_base: "https://copilot.tencent.com",
+    // chat 网关已随 PR #279 迁 www.workbuddy.cn（官方桌面端端点实证）；与
+    // wb_upstream::WB_CHAT_HOST_CN 同源对齐，防阶段 2 接线时双源漂移回旧域
+    chat_base: "https://www.workbuddy.cn",
     auth_base: "https://copilot.tencent.com",
     login_base: "https://www.workbuddy.cn",
     platform: "workbuddy",
@@ -1284,7 +1286,20 @@ pub fn refresh_token_once_locked(
                 } else {
                     n2.uid.clone()
                 };
-                if !new_uid.is_empty() && new_uid != acct_uid {
+                // new_uid 为空 = 归属不可验证（新凭证 uid 缺失且 JWT 解析失败），
+                // fail-closed 拒绝落库（docker 批审查修复）：原 `!new_uid.is_empty() &&`
+                // 守卫让空 uid 静默放行落库——跨账号污染防线在 JWT 异常形态下失效，
+                // 与「归属不一致 → 拒绝」处置不对称
+                if new_uid.is_empty() {
+                    crate::fs_utils::app_log(
+                        &state.data_dir,
+                        &format!(
+                            "wb: 账号 {acct_id} 换 auth 文件源刷新成功，但新凭证归属不可验证（uid 缺失且 JWT 解析失败）——拒绝落库（放弃自愈，维持需重登结论）"
+                        ),
+                    );
+                    return (None, Some(RefreshFail::Auth), detail);
+                }
+                if new_uid != acct_uid {
                     crate::fs_utils::app_log(
                         &state.data_dir,
                         &format!(
@@ -1318,7 +1333,18 @@ pub fn refresh_token_once_locked(
                 }
                 return (new2, None, None);
             }
-            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）
+            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）——
+            // 例外（docker 批审查修复）：alt 源失败原因是纯网络故障时透传 Network，
+            // 不维持 Auth 结论——网络失败被标重登会让账号跳过调度，下轮网络恢复本可
+            // 自愈（已核实 wb_checkin/wb_credits 全部消费方对 Network 均按可重试处理，
+            // 透传无副作用）。detail 置 None（第4轮审查 BM1）：原 `d2.or(detail)` 意图
+            // 透传 alt 失败细节，但 refresh_token_once_ex 的 Network 路径（status==0
+            // 与 5xx）detail 恒为 None，d2 必空、实际透传的是主路径 Auth 吊销
+            // detail——消费方「稍后自动重试」文案与 refresh_fail_hint（建议重登）
+            // 同框矛盾依旧。Network 结论下不携带上游细节，走干净的可重试文案
+            if matches!(fail2, RefreshFail::Network) {
+                return (None, Some(RefreshFail::Network), None);
+            }
             let _ = fail2;
         }
     }

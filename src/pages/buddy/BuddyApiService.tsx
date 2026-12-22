@@ -153,6 +153,8 @@ export default function BuddyApiService() {
   const [vendorMap, setVendorMap] = useState<Map<string, string>>(new Map());
   const [syncing, setSyncing] = useState(false);
   const [saving, setSaving] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   // 当日活跃账号数据源（今日 WB 用量桶的账号维度计数）
   const [usage, setUsage] = useState<UsageDayView[]>([]);
@@ -408,12 +410,18 @@ export default function BuddyApiService() {
       pushToast('success', '账号池选择、资源开关与调度参数已保存（服务运行中即时生效）');
       // 保存后重新拉取池快照（审查残留项修复）：本页保存原样回传加载时的
       // enabled_uids/strategy/groups，页面停留期间若他端（全局 API 管理弹窗等）
-      // 改动了池配置，旧快照回传会覆盖回去——保存成功后立即同步最新快照收窄窗口
+      // 改动了池配置，旧快照回传会覆盖回去——保存成功后立即同步最新快照收窄窗口。
+      // 显式值快照 ref 同步（docker 批审查修复，M-3）：他端在保存窗口内改过
+      // wb_reserve_credits 时，ref 停旧值会让下次「编辑态 null」保存误触发
+      // poolReserveReset 清掉外部值——回读结果一并同步 ref
       try {
         const seq = ++refreshSeqRef.current;
         const pf = await api.apiServer.poolList();
         // 快照重取纳入 refresh 序号守卫：与并发 refresh 乱序 resolve 时旧值不得回滚新值
-        if (seq === refreshSeqRef.current) setPool(pf);
+        if (seq === refreshSeqRef.current) {
+          setPool(pf);
+          loadedWbReserveRef.current = pf.wb_reserve_credits ?? null;
+        }
       } catch {
         /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
       }
@@ -575,7 +583,7 @@ export default function BuddyApiService() {
                 <button
                   className="btn-outline"
                   onClick={() => void saveFlags()}
-                  disabled={saving || !pool}
+                  disabled={saving || reserveResetSaving || !pool}
                   title={pool ? undefined : '池配置未加载，请先刷新重试'}
                 >
                   {saving ? <Spinner /> : <Save size={15} />} 保存
@@ -957,9 +965,13 @@ export default function BuddyApiService() {
                         {wbReserveCredits !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="立即清除本池显式值，恢复跟随全局默认（无需点保存）"
+                            // 并发禁用（docker 批审查修复）：与 in-flight 保存/清除并发时
+                            // 旧显式值可覆盖刚落库的值；resetSaving 置位期间禁点
+                            disabled={reserveResetSaving || saving}
                             onClick={() => {
+                              setReserveResetSaving(true);
                               void (async () => {
                                 try {
                                   const g = await api.apiServer.poolReserveReset('buddy');
@@ -969,6 +981,8 @@ export default function BuddyApiService() {
                                   pushToast('success', `Buddy 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   pushToast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

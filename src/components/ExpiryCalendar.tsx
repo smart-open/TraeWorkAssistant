@@ -38,10 +38,12 @@ function toneOf(days: number): 'red' | 'amber' | 'slate' {
 /** 长期有效哨兵时间戳（2100-01-01，与后端 pack_to_detail / CreditCell 口径一致） */
 const PERPETUAL_TS = 4102444800;
 
+/** 展示行数上限（正常形态合计 ≤ 30；unknown > 25 时为保底真实条目合计可略超，见下） */
+const MAX_ROWS = 30;
+
 export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem[]; emptyHint?: string }) {
   // expire_ts=null（上游无到期数据，issue #260）不再静默过滤——排序置末尾，
   // 以「到期未知」段位展示（此前过滤会让「余额有值、明细缺失」完全不可见）。
-  const MAX_ROWS = 30;
   // 真实条目保底配额：未知条目再多（多账号差额/CodeArts 包级条目可达 ≥30），
   // 也给最近到期的真实条目（含已过期/即将到期）留 5 行——真实到期是最具
   // 行动价值的预警，不得被「到期未知」段位整体挤出
@@ -51,9 +53,9 @@ export default function ExpiryCalendar({ items, emptyHint }: { items: ExpiryItem
   //    被截断的恒是最远的已知到期项，不再误伤置末的「到期未知」；
   // ② 未知条目不占截断名额、全量展示（expire_ts=null 无倒计时语义，溢出无害）；
   // ③ 真实条目保底 REAL_FLOOR：未知/包级条目 ≥30 时反向挤光全部真实到期预警
-  //    的极端形态不得发生。合计行数无硬上限（未知全量展示优先于上限恒等式，
-  //    未知 >25 时合计可超 MAX_ROWS，见下方 knownQuota 注释）；已知项超限时补
-  //    「另有 N 条已知到期项未展示」提示
+  //    的极端形态不得发生。注意（注释口径与实现对齐，docker 批审查修复）：unknown
+  //    > 25 时 knownQuota 被 REAL_FLOOR 钳制，合计可超 MAX_ROWS——未知全量展示
+  //    优先级高于上限恒等式；已知项超限时补「另有 N 条已知到期项未展示」提示
   const { sorted, hiddenKnown, shownKnownCount } = useMemo(() => {
     const known = items.filter(
       (it): it is ExpiryItem & { expire_ts: number } => it.expire_ts != null,

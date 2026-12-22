@@ -198,18 +198,11 @@ fn vault_key_io_err(op: &str, path: &Path, e: std::io::Error) -> String {
 
 /// 同一错误消息只落一次日志（issue #153 修复 3）：vault 故障期 ns_get 会被
 /// 每账号每次 ensure_fresh 高频触发，相同失败原因会把 app_log 刷爆——进程内
-/// 按消息去重，仅首条落盘；不同消息（不同 key/不同故障）各自首条仍落
+/// 按消息去重，仅首条落盘；不同消息（不同 key/不同故障）各自首条仍落。
+/// 2026-12 第三轮复审：统一委托 [`crate::fs_utils::app_log_once`]（去重集带
+/// APP_LOG_ONCE_MAX_SEEN 上限，消息含动态变量时不再无界增长），两处口径一致
 fn log_once(data_dir: &Path, msg: &str) {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    if seen
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(msg.to_string())
-    {
-        crate::fs_utils::app_log(data_dir, msg);
-    }
+    crate::fs_utils::app_log_once(data_dir, msg);
 }
 
 /// 打开（并缓存）vault：首次调用时加载快照或创建新 client。

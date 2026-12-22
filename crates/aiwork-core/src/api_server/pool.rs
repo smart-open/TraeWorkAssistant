@@ -231,11 +231,22 @@ pub struct PoolEntry {
     /// refresh_token 已判定失效（F-78 批次 3）：同步自 RawAccount.refresh_token_invalid，
     /// 与 disabled 联动（重新 OAuth 登录后 sync 自动恢复）
     pub refresh_invalid: bool,
+    /// 运行态禁用标记（移植 main a64f0157..origin/main 批审查修复 #1）：
+    /// 巡检运行态归因（note_error 的 SessionDead/Forbidden、note_refresh_invalid）
+    /// 在**运行态**临时屏蔽账号，不落库；sync_from_* 快照全量重建自账号表起点
+    /// （sync_disabled 复位 false），上游再次异常会重新置位。`disabled`/
+    /// `refresh_invalid` 为落库同步态（configs 表 needs_relogin / 落库冷却），
+    /// 两者独立。巡检指纹将 sync_disabled 视为运行态（不改变指纹），启用条件
+    /// 把它与落库态同等对待
+    pub sync_disabled: bool,
 }
 
 impl PoolEntry {
     fn healthy(&self, now_ts: i64) -> bool {
-        if self.disabled {
+        // sync_disabled 与落库态同等对待（启用条件见字段注释）：巡检运行态禁用
+        //（note_error/note_refresh_invalid）在调度面即时生效；指纹面不参与
+        //（config_fingerprint）
+        if self.disabled || self.sync_disabled {
             return false;
         }
         if self.until > 0 && now_ts < self.until {
@@ -261,7 +272,10 @@ impl PoolEntry {
     /// 账号五态机（F-29 v1.2）：Available / QuotaProtection / RateLimited /
     /// Forbidden / ProxyDisabled（供 /status 画像与状态迁移观测）
     pub fn state_str(&self, now_ts: i64) -> &'static str {
-        if self.disabled {
+        // docker 镜像语义：落库禁用（disabled）与运行态热禁用（sync_disabled）
+        // 在五态机同归 Forbidden——画像只表达「禁用」这一事实，恢复路径的区分
+        // 交给 diagnose 的 disabled(<reason>) 归因与前端徽标
+        if self.disabled || self.sync_disabled {
             "Forbidden"
         } else if self.hard_until > 0 && now_ts < self.hard_until {
             "QuotaProtection"
@@ -569,7 +583,12 @@ impl ApiPool {
 
     /// WB 池配置指纹（PR #187 一致性巡检）：入池账号 uid 集（enabled 优先、
     /// 排序稳定）+ 有效策略；**不含积分/时间戳**——余额波动不应触发整池重载。
-    /// 条目态 = `!disabled`（与 sync_from_wb 的 `disabled: needs_relogin` 口径一致）
+    /// 条目态 = `!disabled`（批审查修复 #1，main issue #278 P0-1 的 docker
+    /// 语义映射）：只编码 DB 装配口径（sync_from_wb 的 `disabled: needs_relogin`，
+    /// 与 wb_pool_fingerprint 的 needs_relogin 取反编码恒一致），**排除运行期
+    /// 热禁用**——巡检归因（note_error/note_refresh_invalid）只置 sync_disabled
+    /// 不动 disabled，指纹保持不变 → 巡检不误判失配、不触发热重载（main 侧
+    /// 运行态为 disabled、DB 口径为 sync_disabled，docker 两侧互为镜像，语义同源）
     pub(crate) fn config_fingerprint(&self) -> String {
         let entries = safe_lock(&self.entries);
         let mut enabled: Vec<(&str, bool)> = entries
@@ -630,7 +649,9 @@ impl ApiPool {
         let entries = safe_lock(&self.entries);
         let now = now_ts();
         entries.values().any(|e| {
-            !e.disabled && (e.credits.is_none() || !e.reserve_filter_active(now))
+            // 落库禁用（disabled）与运行态热禁用（sync_disabled）一律排除——
+            // 刷新注定 401，计入会让启动/巡检触发注定失败的全池刷新
+            !e.disabled && !e.sync_disabled && (e.credits.is_none() || !e.reserve_filter_active(now))
         })
     }
 
@@ -648,6 +669,7 @@ impl ApiPool {
         let now = now_ts();
         entries.values().any(|e| {
             !e.disabled
+                && !e.sync_disabled
                 && (e.credits.is_some_and(|c| c <= 0.0)
                     || e.credits_expire_at.is_some_and(|exp| exp > 0 && exp < now))
         })
@@ -793,6 +815,9 @@ impl ApiPool {
                         enterprise_id: String::new(),
                         global_region: false,
                         refresh_invalid,
+                        // 热禁用标记（移植 main a64f0157..origin/main 批审查修复 #1）：
+                        // 快照重建自 cd 冷却文档起点，非热禁用来源
+                        sync_disabled: false,
                     },
                 );
             }
@@ -912,6 +937,8 @@ impl ApiPool {
                     enterprise_id: a.enterprise_id.clone(),
                     global_region: a.global_region,
                     refresh_invalid: false,
+                    // 热禁用标记：快照重建自账号表起点，非热禁用来源
+                    sync_disabled: false,
                 },
             );
         }
@@ -963,6 +990,8 @@ impl ApiPool {
                     enterprise_id: String::new(),
                     global_region: false,
                     refresh_invalid: false,
+                    // 热禁用标记：快照重建自账号表起点，非热禁用来源
+                    sync_disabled: false,
                 },
             );
         }
@@ -1013,6 +1042,8 @@ impl ApiPool {
                     refresh_invalid: false,
                     reqs_since_snapshot: 0,
                     cost_per_req: 0.0,
+                    // 热禁用标记：快照重建自账号表起点，非热禁用来源
+                    sync_disabled: false,
                 },
             );
         }
@@ -1480,13 +1511,16 @@ impl ApiPool {
             .map(|e| (e.jwt.clone(), e.device_id.clone(), e.machine_id.clone()))
     }
 
-    /// F-78 批次 3：refresh_token 判定失效 → 运行时禁用（前端 refresh_jwt 失败联动；
-    /// 持久化标记由 record_refresh_failure 写 accounts 文件，重启后经 sync_from_accounts 同步）
+    /// F-78 批次 3：refresh_token 判定失效 → 运行态热禁用（前端 refresh_jwt 失败
+    /// 联动；docker 镜像：运行态=sync_disabled，与 main 的 disabled 字段互换——
+    /// 禁用不参与 config_fingerprint，60s 巡检全量重建不会抹除禁用态）。
+    /// 持久化标记由 record_refresh_failure 落库，重启后经 sync_from_wb 装配回
+    /// disabled（落库口径）+ refresh_invalid
     pub fn note_refresh_invalid(&self, uid: &str) {
         let mut entries = safe_lock(&self.entries);
         if let Some(e) = entries.get_mut(uid) {
             e.refresh_invalid = true;
-            e.disabled = true;
+            e.sync_disabled = true;
             e.reason = "refresh_token_invalid".to_string();
         }
     }
@@ -1514,7 +1548,14 @@ impl ApiPool {
     pub fn note_error_retry_after(&self, uid: &str, kind: ErrKind, retry_after: Option<u64>) {
         if kind == ErrKind::SoftRate {
             if let Some(secs) = retry_after {
-                self.note_error_until(uid, kind, Some(now_ts() + secs.max(1) as i64));
+                // 预钳 7d 上限 + saturating_add（2026-12 第三轮复审）：畸形超大
+                // Retry-After 防止 i64 加法溢出（debug panic / release 回绕负值）；
+                // 语义与 note_error_until 的 [now+60s, now+7d] 钳制一致，正常值不变
+                self.note_error_until(
+                    uid,
+                    kind,
+                    Some(now_ts().saturating_add(secs.max(1).min(7 * 24 * 3600) as i64)),
+                );
                 return;
             }
         }
@@ -1552,8 +1593,10 @@ impl ApiPool {
             let mut action: Option<String> = None;
             match kind {
                 ErrKind::SessionDead | ErrKind::Forbidden => {
-                    let fresh = !e.disabled;
-                    e.disabled = true;
+                    // docker 镜像：运行态禁用写 sync_disabled（不参与指纹，60s 巡检
+                    // 全量重建不抹除禁用态；main 对应位写 disabled，字段互换）
+                    let fresh = !e.sync_disabled;
+                    e.sync_disabled = true;
                     e.reason = kind.as_str().to_string();
                     action = Some("action=disabled".to_string());
                     // issue #220 P3：Forbidden 首次禁用跃迁才告警（SessionDead 可由
@@ -1725,10 +1768,12 @@ impl ApiPool {
             e.hard_until = 0;
             e.err_count = 0;
             // 禁用条目的 reason 承载禁用归因（note_error_until 写入的
-            // Forbidden/SessionDead 类别），diagnose 与 503 upstream_restricted
-            // 注记依赖它——清冷却不得连带抹掉，否则 buddy-ai 11140 事故的
-            // 误导场景（Forbidden 被标回 SessionDead）复发
-            if !e.disabled {
+            // Forbidden/SessionDead 类别，docker 镜像落在 sync_disabled；
+            // note_refresh_invalid 写入 refresh_token_invalid 同理），
+            // diagnose 与 503 upstream_restricted 注记依赖它——清冷却不得
+            // 连带抹掉，否则 buddy-ai 11140 事故的误导场景（Forbidden 被
+            // 标回 SessionDead）复发
+            if !e.disabled && !e.sync_disabled {
                 e.reason.clear();
             }
             e.cb_trips = 0;
@@ -1746,7 +1791,11 @@ impl ApiPool {
                 let had = (e.until > 0 && now < e.until) || (e.hard_until > 0 && now < e.hard_until);
                 e.until = 0;
                 e.hard_until = 0;
-                e.reason.clear();
+                // 禁用条目（落库 disabled / 运行态 sync_disabled）的 reason 承载
+                // 禁用归因，同 clear_cooldowns 口径不得连带抹掉
+                if !e.disabled && !e.sync_disabled {
+                    e.reason.clear();
+                }
                 e.err_count = 0;
                 // 手动解除 = 人工确认账号健康，同 clear_cooldowns 复位熔断档位
                 e.cb_trips = 0;
@@ -1779,6 +1828,7 @@ impl ApiPool {
                 hard_credit: e.hard_until > 0 && now < e.hard_until,
                 hard_until: if e.hard_until > 0 && now < e.hard_until { Some(e.hard_until) } else { None },
                 disabled: e.disabled,
+                sync_disabled: e.sync_disabled,
                 err_count: e.err_count,
                 state: e.state_str(now).to_string(),
                 inflight: inflight.get(&e.uid).copied().unwrap_or(0),
@@ -1903,7 +1953,8 @@ impl ApiPool {
         let mut count = 0usize;
         let mut earliest: Option<i64> = None;
         for e in entries.values() {
-            if e.hard_until > now && !e.disabled {
+            // docker 镜像：落库（disabled）与运行态（sync_disabled）禁用一律不计入
+            if e.hard_until > now && !e.disabled && !e.sync_disabled {
                 count += 1;
                 earliest = Some(match earliest {
                     Some(t) => t.min(e.hard_until),
@@ -1934,6 +1985,7 @@ impl ApiPool {
         for e in entries.values() {
             if e.until > now
                 && !e.disabled
+                && !e.sync_disabled
                 && e.hard_until <= now
                 && e.reason != "consecutive_errors"
             {
@@ -1955,7 +2007,17 @@ impl ApiPool {
         entries
             .values()
             .map(|e| {
-                let reason = if e.refresh_invalid {
+                let reason = if e.sync_disabled {
+                    // 运行态热禁用归因（docker 镜像：运行态=sync_disabled，与 main
+                    // 字段互换）：note_error 写入 Forbidden/SessionDead 类别、
+                    // note_refresh_invalid 写入 refresh_token_invalid、池管理一键
+                    // 禁用写入运维文案——按真实 reason 透出（routes 503 统计与前端
+                    // 徽标依赖 disabled(<reason>) 格式）；空 reason 异常残留回退原口径
+                    match e.reason.as_str() {
+                        "" => "disabled(sync_disabled)".to_string(),
+                        other => format!("disabled({other})"),
+                    }
+                } else if e.refresh_invalid {
                     "disabled(refresh_token_invalid)".to_string()
                 } else if e.disabled {
                     // 禁用类别按真实 reason 显示（buddy-ai 11140 事故实证的误导点）：
@@ -1974,8 +2036,17 @@ impl ApiPool {
                     format!("hard_credit(until_0400={}s)", e.hard_until - now)
                 } else if e.until > 0 && now < e.until {
                     format!("cooldown(until={} remaining={}s)", e.until, e.until - now)
-                } else if matches!(e.credits_expire_at, Some(exp) if exp > 0 && exp < now) {
+                } else if matches!(
+                    e.credits_expire_at,
+                    Some(exp) if exp > 0 && exp < now && e.reserve_filter_active(now)
+                ) {
                     "credits_expired".to_string()
+                } else if matches!(e.credits_expire_at, Some(exp) if exp > 0 && exp < now) {
+                    // 陈旧到期值 fail-open（移植 main a64f0157..origin/main 批审查
+                    // 修复，逐包到期批次）：与 selectable() 口径对齐——运行池可能
+                    // 长期持有陈旧到期值（快照未刷新），标 healthy 供调度放行、
+                    // 排障面如实归因；保鲜由启动刷新与 update_credits_snapshot 拨新
+                    "healthy(credits_stale_fail_open)".to_string()
                 } else {
                     // 审查修复：零积分 / 保留额判定必须与 selectable() 同序且独立
                     // 于「是否有到期时间」——此前嵌套在 `exp > 0` 分支内，无到期信息
@@ -2003,6 +2074,7 @@ impl ApiPool {
                     uid: e.uid.clone(),
                     name: e.name.clone(),
                     disabled: e.disabled,
+                    sync_disabled: e.sync_disabled,
                     until: e.until,
                     credits: e.credits,
                     credits_expire_at: e.credits_expire_at,
@@ -2011,13 +2083,55 @@ impl ApiPool {
             })
             .collect()
     }
+
+    /// 按 uid 清除运行态热禁用（池管理页一键重新启用，移植 main a64f0157..
+    /// origin/main 批审查修复 #1；docker 镜像：运行态=sync_disabled / DB 同步侧
+    /// =disabled，与 main 字段互换）。仅对「仅运行态禁用」条目生效（sync_disabled
+    /// 置位且 disabled=false，即网关 note_error/note_refresh_invalid/一键禁用
+    /// 置位的内存态）；落库同步侧禁用（disabled=true，needs_relogin/refresh_token
+    /// 失效）不在此清除——那条链路必须重新登录，强行启用只会拿旧凭证继续 401。
+    /// 凭证有效性由调用方先探测（refresh access_token 成功后才调用），此处纯
+    /// 内存复位不触上游。
+    /// 返回 Ok(true)=发生了实际清除；Ok(false)=本就健康/无运行态标记；
+    /// Err=账号不在池内 / 属落库禁用（需重登，不可强启）
+    pub fn clear_runtime_disabled_for(&self, uid: &str) -> Result<bool, String> {
+        let mut entries = safe_lock(&self.entries);
+        match entries.get_mut(uid) {
+            None => Err("账号不在池内".to_string()),
+            Some(e) if e.disabled => {
+                Err("账号属落库同步侧禁用（needs_relogin），需重新登录账号恢复".to_string())
+            }
+            Some(e) if e.sync_disabled => {
+                e.sync_disabled = false;
+                e.reason.clear();
+                e.until = 0;
+                e.err_count = 0;
+                e.failures = 0;
+                e.cb_trips = 0;
+                // 一并清除 refresh_invalid 残留（main 审查修复发现 1）：该标记与
+                // 运行态禁用同置（note_refresh_invalid）而 diagnose 以 refresh_invalid
+                // 为次高优先级，复位后残留会输出「未禁用但 reason 报禁用」的矛盾
+                // 组合，503 session_dead 计数与徽标随之残留误报。前端「重新启用」
+                // 已先刷新凭证成功，失效判定理应作废。hard_until 有意不复位：
+                // hard_credit 次日 04:00 自动恢复（F-29 语义）
+                e.refresh_invalid = false;
+                Ok(true)
+            }
+            Some(_) => Ok(false),
+        }
+    }
+
 }
 
-/// 账号池诊断信息
+/// 账号池诊断信息（docker 批审查修复：wb_pool_diagnose 经 cmd_bridge 的 to_json
+/// 序列化下发管理面，须实现 Serialize——aiwork-server 测试编译 E0277）
+#[derive(serde::Serialize)]
 pub struct PoolDiagnosis {
     pub uid: String,
     pub name: String,
     pub disabled: bool,
+    /// 运行态热禁用标记（移植 main a64f0157..origin/main 批审查修复 #1）
+    pub sync_disabled: bool,
     pub until: i64,
     pub credits: Option<f64>,
     pub credits_expire_at: Option<i64>,
@@ -2114,9 +2228,13 @@ fn selectable(
         return false;
     }
     if !skip_credit_filters {
-        // 跳过积分已过期的（expire_time=0 视为无过期时间，不跳过）
+        // 跳过积分已过期的（expire_time=0 视为无过期时间，不跳过）；陈旧到期
+        // 时间 fail-open（移植 main a64f0157..origin/main 批审查修复，积分到期
+        // 日历逐包到期批次）：运行池可能长期持有陈旧到期值（快照未刷新），陈旧
+        // 「已过期」fail-closed 会把健康账号整体排除 → no healthy；保鲜由启动
+        // 刷新与 update_credits_snapshot 拨新，恢复后自动回归严格过滤
         if let Some(exp) = e.credits_expire_at {
-            if exp > 0 && exp < now {
+            if exp > 0 && exp < now && e.reserve_filter_active(now) {
                 return false;
             }
         }
@@ -3405,7 +3523,8 @@ mod tests {
         let pool = build_pool(&[("uid_a", 100.0, 0)]);
         pool.note_refresh_invalid("uid_a");
         let st = &pool.status_list()[0];
-        assert!(st.disabled && st.refresh_invalid);
+        assert!(st.sync_disabled && st.refresh_invalid);
+        assert!(!st.disabled, "运行态禁用不置落库标记");
         assert!(pool.pick_excluding_constrained(&HashSet::new(), None, None).is_none());
     }
 
@@ -3440,7 +3559,7 @@ mod tests {
             device_id: String::new(), machine_id: String::new(),
             hard_until: 0, last_used: 1000, successes: 0, failures: 0, cb_trips: 0,
             domain: String::new(), enterprise_id: String::new(), global_region: false,
-            refresh_invalid: false,
+            refresh_invalid: false, sync_disabled: false,
         };
         let e_b = crate::api_server::pool::PoolEntry {
             last_used: 1000 - 3 * 3600, // 闲置 3 小时
@@ -3453,7 +3572,7 @@ mod tests {
                 device_id: String::new(), machine_id: String::new(),
                 hard_until: 0, last_used: 0, successes: 0, failures: 0, cb_trips: 0,
                 domain: String::new(), enterprise_id: String::new(), global_region: false,
-                refresh_invalid: false,
+                refresh_invalid: false, sync_disabled: false,
             }
         };
         let now = 1000 + 60;
@@ -3509,6 +3628,7 @@ mod tests {
             enterprise_id: String::new(),
             global_region: false,
             refresh_invalid: false,
+            sync_disabled: false,
         }
     }
 
@@ -4693,5 +4813,140 @@ mod tests {
         // 策略变化改变指纹
         pool.set_strategy(PoolStrategy::P2C);
         assert_ne!(pool.config_fingerprint(), fp2, "策略变化应改变指纹");
+    }
+
+    #[test]
+    fn selectable_stale_expired_credits_fail_open() {
+        // 周期切换窗口（如 CodeArts 官方周期末 23:59:59 过后、次日 23:40 快照同步
+        // 前）：旧周期值已过期但快照陈旧（> RESERVE_STALE_SECS 未刷新）→ fail-open
+        // 不排除，真实有余额的账号不被陈旧过期值卡死调度（与 reserve 过滤同款口径）
+        let pool = build_pool(&[("uid_stale_exp", 100.0, 1_000)]);
+        {
+            let mut entries = safe_lock(&pool.entries);
+            for e in entries.values_mut() {
+                e.credits_fetched_at = Some(now_ts() - RESERVE_STALE_SECS - 60);
+            }
+        }
+        assert!(pool.has_selectable(), "陈旧过期值不应排除真实有余额账号");
+        // 快照新鲜时过期仍排除（原有语义不回归）
+        let fresh = build_pool(&[("uid_fresh_exp", 100.0, 1_000)]);
+        assert!(!fresh.has_selectable(), "新鲜快照的过期值仍应排除");
+    }
+
+    #[test]
+    fn runtime_disable_does_not_change_fingerprint() {
+        // 热禁用归因（移植 main a64f0157..origin/main 批审查修复 #1，docker 镜像：
+        // 运行态=sync_disabled）：热禁用属调度面运行态，不得改变配置指纹——否则
+        // 巡检把禁用归因误报为配置漂移，运维永远无法收敛「配置不一致」告警
+        let pool = build_pool(&[("u1", 10.0, 0), ("u2", 10.0, 0)]);
+        let fp_before = pool.config_fingerprint();
+        // 直接置位（与 main 测试同范式；生产写入点为 note_error/note_refresh_invalid）
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("u1").unwrap();
+            e.sync_disabled = true;
+            e.reason = "运维止血".to_string();
+        }
+        assert_eq!(pool.config_fingerprint(), fp_before, "热禁用不得改变指纹");
+        // note_error 路径（SessionDead/Forbidden）同理写运行态、不改变指纹
+        pool.note_error("u2", ErrKind::SessionDead);
+        assert_eq!(
+            pool.config_fingerprint(),
+            fp_before,
+            "note_error 热禁用不得改变指纹"
+        );
+        // 调度面生效：sync_disabled 的账号不再可调度
+        let now = now_ts();
+        {
+            let entries = safe_lock(&pool.entries);
+            assert!(
+                !selectable(&entries["u1"], &HashSet::new(), now, 0.0, false),
+                "热禁用账号必须不可调度"
+            );
+            assert!(!selectable(&entries["u2"], &HashSet::new(), now, 0.0, false));
+        }
+        // 诊断面如实归因：按真实 reason 透出（运维文案 / 错误类别），且不置落库标记
+        let d = pool.diagnose().into_iter().find(|x| x.uid == "u1").unwrap();
+        assert!(d.sync_disabled, "诊断必须透出 sync_disabled");
+        assert!(!d.disabled, "运行态热禁用不置落库标记");
+        assert_eq!(d.reason, "disabled(运维止血)");
+        let d2 = pool.diagnose().into_iter().find(|x| x.uid == "u2").unwrap();
+        assert_eq!(d2.reason, "disabled(SessionDead)");
+        // 一键恢复：clear_runtime_disabled_for 按 uid 清运行态标记，三态契约
+        assert_eq!(pool.clear_runtime_disabled_for("u1"), Ok(true));
+        {
+            let entries = safe_lock(&pool.entries);
+            assert!(
+                selectable(&entries["u1"], &HashSet::new(), now, 0.0, false),
+                "恢复后可调度"
+            );
+        }
+        assert_eq!(
+            pool.clear_runtime_disabled_for("u1"),
+            Ok(false),
+            "无运行态标记时返回 false"
+        );
+        assert_eq!(
+            pool.clear_runtime_disabled_for("nope"),
+            Err("账号不在池内".to_string()),
+            "不在池内返回 Err"
+        );
+        assert_eq!(pool.config_fingerprint(), fp_before, "恢复动作同样不改变指纹");
+    }
+
+    #[test]
+    fn reenable_clears_refresh_invalid_but_keeps_hard_credit() {
+        // 「重新启用」复位运行态禁用时必须一并清除 refresh_invalid 残留
+        //（main 审查修复发现 1，docker 镜像：运行态=sync_disabled）——diagnose 以
+        // refresh_invalid 为次高优先级，复位后残留会输出「未禁用但 reason 报禁用」
+        // 的矛盾组合，503 计数与徽标随之误报。hard_until（hard_credit 冷却）不在
+        // 清除范围（次日 04:00 自动恢复的 F-29 语义）；落库同步侧禁用（disabled=
+        // true，needs_relogin）不可强启，其 refresh_invalid 不被复位路径触碰
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        {
+            let mut entries = safe_lock(&pool.entries);
+            let e = entries.get_mut("uid_a").unwrap();
+            e.refresh_invalid = true;
+            e.sync_disabled = true;
+            e.reason = "refresh_token_invalid".into();
+            e.hard_until = now_ts() + 3600;
+        }
+        assert_eq!(pool.clear_runtime_disabled_for("uid_a"), Ok(true));
+        let d = pool
+            .diagnose()
+            .into_iter()
+            .find(|d| d.uid == "uid_a")
+            .unwrap();
+        assert!(!d.sync_disabled, "复位后不应保持运行态禁用");
+        assert!(
+            !d.reason.starts_with("disabled(refresh_token_invalid)"),
+            "refresh_invalid 残留会让诊断输出矛盾组合: {}",
+            d.reason
+        );
+        {
+            let entries = safe_lock(&pool.entries);
+            let e = entries.get("uid_a").unwrap();
+            assert!(!e.refresh_invalid, "refresh_invalid 应随复位清除");
+            assert!(e.hard_until > 0, "hard_credit 冷却不得被「重新启用」清除");
+        }
+        // 落库同步侧禁用不受影响：disabled=true（needs_relogin）的条目不可强启
+        let pool2 = build_pool(&[("uid_a", 10.0, 0)]);
+        {
+            let mut entries = safe_lock(&pool2.entries);
+            let e = entries.get_mut("uid_a").unwrap();
+            e.disabled = true;
+            e.refresh_invalid = true;
+        }
+        assert!(
+            pool2.clear_runtime_disabled_for("uid_a").is_err(),
+            "落库同步侧禁用须走重登链路"
+        );
+        assert!(
+            safe_lock(&pool2.entries)
+                .get("uid_a")
+                .unwrap()
+                .refresh_invalid,
+            "落库同步侧禁用条目的 refresh_invalid 不在复位范围"
+        );
     }
 }

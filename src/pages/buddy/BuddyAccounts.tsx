@@ -16,6 +16,7 @@ import {
   HelpCircle,
   FolderCog,
   Tags,
+  ArchiveRestore,
 } from 'lucide-react';
 import { useMemo } from 'react';
 import PageHeader from '../../components/PageHeader';
@@ -43,6 +44,7 @@ import type {
   WbCreditsResult,
   WbOauthDone,
   WbOauthProgress,
+  WbPoolAccountDiag,
 } from '../../types';
 
 /**
@@ -73,6 +75,28 @@ export default function BuddyAccounts() {
   const pushToast = useAppStore((s) => s.pushToast);
   // 运行期限流/冷却徽标（issue #178）：429 软冷却/积分耗尽硬冷却只在网关内存池，联表注入
   const poolStatus = usePoolStatus('wb');
+  // 池禁用归因联表（issue #278 P0-2）：网关 note_error 的运行期禁用不回写 DB
+  // （needs_relogin 快照看不到），「备用」徽标对 401 会话失效完全失明——
+  // 轮询 wb_pool_diagnose 取禁用来源与归因，覆盖「备用」为「会话失效/上游限制」
+  const [poolDiag, setPoolDiag] = useState<Map<string, WbPoolAccountDiag>>(new Map());
+  useEffect(() => {
+    let alive = true;
+    const fetch = async () => {
+      try {
+        const list = await api.apiServer.wbPoolDiagnose();
+        if (alive) setPoolDiag(new Map(list.map((d) => [d.uid, d])));
+      } catch {
+        // 网关未启动/查询失败：清空（禁用态随网关重启清零，不显示即正确语义）
+        if (alive) setPoolDiag(new Map());
+      }
+    };
+    void fetch();
+    const id = setInterval(() => void fetch(), 3000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, []);
   const [accounts, setAccounts] = useState<WorkBuddyAccountView[]>([]);
   const [helpOpen, setHelpOpen] = useState(false);
   const [credits, setCredits] = useState<Map<string, WbCreditPackage[]>>(new Map());
@@ -98,8 +122,8 @@ export default function BuddyAccounts() {
   const [oauthStage, setOauthStage] = useState('');
   const [oauthMessage, setOauthMessage] = useState('');
   const [oauthAuthUrl, setOauthAuthUrl] = useState<string | null>(null);
-  // 行内异步操作互斥（凭证续期）：执行期间该行异步按钮禁用 + spinner
-  const [rowOp, setRowOp] = useState<{ id: string; kind: 'refresh' } | null>(null);
+  // 行内异步操作互斥（凭证续期 / 重新启用）：执行期间该行异步按钮禁用 + spinner
+  const [rowOp, setRowOp] = useState<{ id: string; kind: 'refresh' | 'reenable' } | null>(null);
   // 各弹框确认按钮 pending 态（防连点重复触发）
   const [confirmImportBusy, setConfirmImportBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -385,6 +409,35 @@ export default function BuddyAccounts() {
       await refresh();
     } catch (err) {
       pushToast('error', `续期失败：${String(err)}`);
+    } finally {
+      setRowOp(null);
+    }
+  };
+
+  // 网关禁用账号「重新启用」（issue #278 P1-3）：先刷新凭证探测——上游认新 token
+  // 才说明只是网关侧误禁，可安全复位；刷新失败（凭证真失效）则不碰池状态，
+  // 把失败原因透给用户（重登 / 等风控解除）。成功后 3s 轮询自动恢复徽标
+  const handleReenable = async (a: WorkBuddyAccountView) => {
+    setRowOp({ id: a.id, kind: 'reenable' });
+    try {
+      await withMinDelay(api.workbuddy.refreshToken(a.id, true), 1000);
+    } catch (err) {
+      pushToast('error', `「${a.nickname || a.id}」凭证刷新失败，无法重新启用：${String(err)}`);
+      setRowOp(null);
+      return;
+    }
+    try {
+      // 池条目键 = 账号表主键 id（wb-<hash>，wb_upstream_accounts uid=a.id），
+      // 非 View.uid——与上方 poolStatus.get(a.id) 同口径（审查修复 issue #278）
+      const ok = await api.apiServer.wbPoolReenable(a.id);
+      pushToast(
+        ok ? 'success' : 'info',
+        ok
+          ? `「${a.nickname || a.id}」已重新启用并恢复调度`
+          : `「${a.nickname || a.id}」无需重新启用（未被网关禁用）`,
+      );
+    } catch (err) {
+      pushToast('error', `重新启用失败：${String(err)}`);
     } finally {
       setRowOp(null);
     }
@@ -815,13 +868,44 @@ export default function BuddyAccounts() {
                     <td className="px-4 py-3">
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-1">
-                          {a.is_current ? (
-                            <Badge tone="green">在线</Badge>
-                          ) : a.needs_relogin ? (
-                            <Badge tone="red">需重登</Badge>
-                          ) : (
-                            <Badge tone="slate">备用</Badge>
-                          )}
+                          {(() => {
+                            // 网关池禁用归因联表（issue #278 P0-2）：运行期禁用不回写 DB，
+                            // 仅凭 needs_relogin 的「备用」徽标对 401 会话失效完全失明——
+                            // diagnose 命中禁用时覆盖展示归因与自助指引（docker 镜像：
+                            // sync_disabled=运行态可恢复 / disabled=落库需重登）
+                            const diag = a.id ? poolDiag.get(a.id) : undefined;
+                            if (diag?.disabled) {
+                              return (
+                                <Badge tone="red" title="登录态失效（落库同步侧禁用）：needs_relogin 装配，请重新登录账号恢复">
+                                  登录失效
+                                </Badge>
+                              );
+                            }
+                            if (diag?.sync_disabled) {
+                              if (diag.reason.includes('Forbidden')) {
+                                return (
+                                  <Badge tone="amber" title="上游限制（网关运行期禁用）：账号被上游风控限制，重新登录无效；等待限制解除或申诉。可通过「重新启用」探测恢复">
+                                    上游限制
+                                  </Badge>
+                                );
+                              }
+                              if (diag.reason.includes('refresh_token_invalid')) {
+                                return (
+                                  <Badge tone="red" title="凭证失效（网关运行期禁用）：refresh_token 已判定失效，请重新登录账号恢复">
+                                    凭证失效
+                                  </Badge>
+                                );
+                              }
+                              return (
+                                <Badge tone="red" title="会话失效（网关运行期禁用）：上游返回 401 会话失效，可通过「重新启用」探测恢复">
+                                  会话失效
+                                </Badge>
+                              );
+                            }
+                            if (a.is_current) return <Badge tone="green">在线</Badge>;
+                            if (a.needs_relogin) return <Badge tone="red">需重登</Badge>;
+                            return <Badge tone="slate">备用</Badge>;
+                          })()}
                           {a.is_current_workbuddy && (
                             <Badge tone="green" title="WorkBuddy 端当前账号（切换桥标记，与 CodeBuddy 端相互独立）">
                               WB当前
@@ -845,6 +929,26 @@ export default function BuddyAccounts() {
                         >
                           {rowOpKind === 'refresh' ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
                         </button>
+                        {/* 网关运行期禁用「重新启用」（issue #278 P1-3，docker 镜像口径）：
+                            仅对运行态热禁用（sync_disabled）且未落库禁用显示——落库同步
+                            侧禁用（disabled=true，needs_relogin）必须走重登链路，强行
+                            启用只会拿旧凭证继续 401。流程：先刷新凭证探测（成功=上游
+                            认新 token）→ 复位网关内存禁用态恢复调度 */}
+                        {(() => {
+                          const diag = a.id ? poolDiag.get(a.id) : undefined;
+                          if (!diag?.sync_disabled || diag.disabled) return null;
+                          const reenabling = rowOpKind === 'reenable';
+                          return (
+                            <button
+                              title={`重新启用：先刷新凭证探测上游（失败则说明凭证已失效，请重登）；成功后清除网关禁用恢复调度${diag.reason ? `\n禁用归因：${diag.reason}` : ''}`}
+                              onClick={() => void handleReenable(a)}
+                              disabled={rowOpKind != null}
+                              className={`btn-ghost !p-2 text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-amber-950/40 ${rowOpKind != null ? 'opacity-40 cursor-not-allowed' : ''}`}
+                            >
+                              {reenabling ? <Loader2 size={14} className="animate-spin" /> : <ArchiveRestore size={14} />}
+                            </button>
+                          );
+                        })()}
                         <button title="编辑账号" onClick={() => handleEdit(a)} className="btn-ghost !p-2">
                           <Pencil size={14} />
                         </button>

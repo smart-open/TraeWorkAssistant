@@ -123,30 +123,21 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
         "token_usage" => {
             ev.usage = Some(raw.clone());
         }
-        "done" => {
-            if let Some(s) = obj.get("finish_reason").and_then(|v| v.as_str()) {
-                ev.finish_reason = s.to_string();
-            }
-        }
-        "turn_completion" => {
-            // create_agent_task 曾使用 event:turn_completion，保留兼容；
-            // finish_reason 优先读上游字段（缺失时回退 stop），不再硬编码——
-            // 硬编码会让工具回合收尾帧丢失 tool_calls 语义（issue #148，
-            // 升级逻辑见 stream_convert_src 收尾分支）
-            // 审查加固：值过 OpenAI 词表白名单，词表外/空值归 stop——旧实现
-            // 硬编码 stop 兼具归一化效果，裸透传会让非词表值（如 "completed"）
-            // 污染 OpenAI 出口（收尾帧 / aggregate / aggregate_text）
-            const KNOWN_FINISH: [&str; 5] =
-                ["stop", "length", "tool_calls", "function_call", "content_filter"];
+        // done / turn_completion 口径统一（issue #280）：finish_reason 非空
+        // 透传，空值/缺省归一 stop；上游原生 "max_tokens" 是 length 的同义
+        // 截断值，同义归一到 OpenAI 标准词表（审查修复：截断语义保留，Anthropic
+        // 出口经 anthropic_stop_reason 正确映射 max_tokens，wb_responses 识别
+        // incomplete）；其余词表外非标值透传由客户端自识别。
+        // 此前 turn_completion 白名单把词表外值误归 stop（截断语义丢失）、
+        // done 缺字段透传空串（OpenAI 收尾帧缺 finish_reason 字段）；
+        // 工具回合 stop 升级逻辑见各出口收尾分支（issue #148）
+        "done" | "turn_completion" => {
             let fr = obj
                 .get("finish_reason")
                 .and_then(|v| v.as_str())
-                .unwrap_or("");
-            ev.finish_reason = if KNOWN_FINISH.contains(&fr) {
-                fr.to_string()
-            } else {
-                "stop".to_string()
-            };
+                .filter(|s| !s.is_empty())
+                .unwrap_or("stop");
+            ev.finish_reason = if fr == "max_tokens" { "length" } else { fr }.to_string();
         }
         "error" => {
             ev.error_code = obj.get("code").and_then(|v| v.as_i64());
@@ -424,10 +415,11 @@ fn stream_convert_src(
                     format!("{}{}", super::TRANSPORT_CUT_MSG_PREFIX, e),
                 ));
             } else {
-                // 有内容被掐：照旧补发收尾帧+[DONE]（客户端可见行为不变，
-                // issue #148 口径维持），但不再静默伪装成功——上抛哨兵供
-                // route 层结构化日志观测（长流被掐从「不可见」变「可见」）
-                let finish = if saw_tool_calls { "tool_calls" } else { "stop" };
+                // 有内容被掐：照旧补发收尾帧+[DONE]，但不再静默伪装成功——上抛
+                // 哨兵供 route 层结构化日志观测（长流被掐从「不可见」变「可见」）。
+                // issue #280：上游未发 done 即被掐，内容必为半截，收尾帧按 length
+                // 标记截断（有工具时仍按 #148 升级 tool_calls）
+                let finish = if saw_tool_calls { "tool_calls" } else { "length" };
                 let data = write_chunk(json!({}), finish, &pending_usage);
                 let _ = sender.blocking_send(Ok(bytes::Bytes::from(data)));
                 let _ = sender.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
@@ -445,9 +437,10 @@ fn stream_convert_src(
             ));
         } else {
             // issue #148：EOF 兜底补发收尾帧（含 finish_reason）再发 [DONE]——
-            // 此前只发 [DONE]，客户端按缺省 stop 处理，带工具调用的半截流
-            // 同样会被取消工具
-            let finish = if saw_tool_calls { "tool_calls" } else { "stop" };
+            // 此前只发 [DONE]，带工具调用的半截流同样会被取消工具。
+            // issue #280：上游未发 done 即 EOF，内容必为半截，无工具时按
+            // length 标记截断而非伪装自然结束
+            let finish = if saw_tool_calls { "tool_calls" } else { "length" };
             let data = write_chunk(json!({}), finish, &pending_usage);
             let _ = sender.blocking_send(Ok(bytes::Bytes::from(data)));
             let _ = sender.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
@@ -614,9 +607,9 @@ fn stream_convert_text_src(
                     format!("{}{}", super::TRANSPORT_CUT_MSG_PREFIX, e),
                 ));
             } else {
-                // 有内容被掐：照旧补发收尾帧+[DONE]（客户端可见行为不变），
-                // 再上抛哨兵供 route 层观测
-                let data = write_chunk("", "stop", &pending_usage);
+                // 有内容被掐：照旧补发收尾帧+[DONE]，再上抛哨兵供 route 层
+                // 观测。issue #280：半截内容按 length 标记截断
+                let data = write_chunk("", "length", &pending_usage);
                 let _ = sender.blocking_send(Ok(bytes::Bytes::from(data)));
                 let _ = sender.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
                 error_info = Some((
@@ -632,8 +625,9 @@ fn stream_convert_text_src(
                 super::EMPTY_COMPLETION_MSG.to_string(),
             ));
         } else {
-            // issue #148：EOF 兜底补发收尾帧（legacy text 无工具语义，固定 stop）
-            let data = write_chunk("", "stop", &pending_usage);
+            // issue #148：EOF 兜底补发收尾帧；issue #280：legacy text 无工具
+            // 语义，半截内容按 length 标记截断而非伪装自然结束
+            let data = write_chunk("", "length", &pending_usage);
             let _ = sender.blocking_send(Ok(bytes::Bytes::from(data)));
             let _ = sender.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
         }
@@ -960,6 +954,9 @@ struct ToolBuf {
 fn anthropic_stop_reason(finish: &str) -> &'static str {
     match finish {
         "length" => "max_tokens",
+        // 防御分支（issue #280 审查修复）：解析层已把上游原生 max_tokens 归一为
+        // length，此分支兜底未经归一的直接调用源，防截断伪装成 end_turn
+        "max_tokens" => "max_tokens",
         "tool_calls" | "function_call" => "tool_use",
         // content_filter 是真实截断语义：映射 refusal（对齐 wb_sse 聚合出口），
         // 静默归 end_turn 会把「内容被过滤」伪装成「自然结束」
@@ -1440,8 +1437,14 @@ fn stream_convert_anthropic_src(
     if !saw_done {
         if message_started || !tools.is_empty() {
             // 上游未发 done 即断流：把已收到的内容按正常收尾发出，避免客户端挂起
-            // （仅发帧前检查断连；断连时发送失败无副作用）
+            // （仅发帧前检查断连；断连时发送失败无副作用）。
+            // issue #280：断流收尾内容必为半截，无工具时按 length 标记截断
+            //（anthropic_stop_reason → max_tokens），不再伪装自然结束；
+            // 有工具时 finish_stream 仍升级 tool_use（issue #148 口径）
             if !disconnected {
+                if finish_reason.is_empty() && tools.is_empty() {
+                    finish_reason = "length".to_string();
+                }
                 finish_stream!();
             }
             // 传输掐断：就地收尾后上抛哨兵供 route 层观测（不覆盖流内错误事件）
@@ -2091,6 +2094,60 @@ mod tests {
         assert_eq!(joined.matches("data: [DONE]").count(), 1, "不得重复 [DONE]");
     }
 
+    /// 同族回归（OpenAI legacy text 出口，issue #280）：EOF 断流兜底收尾帧
+    /// 标记 length 截断，不伪装自然结束
+    #[test]
+    fn openai_text_eof_fallback_marks_truncation_with_length() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let input = "event: output\ndata: {\"response\":\"partial\"}\n\n";
+        let (error_info, sent_any, _) = stream_convert_text_lines(
+            InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
+            tx,
+            "c1",
+            "m",
+        );
+        assert!(error_info.is_none());
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(
+            joined.contains("\"finish_reason\":\"length\""),
+            "text 出口 EOF 兜底应标记 length：{joined}"
+        );
+        assert!(
+            !joined.contains("\"finish_reason\":\"stop\""),
+            "不得伪装自然结束：{joined}"
+        );
+        assert!(joined.ends_with("data: [DONE]"));
+    }
+
+    /// 同族回归（OpenAI legacy text 出口，issue #280）：有内容被传输掐断时
+    /// 收尾帧标记 length 且上抛哨兵
+    #[test]
+    fn openai_text_transport_cut_with_content_marks_length_and_raises_sentinel() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let src = InterruptibleLines::from_reader(CutAfterReader {
+            data: b"event: output\ndata: {\"response\":\"partial\"}\n\n".to_vec(),
+            pos: 0,
+            err: "http2 stream error RST_STREAM",
+        })
+        .expect("首行应正常产出");
+        let (error_info, sent_any, _) = stream_convert_text_lines(src, tx, "c1", "m");
+        let (code, msg) = error_info.expect("掐断应上抛哨兵");
+        assert_eq!(code, crate::api_server::TRANSPORT_CUT_CODE);
+        assert!(msg.starts_with("transport cut:"), "msg 应带前缀: {msg}");
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(
+            joined.contains("\"finish_reason\":\"length\""),
+            "text 出口有内容被掐收尾帧应标记 length：{joined}"
+        );
+        assert!(joined.contains("partial"), "内容帧应已发出");
+        assert!(
+            joined.ends_with("data: [DONE]"),
+            "有内容被掐应补发 [DONE] 让客户端正常收口"
+        );
+    }
+
     /// 聚合侧同族回归（docker 审查 #2 补齐）：done 收口后迟到的 error 不得丢弃
     /// 已完整聚合的 completion——collect_plain 不 break 于 done（读到 EOF），迟到
     /// error 若改写 error_info，aggregate 会丢弃完整响应返回错误，触发调用方误
@@ -2154,6 +2211,102 @@ mod tests {
         assert_eq!(without_created(&a), without_created(&b));
         assert!(a.contains("\"finish_reason\":\"stop\""));
         assert!(a.ends_with("data: [DONE]"));
+    }
+
+    // ==================== issue #280：截断语义保留 ====================
+
+    #[test]
+    fn turn_completion_unknown_finish_reason_is_preserved() {
+        // 上游原生 "max_tokens" 是 length 的同义截断值：解析层同义归一为
+        // length（审查修复——原样透传会在 Anthropic 出口被 end_turn 兜底吞掉
+        // 截断语义，且污染 OpenAI 标准词表），且不触发 #148 工具升级；
+        // 空值仍归一 stop（缺省字段场景）
+        let tool_frame = "event: output\ndata: {\"response\":\"\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}\n\n";
+        for done_data in ["{\"finish_reason\":\"max_tokens\"}", "{}"] {
+            let input = format!("{tool_frame}event: turn_completion\ndata: {done_data}\n\n");
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+            let (error_info, _, _) = stream_convert_lines(
+                InterruptibleLines::from_iterator(Box::new(
+                    input
+                        .lines()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                )),
+                tx,
+                "c1",
+                None,
+            );
+            assert!(error_info.is_none());
+            let joined = collect_events(rx).join("\n");
+            if done_data.contains("max_tokens") {
+                assert!(
+                    joined.contains("\"finish_reason\":\"length\""),
+                    "max_tokens 应同义归一为 length（截断语义保留）：{joined}"
+                );
+                assert!(
+                    !joined.contains("\"finish_reason\":\"tool_calls\""),
+                    "length 是真实截断语义，不得升级 tool_calls：{joined}"
+                );
+            } else {
+                assert!(
+                    joined.contains("\"finish_reason\":\"tool_calls\""),
+                    "空值归一 stop 后仍走 #148 工具升级：{joined}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eof_fallback_marks_truncation_with_length() {
+        // 上游未发 done 即 EOF（无工具）：兜底收尾帧按 length 标记截断，
+        // 不再伪装自然结束 stop
+        let input = "event: output\ndata: {\"response\":\"partial\"}\n\n";
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let (error_info, sent_any, _) = stream_convert_lines(
+            InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
+            tx,
+            "c1",
+            None,
+        );
+        assert!(error_info.is_none());
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(
+            joined.contains("\"finish_reason\":\"length\""),
+            "EOF 兜底应标记 length：{joined}"
+        );
+        assert!(
+            !joined.contains("\"finish_reason\":\"stop\""),
+            "不得伪装自然结束：{joined}"
+        );
+        assert!(joined.ends_with("data: [DONE]"));
+    }
+
+    #[test]
+    fn anthropic_eof_fallback_maps_truncation_to_max_tokens() {
+        // Anthropic 出口 EOF 断流：stop_reason 经 length → max_tokens 映射，
+        // 客户端可识别截断并触发续写
+        let input = "event: output\ndata: {\"response\":\"partial\"}\n\n";
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let (error_info, sent_any, _) = stream_convert_anthropic_lines(
+            InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
+            tx,
+            "msg_t",
+            "m",
+            None,
+        );
+        assert!(error_info.is_none());
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(
+            joined.contains("\"stop_reason\":\"max_tokens\""),
+            "断流收尾 stop_reason 应为 max_tokens：{joined}"
+        );
+        assert!(
+            !joined.contains("\"stop_reason\":\"end_turn\""),
+            "不得伪装自然结束：{joined}"
+        );
     }
 
     // ==================== 空完成哨兵（issue #57 影子风控）====================
@@ -2287,7 +2440,10 @@ mod tests {
         let events = collect_events(rx);
         let joined = events.join("\n");
         assert!(joined.contains("hi"), "内容帧应已发出");
-        assert!(joined.contains("\"finish_reason\":\"stop\""), "应补发收尾帧");
+        assert!(
+            joined.contains("\"finish_reason\":\"length\""),
+            "有内容被掐收尾帧应标记截断 length（issue #280）"
+        );
         assert!(
             events.last().map(|e| e.contains("[DONE]")).unwrap_or(false),
             "应发 [DONE]，客户端按正常结束处理"

@@ -79,6 +79,8 @@ export default function ApiService() {
   const [traePseudoEnabled, setTraePseudoEnabled] = useState<boolean | null>(null);
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [savingPool, setSavingPool] = useState(false);
+  // 池保留积分 reset 按钮 in-flight（docker 批审查修复）：并发禁用防与保存链交错
+  const [reserveResetSaving, setReserveResetSaving] = useState(false);
   const [clearingCooldowns, setClearingCooldowns] = useState(false);
   // 清除冷却二次确认（重置类操作需确认弹框，禁 window.confirm）
   const [cooldownConfirm, setCooldownConfirm] = useState(false);
@@ -233,6 +235,9 @@ export default function ApiService() {
   // 轮询序号（审查 P2 竞态防护）：3s 轮询响应慢于间隔时两轮并发，后发先至的
   // 陈旧响应会覆盖新状态——仅当本轮仍是最新发起时才写 state
   const refreshSeq = useRef(0);
+  // 池快照乱序守卫（与上者池状态轮询序号独立）：loadPool 与保存回读共用单调
+  // 序号，后启动者使在途者失效（Buddy 页 M-3 同款）
+  const poolLoadSeq = useRef(0);
   const refreshStatus = useCallback(async () => {
     const seq = ++refreshSeq.current;
     try {
@@ -250,8 +255,11 @@ export default function ApiService() {
 
   const loadPool = async (manual = false) => {
     setRefreshingPool(true);
+    const seq = ++poolLoadSeq.current;
     try {
       const pool = await withMinDelay(api.apiServer.poolList());
+      // 乱序守卫：期间有更新的 loadPool/保存回读启动则本次作废（finally 照常收尾）
+      if (seq !== poolLoadSeq.current) return;
       setPoolFile(pool);
       setEnabledUids(new Set(pool.enabled_uids));
       setPoolGroups(new Set(pool.group_ids ?? []));
@@ -413,6 +421,22 @@ export default function ApiService() {
       } catch (err) {
         toast('error', `保留积分显式值同步失败（其余配置已保存）：${String(err)}`);
       }
+      // 保存成功后回读池文件快照（docker 批审查修复，H-3/M-3 同款）：pool_set 内部
+      // 会归一化部分字段，页面持有的 poolFile 快照可能与落库值出现偏差；失败不阻塞
+      // 保存结果，下次刷新自愈
+      try {
+        // 回读纳 poolLoadSeq 守卫：与并发 loadPool 乱序 resolve 时旧快照不得
+        // 覆盖新快照（poolFile 是下次保存整包 payload 的来源）；乱序丢弃后由
+        // 下次带守卫的 loadPool 自愈
+        const rseq = ++poolLoadSeq.current;
+        const pf = await api.apiServer.poolList();
+        if (rseq === poolLoadSeq.current) {
+          setPoolFile(pf);
+          setTraeReserveExplicit(pf.trae_reserve_credits ?? null);
+        }
+      } catch {
+        /* 快照同步失败不阻塞保存结果，下次刷新自愈 */
+      }
       toast('success', `账号池已更新（Trae 池${traeEnabled ? '启用' : '停用'}，服务运行中即时生效）`);
     } catch (err) {
       toast('error', `保存账号池失败：${String(err)}`);
@@ -564,12 +588,12 @@ export default function ApiService() {
     (p.credits <= 0 ||
       p.credits <= traeReserveEffective ||
       (p.credits_expire_at != null && p.credits_expire_at > 0 && p.credits_expire_at * 1000 < Date.now()));
-  const hardCreditCount = poolStatus.filter((p) => !p.cooling && !p.disabled && p.hard_credit === true).length;
+  const hardCreditCount = poolStatus.filter((p) => !p.cooling && !p.disabled && !p.sync_disabled && p.hard_credit === true).length;
   const reserveBlockedCount = poolStatus.filter(
-    (p) => !p.cooling && !p.disabled && p.hard_credit !== true && creditBlocked(p),
+    (p) => !p.cooling && !p.disabled && !p.sync_disabled && p.hard_credit !== true && creditBlocked(p),
   ).length;
   const availableCount = poolStatus.filter(
-    (p) => !p.cooling && !p.disabled && p.hard_credit !== true && !creditBlocked(p),
+    (p) => !p.cooling && !p.disabled && !p.sync_disabled && p.hard_credit !== true && !creditBlocked(p),
   ).length;
   // 异常账号 hint 片段（保留积分暂停 / 硬冷却两归因分行拼接，均无则空串）
   const availabilityHint = [
@@ -789,7 +813,7 @@ export default function ApiService() {
                 <button
                   className="btn-ghost flex items-center gap-1 text-xs"
                   onClick={() => void savePool()}
-                  disabled={savingPool}
+                  disabled={savingPool || reserveResetSaving}
                   title="保存账号池"
                 >
                   <Save size={13} className={savingPool ? 'animate-pulse' : ''} />
@@ -1159,10 +1183,12 @@ export default function ApiService() {
                         {traeReserveExplicit !== null && (
                           <button
                             type="button"
-                            className="text-[11px] text-slate-400 hover:text-brand-500"
+                            className="text-[11px] text-slate-400 hover:text-brand-500 disabled:cursor-not-allowed disabled:opacity-50"
                             title="清除本池显式值，恢复跟随全局默认"
+                            disabled={reserveResetSaving || savingPool}
                             onClick={() => {
                               void (async () => {
+                                setReserveResetSaving(true);
                                 try {
                                   const g = await api.apiServer.poolReserveReset('trae');
                                   setTraeReserveCredits(null);
@@ -1171,6 +1197,8 @@ export default function ApiService() {
                                   toast('success', `Trae 池保留积分已恢复跟随全局（当前全局 ${g}）`);
                                 } catch (err) {
                                   toast('error', `清除失败：${String(err)}`);
+                                } finally {
+                                  setReserveResetSaving(false);
                                 }
                               })();
                             }}

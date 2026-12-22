@@ -17,17 +17,20 @@ use crate::store;
 /// 旧三池共用字段 `account_concurrency_limit` / `pool_sticky_ttl_secs` 已退役，
 /// 迁移口径为**仅 Buddy 池沿用旧共享值**——Buddy 新字段缺失且旧字段存在时回填
 /// 旧值（下次 pool_set 保存即落盘固化，读取侧幂等），Trae/Qoder 池直接落
-/// serde default（并发 1 / 池粘性 300s / 会话粘性 1800s）。
-/// 入参为 kv 原始文本（None = 无记录），反序列化失败回退 Default（与 kv_get 一致）。
-/// 全部读取/读改写基线统一走此入口（含 pool_list / pool_set / groups 删除写回），
-/// 直读 kv_get 会落 serde default，整表写回把迁移值静默覆盖丢失
-pub(crate) fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
-    let Some(text) = raw else {
-        return ApiPoolFile::default();
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone()).unwrap_or_default();
+/// 解析 api_pool 原始文本 + 应用 Buddy 旧共享值一次性回填（生产共用核，移植
+/// main a64f0157..origin/main 第4轮审查 H1 修复）：严格化改造曾把回填逻辑随
+/// #[cfg(test)] 收口一起从生产读取面移除——存量旧键（`account_concurrency_limit`
+/// / `pool_sticky_ttl_secs`）行解析成功但 wb 新字段缺失（serde 静默忽略未知旧键），
+/// 读取恒落 serde default，下次 pool_set 整键写回即把默认值固化落盘、原配置不可
+/// 恢复。回填口径（per-pool 拆分既定语义）：仅 Buddy 池沿用旧共享值——wb 新字段
+/// 缺失且旧字段存在时回填（下次 pool_set 保存即落盘固化，读取侧幂等），Trae/Qoder
+/// 池直接落 serde default（并发 1 / 池粘性 300s / 会话粘性 1800s）。
+/// 入参为 kv 原始文本；非法 JSON / 结构损坏 Err 上抛（fail-closed，拒绝覆写）
+pub(crate) fn parse_pool_file_with_legacy_backfill(raw: &str) -> Result<ApiPoolFile, String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("api_pool 存量行损坏（非法 JSON），拒绝以默认值整键覆写: {e}"))?;
+    let mut pf: ApiPoolFile = serde_json::from_value(parsed.clone())
+        .map_err(|e| format!("api_pool 存量行结构损坏（字段类型不匹配），拒绝以默认值整键覆写: {e}"))?;
     if parsed.get("wb_account_concurrency_limit").is_none() {
         if let Some(old) = parsed
             .get("account_concurrency_limit")
@@ -44,17 +47,32 @@ pub(crate) fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPo
             pf.wb_pool_sticky_ttl_secs = old;
         }
     }
-    pf
+    Ok(pf)
+}
+
+/// 宽松版（仅测试面）：无记录 / 损坏行回退 Default（与旧 kv_get 回退语义一致），
+/// 供既有单测锚定迁移口径；生产读取面一律走严格版 [`load_pool_file_checked`]
+#[cfg(test)]
+pub(crate) fn load_pool_file_with_legacy_migration(raw: Option<String>) -> ApiPoolFile {
+    match raw {
+        Some(text) => parse_pool_file_with_legacy_backfill(&text).unwrap_or_default(),
+        None => ApiPoolFile::default(),
+    }
 }
 
 /// 严格版读取（R1 fail-closed，审查修复）：区分「无键（Ok(None)）」与「读库失败
 ///（Err，lock_conn 超时兜底后现实可达）」。**全部读改写基线必须走本入口**——
 /// 读失败折成 Default 再整键写回，会把 api_pool 全量配置（四池开关/策略/白名单/
-/// TTL/并发/伪流式开关）覆盖丢失；与 migrate.rs redirect_api_pool_group_ids 同纪律
+/// TTL/并发/伪流式开关）覆盖丢失；与 migrate.rs redirect_api_pool_group_ids 同纪律。
+/// 存量行损坏（非法 JSON/结构损坏）同样 Err 上抛（移植 main a64f0157..origin/main
+/// 批审查修复）：原经宽松版折 Default——写回点以 Default 基线整键覆写，api_pool
+/// 全量配置丢失且原始损坏文本被抹；严格上抛后写回点拒绝落盘，原始损坏文本保留
+/// 可人工取证。合法行（含仅旧共享键的存量行）经 Buddy 旧值回填后返回（第4轮
+/// 审查 H1 修复，回归测试 checked_reader_preserves_legacy_shared_values）
 pub(crate) fn load_pool_file_checked(data_dir: &std::path::Path) -> Result<ApiPoolFile, String> {
     match store::db(data_dir).kv_get_raw_checked("api_pool")? {
         None => Ok(ApiPoolFile::default()),
-        Some(raw) => Ok(load_pool_file_with_legacy_migration(Some(raw))),
+        Some(raw) => parse_pool_file_with_legacy_backfill(&raw),
     }
 }
 
@@ -1482,5 +1500,33 @@ mod tests {
         let raw = r#"{ "account_concurrency_limit": 99999999999 }"#;
         let pf = load_pool_file_with_legacy_migration(Some(raw.into()));
         assert_eq!(pf.wb_account_concurrency_limit, u32::MAX);
+    }
+
+    #[test]
+    fn checked_reader_preserves_legacy_shared_values() {
+        // H1 回归（移植 main a64f0157..origin/main 批审查修复）：严格化改造曾把
+        // Buddy 旧共享值回填随宽松层一起移出生产读取面——存量旧键解析成功但 wb
+        // 新字段缺失，checked 读取恒落 serde default，下次整键写回固化默认值。
+        // 修复后 checked 读取必须保留回填：合法行（仅旧共享键）正常返回回填值
+        let dir = std::env::temp_dir().join(format!("twa_pool_checked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = store::db(&dir);
+        s.kv_set_raw(
+            "api_pool",
+            r#"{ "account_concurrency_limit": 4, "pool_sticky_ttl_secs": 900 }"#,
+        )
+        .expect("写入存量行");
+
+        let pf = load_pool_file_checked(&dir).expect("存量旧键行必须可读");
+        assert_eq!(pf.wb_account_concurrency_limit, 4, "Buddy 旧共享值必须回填");
+        assert_eq!(pf.wb_pool_sticky_ttl_secs, 900);
+        assert_eq!(pf.trae_account_concurrency_limit, 1, "Trae/Qoder 池不沿用旧共享值");
+        assert_eq!(pf.trae_pool_sticky_ttl_secs, 300);
+
+        // 损坏行：checked 必须 Err（拒绝以默认值整键覆写）
+        s.kv_set_raw("api_pool", "not-json").expect("写入损坏行");
+        assert!(load_pool_file_checked(&dir).is_err(), "损坏行必须 Err 上抛");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -415,28 +415,28 @@ pub(crate) fn dispatch_error_response(
             DispatchError::WbDisabled => (
                 StatusCode::BAD_REQUEST,
                 "buddy",
-                "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）".to_string(),
+                "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）：请在「Buddy · 资源调度」页「资源开关与调度参数」中勾选「启用 WB 上游」并保存".to_string(),
                 "wb_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::QoderDisabled => (
                 StatusCode::BAD_REQUEST,
                 "qoder",
-                "该模型属 Qoder 上游，但 Qoder 上游未启用（api_pool.json qoder_enabled）".to_string(),
+                "该模型属 Qoder 上游，但 Qoder 上游未启用（api_pool.json qoder_enabled）：请在「Qoder · 资源调度」页「资源开关与调度参数」中勾选「启用 Qoder 上游」并保存".to_string(),
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::CodeArtsDisabled => (
                 StatusCode::BAD_REQUEST,
                 "codearts",
-                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）".to_string(),
+                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）：请在「CodeArts · 资源调度」页「资源开关与调度参数」中勾选「启用 CodeArts 上游」并保存".to_string(),
                 "codearts_upstream_disabled",
                 "invalid_request_error",
             ),
             DispatchError::TraeDisabled => (
                 StatusCode::BAD_REQUEST,
                 "trae",
-                "该模型属 Trae 上游，但 Trae 资源池已停用（api_pool.json trae_enabled）".to_string(),
+                "该模型属 Trae 上游，但 Trae 资源池已停用（api_pool.json trae_enabled）：请在「Trae · 资源调度」页「资源开关与调度参数」中重新启用 Trae 上游并保存".to_string(),
                 "trae_pool_disabled",
                 "invalid_request_error",
             ),
@@ -671,15 +671,37 @@ pub(crate) fn no_healthy_detail_with_model(
     // 只见 "no healthy account"，无从分辨「登录失效（可重登自愈）」与「上游风控
     // 限制（重登无效，重试只会放大风控）」——按 diagnose 真实禁用类别显式分流。
     // 注意：此处依赖 pool::diagnose 的 disabled(Forbidden) reason 口径（两处同源，
-    // diagnose 由 note_error_until 写入 kind.as_str()）
-    let restricted_cnt = pool_ref
-        .diagnose()
-        .iter()
-        .filter(|d| d.reason == "disabled(Forbidden)")
-        .count();
+    // diagnose 由 note_error_until 写入 kind.as_str()）。
+    // 审查修复（issue #278）：一次 diagnose 快照同时统计 Forbidden 与
+    // SessionDead/refresh_token_invalid——两次独立调用会在两次加锁间状态漂移，
+    // 且 forbidden/session_dead 计数可能互相不一致（禁用条目迁移类别时漏计）
+    let (restricted_cnt, session_dead_cnt) = {
+        let diags = pool_ref.diagnose();
+        let mut forb = 0usize;
+        let mut dead = 0usize;
+        for d in &diags {
+            match d.reason.as_str() {
+                "disabled(Forbidden)" => forb += 1,
+                "disabled(SessionDead)" | "disabled(refresh_token_invalid)" => dead += 1,
+                _ => {}
+            }
+        }
+        (forb, dead)
+    };
     let restricted_note = if restricted_cnt > 0 {
         format!(
             " upstream_restricted={restricted_cnt} (account restricted by upstream risk control; re-login won't help — wait for the restriction to lift or appeal, avoid retry storms)"
+        )
+    } else {
+        String::new()
+    };
+    // issue #278 P1-4：登录失效（SessionDead）归因分流——此前只统计 Forbidden，
+    // 会话失效被禁用的账号对客户端完全隐形（单账号池 401→503 只见
+    // "no healthy account"），无从得知「重新登录即可自愈」；与 restricted_note
+    // 同风格拼接，口径依赖 diagnose 的 disabled(SessionDead) reason（两处同源）
+    let session_dead_note = if session_dead_cnt > 0 {
+        format!(
+            " session_dead={session_dead_cnt} (re-login required — session expired or token refresh failed; re-login in the app to recover)"
         )
     } else {
         String::new()
@@ -689,9 +711,9 @@ pub(crate) fn no_healthy_detail_with_model(
     // 直接给出修复入口
     let empty_pool_note: &str = if healthy_total == 0 && pool_ref.count() == 0 {
         match pool {
-            TargetPool::Trae => " hint=Trae 池内 0 账号：请在「资源池管理」的 Trae 池设置中勾选账号入池（若账号总数>池内账号数，也可能被标签筛选拦截）",
-            TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「资源池管理」的 WB 上游池设置中勾选账号入池",
-            TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
+            TargetPool::Trae => " hint=Trae 池内 0 账号：请在「Trae · 资源调度」页的 Trae 池设置中勾选账号入池（若账号总数>池内账号数，也可能被标签筛选拦截）",
+            TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「Buddy · 资源调度」页的 WB 上游池设置中勾选账号入池",
+            TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「BuddyAI · 资源调度」页的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
             TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
             // Custom 池在上方 pool_ref 匹配处已 early-return，此分支不可达；
@@ -724,13 +746,13 @@ pub(crate) fn no_healthy_detail_with_model(
     let reserve_blocked = pool_ref.credit_blocked_stats_in(key_allowed.as_ref());
     let reserve_note = if reserve_blocked > 0 && healthy_total == 0 {
         format!(
-            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 账号保持剩余积分 in 调度策略 or top up account credits)"
+            " credit_reserve_blocked={reserve_blocked} (accounts healthy but at/below the credit-reserve threshold — lower 保留积分 in 调度策略中心 or top up account credits)"
         )
     } else {
         String::new()
     };
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{reserve_note}{empty_pool_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{session_dead_note}{reserve_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
     // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁；
@@ -1699,7 +1721,7 @@ pub async fn responses_api(
         return openai_error(
             StatusCode::BAD_REQUEST,
             "wb_upstream_disabled",
-            "WB 上游未启用（api_pool.json wb_enabled）",
+            "该模型属 WorkBuddy 上游，但 WB 上游未启用（api_pool.json wb_enabled）：请在「Buddy · 资源调度」页「资源开关与调度参数」中勾选「启用 WB 上游」并保存",
         );
     }
     {

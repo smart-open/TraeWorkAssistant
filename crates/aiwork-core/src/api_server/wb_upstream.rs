@@ -1,9 +1,13 @@
 //! WorkBuddy 上游请求层（T2.1/F-28 + T2.6 双源保活）
 //!
-//! headers 三铁律（§3.9 ①）：
-//! 1. `Origin` + `Referer` 必带，按账号 region 切换（CN=codebuddy.cn 系 /
-//!    Global=workbuddy.ai）；缺 Origin/Referer 被网关拒；
-//! 2. 缺省字段显式 `X-No-*: 1` 占位（User-Id/Enterprise-Id/Department-Info）；
+//! headers 三铁律（§3.9 ①；PR #279 后 CN/Global 形态分叉）：
+//! 1. `Origin` + `Referer` 必带——仅 **Global 区**（buddy-ai，workbuddy.ai 网关
+//!    硬校验）。CN 区对齐官方 WorkBuddy 桌面端（5.8.3 日志实证）：不发
+//!    Origin/Referer 及任何指纹头，头集合仅 authorization/user-agent/x-domain/
+//!    x-product/x-request-id/x-user-id，多带官方不发的头会被判「非真实客户端」
+//!    → 会话吊销（#278）；
+//! 2. 缺省字段显式 `X-No-*: 1` 占位（User-Id/Enterprise-Id/Department-Info，
+//!    仅 Global 区；CN 区缺 x-user-id 时不占位直接不发，对齐官方形态）；
 //! 3. **红线：chat 请求绝不携带 `X-Refresh-Token`**——该头只允许出现在
 //!    refresh 端点（配 `X-Auth-Refresh-Source: workbuddy`），带此头触发安全拦截。
 //!
@@ -16,13 +20,14 @@ use crate::fs_utils;
 use crate::tasks::wb_common;
 
 /// 对话上游 base（按区域）
-pub const WB_CHAT_HOST_CN: &str = "https://copilot.tencent.com";
+pub const WB_CHAT_HOST_CN: &str = "https://www.workbuddy.cn";
 pub const WB_CHAT_HOST_GLOBAL: &str = "https://www.workbuddy.ai";
 pub const WB_CHAT_PATH: &str = "/v2/chat/completions";
-/// UA 伪装（F-28）
-pub const WB_UA: &str = "CLI/2.63.2 CodeBuddy/2.63.2";
-/// CLI 客户端版本（与 WB_UA 版本一致；X-IDE-Version 指纹头用，issue #48）
-pub const WB_CLI_VERSION: &str = "2.63.2";
+/// UA 伪装（F-28）：CN 区对齐官方 WorkBuddy 桌面端 5.8.3 实测 UA
+///（`WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0`，PR #279）
+pub const WB_UA: &str = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0";
+/// CLI 客户端版本（与 WB_UA 桌面端版本一致；X-IDE-Version 指纹头用，issue #48）
+pub const WB_CLI_VERSION: &str = "5.8.3";
 /// 刷新端点（红线：唯一允许携带 X-Refresh-Token 的地方）
 pub const WB_REFRESH_URL: &str = "https://www.codebuddy.cn/v2/plugin/auth/token/refresh";
 /// 首字超时（F-34）：上游建连后 10s 内未产出任何字节 → 故障转移
@@ -72,20 +77,57 @@ pub fn wb_agent() -> ureq::Agent {
         .build()
 }
 
-/// 构建对话请求头（三铁律落点；返回 (header, value) 列表便于断言与复用）
+/// 构建对话请求头（返回 (header, value) 列表便于断言与复用）
+///
+/// 两个区域的请求形态不同，必须分开处理（2026-12 实测，PR #279）：
+/// - **CN 区**：对齐官方 WorkBuddy 桌面端（5.8.3 日志实证）的 chat 请求形态——
+///   host `https://www.workbuddy.cn/v2/chat/completions`，UA
+///   `WorkBuddy/{ver} WorkBuddy/{ver} CLI/2.161.0`，头集合只有
+///   `authorization / user-agent / x-domain / x-product / x-request-id / x-user-id`
+///   （外加 content-type/accept）。多带官方不发的 `X-IDE-*`/`X-Machine-ID`/
+///   `X-Session-ID`/`X-Device-Token`/`Origin`/`Referer` 等头会被上游判为「非真实
+///   客户端」：首次请求 200 后整个会话被吊销（`www-authenticate: invalid_token,
+///   error_description="Session has been revoked"`）。
+/// - **Global 区（buddy-ai）**：沿用既有头集合（`workbuddy.ai` 网关另有一套校验，
+///   如 `X-Conversation-*` 三头、`X-IDE-*` 身份头等）。
 pub fn build_chat_headers(c: &WbCreds) -> Vec<(&'static str, String)> {
+    let mut h: Vec<(&'static str, String)> = Vec::new();
+
+    if !c.global_region {
+        // ===== CN 区：对齐官方 WorkBuddy 桌面端 chat 请求 =====
+        h.push(("content-type", "application/json".into()));
+        h.push(("accept", "text/event-stream".into()));
+        h.push(("user-agent", WB_UA.into()));
+        h.push(("authorization", format!("Bearer {}", c.token)));
+        // x-domain：官方固定为 www.workbuddy.cn（与 chat host 一致）
+        h.push(("x-domain", "www.workbuddy.cn".into()));
+        h.push(("x-product", "SaaS".into()));
+        // 32 位 hex 请求标识，与 Global 区 X-Request-ID 同构（rand::random CSPRNG，
+        // 免新增依赖；审查 No.2 口径）
+        h.push(("x-request-id", format!("{:032x}", rand::random::<u128>())));
+        if !c.uid.is_empty() {
+            h.push(("x-user-id", c.uid.clone()));
+        }
+        debug_assert!(
+            !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-refresh-token")),
+            "红线：chat 请求禁止携带 X-Refresh-Token"
+        );
+        return h;
+    }
+
+    // ===== Global 区（buddy-ai）：既有头集合 =====
     let base = c.chat_base();
     let referer = format!("{}{}", base, WB_CHAT_PATH);
-    let mut h: Vec<(&'static str, String)> = vec![
+    h.extend(vec![
         ("content-type", "application/json".into()),
         ("accept", "text/event-stream".into()),
         ("user-agent", WB_UA.into()),
-        // 铁律 1：Origin/Referer 必带
+        // 铁律 1（仅 Global 区）：Origin/Referer 必带
         ("origin", base.into()),
         ("referer", referer),
         ("X-Requested-With", "XMLHttpRequest".into()),
         ("Authorization", format!("Bearer {}", c.token)),
-        // 铁律 2：缺省字段显式 X-No-* 占位
+        // 铁律 2（仅 Global 区）：缺省字段显式 X-No-* 占位
         (
             if c.uid.is_empty() { "X-No-User-Id" } else { "X-User-Id" },
             if c.uid.is_empty() { "1".into() } else { c.uid.clone() },
@@ -104,12 +146,8 @@ pub fn build_chat_headers(c: &WbCreds) -> Vec<(&'static str, String)> {
         ("X-IDE-Type", "CLI".into()),
         ("X-IDE-Name", "CLI".into()),
         ("X-IDE-Version", WB_CLI_VERSION.into()),
-        // X-Request-ID：每请求随机 32 位 hex。用 ThreadRng（rand::random，CSPRNG、
-        // OsRng 种子）替代 main 的 uuid::Uuid::new_v4().simple()，免去新增 uuid
-        // 依赖；不走 commands::oauth::random_hex——其为 panic 形态（OsRng 失败即
-        // 失败，无退化路径），此处内联 rand::random 语义相同且更直观（审查 No.2）
         ("X-Request-ID", format!("{:032x}", rand::random::<u128>())),
-    ];
+    ]);
     // 设备/会话指纹（issue #48）：账号级稳定派生（同账号恒定、跨账号隔离）；
     // uid 缺失即不带，不伪造
     if let (Some(mid), Some(sid)) = (
@@ -133,8 +171,9 @@ pub fn build_chat_headers(c: &WbCreds) -> Vec<(&'static str, String)> {
 /// 都带）。X-Conversation-ID 取调用方传入的 conv_id——make_wb_request 收到
 /// 的与 prepare 注入请求体的是同一份（调用方作用域现成有，免得此处再全量
 /// 反序列化一遍 body），同会话稳定，上游前缀缓存不被打散；空串兜底随机
-/// hex。另两个头每请求随机。仅 chat 路径附带——生图/目录（wb_images/
-/// wb_catalog 复用 build_chat_headers）非 chat 网关不校验，不扩散。
+/// hex。另两个头每请求随机。仅国际版 chat 路径附带（CN 区官方桌面端不发这些头，
+/// 见 make_wb_request 注释；生图/目录 wb_images/wb_catalog 复用
+/// build_chat_headers，非 chat 网关不校验，不扩散）。
 fn conversation_headers(conv_id: &str) -> Vec<(&'static str, String)> {
     let cid = if conv_id.is_empty() {
         format!("{:032x}", rand::random::<u128>())
@@ -169,9 +208,13 @@ pub fn make_wb_request(
     for (k, v) in build_chat_headers(c) {
         req = req.set(k, &v);
     }
-    // dsh-xdpool#58：X-Conversation 三头缺一即 11128（国际版硬校验）
-    for (k, v) in conversation_headers(conv_id) {
-        req = req.set(k, &v);
+    // dsh-xdpool#58：X-Conversation 三头缺一即 11128（**国际版**网关硬校验）。
+    // CN 区不附带——官方 CN 桌面端 chat 形态（PR #279 实证）头集合只有 6 头，
+    // 多带官方不发的头正是「被判非真实客户端 → 会话吊销」（#278）的风控面之一
+    if c.global_region {
+        for (k, v) in conversation_headers(conv_id) {
+            req = req.set(k, &v);
+        }
     }
     match req.send_bytes(body) {
         Ok(r) => Ok(Box::new(r.into_reader())),
@@ -1027,19 +1070,49 @@ mod tests {
 
     #[test]
     fn headers_origin_referer_follow_region() {
+        // CN 区：对齐官方桌面端（无 origin/referer，仅精简头集合）
         let cn = build_chat_headers(&creds(false, "u", "", ""));
+        let has = |h: &[(&str, String)], k: &str| h.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k));
+        assert!(!has(&cn, "origin"), "CN 官方桌面端不发 origin");
+        assert!(!has(&cn, "referer"), "CN 官方桌面端不发 referer");
+        // Global 区保持既有 origin/referer
+        let g = build_chat_headers(&creds(true, "u", "", ""));
         let base = |h: &[(&str, String)], k: &str| {
             h.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone()).unwrap()
         };
-        assert_eq!(base(&cn, "origin"), "https://copilot.tencent.com");
-        assert!(base(&cn, "referer").starts_with("https://copilot.tencent.com/v2/chat/completions"));
-        let g = build_chat_headers(&creds(true, "u", "", ""));
         assert_eq!(base(&g, "origin"), "https://www.workbuddy.ai");
+    }
+
+    /// CN 区 chat 头必须对齐官方 WorkBuddy 桌面端（2026-12 实测）：
+    /// `authorization / user-agent / x-domain / x-product / x-request-id / x-user-id`
+    /// + content-type/accept；且绝不能带官方不发的指纹头（会被判非真实客户端）。
+    #[test]
+    fn cn_headers_match_official_desktop_shape() {
+        let h = build_chat_headers(&creds(false, "fe60f27f-8db8-4e6b-a01f-915a680937f6", "", "www.workbuddy.cn"));
+        let get = |k: &str| {
+            h.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("x-user-id").as_deref(), Some("fe60f27f-8db8-4e6b-a01f-915a680937f6"));
+        assert_eq!(get("x-domain").as_deref(), Some("www.workbuddy.cn"));
+        assert_eq!(get("x-product").as_deref(), Some("SaaS"));
+        assert!(get("x-request-id").is_some());
+        assert!(get("user-agent").unwrap().starts_with("WorkBuddy/"));
+        assert!(get("user-agent").unwrap().contains("CLI/2.161.0"));
+        // 官方不发的指纹/身份头一律不得出现
+        for k in ["x-ide-type", "x-ide-name", "x-ide-version", "x-machine-id", "x-session-id", "x-device-token", "x-agent-purpose", "origin", "referer", "x-requested-with"] {
+            assert!(get(k).is_none(), "CN chat 不应携带 {k}");
+        }
+        // 红线：绝不带 refresh token
+        assert!(get("x-refresh-token").is_none());
+        // 官方 chat host
+        let wc = creds(false, "u", "", "www.workbuddy.cn");
+        assert_eq!(wc.chat_base(), "https://www.workbuddy.cn");
     }
 
     #[test]
     fn headers_no_placeholders_when_missing() {
-        let h = build_chat_headers(&creds(false, "", "", ""));
+        // Global 区（buddy-ai）仍走既有占位/指纹形态（CN 区已改官方精简头，见 cn_headers_match_official_desktop_shape）
+        let h = build_chat_headers(&creds(true, "", "", ""));
         let get = |k: &str| {
             h.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone())
         };
@@ -1052,7 +1125,7 @@ mod tests {
         assert!(get("X-Machine-ID").is_none());
         assert!(get("X-Session-ID").is_none());
         // 完整字段时走正头
-        let h = build_chat_headers(&creds(false, "u1", "e1", "d1"));
+        let h = build_chat_headers(&creds(true, "u1", "e1", "d1"));
         let get = |k: &str| {
             h.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone())
         };
@@ -1074,7 +1147,7 @@ mod tests {
         assert_ne!(mid, sid);
         assert_ne!(
             mid,
-            build_chat_headers(&creds(false, "u2", "", ""))
+            build_chat_headers(&creds(true, "u2", "", ""))
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("X-Machine-ID"))
                 .map(|(_, v)| v.clone())

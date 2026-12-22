@@ -21,6 +21,14 @@ import type { PlatformScope } from './KpiRow';
 /** 长期有效哨兵时间戳（2100-01-01，与后端 fetch_credit_detail 口径一致） */
 const PERPETUAL_TS = 4102444800;
 
+/**
+ * CodeArts 后端估算到期仅接受未来时间戳：est 为拉取时刻值（快照/缓存回放会变旧），
+ * 过去时间戳会让日历渲染「已过期」而余额 >0 自相矛盾 → 过期一律按 null 走
+ * 「到期未知」/ 账号级兜底口径（stale-on-error 回退的老缓存同样受此守卫保护）。
+ */
+const freshEst = (v: number | null | undefined, nowSec: number): number | null =>
+  v != null && v > nowSec ? v : null;
+
 /** Trae 账号积分包明细状态：数组 = 已拉取；failed = 拉取失败（回退账号级口径） */
 type TraePacks = Map<string, CreditPackDetail[] | 'failed'>;
 
@@ -215,16 +223,22 @@ export default function ExpiryTab({
     if (scope === 'codearts') {
       for (const a of codeartsCredits?.accounts ?? []) {
         // 包计数与 KPI 口径对齐：订购套餐/活动福利逐项，剩余 > 0 计（缺剩余时以总额 > 0 计）
-        const activePkgs: { name: string; amount: number; expireSec: number | null }[] = [];
+        const activePkgs: { name: string; amount: number }[] = [];
         if ((a.basic_remain ?? a.basic_amount ?? 0) > 0) {
-          activePkgs.push({ name: '订购套餐', amount: a.basic_remain ?? a.basic_amount ?? 0, expireSec: null });
+          activePkgs.push({ name: '订购套餐', amount: a.basic_remain ?? a.basic_amount ?? 0 });
         }
         if ((a.bonus_remain ?? a.bonus_amount ?? 0) > 0) {
-          activePkgs.push({ name: '活动福利', amount: a.bonus_remain ?? a.bonus_amount ?? 0, expireSec: null });
+          activePkgs.push({ name: '活动福利', amount: a.bonus_remain ?? a.bonus_amount ?? 0 });
         }
-        // 账号级到期时间（credits_expire_at = 积分统计 end_date）；上游无逐包到期时间，
-        // 包级 expireSec=null → 最近到期回退账号级
-        const acctExpire = a.credits_expire_at != null && a.credits_expire_at > 0 ? a.credits_expire_at : null;
+        // 账号级到期时间（credits_expire_at = 官方统计周期末）：仅取未来值——
+        // 周期切换窗口内上游可能仍返回旧周期（已过期），min 进 nearestExpire 会
+        // 让「最近到期」显示过去日期（日历条目已有 freshEst 同款守卫）
+        const nowSec = Math.floor(Date.now() / 1000);
+        const acctExpire =
+          a.credits_expire_at != null && a.credits_expire_at > nowSec ? a.credits_expire_at : null;
+        const estExpires = [freshEst(a.basic_expire_est, nowSec), freshEst(a.bonus_expire_est, nowSec)].filter(
+          (t): t is number => t != null,
+        );
         out.push({
           key: `codearts-${a.user_id}`,
           platform: 'CodeArts',
@@ -232,7 +246,12 @@ export default function ExpiryTab({
           name: a.name ?? a.user_id,
           balance: a.total ?? null,
           packages: activePkgs.length,
-          nearestExpire: acctExpire ?? null,
+          nearestExpire:
+            estExpires.length > 0 && acctExpire != null
+              ? Math.min(...estExpires, acctExpire)
+              : estExpires.length > 0
+                ? Math.min(...estExpires)
+                : acctExpire,
           ok: a.ok,
           status: a.ok ? '正常' : a.message || '查询失败',
         });
@@ -379,16 +398,23 @@ export default function ExpiryTab({
     }
     if (scope === 'codearts') {
       for (const acc of codeartsCredits?.accounts ?? []) {
-        // 套餐拆分条目（对齐官方「套餐与用量」页两项口径）：上游无逐包到期时间（end_date
-        // 为账号级），包级条目 expire_ts 缺省 → 日历以「到期未知」段位展示（issue #260
-        // 起不再被静默过滤），账号级到期时间兜底一条汇总条目
+        // 套餐拆分条目（对齐官方「套餐与用量」页两项口径）：bonus 到期 = 后端估算
+        // （签到领取 +24h 锚定，估算口径见页底提示条）；basic 到期 = 官方统计周期末
+        // （end_date 真实下发，非估算）。估算值经 freshEst 剔除过去时间戳，老缓存
+        // 回放条目 expire_ts=null → 日历「到期未知」段位兜底
+        const nowSec = Math.floor(Date.now() / 1000);
         if ((acc.basic_remain ?? acc.basic_amount ?? 0) > 0) {
           items.push({
             key: `codearts-${acc.user_id}-basic`,
             label: `CodeArts · ${acc.name ?? acc.user_id} · 订购套餐`,
             kind: '积分包',
-            expire_ts: null,
-            note: `剩余 ${fmtCredits(acc.basic_remain ?? acc.basic_amount ?? 0)} / 总 ${fmtCredits(acc.basic_amount ?? 0)}`,
+            // 官方周期末（credits_expire_at）优先：真实到期非估算；老缓存无该字段
+            // 才回退估算值（仍过 freshEst 守卫）
+            expire_ts:
+              acc.credits_expire_at != null && acc.credits_expire_at > nowSec
+                ? acc.credits_expire_at
+                : freshEst(acc.basic_expire_est, nowSec),
+            note: `剩余 ${fmtCredits(acc.basic_remain ?? acc.basic_amount ?? 0)} / 总 ${fmtCredits(acc.basic_amount ?? 0)}${acc.credits_expire_at != null && acc.credits_expire_at > nowSec ? '' : acc.basic_expire_est != null ? '（到期为估算）' : ''}`,
           });
         }
         if ((acc.bonus_remain ?? acc.bonus_amount ?? 0) > 0) {
@@ -396,17 +422,24 @@ export default function ExpiryTab({
             key: `codearts-${acc.user_id}-bonus`,
             label: `CodeArts · ${acc.name ?? acc.user_id} · 活动福利`,
             kind: '积分包',
-            expire_ts: null,
-            note: `剩余 ${fmtCredits(acc.bonus_remain ?? acc.bonus_amount ?? 0)} / 总 ${fmtCredits(acc.bonus_amount ?? 0)}`,
+            expire_ts: freshEst(acc.bonus_expire_est, nowSec),
+            note: `剩余 ${fmtCredits(acc.bonus_remain ?? acc.bonus_amount ?? 0)} / 总 ${fmtCredits(acc.bonus_amount ?? 0)}${acc.bonus_expire_est != null ? '（到期为估算）' : ''}`,
           });
         }
-        if (acc.credits_expire_at != null && acc.credits_expire_at > 0) {
+        // 账号级官方 end_date 汇总条目：仅在订购套餐条目未承载该日期时补一条
+        // （basic 剩余>0 时上面条目 expire_ts 已用同一官方周期末，再出一条纯重复）；
+        // 仅取未来值（周期切换窗口内旧周期已过期，如实展示「已过期」会与余额 >0 矛盾）
+        if (
+          acc.credits_expire_at != null &&
+          acc.credits_expire_at > nowSec &&
+          !((acc.basic_remain ?? acc.basic_amount ?? 0) > 0)
+        ) {
           items.push({
             key: `codearts-${acc.user_id}-expire`,
             label: `CodeArts · ${acc.name ?? acc.user_id}`,
             kind: '积分包',
             expire_ts: acc.credits_expire_at,
-            note: `剩余 ${fmtCredits(acc.total ?? 0)}（官方 end_date）`,
+            note: `剩余 ${fmtCredits(acc.total ?? 0)}（官方统计周期末）`,
           });
         }
       }
@@ -530,6 +563,24 @@ export default function ExpiryTab({
       {expiredEntsIssues.length > 0 && (
         <div className="card border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-700 dark:border-amber-700/40 dark:bg-amber-900/20 dark:text-amber-300">
           到期明细未查询完整：{expiredEntsIssues.map((x) => `${x.name}（${x.reason}）`).join('；')}
+        </div>
+      )}
+
+      {/* CodeArts 到期口径提示：订购套餐 = 官方统计周期末（真实下发，非估算）；
+          活动福利 = 本地估算（官方接口未提供逐包到期，锚定最近签到领取 +24h），仅供参考 */}
+      {scope === 'codearts' && (
+        <div className="card px-4 py-2.5 text-xs text-slate-500 dark:text-zinc-400">
+          到期口径：订购套餐按官方统计周期末展示（精确）；活动福利按最近签到领取 +24h
+          本地估算，仅供到期节奏参考；精确到期请
+          <a
+            href="https://codearts.huaweicloud.com/portal/settings/personal-usage?locale=zh-cn"
+            target="_blank"
+            rel="noreferrer"
+            className="mx-1 text-sky-600 hover:underline dark:text-sky-400"
+          >
+            跳转官方「套餐与用量」
+          </a>
+          查看。
         </div>
       )}
 

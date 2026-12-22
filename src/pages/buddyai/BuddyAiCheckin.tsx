@@ -13,8 +13,9 @@ import type { BuddyAiAccountView, WbCheckinRecord } from '../../types';
  * 一键打卡卡（账号表 + 底部说明左/「开始打卡」按钮右下，对齐国内一键签到卡）→
  * 实时进度卡（条件渲染：汇总徽标 + 逐账号结果行）→ 活动打卡日历（整行）。
  * 定时开关与时刻在「环境配置 → 任务配置」统一配置（与国内口径一致），本页仅保留
- * 账号间隔微调。国际版机制：网页会话 + 沙箱 ACP 六步链跑一轮对话，官方服务端
- * 自动入账 30/50 积分（无 claim 端点）。
+ * 账号间隔微调。国际版机制（issue #275 改版后）：「活动探测 → Daily check-in
+ * 领取」两步新接口秒级完成；探测失败/活动未开放时回落「网页会话 + 沙箱 ACP
+ * 六步链跑一轮对话」保活跃，链尾补试领取。
  *
  * 数据源：buddy_ai_checkin_results（P2 落盘）+ buddy_ai_accounts_list 池快照。
  */
@@ -298,7 +299,7 @@ export default function BuddyAiCheckin() {
             <span>
               {running
                 ? '打卡进行中，逐账号结果见下方实时进度…'
-                : '幂等：每账号当日成功打卡一次，重复触发自动跳过；免费模型跑轮，不消耗付费额度'}
+                : '自动领取 Daily check-in 每日奖励（上游改版后领取即到账，无需跑会话）；幂等：每账号当日领取一次，重复触发自动跳过'}
             </span>
             <label className="flex items-center gap-1.5 text-slate-500">
               账号间隔

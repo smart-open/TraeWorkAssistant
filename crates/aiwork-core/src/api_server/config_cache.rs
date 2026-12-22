@@ -125,7 +125,12 @@ where
             v
         }
         Err(err) => {
-            eprintln!("[config_cache] {key} 重载失败（沿用旧快照兜底）: {err}");
+            // app_log_once（移植 main a64f0157..origin/main 批审查修复）：原仅 eprintln
+            // 打包 GUI 不可见，且热路径持续故障逐请求刷屏；按消息去重后首条落 app.log
+            crate::fs_utils::app_log_once(
+                data_dir,
+                &format!("[config_cache] {key} 重载失败（沿用旧快照兜底）: {err}"),
+            );
             if let Some(json) = stale {
                 if let Ok(v) = serde_json::from_value::<T>((*json).clone()) {
                     return v;

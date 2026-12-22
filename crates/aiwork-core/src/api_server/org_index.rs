@@ -94,7 +94,9 @@ pub fn get(data_dir: &Path) -> OrgIndex {
         "org_index",
         || load_index(data_dir),
         || {
-            crate::fs_utils::app_log(data_dir, "[org_index] 读库失败且无旧快照，回退空索引");
+            // app_log_once（移植 main a64f0157..origin/main 批审查修复）：每请求热路径，
+            //「不缓存失败结果」语义下持续故障逐请求刷屏 + 文件 IO；按消息去重仅首条落盘
+            crate::fs_utils::app_log_once(data_dir, "[org_index] 读库失败且无旧快照，回退空索引");
             OrgIndex::default()
         },
     )

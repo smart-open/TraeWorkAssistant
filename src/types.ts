@@ -690,11 +690,27 @@ export interface PoolStatus {
   /** 硬冷却截止时刻（Unix 秒，issue #178；hard_credit=true 时有值，显示恢复倒计时；旧后端未返回时为 undefined） */
   hard_until?: number | null;
   disabled: boolean;
+  /** 运行态热禁用（docker 镜像语义：网关 note_error/一键禁用置位，可「重新启用」探测恢复；落库 disabled 需重新登录。旧后端未返回时为 undefined） */
+  sync_disabled?: boolean;
   err_count: number;
   /** 账号实时在途并发数（F-77⑤ 可观测；旧后端未返回时为 undefined） */
   inflight?: number;
   /** refresh_token 是否已判定失效（F-78 批次 3：展示「Token 失效」徽标，需重新 OAuth 登录） */
   refresh_invalid?: boolean;
+}
+
+/** WB 池逐账号诊断（issue #278 P0-2）：wb_pool_diagnose 命令返回项。
+ * docker 镜像语义：sync_disabled=运行态热禁用（可「重新启用」探测恢复）、
+ * disabled=落库同步侧禁用（needs_relogin 装配，需重新登录）——与 main 字段互换 */
+export interface WbPoolAccountDiag {
+  uid: string;
+  name: string;
+  /** 落库同步侧禁用：true = needs_relogin 装配（需重新登录，不可强启） */
+  disabled: boolean;
+  /** 运行态热禁用：true = 网关 note_error/一键禁用置位，可「重新启用」探测恢复 */
+  sync_disabled: boolean;
+  /** 禁用归因：disabled(SessionDead) / disabled(Forbidden) / disabled(refresh_token_invalid) 等 */
+  reason: string;
 }
 
 export interface ApiPoolFile {
@@ -1696,8 +1712,14 @@ export interface CodeartsCreditAccount {
   bonus_remain?: number | null;
   /** 即将到期额度（官方「xx 积分即将到期」口径） */
   expiring?: number | null;
-  /** 账号级套餐到期 Unix 秒（积分统计 end_date） */
+  /** 账号级套餐到期 Unix 秒（积分统计 end_date，裸日期按 UTC+8 当日末解析；官方统计周期末） */
   credits_expire_at?: number | null;
+  /** 到期字段含本地估算成分的标记（活动福利锚定签到领取；口径见后端 estimate_expires） */
+  expire_estimated?: boolean;
+  /** 订购套餐到期 Unix 秒（锚定官方统计周期末；缺失/已过期回退 now+30d） */
+  basic_expire_est?: number | null;
+  /** 活动福利估算到期 Unix 秒（锚定最近签到领取 +24h；无新鲜观测回退 basic 口径） */
+  bonus_expire_est?: number | null;
   message?: string;
 }
 
@@ -1712,7 +1734,18 @@ export interface CodeartsCreditsSnapshot {
   /** 当日消耗合计（首日/账号数变动日 null → 差分不可比，不计入趋势） */
   consumed?: number | null;
   /** 逐账号明细（uid → 剩余/套餐拆分；供按账号筛选推导） */
-  accounts?: { user_id: string; total?: number | null; basic_remain?: number | null; bonus_remain?: number | null; expiring?: number | null }[];
+  accounts?: {
+    user_id: string;
+    total?: number | null;
+    basic_remain?: number | null;
+    bonus_remain?: number | null;
+    expiring?: number | null;
+    /** 到期均为本地估算标记（与账号行同名口径） */
+    expire_estimated?: boolean | null;
+    /** 估算到期（Unix 秒；口径见后端 estimate_expires） */
+    bonus_expire_est?: number | null;
+    basic_expire_est?: number | null;
+  }[];
 }
 
 /** CodeArts 积分历史（credits_history_list；{snapshots} 包装形状与 Buddy/Qoder 同契约） */

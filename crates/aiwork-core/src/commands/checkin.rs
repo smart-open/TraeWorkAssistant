@@ -349,8 +349,11 @@ fn run_checkin_worker(
                 match round_error_types.get(*uid).map(|e| e.as_str()) {
                     // SessionDead=JWT 被服务端吊销（永久）；DeviceSigned=服务端按设备
                     // 当日去重（issue #110，次日 0 点自动解除）；AuthRejected=服务端拒绝
-                    // 认证（issue #128，凭证级失效重试无法自愈）——重试必然同样失败，跳过以免白等
-                    Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected") => false,
+                    // 认证（issue #128，凭证级失效重试无法自愈）；NoJwt=未配置 jwt、
+                    // BadJwt=jwt 损坏无法解析（两者均永久冷却，补配后自动解除）——
+                    // 重试必然同样失败，跳过以免白等（与 scheduler 侧排除集对齐）
+                    Some("SessionDead") | Some("DeviceSigned") | Some("AuthRejected")
+                    | Some("NoJwt") | Some("BadJwt") => false,
                     _ => true,
                 }
             })

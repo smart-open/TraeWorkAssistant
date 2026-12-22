@@ -943,7 +943,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("Trae", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("Trae", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     // 审查修复（M）：混合形态（部分账号 user_id 为空）下空 uid 账号被
@@ -1096,7 +1096,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("WorkBuddy", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     opts.uids = plan.due;
@@ -1303,7 +1303,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("Buddy 国际版", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     uids_filter = Some(plan.due);
@@ -1450,7 +1450,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("Qoder", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("Qoder", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     uids_filter = plan.due;
@@ -1536,7 +1536,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                         true,
                     );
                     if plan.due.is_empty() {
-                        return Ok(crate::tasks::random_checkin::skip_payload("CodeArts", &plan));
+                        return Ok(crate::tasks::random_checkin::skip_payload("CodeArts", &plan, plan.pending_cooldown));
                     }
                     random_pending = plan.pending;
                     opts.user_ids = Some(plan.due);

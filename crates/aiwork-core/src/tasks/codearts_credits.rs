@@ -260,16 +260,74 @@ fn parse_end_date(v: &Value) -> Option<i64> {
         return None;
     }
     let s = s_of(Some(v));
-    chrono::DateTime::parse_from_rfc3339(&s)
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(&s) {
+        return Some(d.timestamp());
+    }
+    // 裸日期（官方统计周期 end_date="2026-12-24"）：周期末按 UTC+8 当日 23:59:59——
+    // 华为云统计边界实测为 UTC+8 零点（diag ops endTime=2026-12-31T15:59:59Z 同口径），
+    // 此前该形态解析失败被丢 null，订购套餐只能用 now+30d 滚动估算（永远剩 30 天）。
+    // 跨周期切换窗口（周期末过后、上游未翻页前）上游仍返回旧 end_date——过期值由
+    // 调用方钳制不下发（fetch_account 过滤 / estimate_expires basic 分支双保险），
+    // 前端日历与运行池调度均不接收过去时间戳
+    chrono::NaiveDate::parse_from_str(&s, "%Y-%m-%d")
         .ok()
-        .map(|d| d.timestamp())
+        .and_then(|d| d.and_hms_opt(23, 59, 59))
+        .and_then(|ndt| {
+            use chrono::TimeZone;
+            let cn = chrono::FixedOffset::east_opt(8 * 3600)?;
+            cn.from_local_datetime(&ndt).earliest().map(|dt| dt.timestamp())
+        })
+}
+
+/// 套餐估算到期（上游无逐包到期时间）：bonus 锚定签到领取 +24h，basic 锚定官方统计周期末。
+/// bonus 锚定级联：① 真实领取时刻——status=success（可能无 reward 键，领取成功但
+/// benefitAmount 解析失败不落 reward）或 reward>0（fail 行部分领取成功同样已实际发放）；
+/// ② 当日已领观测——status=already（官网手动签到只产生 already 行）；③ 回退 basic。
+/// 每级取最新 time_ms 且要求 +24h 在未来（过去锚点视同无观测，防历史 success 行劫持
+/// → 下发过期时间戳/虚远兜底）；①②分级避免同日并存时重复轮询的 already 压过真实
+/// 领取时刻。basic：官方统计周期末（stats_end，裸日期 end_date 解析，实测一个月周期）
+/// 过期/缺失回退 now+30d。
+/// rows 为签到结果全表（调用方加载一次复用，函数内按 user_id 过滤），返回
+/// (bonus_expire_est, basic_expire_est)，Unix 秒。
+fn estimate_expires(
+    rows: &[Value],
+    uid: &str,
+    now_sec: i64,
+    stats_end: Option<i64>,
+) -> (Option<i64>, Option<i64>) {
+    let basic = match stats_end {
+        Some(t) if t > now_sec => Some(t),
+        _ => Some(now_sec + 30 * 86400),
+    };
+    let latest_fresh = |pred: &dyn Fn(&Value) -> bool| -> Option<i64> {
+        rows.iter()
+            .filter(|r| r.get("user_id").and_then(Value::as_str) == Some(uid))
+            .filter(|r| pred(r))
+            .filter_map(|r| r.get("time_ms").and_then(Value::as_i64))
+            .max()
+            .filter(|&ms| ms > 0 && ms / 1000 + 86400 > now_sec)
+    };
+    let last_claim_ms = latest_fresh(&|r: &Value| {
+        matches!(r.get("status").and_then(Value::as_str), Some("success"))
+            || r.get("reward").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+    })
+    .or_else(|| {
+        latest_fresh(&|r: &Value| r.get("status").and_then(Value::as_str) == Some("already"))
+    });
+    let bonus = match last_claim_ms {
+        Some(ms) => Some(ms / 1000 + 86400),
+        None => basic,
+    };
+    (bonus, basic)
 }
 
 /// 单账号积分查询：返回行 Value（含 user_id/name/ok/total/message）。
+/// checkin_rows 为签到结果全表（调用方加载一次，供套餐估算到期锚定，见 estimate_expires）。
 fn fetch_account(
     agent: &ureq::Agent,
     acct: &Value,
     creds: &codearts_common::CodeartsCreds,
+    checkin_rows: &[Value],
 ) -> Value {
     let uid = s_of(acct.get("id"));
     let name = {
@@ -366,7 +424,14 @@ fn fetch_account(
     row["expiring"] = json!(stats.expiring);
     row["earned"] = json!(num_of(b.get("earned")));
     row["consumed"] = json!(num_of(b.get("consumed")));
-    row["credits_expire_at"] = json!(end_date);
+    row["credits_expire_at"] = json!(clamp_pool_expire(end_date, chrono::Utc::now().timestamp()));
+    // 套餐估算到期：bonus 锚定签到领取 +24h（见 estimate_expires 级联）；basic 锚定
+    // 官方统计周期末（end_date，实测一个月周期；缺失/已过期回退 now+30d）
+    let (bonus_est, basic_est) =
+        estimate_expires(checkin_rows, &uid, chrono::Utc::now().timestamp(), end_date);
+    row["bonus_expire_est"] = json!(bonus_est);
+    row["basic_expire_est"] = json!(basic_est);
+    row["expire_estimated"] = json!(true);
     row["message"] = json!("ok");
     row
 }
@@ -463,6 +528,8 @@ pub fn fetch_credits(
             "accounts": [], "total_balance": 0.0, "message": "账号池为空",
         }));
     }
+    // 签到结果全表只加载一次（逐账号估算到期锚定复用，避免逐账号整表重扫）
+    let checkin_rows = crate::store::docs::codearts_checkin_results_load(&db);
     let rows: Vec<Value> = accounts
         .iter()
         .map(|a| {
@@ -473,7 +540,7 @@ pub fn fetch_credits(
                 Ok(c) => (c, String::new()),
                 Err(e) => (codearts_common::CodeartsCreds::default(), e),
             };
-            let mut row = fetch_account(&agent, a, &creds);
+            let mut row = fetch_account(&agent, a, &creds, &checkin_rows);
             if cred_err.is_empty() {
                 return row;
             }
@@ -572,6 +639,11 @@ pub fn fetch_credits(
                 "basic_remain": r.get("basic_remain").cloned().unwrap_or(Value::Null),
                 "bonus_remain": r.get("bonus_remain").cloned().unwrap_or(Value::Null),
                 "expiring": r.get("expiring").cloned().unwrap_or(Value::Null),
+                // 估算到期随快照留存备查（当前前端到期日历只读 accounts 行的 est，
+                // 不消费快照 est；est 为拉取时刻值，历史快照中会随时间自然变旧）
+                "bonus_expire_est": r.get("bonus_expire_est").cloned().unwrap_or(Value::Null),
+                "basic_expire_est": r.get("basic_expire_est").cloned().unwrap_or(Value::Null),
+                "expire_estimated": r.get("expire_estimated").cloned().unwrap_or(Value::Null),
             })).collect::<Vec<_>>(),
         });
         let _ = crate::store::docs::codearts_credits_history_upsert(&db, &[snap]);
@@ -590,13 +662,26 @@ pub fn fetch_credits(
     Ok(out)
 }
 
+/// CodeArts 池入池到期值钳制阈值：距到期不足一个拨新周期（每日 23:40 快照同步
+/// + 1h 余量）的「短命值」不入池——否则该值必然在两次刷新之间自然过期，变成
+/// 「新鲜但已过期」的脏值，把真实有余额的账号从调度中排除到下次刷新
+///（官方周期末 23:59:59 与次日 23:40 同步之间的 ~24h 空窗为实证场景）。
+/// 过滤后的 None 语义 = 「无可靠到期时间」，selectable/排序按无到期处理（fail-open）。
+pub const POOL_EXPIRE_MIN_FRESH_SECS: i64 = 25 * 3600;
+
+/// 单行到期值钳制：过期值或距到期 < 25h 的短命值 → None（不下发池/不透传前端调度面）
+fn clamp_pool_expire(exp: Option<i64>, now_sec: i64) -> Option<i64> {
+    exp.filter(|&t| t > now_sec && t - now_sec > POOL_EXPIRE_MIN_FRESH_SECS)
+}
+
 /// 运行池拨新快照收集（对齐 qoder_credits 同名函数，issue #102 运行期保鲜）：
-/// ok 行且 total 有值才进；expire 取行内 credits_expire_at（i64 秒时间戳，
-/// None = 响应未携带，拨新时覆盖旧值不留 stale）
+/// ok 行且 total 有值才进；expire 取行内 credits_expire_at 经 clamp_pool_expire
+/// 钳制（过期/短命值 → None；None 拨新覆盖旧值不留 stale）
 fn collect_running_pool_snapshot(
     rows: &[Value],
 ) -> std::collections::HashMap<String, (f64, Option<i64>)> {
     let mut m = std::collections::HashMap::new();
+    let now_sec = chrono::Utc::now().timestamp();
     for r in rows {
         if r.get("ok").and_then(Value::as_bool) != Some(true) {
             continue;
@@ -607,7 +692,10 @@ fn collect_running_pool_snapshot(
         ) else {
             continue;
         };
-        let expire = r.get("credits_expire_at").and_then(Value::as_i64);
+        let expire = clamp_pool_expire(
+            r.get("credits_expire_at").and_then(Value::as_i64),
+            now_sec,
+        );
         m.insert(aid.to_string(), (total, expire));
     }
     m
@@ -700,5 +788,160 @@ mod tests {
         assert_eq!(stats.bonus_amount, Some(13100.0), "活动福利取 usageBonusPackageCredit");
         assert_eq!(stats.bonus_remain, Some(4462.94));
         assert_eq!(stats.expiring, Some(100.0), "即将到期取 package_credit_expiring_amount");
+    }
+
+    /// estimate_expires 纯函数回归（签到结果行 → 估算到期）。
+    const EST_NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn clamp_pool_expire_filters_past_and_short_lived() {
+        // 过去时间戳 → None（不下发池/调度面）
+        assert_eq!(clamp_pool_expire(Some(EST_NOW - 1), EST_NOW), None);
+        // 距到期 < 25h 的短命值 → None：必在两次拨新之间自然过期变成
+        // 「新鲜但已过期」脏值，把有余额账号排除到下次刷新（空窗实证场景）
+        assert_eq!(
+            clamp_pool_expire(Some(EST_NOW + POOL_EXPIRE_MIN_FRESH_SECS - 1), EST_NOW),
+            None
+        );
+        // 距到期 > 25h 正常下发（恰好等于阈值仍属短命值域，被过滤）
+        assert_eq!(
+            clamp_pool_expire(Some(EST_NOW + POOL_EXPIRE_MIN_FRESH_SECS), EST_NOW),
+            None
+        );
+        assert_eq!(
+            clamp_pool_expire(Some(EST_NOW + POOL_EXPIRE_MIN_FRESH_SECS + 1), EST_NOW),
+            Some(EST_NOW + POOL_EXPIRE_MIN_FRESH_SECS + 1)
+        );
+        // 原本 None 不受影响
+        assert_eq!(clamp_pool_expire(None, EST_NOW), None);
+    }
+
+    fn est_row(uid: &str, status: &str, reward: f64, time_ms: i64) -> Value {
+        serde_json::json!({"user_id": uid, "status": status, "reward": reward, "time_ms": time_ms})
+    }
+
+    #[test]
+    fn estimate_expires_anchors_on_latest_claim_observation() {
+        // 官网手动签到只产生 already（且常无 reward 键）：即便存在更旧的 success+reward 行，
+        // 锚点也应取最新的 already——旧「success 优先」口径会漏判 → 过期回退 +30d 少报窗口
+        let already = serde_json::json!({"user_id": "u1", "status": "already", "time_ms": (EST_NOW - 3600) * 1000});
+        let rows = vec![
+            est_row("u1", "success", 100.0, (EST_NOW - 2 * 86400) * 1000),
+            already,
+        ];
+        let (bonus, basic) = estimate_expires(&rows, "u1", EST_NOW, None);
+        assert_eq!(bonus, Some(EST_NOW - 3600 + 86400), "锚点取最新 already 行");
+        assert_eq!(basic, Some(EST_NOW + 30 * 86400));
+    }
+
+    #[test]
+    fn estimate_expires_fail_with_reward_counts_as_claim() {
+        // 部分领取后整轮 fail 的行同样代表已实际发放奖励（append_results 语义：
+        // reward 非空才落库），可作为锚点
+        let rows = vec![est_row("u1", "fail", 50.0, (EST_NOW - 600) * 1000)];
+        let (bonus, _) = estimate_expires(&rows, "u1", EST_NOW, None);
+        assert_eq!(bonus, Some(EST_NOW - 600 + 86400));
+    }
+
+    #[test]
+    fn estimate_expires_success_without_reward_key_counts_as_claim() {
+        // success 行可无 reward 键（领取成功但 benefitAmount 解析失败时不落 reward，
+        // append_results 语义）——仍是最强领取观测，必须参与锚定
+        let rows = vec![serde_json::json!({"user_id": "u1", "status": "success", "time_ms": (EST_NOW - 900) * 1000})];
+        let (bonus, _) = estimate_expires(&rows, "u1", EST_NOW, None);
+        assert_eq!(bonus, Some(EST_NOW - 900 + 86400));
+    }
+
+    #[test]
+    fn estimate_expires_prefers_fresh_claim_over_later_already() {
+        // 同日 success（真实领取时刻）与 already（重复轮询观测）并存：锚点取 success
+        // 时刻，already 不压过领取时刻（否则日界附近「剩 1 天」显示错日期）
+        let rows = vec![
+            est_row("u1", "success", 50.0, (EST_NOW - 2 * 3600) * 1000),
+            serde_json::json!({"user_id": "u1", "status": "already", "time_ms": (EST_NOW - 3600) * 1000}),
+        ];
+        let (bonus, _) = estimate_expires(&rows, "u1", EST_NOW, None);
+        assert_eq!(bonus, Some(EST_NOW - 2 * 3600 + 86400));
+    }
+
+    #[test]
+    fn estimate_expires_stale_claim_falls_back_to_fresh_already() {
+        // 唯一 success 锚点已过期（+24h 成过去，历史劫持形态）但 already 观测新鲜
+        // （官网手动签到当日已领）：级联第二级用 already，不虚远回退 +30d
+        let rows = vec![
+            est_row("u1", "success", 50.0, (EST_NOW - 2 * 86400) * 1000),
+            serde_json::json!({"user_id": "u1", "status": "already", "time_ms": (EST_NOW - 3600) * 1000}),
+        ];
+        let (bonus, basic) = estimate_expires(&rows, "u1", EST_NOW, None);
+        assert_eq!(bonus, Some(EST_NOW - 3600 + 86400));
+        assert_ne!(bonus, basic);
+    }
+
+    #[test]
+    fn estimate_expires_expired_anchor_falls_back_and_uid_isolated() {
+        // 锚点+24h 已过 → 回退 now+30d（与无记录分支同口径）；他人账号的行不参与锚定
+        let rows = vec![
+            est_row("u1", "success", 100.0, (EST_NOW - 3 * 86400) * 1000),
+            est_row("u2", "success", 100.0, (EST_NOW - 60) * 1000),
+        ];
+        let (bonus, basic) = estimate_expires(&rows, "u1", EST_NOW, None);
+        assert_eq!(bonus, basic, "过期锚点回退 +30d");
+        assert_eq!(bonus, Some(EST_NOW + 30 * 86400));
+    }
+
+    #[test]
+    fn estimate_expires_no_rows_returns_30d_for_both() {
+        let (bonus, basic) = estimate_expires(&[], "u1", EST_NOW, None);
+        assert_eq!(bonus, Some(EST_NOW + 30 * 86400));
+        assert_eq!(basic, Some(EST_NOW + 30 * 86400));
+    }
+
+    #[test]
+    fn estimate_expires_basic_anchors_on_official_period_end() {
+        // basic 锚定官方统计周期末（end_date="2026-12-24" 裸日期解析），不再用
+        // now+30d 滚动估算（每天看永远剩 30 天、永不临近）；bonus 无观测回退同值
+        use chrono::TimeZone;
+        let end = chrono::FixedOffset::east_opt(8 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 24, 23, 59, 59)
+            .unwrap()
+            .timestamp();
+        let (bonus, basic) = estimate_expires(&[], "u1", EST_NOW, Some(end));
+        assert_eq!(basic, Some(end));
+        assert_eq!(bonus, Some(end), "bonus 无领取观测回退 basic（官方周期末）");
+    }
+
+    #[test]
+    fn estimate_expires_expired_period_end_falls_back_30d() {
+        // 官方周期末已成过去（快照滞后/周期切换瞬间）→ 回退 now+30d
+        let past = EST_NOW - 3600;
+        let (bonus, basic) = estimate_expires(&[], "u1", EST_NOW, Some(past));
+        assert_eq!(basic, Some(EST_NOW + 30 * 86400));
+        assert_eq!(bonus, Some(EST_NOW + 30 * 86400));
+    }
+
+    #[test]
+    fn parse_end_date_bare_date_is_cn_midnight_end() {
+        // 裸日期形态（官方统计周期 end_date）：按 UTC+8 当日 23:59:59
+        use chrono::TimeZone;
+        let v: Value = serde_json::json!("2026-12-24");
+        let got = parse_end_date(&v).unwrap();
+        let want = chrono::FixedOffset::east_opt(8 * 3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 24, 23, 59, 59)
+            .unwrap()
+            .timestamp();
+        assert_eq!(got, want);
+        // RFC3339 与数字时间戳两条旧路径不回归
+        assert_eq!(
+            parse_end_date(&serde_json::json!("2026-12-24T15:59:59Z")).unwrap(),
+            chrono::FixedOffset::east_opt(0)
+                .unwrap()
+                .with_ymd_and_hms(2026, 12, 24, 15, 59, 59)
+                .unwrap()
+                .timestamp()
+        );
+        assert_eq!(parse_end_date(&serde_json::json!(1797564671450i64)).unwrap(), 1797564671);
+        assert_eq!(parse_end_date(&serde_json::json!("not-a-date")), None);
     }
 }

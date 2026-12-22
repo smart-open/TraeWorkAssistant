@@ -239,6 +239,35 @@ pub fn app_log(data_dir: &Path, msg: &str) {
     }
 }
 
+/// 去重集容量上限（2026-12 第三轮复审）：消息含动态变量（serde 行号/列号、DB 错误
+/// 文本）会绕过去重使集合无界增长，达上限后新消息静默跳过——保住「防逐请求刷屏 +
+/// 文件 IO」本意，进程重启自然重置（vault::log_once 统一委托复用本函数）
+pub const APP_LOG_ONCE_MAX_SEEN: usize = 1024;
+
+/// 同一消息进程内只落一次日志（对齐 vault::log_once 口径，移植 main a64f0157..origin/main
+/// 批审查修复）：供每请求热路径（config_cache 重载失败、org_index 读库失败）使用——
+/// 「不缓存失败结果」语义下持续故障会逐请求刷屏 + 文件 IO；仅首条落盘，恢复后再次
+/// 故障（进程重启或消息含变化变量）重新可见
+pub fn app_log_once(data_dir: &Path, msg: &str) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let should_log = {
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(msg) {
+            false
+        } else if seen.len() >= APP_LOG_ONCE_MAX_SEEN {
+            false
+        } else {
+            seen.insert(msg.to_string());
+            true
+        }
+    };
+    if should_log {
+        app_log(data_dir, msg);
+    }
+}
+
 /// 无 data_dir 上下文的全局日志兜底（issue #224 移植：panic hook / 启动早期用）：
 /// `AIWORK_DATA_DIR` 优先（与 AppState::new 同源），未设置时回落默认根目录
 ///（DEFAULT_DATA_ROOT/DATA_DIR_NAME，Windows 按进程当前盘符解析）。目录不可写

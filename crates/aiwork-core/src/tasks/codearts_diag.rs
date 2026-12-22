@@ -233,6 +233,98 @@ pub fn run(state: &AppState) -> i32 {
         rec["ops_status"] = json!(st3);
         rec["ops_body"] = json!(body3.chars().take(6000).collect::<String>());
 
+        // 逐包到期探针（只读 POST）：验证 AK/SK 签名平面是否暴露 credit/page
+        // （portal 平面已实证含 expiredTime 逐包到期字段，见 2026-12-18 抓包）
+        let cp_body = serde_json::json!({
+            "sortField": "created_time",
+            "sortOrder": "desc",
+            "packageTypes": ["basic", "ondemand"]
+        })
+        .to_string();
+        let (st5, body5) = signed_post(&identity, &format!("{base}/snap-manager/v1/package/credit/page"), cp_body.as_bytes());
+        rec["credit_page_status"] = json!(st5);
+        rec["credit_page_body"] = json!(body5.chars().take(8000).collect::<String>());
+
+        // 活动福利概览探针（只读 GET）：campaign/overview 同源补到期数据
+        let (st6, body6) = signed_get(&identity, &format!("{base}/v1/ops/credit/overview"), &[("agent-type","PromptCenter")]);
+        rec["credit_overview_status"] = json!(st6);
+        rec["credit_overview_body"] = json!(body6.chars().take(4000).collect::<String>());
+
+        // BSS 官方计费平面探针（OCE v3）：查询资源包列表，响应含逐包
+        // expire_time/effective_time/status/free_resources[].amount。
+        // 若 CodeArts 积分包在此可见，到期数据可完全复用 AK/SK 平面，无需 portal cookie。
+        // 不带 service_type_code 过滤（CodeArts 的编码未知），limit=100 全量看。
+        let bss = "https://bss.myhuaweicloud.com";
+        let fr_body = serde_json::json!({ "offset": 0, "limit": 100 }).to_string();
+        let (st7, body7) = signed_post(&identity, &format!("{bss}/v3/payments/free-resources/query"), fr_body.as_bytes());
+        rec["bss_free_resources_status"] = json!(st7);
+        rec["bss_free_resources_body"] = json!(body7.chars().take(8000).collect::<String>());
+
+        // BSS 二次探测：用 service_type_code_list 按 CodeArts/DevCloud 编码过滤，
+        // 排除「全量列表 total_count=0 是过滤条件误伤」的疑虑（两个编码有一个命中即可见）。
+        let fr_body2 = serde_json::json!({
+            "offset": 0,
+            "limit": 100,
+            "service_type_code_list": ["hws.service.type.devcloud", "hws.service.type.codearts"]
+        }).to_string();
+        let (st9, body9) = signed_post(&identity, &format!("{bss}/v3/payments/free-resources/query"), fr_body2.as_bytes());
+        rec["bss_free_resources_devcloud_status"] = json!(st9);
+        rec["bss_free_resources_devcloud_body"] = json!(body9.chars().take(6000).collect::<String>());
+
+        // portal 平面 IAM token 探针：OAuth STS 临时凭据能否直接过 portal 鉴权？
+        // 若可（部分华为门户接受 X-Auth-Token），到期数据可完全自动拉取，零 cookie。
+        // 只读 GET，不带 cbc-sid/cftk，纯 IAM token。
+        let pt = "https://codearts.huaweicloud.com/portal";
+        let token_get = |path: &str, extra_headers: &[(&str, &str)]| -> (u16, String, String) {
+            let agent = crate::tasks::http_agent(20);
+            let mut req = agent.get(&format!("{pt}{path}"))
+                .set("Accept", "application/json, text/plain, */*")
+                .set("x-requested-with", "XMLHttpRequest")
+                .set("language", "zh-cn")
+                .set("x-language", "zh-cn")
+                .set("X-Auth-Token", &creds.security_token)
+                .set("X-Security-Token", &creds.security_token);
+            for (k, v) in extra_headers { req = req.set(k, v); }
+            let hdrs_of = |resp: &ureq::Response| -> String {
+                let st = &creds.security_token;
+                resp.headers_names()
+                    .iter()
+                    .filter(|n| n.to_ascii_lowercase().contains("redirect") || n.to_ascii_lowercase().contains("auth") || n.to_ascii_lowercase().contains("session"))
+                    .map(|n| {
+                        let v = resp.header(n).unwrap_or("");
+                        // 红线：响应头若回显 security_token，落盘前脱敏（永久 AK/SK 账号
+                        // token 为空串，不做包含判断避免整头误脱敏）
+                        if !st.is_empty() && v.contains(st.as_str()) {
+                            format!("{n}=<redacted>")
+                        } else {
+                            format!("{n}={}", v)
+                        }
+                    })
+                    .collect::<Vec<_>>().join("; ")
+            };
+            match req.call() {
+                Ok(r) => { let h = hdrs_of(&r); (r.status(), h, r.into_string().unwrap_or_default()) }
+                Err(ureq::Error::Status(c, r)) => { let h = hdrs_of(&r); (c, h, r.into_string().unwrap_or_default()) }
+                Err(e) => (0, String::new(), format!("NET_ERR: {e}")),
+            }
+        };
+        let (st10, h10, b10) = if creds.security_token.is_empty() {
+            // 永久 AK/SK 账号无 IAM token：发空 X-Auth-Token 必然 401，落盘记录反而误导排查 → 跳过
+            (0u16, String::new(), "SKIPPED: 无 IAM security_token（永久 AK/SK 账号），跳过 portal token 探针".to_string())
+        } else {
+            token_get("/snap-manager/v1/package/credit/page?probe=1", &[])
+        };
+        rec["portal_token_credit_page_status"] = json!(st10);
+        rec["portal_token_credit_page_headers"] = json!(h10);
+        rec["portal_token_credit_page_body"] = json!(b10.chars().take(3000).collect::<String>());
+        let (st11, _h11, b11) = if creds.security_token.is_empty() {
+            (0u16, String::new(), "SKIPPED: 无 IAM security_token（永久 AK/SK 账号）".to_string())
+        } else {
+            token_get("/promptcenter/v1/ops/credit/overview", &[("agent-type", "PromptCenter")])
+        };
+        rec["portal_token_credit_overview_status"] = json!(st11);
+        rec["portal_token_credit_overview_body"] = json!(b11.chars().take(2500).collect::<String>());
+
         // 网关路径完整模拟：dispatch 用客户端模型名 resolve → 拿 upstream model_id → 发 chat。
         // 这验证「客户端发 codearts 模型名 → 网关能路由并真实调用」的整条链路。
         let resolved = crate::tasks::codearts_catalog::resolve("GLM-5.2");

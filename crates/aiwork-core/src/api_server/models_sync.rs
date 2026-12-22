@@ -155,13 +155,16 @@ pub fn load_models(data_dir: &Path) -> Vec<ModelOption> {
 /// ③存量行存在但解析失败 = 行损坏 → 同样 Err 上抛——不得折成空列表走 default_models
 /// 整键覆写，否则与读失败折空同源，会把用户同步落库的模型列表（含 rate/context/
 /// function 运营字段）整体抹掉。旧实现 unwrap_or_default 把 ②③ 合并，属 fail-open 漏判。
-/// Err 路径先落 app_log 再上抛（二轮复审 L1）：config_cache 只 eprintln（容器 stdout），
-/// docker 部署下运维主查询面是 app.log——读失败折空表「Trae 列表匹配不上」的降级形态
-/// 必须在管理面日志可见
+/// Err 路径先落 app_log_once 再上抛（二轮复审 L1 + 移植 main a64f0157..origin/main
+/// 批审查修复改 once）：config_cache 只 eprintln（容器 stdout），docker 部署下运维
+/// 主查询面是 app.log——读失败折空表「Trae 列表匹配不上」的降级形态必须在管理面
+/// 日志可见；且 Err 不缓存（无负缓存）、无 stale 快照时持续故障逐请求重跑 loader，
+/// 普通 app_log 会逐请求刷屏 + 文件 IO，与 config_cache/org_index 同口径改消息级
+/// 去重（同错误文本天然去重，不同错误各自留痕）
 fn load_models_uncached_checked(data_dir: &Path) -> Result<Vec<ModelOption>, String> {
     let list: Vec<ModelOption> = match crate::store::db(data_dir).kv_get_raw_checked("api_models") {
         Err(e) => {
-            fs_utils::app_log(data_dir, &format!("api_models 读库失败（沿用旧快照兜底，本次读得空列表）: {e}"));
+            fs_utils::app_log_once(data_dir, &format!("api_models 读库失败（沿用旧快照兜底，本次读得空列表）: {e}"));
             return Err(e);
         }
         // 无键 = 真空库：空列表触发下方默认写入
@@ -170,7 +173,7 @@ fn load_models_uncached_checked(data_dir: &Path) -> Result<Vec<ModelOption>, Str
             Ok(v) => v,
             Err(e) => {
                 let msg = format!("api_models 存量行损坏（解析失败），放弃默认覆写: {e}");
-                fs_utils::app_log(data_dir, &msg);
+                fs_utils::app_log_once(data_dir, &msg);
                 return Err(msg);
             }
         },

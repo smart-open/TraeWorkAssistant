@@ -4,8 +4,9 @@ import type { PoolStatus } from '../../types';
 /**
  * 池账号运行时健康徽标（三池共用：Trae/Buddy/Qoder）
  *
- * 后端可观测字段：disabled（401/403 禁用）、hard_credit（积分耗尽硬冷却，
- * 次日 04:00 自动恢复探测 F-29 v1.2）、cooling + cooldown_reason（软冷却）、
+ * 后端可观测字段：disabled（落库禁用，需重新登录）、sync_disabled（docker 镜像语义：
+ * 运行态热禁用，网关 note_error/一键禁用置位，可重新启用探测恢复）、hard_credit（积分耗尽
+ * 硬冷却，次日 04:00 自动恢复探测 F-29 v1.2）、cooling + cooldown_reason（软冷却）、
  * credits / credits_expire_at（零积分 / 积分过期）、inflight（在途并发）。
  * 可选口径对齐后端 pool::selectable——任一不可选条件命中即不显示「就绪」，
  * 杜绝「界面就绪、实际取不到号」的可观测盲点。
@@ -47,10 +48,15 @@ export function PoolHealthBadges({
   const creditsExpired =
     s.credits_expire_at != null && s.credits_expire_at > 0 && s.credits_expire_at < nowSec;
   const selectable =
-    !s.disabled && !s.cooling && !s.hard_credit && !creditsExhausted && !creditsExpired;
+    !s.disabled && !s.sync_disabled && !s.cooling && !s.hard_credit && !creditsExhausted && !creditsExpired;
   return (
     <>
       {s.disabled && !tokenInvalid && <Badge tone="red">已禁用</Badge>}
+      {s.sync_disabled && (
+        <Badge tone="amber" title="网关运行期禁用：转发侧已跳过该账号；可重新启用探测恢复">
+          禁用·运行态
+        </Badge>
+      )}
       {s.hard_credit && <Badge tone="red">积分耗尽·次日04:00恢复</Badge>}
       {s.cooling && (
         <Badge tone="amber">冷却中·{cooldownReasonLabel(s.cooldown_reason)}</Badge>

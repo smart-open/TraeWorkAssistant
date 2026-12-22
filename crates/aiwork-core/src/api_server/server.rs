@@ -183,69 +183,85 @@ fn spawn_wb_health_probe(state: Arc<ApiSharedState>) {
     let weak = Arc::downgrade(&state);
     drop(state);
     std::thread::spawn(move || {
+        // panic 隔离壳（2026-12 第三轮复审，对齐池一致性巡检线程的 catch_unwind
+        // 恢复模式）：启动目录替换块内 pick_excluding_constrained / fetch_and_replace
+        // 深层 panic 不再静默杀死探针线程——提取 payload 记日志后跳过动态替换，
+        // 继续进入探针循环（循环体全为已处理错误的 fallible 调用，无 panic 源）。
         // T5.1/F-37：启动即做一次上游目录动态替换（best effort，失败不影响启动——
         // 本地静态兜底目录保持不动）；取任一健康 WB 账号的凭证拉取。
         // 强引用升级仅限块内临时（2026-10-12 审查 P3 修复，对齐蓝本）：严禁把
         // state 提出本块绑定到闭包顶层——线程自持强引用会令下方循环内的
         // weak.upgrade 恒成功，「服务停止自动退出」失效成线程泄漏
-        if let Some(state) = weak.upgrade() {
-            let picked = state.wb_pool.pick_excluding_constrained(
-                &std::collections::HashSet::new(),
-                None,
-                None,
-            );
-            if let Some(p) = picked {
-                match wb_catalog::fetch_and_replace(
-                    &state.data_dir,
-                    &p.uid,
-                    &p.jwt,
-                    &p.domain,
-                    &p.enterprise_id,
-                    p.global_region,
-                ) {
-                    Ok(n) => {
-                        crate::fs_utils::app_log(
-                            &state.data_dir,
-                            &format!("WB 模型目录动态替换成功: {} 个模型", n),
-                        );
-                    }
-                    Err(e) => {
-                        crate::fs_utils::app_log(
-                            &state.data_dir,
-                            &format!("WB 模型目录动态替换失败（保持静态兜底）: {}", e),
-                        );
-                    }
-                }
-            }
-            // buddy-ai（国际版）目录动态抓取（2026-10-15）：GET /v3/config（R-5 锚点，
-            // UA 自带 CLI 段下发全量），取 buddy-ai 池任一账号 Bearer 直连——不依赖
-            // 客户端/抓包代理。同款 best effort：失败保持内置静态表；池未启用跳过
-            if state.buddy_ai_enabled.load(Ordering::Relaxed) {
-                if let Some(p) = state.buddy_ai_pool.pick_excluding_constrained(
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(state) = weak.upgrade() {
+                let picked = state.wb_pool.pick_excluding_constrained(
                     &std::collections::HashSet::new(),
                     None,
                     None,
-                ) {
-                    match wb_catalog::buddy_ai_fetch_and_replace(&state.data_dir, &p.uid, &p.jwt) {
+                );
+                if let Some(p) = picked {
+                    match wb_catalog::fetch_and_replace(
+                        &state.data_dir,
+                        &p.uid,
+                        &p.jwt,
+                        &p.domain,
+                        &p.enterprise_id,
+                        p.global_region,
+                    ) {
                         Ok(n) => {
                             crate::fs_utils::app_log(
                                 &state.data_dir,
-                                &format!("BuddyAI Intl 模型目录动态替换成功: {} 个模型", n),
+                                &format!("WB 模型目录动态替换成功: {} 个模型", n),
                             );
                         }
                         Err(e) => {
                             crate::fs_utils::app_log(
                                 &state.data_dir,
-                                &format!("BuddyAI Intl 模型目录动态替换失败（保持静态兜底）: {}", e),
+                                &format!("WB 模型目录动态替换失败（保持静态兜底）: {}", e),
                             );
                         }
                     }
                 }
+                // buddy-ai（国际版）目录动态抓取（2026-10-15）：GET /v3/config（R-5 锚点，
+                // UA 自带 CLI 段下发全量），取 buddy-ai 池任一账号 Bearer 直连——不依赖
+                // 客户端/抓包代理。同款 best effort：失败保持内置静态表；池未启用跳过
+                if state.buddy_ai_enabled.load(Ordering::Relaxed) {
+                    if let Some(p) = state.buddy_ai_pool.pick_excluding_constrained(
+                        &std::collections::HashSet::new(),
+                        None,
+                        None,
+                    ) {
+                        match wb_catalog::buddy_ai_fetch_and_replace(&state.data_dir, &p.uid, &p.jwt) {
+                            Ok(n) => {
+                                crate::fs_utils::app_log(
+                                    &state.data_dir,
+                                    &format!("BuddyAI Intl 模型目录动态替换成功: {} 个模型", n),
+                                );
+                            }
+                            Err(e) => {
+                                crate::fs_utils::app_log(
+                                    &state.data_dir,
+                                    &format!("BuddyAI Intl 模型目录动态替换失败（保持静态兜底）: {}", e),
+                                );
+                            }
+                        }
+                    }
+                }
             }
+        })) {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "<non-string panic payload>".to_string());
+            eprintln!("[wb-probe] 启动目录替换块 panic（{msg}），跳过动态替换，继续探针循环");
         }
         // 探测目标：WB 上游对话主域名（CN）的轻量 GET 路径
+        // PR #279 审查补齐：CN chat 主链路已迁 www.workbuddy.cn（官方桌面端
+        // 端点），探活目标同步跟随——探针只描述「chat 同源服务面」可达性，
+        // 打旧域会与真实请求面脱节（旧域在线≠新域可用，反之亦然）
         const PROBE_URL: &str =
-            concat!("https://copilot.tencent.com", "/console/enterprises/personal/models");
+            concat!("https://www.workbuddy.cn", "/console/enterprises/personal/models");
         // G8 审查修复：buddy-ai 国际上游探针目标（无凭证根路径 GET，同款「有
         // HTTP 响应 = 在线」口径；引用 wb_common 常量避免双写漂移）
         const BUDDY_AI_PROBE_URL: &str = crate::tasks::wb_common::BILLING_BASE_GLOBAL;

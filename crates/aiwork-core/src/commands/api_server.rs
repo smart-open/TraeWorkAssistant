@@ -652,6 +652,28 @@ pub fn wb_pool_status() -> Vec<PoolStatus> {
     }
 }
 
+/// WB 池逐账号诊断（移植 main a64f0157..origin/main 批审查修复 #1，池管理页
+/// 「一键恢复」配套）：透出 per-账号归因链（落库禁用/热禁用/硬冷却/积分过期/
+/// 陈旧到期 fail-open），诊断面板止血动作据此区分恢复路径
+pub fn wb_pool_diagnose() -> Vec<crate::api_server::pool::PoolDiagnosis> {
+    match crate::api_server::runtime::gateway_shared() {
+        Some(shared) => shared.wb_pool.diagnose(),
+        None => vec![],
+    }
+}
+
+/// WB 池一键重新启用（池管理页止血配套）：按 uid 清除运行态热禁用标记
+///（sync_disabled，禁用归因见 diagnose 的 disabled(<reason>) 分支），不动落库
+/// 同步侧（disabled=true 属 needs_relogin 装配，重新 OAuth 后 sync 快照重建
+/// 自然恢复）。三态契约：Ok(true)=已复位恢复调度；Ok(false)=本就健康/无运行态
+/// 标记；Err=账号不在池内或属落库禁用（需重新登录，不可强启）
+pub fn wb_pool_reenable(uid: String) -> Result<bool, String> {
+    match crate::api_server::runtime::gateway_shared() {
+        Some(shared) => shared.wb_pool.clear_runtime_disabled_for(&uid),
+        None => Err("网关未就绪".to_string()),
+    }
+}
+
 /// 返回运行中 Qoder 池的实时状态（Qoder「资源调度」页可观测，含 per-account
 /// inflight 在途计数）；网关未注册时返回空数组
 pub fn qoder_pool_status() -> Vec<PoolStatus> {

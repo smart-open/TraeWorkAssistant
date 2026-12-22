@@ -959,6 +959,10 @@ pub struct PoolStatus {
     #[serde(default)]
     pub hard_until: Option<i64>,
     pub disabled: bool,
+    /// 运行态热禁用标记（docker 镜像语义：true=网关运行期禁用，可重新启用；
+    /// 与 disabled 落库口径独立。旧后端未返回时为 false）
+    #[serde(default)]
+    pub sync_disabled: bool,
     pub err_count: i32,
     /// 账号五态机（T2.2/F-29 v1.2）：Available/QuotaProtection/RateLimited/Forbidden/ProxyDisabled
     #[serde(default)]

@@ -430,6 +430,13 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
         }
         "pool_status" => to_json(api_server_cmd::pool_status()),
         "wb_pool_status" => to_json(api_server_cmd::wb_pool_status()),
+        "wb_pool_diagnose" => to_json(api_server_cmd::wb_pool_diagnose()),
+        "wb_pool_reenable" => {
+            let uid = arg::<String>(&args, "uid")?;
+            api_server_cmd::wb_pool_reenable(uid)
+                .map(|ok| serde_json::json!(ok))
+                .and_then(to_json)
+        }
         "qoder_pool_status" => to_json(api_server_cmd::qoder_pool_status()),
         "buddy_ai_pool_status" => to_json(api_server_cmd::buddy_ai_pool_status()),
         "codearts_pool_status" => to_json(api_server_cmd::codearts_pool_status()),

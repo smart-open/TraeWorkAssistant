@@ -83,6 +83,7 @@ import type {
   WbCreditsResult,
   WbCreditsSnapshot,
   WbModelInfo,
+  WbPoolAccountDiag,
   WbPoolImportResult,
   WbUsageFallback,
   WbCreditsTrend,
@@ -731,6 +732,14 @@ export const api = {
       invoke<Record<string, Record<string, number>>>('api_keys_org_preview', { keys }),
     /** WB 池实时状态（F-77⑤：含 per-account inflight 在途计数） */
     wbPoolStatus: () => invoke<PoolStatus[]>('wb_pool_status'),
+    /** WB 池逐账号诊断（issue #278 P0-2）：禁用归因 + 禁用来源（sync_disabled），
+     * 账号页据此把「备用」升级为「会话失效/上游限制」并透出「重新启用」入口；
+     * 服务未运行返回 [] */
+    wbPoolDiagnose: () => invoke<WbPoolAccountDiag[]>('wb_pool_diagnose'),
+    /** WB 账号「重新启用」（issue #278 P1-3）：清除网关运行期禁用（纯内存态）。
+     * 前端约定：先经 refreshToken 探测凭证，成功后再调用；仅对运行期禁用生效，
+     * 同步侧禁用（需重登）返回错误提示 */
+    wbPoolReenable: (uid: string) => invoke<boolean>('wb_pool_reenable', { uid }),
     /** Qoder 池实时状态（Qoder「资源调度」页：含 per-account inflight 在途计数） */
     qoderPoolStatus: () => invoke<PoolStatus[]>('qoder_pool_status'),
     /** Buddy 国际版（buddy-ai）池实时状态（全局 API 管理·API Keys 调度配置候选） */

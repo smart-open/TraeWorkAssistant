@@ -129,10 +129,16 @@ impl ResolvedKey {
     /// 专一账号前缀（移植 main a64f0157 审查问题3）：dedicated_account 形如
     /// "pool_tag:uid" 时同样按混合白名单处理——否则 bind="" + 前缀专一账号落入
     /// legacy 分支，专一的归属池锁定被丢弃、buddy 池拿错池 uid 必然 no healthy。
+    /// 前缀检查按调度模式门控（移植 main a64f0157..origin/main 批审查修复）：仅
+    /// dedicated 模式才把 dedicated_account 当「专一账号」解析前缀——expire_first
+    /// 等非专一模式 + 残留带前缀 dedicated_account（旧版前端数据/手改文件）此前被
+    /// 无条件判混合白名单 → 裸 uid 白名单按绑定池兜底归 buddy、其余池 scoped 空集
+    /// 整体排除 → no healthy。与 pool_constraints 的 dedicated 解析同字段同口径。
     pub fn is_mixed_whitelist(&self) -> bool {
         self.org_constrained
             || self.allowed_accounts.iter().any(|u| split_pool_tagged(u).0.is_some())
-            || split_pool_tagged(&self.dedicated_account).0.is_some()
+            || (self.schedule_mode == MODE_DEDICATED
+                && split_pool_tagged(&self.dedicated_account).0.is_some())
     }
 
     /// 该 Key 的 F-35 约束（allowed_accounts 白名单 + dedicated）是否作用于指定池。
@@ -483,9 +489,70 @@ fn log_fail_closed_throttled(data_dir: &Path) {
     if last.elapsed() >= FAIL_CLOSED_LOG_THROTTLE {
         *last = std::time::Instant::now();
         eprintln!(
-            "[api_keys] 注册表不可解析处于 fail-closed 保护态，写路径已拒绝（请人工修复数据目录后重启）: {}",
+            "[api_keys] 注册表不可解析处于 fail-closed 保护态，写路径已拒绝（vault/库恢复后访问时自动重探自愈）: {}",
             data_dir.display()
         );
+    }
+}
+
+/// fail-closed 条目自愈（移植 main a64f0157..origin/main 第4轮审查 M2 修复，按
+/// docker 行表存储模型适配）：fail-closed 条目被 KEYS_STATE 缓存后此前无任何恢复
+/// 路径——进程启动后首次加载恰逢 vault/库瞬时故障（Windows 文件锁/磁盘抖动）即
+/// 整进程生命周期注册表保护态、写路径全拒，数据恢复也无法自愈（save/modify/flush
+/// 三写点全拒），只能重启。改为：fail-closed 条目在访问时重探（全局 5s 节流：持续
+/// 故障时每次重探付一次文件打开 IO，鉴权每请求热路径不逐请求排队），成功即替换
+/// 条目清除标记，失败维持 fail-closed 待下个窗口重试
+static FAIL_CLOSED_LAST_RETRY_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+const FAIL_CLOSED_RETRY_MIN_INTERVAL_SECS: u64 = 5;
+
+/// 节流窗口判定（纯函数，便于确定性单测）：距上次重探不足最小间隔 = 窗口内；
+/// 时钟回拨（last > now，checked_sub 为 None）视为满窗口允许重探——saturating_sub
+/// 会把回拨钳到 0 变成长期锁死，恰是本修复要消灭的「无法自愈」形态
+fn fail_closed_retry_due(now_secs: u64, last_secs: u64) -> bool {
+    match now_secs.checked_sub(last_secs) {
+        None => true,
+        Some(diff) => diff >= FAIL_CLOSED_RETRY_MIN_INTERVAL_SECS,
+    }
+}
+
+fn retry_fail_closed_entry(
+    reg: &mut std::collections::HashMap<std::path::PathBuf, KeysEntry>,
+    data_dir: &Path,
+) {
+    let needs_retry = reg
+        .get(&data_dir.to_path_buf())
+        .is_some_and(|e| e.fail_closed);
+    if !needs_retry {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let prev = FAIL_CLOSED_LAST_RETRY_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if !fail_closed_retry_due(now, prev) {
+        return;
+    }
+    if FAIL_CLOSED_LAST_RETRY_SECS
+        .compare_exchange(
+            prev,
+            now,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return; // 并发线程已抢先发起本轮重探
+    }
+    let (file, fail_closed) = load_registry_backfilled(data_dir);
+    if let Some(e) = reg.get_mut(&data_dir.to_path_buf()) {
+        let recovered = e.fail_closed && !fail_closed;
+        e.file = file;
+        e.fail_closed = fail_closed;
+        if recovered {
+            eprintln!("[api_keys] fail-closed 自愈成功：注册表已重新加载，保存/鉴权恢复");
+        }
     }
 }
 
@@ -515,25 +582,34 @@ fn registry_load(data_dir: &Path) -> (ApiKeysFile, bool) {
     (ApiKeysFile { keys, auth_disabled }, failed)
 }
 
-/// 锁内取条目：缓存未命中时从 SQLite 加载并插入（首读即缓存）
+/// 注册表加载 + vault 明文回填（entry_or_load 首载与 fail-closed 重探共用：重探
+/// 替换条目必须与首载同构，否则恢复后的内存副本 key 全空、verify 恒 Invalid）
+fn load_registry_backfilled(data_dir: &Path) -> (ApiKeysFile, bool) {
+    let (mut file, fail_closed) = registry_load(data_dir);
+    // vault 回填（vault 化读侧，对齐上游 9ba5fd0）：库中占位 key 从 vault 恢复
+    // 明文——内存权威副本恒持明文，verify/展示无感；vault 异常时该条 key 保持
+    // 空（verify 恒 Invalid 拒绝，与 wb 凭证 vault 不可用语义一致）
+    for k in &mut file.keys {
+        if k.key.is_empty() {
+            if let Some(v) = crate::vault::ns_get(data_dir, "api_key", &k.id) {
+                if let Some(s) = v.get("key").and_then(serde_json::Value::as_str) {
+                    k.key = s.to_string();
+                }
+            }
+        }
+    }
+    (file, fail_closed)
+}
+
+/// 锁内取条目：缓存未命中时从 SQLite 加载并插入（首读即缓存）；已缓存的
+/// fail-closed 条目先经节流重探自愈（retry_fail_closed_entry）
 fn entry_or_load<'a>(
     reg: &'a mut std::collections::HashMap<std::path::PathBuf, KeysEntry>,
     data_dir: &'a Path,
 ) -> &'a mut KeysEntry {
+    retry_fail_closed_entry(reg, data_dir);
     reg.entry(data_dir.to_path_buf()).or_insert_with(|| {
-        let (mut file, fail_closed) = registry_load(data_dir);
-        // vault 回填（vault 化读侧，对齐上游 9ba5fd0）：库中占位 key 从 vault 恢复
-        // 明文——内存权威副本恒持明文，verify/展示无感；vault 异常时该条 key 保持
-        // 空（verify 恒 Invalid 拒绝，与 wb 凭证 vault 不可用语义一致）
-        for k in &mut file.keys {
-            if k.key.is_empty() {
-                if let Some(v) = crate::vault::ns_get(data_dir, "api_key", &k.id) {
-                    if let Some(s) = v.get("key").and_then(serde_json::Value::as_str) {
-                        k.key = s.to_string();
-                    }
-                }
-            }
-        }
+        let (file, fail_closed) = load_registry_backfilled(data_dir);
         KeysEntry { file, dirty: false, fail_closed }
     })
 }
@@ -1416,5 +1492,73 @@ mod tests {
         assert!(rows2.iter().any(|(pk, _)| pk == "k2"), "修复后写入生效");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn fail_closed_entry_recovers_after_rows_fixed() {
+        // M2 自愈回归（移植 main a64f0157..origin/main，行表存储适配）：fail-closed
+        // 缓存条目必须在库恢复后访问时自愈——原实现无任何重探路径，首读撞上瞬时
+        // 故障即整进程生命周期写路径全拒，只能重启
+        let dir = std::env::temp_dir().join(format!("twa_keys_fc_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = crate::store::db(&dir);
+        let f = ApiKeysFile {
+            keys: vec![entry("k1", "ck-a", true, 0)],
+            auth_disabled: false,
+        };
+        crate::store::docs::api_keys_save(&s, &f).expect("预置合法行");
+        s.row_upsert("api_keys", "broken", &serde_json::json!(123)).expect("预置损坏行");
+        // 清掉本 dir 的既有缓存并重置全局节流时间戳（防同进程其他测试/运行残留）
+        KEYS_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&dir);
+        FAIL_CLOSED_LAST_RETRY_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        // 首次 load：合法行正常解析入库，但损坏行触发 fail-closed 保护态
+        let f1 = load(&dir);
+        assert_eq!(f1.keys.len(), 1, "合法行应正常解析");
+
+        // fail-closed 期间保存被拒绝（保护态不得整表写回销毁原始记录）
+        let mut blocked = ApiKeysFile::default();
+        blocked.keys.push(entry("k2", "ck-x", true, 0));
+        assert!(save(&dir, &blocked).is_err(), "fail-closed 期间保存必须被拒绝");
+        // 此调用内部已发起一次重探（库仍坏，维持 fail-closed）
+
+        // 修复库：移除损坏行
+        s.row_delete("api_keys", "broken").expect("移除损坏行");
+
+        // 窗口重置后 load 重探自愈（节流窗口判定不在此测——真实时钟在并行测试
+        // 负载下两次调用间隔可超 5s 致断言不稳定，窗口语义由
+        // fail_closed_retry_due 纯函数单测锚定）
+        FAIL_CLOSED_LAST_RETRY_SECS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let f3 = load(&dir);
+        assert_eq!(f3.keys.len(), 1, "库修复后 fail-closed 条目必须自愈");
+        assert_eq!(f3.keys[0].key, "ck-a");
+
+        // 自愈后保存链路恢复
+        let mut f4 = load(&dir);
+        f4.keys[0].name = "renamed".into();
+        assert!(save(&dir, &f4).is_ok(), "自愈后保存应恢复");
+        let _ = flush_dirty(&dir);
+        let rows = s.rows_all("api_keys").expect("读回");
+        assert!(
+            rows.iter().any(|(_, v)| v.get("name").and_then(serde_json::Value::as_str) == Some("renamed")),
+            "自愈后落盘应生效"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_retry_due_throttle_window() {
+        // 节流窗口纯函数语义（确定性，无时钟依赖）：间隔 <5s 拦截，≥5s 放行
+        assert!(!fail_closed_retry_due(1000, 999), "1s 前刚重探不得重探");
+        assert!(!fail_closed_retry_due(1000, 996), "4s 窗口内不得重探");
+        assert!(fail_closed_retry_due(1000, 0), "从未重探（0）允许重探");
+        assert!(fail_closed_retry_due(1000, 995), "恰好满 5s 允许重探");
+        assert!(fail_closed_retry_due(1000, 900), "超窗口允许重探");
+        // 时钟回拨（last > now）：saturating_sub 防下溢，按满窗口处理允许重探
+        assert!(fail_closed_retry_due(100, 900), "时钟回拨时允许重探");
     }
 }
