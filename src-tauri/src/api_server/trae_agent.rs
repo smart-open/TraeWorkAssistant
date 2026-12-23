@@ -9,15 +9,16 @@
 //! 直接按明文 JSON 解析（#277 贡献者路径）。两形态均实测 200 出字、工具调用正常，
 //! 此前「明文不可行」系旧探针明文分支仍带随机 pin 头的污染误判。
 //!
-//! 传输形态选择（用户指定优先级，`resolve_transport_mode`）：
-//! 1. 环境配置页手动录入（settings.trae_agent_base_key）或环境变量
-//!    `TRAE_AGENT_BASE_KEY` 或本地客户端自动提取（进程内探针验证缓存）
-//!    任一存在 → 加密通道；
-//! 2. 全部未配置 → 明文通道（不再使用内置常量兜底加密）；
-//! 3. 加密通道被上游加密层拒绝（crypto decrypt failed / base64 decode failed /
-//!    Signature invalid）或加密内部失败 → 传输层自动降级明文重发（routes 侧）；
-//!    同一 key 连续失败达 ENC_FAILURE_LIMIT 熔断，本进程直接走明文，
-//!    key 更换后自动恢复加密尝试（成功复位计数）。
+//! 传输形态决策（2026-12-23 用户指定，进程内缓存直达）：
+//! 1. **明文优先**：首个 agent-v3 请求直接发明文 JSON（探路请求即真实请求，
+//!    不额外消耗）；通过则记忆「明文直达」，后续请求免验证；
+//! 2. 明文被上游加密层拒绝（= 上游要求加密）→ 置位进程级 ENCRYPTION_REQUIRED
+//!    标志，切换加密重发：key 按优先级**逐级瀑布**（手动 > 环境变量 > 自动提取
+//!    缓存 > 内置参考常量），跳过熔断态 key，首个通过者记忆「加密直达」；
+//! 3. 决策缓存命中即直达，不做任何验证。缓存失效路径：加密直达的 key 被上游
+//!    加密层拒绝（换版/失效）→ 清缓存换下一级 key（瀑布）；明文直达突然被拒
+//!    （上游策略变更）→ 置位 ENCRYPTION_REQUIRED 后转加密瀑布。
+//!    已知上游要求加密时不再尝试明文（避免每请求双倍探路）。
 //!
 //! 启动时（main.rs setup）经 `trae_agent_startup_key_extract`（commands::env）
 //! 从本地 Trae 客户端 harness.dll 扫描候选并逐个零积分探针验证，通过者写入
@@ -173,7 +174,8 @@ pub fn auto_key_cached() -> Option<String> {
 }
 
 /// BASE_KEY 解析（优先级：手动 > 环境变量 > 自动提取缓存；任一级格式非法视为
-/// 未配置继续降级。**无内置兜底**——全部未配置返回 None，传输层走明文模式）
+/// 未配置继续降级；**不含内置参考常量兜底**——启动提取「任一显式来源已存在
+/// 则跳过」判定专用。传输层加密 key 解析见 `resolve_encryption_key_skipping`）
 pub fn resolve_base_key(data_dir: &std::path::Path) -> Option<([u8; 32], KeySource, String)> {
     if let Some(s) = manual_key_cached(data_dir) {
         if let Some(k) = parse_key_hex(&s) {
@@ -181,8 +183,11 @@ pub fn resolve_base_key(data_dir: &std::path::Path) -> Option<([u8; 32], KeySour
         }
     }
     if let Ok(v) = std::env::var(BASE_KEY_ENV) {
-        if let Some(k) = parse_key_hex(&v) {
-            return Some((k, KeySource::Env, v));
+        // 身份 hex 统一 trim：跳过表/熔断表按键比对的是 trim 后值，返回未 trim
+        // 原值会使瀑布换级跳过判断失配（同一坏 key 被无限重试，审查修复）
+        let t = v.trim().to_string();
+        if let Some(k) = parse_key_hex(&t) {
+            return Some((k, KeySource::Env, t));
         }
     }
     if let Some(s) = auto_key_cached() {
@@ -193,8 +198,9 @@ pub fn resolve_base_key(data_dir: &std::path::Path) -> Option<([u8; 32], KeySour
     None
 }
 
-/// 传输形态判定（纯函数便于单测）：手动/环境变量/自动提取任一有效 → 加密；
-/// 全部未配置 → 明文（原因文案供可观测）
+/// 传输形态判定（纯函数便于单测）：**加密形态仅在调用方明确需要 key 时使用**；
+/// 传输决策主链路见 `resolve_transport_mode`（明文优先 + 进程内缓存直达）
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn transport_mode_from_parts(
     manual: Option<&str>,
     env: Option<&str>,
@@ -216,14 +222,141 @@ pub fn transport_mode_from_parts(
     ))
 }
 
-/// 传输形态解析（请求时调用）
-pub fn resolve_transport_mode(data_dir: &std::path::Path) -> TransportMode {
-    let env = std::env::var(BASE_KEY_ENV).ok();
-    transport_mode_from_parts(
-        manual_key_cached(data_dir).as_deref(),
-        env.as_deref(),
-        auto_key_cached().as_deref(),
-    )
+/// 传输决策缓存（进程内记忆，用户指定：路径走通一次后后续请求直达，不再
+/// 逐步验证）。None = 尚未探路；Some(None) = 明文已探通；Some(Some(key)) =
+/// 加密已探通（携带验证通过的 key hex）
+static TRANSPORT_DECISION: OnceLock<Mutex<Option<Option<String>>>> = OnceLock::new();
+
+fn transport_decision_slot() -> &'static Mutex<Option<Option<String>>> {
+    TRANSPORT_DECISION.get_or_init(|| Mutex::new(None))
+}
+
+/// 读取传输决策缓存：Some(inner) = 已探路（inner=None 明文 / Some(hex) 加密 key）
+pub fn transport_decision_cached() -> Option<Option<String>> {
+    transport_decision_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 写入/清除传输决策缓存（探路成功后调用；None = 清除重新探路）
+pub fn set_transport_decision(decision: Option<Option<String>>) {
+    *transport_decision_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = decision;
+}
+
+/// 加密 key 逐级瀑布解析（加密路径专用，优先级：手动 > 环境变量 > 自动提取缓存 >
+/// 内置参考常量）。参考常量是 2026-12-23 线上探针验证可用的社区公开值（新版
+/// 客户端 dll 已不内嵌 key，自动提取级通常为空，由常量兜底保证加密可用）。
+/// 按优先级顺序返回**首个未在 skip_hexes 中**的有效
+/// key——调用方在当前 key 被加密层拒绝后把已失败的 hex 传入，天然实现
+/// 「换下一级 key 来源重试」，无需重复尝试同一坏 key
+pub fn resolve_encryption_key_skipping(
+    data_dir: &std::path::Path,
+    skip_hexes: &[String],
+) -> Option<([u8; 32], KeySource, String)> {
+    let skipped = |hex: &str| skip_hexes.iter().any(|s| s == hex);
+    if let Some(s) = manual_key_cached(data_dir) {
+        if !skipped(&s) {
+            if let Some(k) = parse_key_hex(&s) {
+                return Some((k, KeySource::Manual, s));
+            }
+        }
+    }
+    if let Ok(v) = std::env::var(BASE_KEY_ENV) {
+        // 身份 hex 统一 trim（同 resolve_base_key：skip_hexes/熔断表按键比对
+        // trim 后值，返回未 trim 原值会使跳过判断失配 → 同一坏 key 无限重试）
+        let t = v.trim().to_string();
+        if !skipped(&t) {
+            if let Some(k) = parse_key_hex(&t) {
+                return Some((k, KeySource::Env, t));
+            }
+        }
+    }
+    if let Some(s) = auto_key_cached() {
+        if !skipped(&s) {
+            if let Some(k) = parse_key_hex(&s) {
+                return Some((k, KeySource::Auto, s));
+            }
+        }
+    }
+    let k = parse_key_hex(DEFAULT_BASE_KEY_HEX)?;
+    if skipped(DEFAULT_BASE_KEY_HEX) {
+        return None;
+    }
+    Some((k, KeySource::Auto, DEFAULT_BASE_KEY_HEX.to_string()))
+}
+
+/// 加密 key 活跃解析（传输决策用）：逐级瀑布跳过**熔断态** key（曾反复被上游
+/// 加密层拒绝），返回首个未熔断的有效 key——防止坏 key 的熔断态遮蔽瀑布深处
+/// 已验证可用的 key（如手动 key 坏、常量好），同时保证「全部级均熔断」时返回
+/// None（调用方明文直发，不再逐请求重试全部坏 key，稳态收敛）
+pub fn resolve_active_encryption_key(
+    data_dir: &std::path::Path,
+) -> Option<([u8; 32], KeySource, String)> {
+    let mut skipped: Vec<String> = Vec::new();
+    loop {
+        let (key, source, hex) = resolve_encryption_key_skipping(data_dir, &skipped)?;
+        if !encryption_breaker_open(&hex) {
+            return Some((key, source, hex));
+        }
+        skipped.push(hex);
+    }
+}
+
+/// 上游要求加密标志（进程级）：明文探路被加密层拒绝后置位——已知上游要求
+/// 加密时后续请求跳过明文探路直达加密，避免每请求「明文失败→加密」双倍开销。
+/// 仅在上游策略回退（加密直达反而收到加密层拒绝，理论上不应发生）时复位
+static ENCRYPTION_REQUIRED: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn encryption_required_slot() -> &'static Mutex<bool> {
+    ENCRYPTION_REQUIRED.get_or_init(|| Mutex::new(false))
+}
+
+/// 上游是否已确认要求加密（明文探路被拒后为 true）
+pub fn encryption_required() -> bool {
+    *encryption_required_slot().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 置位/复位「上游要求加密」标志（探路路径调用）
+pub fn set_encryption_required(required: bool) {
+    *encryption_required_slot().lock().unwrap_or_else(|e| e.into_inner()) = required;
+}
+
+/// 传输形态解析（请求时调用）：**决策缓存直达优先**——已探路（明文通过或加密
+/// key 验证通过）直接返回缓存形态，不再逐请求重复解析；未探路返回 None 让
+/// 调用方先发明文探路（首次明文被上游拒绝时调用方切加密并回写缓存）。
+/// ENCRYPTION_REQUIRED 置位时返回 None = 已确认要求加密但全部 key 均熔断
+/// （调用方明文直发收敛，不进加密瀑布）
+pub fn resolve_transport_mode(data_dir: &std::path::Path) -> Option<TransportMode> {
+    match transport_decision_cached() {
+        // 已探路：明文直达（ENCRYPTION_REQUIRED 置位时以加密为准——明文缓存
+        // 是上游策略变更前的旧决策）
+        Some(None) => {
+            if encryption_required() {
+                let (key, source, hex) = resolve_active_encryption_key(data_dir)?;
+                Some(TransportMode::Encrypted(key, source, hex))
+            } else {
+                Some(TransportMode::Plaintext("明文已探通（缓存直达）".to_string()))
+            }
+        }
+        // 已探路：加密直达（key 取瀑布首级且跳过熔断态——缓存语义是「走加密」，
+        // 具体 key 允许用户换源后立即生效；加密层再拒绝会触发瀑布换级 + 清缓存）
+        Some(Some(_)) => {
+            let (key, source, hex) = resolve_active_encryption_key(data_dir)?;
+            Some(TransportMode::Encrypted(key, source, hex))
+        }
+        // 未探路：已确认上游要求加密 → 加密探路；否则明文探路
+        None => {
+            if encryption_required() {
+                let (key, source, hex) = resolve_active_encryption_key(data_dir)?;
+                Some(TransportMode::Encrypted(key, source, hex))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// 上游加密层拒绝形态判别（加密失败 → 明文兜底重发的触发条件）。注意
@@ -459,6 +592,8 @@ pub fn auto_extract(exe: &str) -> Result<Vec<String>, String> {
 /// BASE_KEY 真实性探针：用 `agent_version="v4"` 打 create_agent_task——
 /// 加密层通过（key 正确）必返回业务码 8000001（prompt 模板缺失，post-crypto
 /// pre-LLM，零积分消耗）；key 错误返回 HTTP 400 crypto decrypt failed。
+/// 注意：HTTP 400 是**预期判定形态**而非传输失败——必须经 `ureq::Error::Status`
+/// 取回响应体参与分类，不得让非 2xx 直接变成「探针请求失败」。
 /// 返回 Ok(()) = key 有效；Err(msg) = 无效或探针失败（网络错误等，msg 可读）。
 pub fn probe_key(
     jwt: &str,
@@ -505,7 +640,7 @@ pub fn probe_key(
     let plaintext = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let enc = encrypt_body(key, &plaintext)?;
     let url = format!("{}{}", super::AGENT_HOST, EP_AGENT_TASK);
-    let resp = super::streaming_agent()
+    let probe_result: Result<String, String> = match super::streaming_agent()
         .post(&url)
         .set("content-type", "application/json")
         .set("accept", "text/event-stream")
@@ -530,22 +665,28 @@ pub fn probe_key(
         .set("x-bridge-transport", "aha")
         .set("x-agent-host-type", "0")
         .send_string(&enc.body_b64)
-        .map_err(|e| format!("探针请求失败: {e}"))?;
-    let status = resp.status();
-    let body_text = resp
-        .into_string()
-        .map_err(|e| format!("探针响应读取失败: {e}"))?;
-    if status == 200 && body_text.contains("8000001") {
-        return Ok(());
-    }
+    {
+        // 非 2xx 不是「请求失败」：探针语义里 HTTP 400 + crypto decrypt failed
+        // 恰是「key 无效」的判定形态，必须读出响应体参与分类（此前 send_string
+        // 对非 2xx 直接 Err，400 被误报为「探针请求失败: status code 400」）
+        Ok(resp) => resp.into_string().map_err(|e| format!("探针响应读取失败: {e}")),
+        Err(ureq::Error::Status(_, resp)) => resp
+            .into_string()
+            .map_err(|e| format!("探针响应读取失败: {e}")),
+        Err(e) => Err(format!("探针请求失败: {e}")),
+    };
+    let body_text = probe_result?;
     if body_text.contains("crypto decrypt failed")
         || body_text.contains("base64 decode failed")
         || body_text.contains("Signature invalid")
     {
         return Err("key 无效（上游加密层拒绝，非 8000001 形态）".to_string());
     }
+    if body_text.contains("8000001") {
+        return Ok(());
+    }
     Err(format!(
-        "探针返回非预期形态（HTTP {status}）：{}",
+        "探针返回非预期形态：{}",
         &body_text.chars().take(200).collect::<String>()
     ))
 }
@@ -597,6 +738,38 @@ mod tests {
         // 仅非法输入 → 明文
         let pt = transport_mode_from_parts(Some("abcd"), Some(&"a".repeat(63)), Some(""));
         assert!(matches!(pt, TransportMode::Plaintext(_)));
+    }
+
+    /// 传输决策缓存（用户指定：路径走通一次后进程内记忆，后续请求直达）：
+    /// 写入/读取/清除闭环；明文与加密两种形态互不覆盖遗留
+    #[test]
+    fn transport_decision_cache_roundtrip() {
+        // 未探路 = None
+        set_transport_decision(None);
+        assert!(transport_decision_cached().is_none());
+        // 明文探路通过 → Some(None)，读取一致
+        set_transport_decision(Some(None));
+        assert_eq!(transport_decision_cached(), Some(None));
+        // 加密探路通过 → Some(Some(hex))，读取一致
+        set_transport_decision(Some(Some(DEFAULT_BASE_KEY_HEX.to_string())));
+        assert_eq!(
+            transport_decision_cached(),
+            Some(Some(DEFAULT_BASE_KEY_HEX.to_string()))
+        );
+        // 清除 → 重新探路
+        set_transport_decision(None);
+        assert!(transport_decision_cached().is_none());
+    }
+
+    /// 加密 key 三级解析（加密路径专用）：手动 > 环境变量 > 自动提取缓存 >
+    /// 内置参考常量兜底（resolve_encryption_key 在 env var 下不可直接测环境变量
+    /// 级，此处验证常量兜底级——前面三级为空时必返回参考常量）
+    #[test]
+    fn encryption_key_fallback_is_reference_constant() {
+        // resolve_encryption_key 依赖 data_dir 与进程状态，这里只锁定兜底级
+        // 数学：参考常量必须可解析为 32 字节，保证加密路径在最坏情况下可用
+        let k = parse_key_hex(DEFAULT_BASE_KEY_HEX).expect("参考常量必须可解析");
+        assert_eq!(k.len(), 32);
     }
 
     /// 加密层拒绝形态判别：三种加密层错误命中；8000001/模板缺失/业务码**不是**

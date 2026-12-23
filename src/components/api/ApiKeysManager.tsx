@@ -637,7 +637,7 @@ export default function ApiKeysManager({
           <RefreshCw size={13} />
           重新生成
         </button>
-        <div className="w-32 shrink-0">
+        <div className="w-20 shrink-0">
           <label
             className="mb-1 block text-xs text-slate-500 dark:text-zinc-400"
             title="每日请求次数上限，0 = 不限"
@@ -654,9 +654,24 @@ export default function ApiKeysManager({
           />
         </div>
         <div className="shrink-0">
-          <label className="mb-1 block whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
-            资源池<span className="ml-1 font-normal text-slate-400">（优先走所选池）</span>
-          </label>
+          <div className="mb-1 flex items-center gap-1.5 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
+            资源池
+            <label
+              className="flex items-center gap-1.5"
+              title={newBindPool === '' ? '全局调度无池绑定，此开关不可用' : '勾选后仅调度所选池，绑定池不可用即报错不回退'}
+            >
+              <input
+                type="checkbox"
+                className="accent-indigo-500"
+                checked={newBindPool !== '' && newBindStrict}
+                disabled={newBindPool === ''}
+                onChange={(e) => setNewBindStrict(e.target.checked)}
+              />
+              <span className={newBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
+                只调度所选池（默认优先走所选池）
+              </span>
+            </label>
+          </div>
           <div className="flex gap-1">
             {[
               { key: '', label: '全局', title: '不绑定，按系统策略选池' },
@@ -681,21 +696,6 @@ export default function ApiKeysManager({
                 {p.label}
               </button>
             ))}
-            <label
-              className="mt-1 flex items-center gap-1.5 text-xs"
-              title={newBindPool === '' ? '全局调度无池绑定，此开关不可用' : '勾选后仅调度所选池，绑定池不可用即报错不回退'}
-            >
-              <input
-                type="checkbox"
-                className="accent-indigo-500"
-                checked={newBindPool !== '' && newBindStrict}
-                disabled={newBindPool === ''}
-                onChange={(e) => setNewBindStrict(e.target.checked)}
-              />
-              <span className={newBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
-                只调度所选池（默认优先走所选池）
-              </span>
-            </label>
           </div>
         </div>
         <button

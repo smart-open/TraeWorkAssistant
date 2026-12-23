@@ -308,7 +308,7 @@ export default function Settings() {
                   type="text"
                   value={form.trae_agent_base_key ?? ''}
                   onChange={(e) => update('trae_agent_base_key', e.target.value.trim() || null)}
-                  placeholder="64 位 hex（issue #277 cloud_agent 通道加密密钥）"
+                  placeholder="64 位 hex（cloud_agent 通道加密密钥）"
                   className="input flex-1"
                 />
                 <button onClick={autoFetchBaseKey} disabled={probingKey} className="btn-outline shrink-0">

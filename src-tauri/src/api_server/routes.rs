@@ -2487,6 +2487,11 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
             // 回改（wb_payload 内检测 mcp_tool_list 分支，零命中 None 直通）
             let mut tool_alias: Option<std::collections::HashMap<String, String>> =
                 super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+            // 工具名安全净化+去重（PR #303 移植）：防非法字符/重复工具定义直达
+            // 上游；逆映射级联到客户端原名（净化前名可能已是别名改写名）
+            if let Some(m) = super::payload::sanitize_dedupe_tool_names(&mut converted) {
+                super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
+            }
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
             if sanitize {
@@ -2795,6 +2800,12 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 // rebuild 以原始 body_vec 为基，逆映射按新表重算
                                 tool_alias =
                                     super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+                                // 净化+去重同步重放（PR #303 移植）：逆映射级联同主路径
+                                if let Some(m) =
+                                    super::payload::sanitize_dedupe_tool_names(&mut converted)
+                                {
+                                    super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 // 断连检测：重试等待期间客户端离开则终止（审查 M5：补记失败终态用量）
                                 if tx.is_closed() {
@@ -3241,6 +3252,11 @@ async fn run_trae_aggregate_inner(
             // 回改（wb_payload 内检测 mcp_tool_list 分支，零命中 None 直通）
             let mut tool_alias: Option<std::collections::HashMap<String, String>> =
                 super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+            // 工具名安全净化+去重（PR #303 移植）：防非法字符/重复工具定义直达
+            // 上游；逆映射级联到客户端原名（净化前名可能已是别名改写名）
+            if let Some(m) = super::payload::sanitize_dedupe_tool_names(&mut converted) {
+                super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
+            }
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
             if sanitize {
@@ -3483,6 +3499,12 @@ async fn run_trae_aggregate_inner(
                                 // rebuild 以原始 body_vec 为基，逆映射按新表重算
                                 tool_alias =
                                     super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
+                                // 净化+去重同步重放（PR #303 移植）：逆映射级联同主路径
+                                if let Some(m) =
+                                    super::payload::sanitize_dedupe_tool_names(&mut converted)
+                                {
+                                    super::payload::merge_tool_reverse_into_alias(&mut tool_alias, m);
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 continue;
                             }
@@ -3950,6 +3972,10 @@ fn race_trae_first_byte(
         // 任一侧胜出，响应侧逆映射（stream_chat 持有）均能正确回改；
         // 无条件执行（#277 cloud_agent 响应侧回改依赖逆映射，与 sanitize 解耦）
         let _ = super::wb_payload::apply_tool_alias_forward(&mut converted2, tool_alias_rules);
+        // 工具名净化+去重同步重放（审查修复：与主请求同 body 同规则 → 净化确定性
+        // 一致）——不重放则对冲请求体携带未净化/未去重的原名直达上游（重复工具
+        // 定义正是本净化要防的形态），主/对冲请求体不一致
+        let _ = super::payload::sanitize_dedupe_tool_names(&mut converted2);
         let (reader2, hdr2) = make_upstream_request(
             &picked2.jwt,
             &picked2.uid,
@@ -4167,19 +4193,19 @@ fn send_agent_request(
     }
 }
 
-/// cloud_agent 上游请求（issue #277 双模式，2026-12-23）：
-/// - 加密模式（手动/环境变量/自动提取任一有 key）：body（payload 层产出的
-///   agent-v3 明文 JSON）经 AES-256-GCM 信封发送（带 pin/requested-at 头组）；
-/// - 明文模式（全部未配置）：同头组**去掉 pin/requested-at** 直发明文 JSON——
-///   上游按 `X-Request-Pin` 头存在性分流（带 pin=加密信封、不带=明文 JSON，
-///   两形态均实测 200 出字）；
-/// - 兜底：加密通道被上游加密层拒绝（crypto decrypt failed / base64 decode
-///   failed / Signature invalid）或加密内部失败（时钟异常等）→ 落日志并自动
-///   降级明文重发一次；
-/// - 熔断：同一 key 连续加密层失败达 ENC_FAILURE_LIMIT → 本进程直接走明文
-///   （agent_mode=plaintext-breaker），key 更换后自动恢复加密尝试；
-///   加密成功复位计数。非加密层错误（8000001/429/5xx）不降级不熔断，
-///   保持既有重试/冷却语义。
+/// cloud_agent 上游请求（issue #277 双模式，2026-12-23 决策重构）：
+/// **明文优先 + 探路结果进程内缓存直达**（用户指定）：
+/// 1. 决策缓存命中（`resolve_transport_mode` 返回 Some）：直接按缓存形态发送，
+///    不做任何验证——明文直达 / 加密直达（熔断态下仍降明文）；
+/// 2. 缓存未命中（进程首个请求）：先发明文探路——
+///    - 明文被上游加密层拒绝（明文形态必 400 base64 decode failed）→ 切加密
+///      重发一次（key 优先级：手动 > 环境变量 > 内置参考常量），成功后回写
+///      缓存，后续请求加密直达；
+///    - 明文通过 → 回写明文缓存，后续请求明文直达；
+/// 3. 加密直达被加密层拒绝（key 失效/上游换版）：清除决策缓存 + 熔断计数，
+///    本请求明文兜底重发，下一请求重新探路（明文通过则切回明文缓存）。
+/// 非加密层错误（8000001/429/5xx）任何形态下都不降级不缓存，保持既有
+/// 重试/冷却语义。
 fn make_upstream_request(
     jwt: &str,
     uid: &str,
@@ -4198,102 +4224,252 @@ fn make_upstream_request(
     let request_id = format!("req_{}", uuid_like_id());
     let agent = streaming_agent();
 
-    match super::trae_agent::resolve_transport_mode(data_dir) {
-        super::trae_agent::TransportMode::Encrypted(key, source, key_hex) => {
-            // 熔断打开（key 连续加密层失败达阈值）：直接走明文，免每请求
-            // 「加密失败→明文兜底」双倍尝试；key 更换后 hex 不一致自动恢复加密
-            if super::trae_agent::encryption_breaker_open(&key_hex) {
-                crate::fs_utils::app_log_once(data_dir, &format!(
-                    "agent-v3 加密通道连续失败已熔断（key 来源 {}），本进程直接走明文；更新 key 后自动恢复加密",
-                    source.as_str()
-                ));
+    // 决策缓存命中：直达（不做任何验证）
+    if let Some(mode) = super::trae_agent::resolve_transport_mode(data_dir) {
+        return match mode {
+            super::trae_agent::TransportMode::Encrypted(key, source, key_hex) => {
+                // 熔断打开：缓存态下的保险丝——该 key 连续加密层失败达阈值时
+                // 降明文直达（正常失败路径会瀑布换级，熔断只兜异常态）
+                if super::trae_agent::encryption_breaker_open(&key_hex) {
+                    crate::fs_utils::app_log_once(data_dir, &format!(
+                        "agent-v3 加密通道连续失败已熔断（key 来源 {}），本进程直接走明文；更新 key 后自动恢复加密",
+                        source.as_str()
+                    ));
+                    let req = agent_request_builder(
+                        &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+                    );
+                    return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-breaker");
+                }
+                send_encrypted(
+                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
+                    machine_id, data_dir, body, &key, &source, &key_hex,
+                )
+            }
+            super::trae_agent::TransportMode::Plaintext(reason) => {
+                // 明文缓存直达；被上游加密层拒绝（上游策略变更开始要求加密）→
+                // 置位加密必需标志 + 清明文缓存，转加密瀑布重发
+                crate::fs_utils::app_log_once(data_dir, &format!("agent-v3 明文模式：{reason}"));
                 let req = agent_request_builder(
                     &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
                 );
-                return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-breaker");
-            }
-            let enc = match super::trae_agent::encrypt_body(&key, body) {
-                Ok(e) => e,
-                // 加密内部失败（系统时钟异常等极端形态）：明文不依赖时间戳，
-                // 兜底走明文而非直接报错中断
-                Err(e) => {
-                    crate::fs_utils::app_log(
-                        data_dir,
-                        &format!("agent-v3 请求体加密失败（{e}），明文兜底重发"),
-                    );
-                    let req = agent_request_builder(
-                        &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
-                        machine_id,
-                    );
-                    return send_agent_request(
-                        req,
-                        body,
-                        &trace_id[..16],
-                        &request_id,
-                        "plaintext-fallback",
-                    );
-                }
-            };
-            let req = agent_request_builder(
-                &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
-            )
-            .set("x-request-pin", &enc.pin)
-            .set("x-requested-at", &enc.requested_at)
-            .set("x-requested-at-ms", &enc.requested_at_ms);
-            match send_agent_request(
-                req,
-                enc.body_b64.as_bytes(),
-                &trace_id[..16],
-                &request_id,
-                &format!("encrypted({})", source.as_str()),
-            ) {
-                Ok(v) => {
-                    // 加密成功：复位连续失败计数（熔断仅针对持续性坏 key）
-                    super::trae_agent::note_encryption_success(&key_hex);
-                    Ok(v)
-                }
-                Err((code, err_body, retry_after)) => {
-                    if super::trae_agent::is_encryption_layer_failure(&err_body) {
-                        // 加密层拒绝（key 失效/上游换版）：明文兜底重发一次
-                        //（非加密层错误——8000001 模板缺失、429/5xx 等——不降级，
-                        // 保持既有重试/冷却语义）
-                        let tripped = super::trae_agent::note_encryption_failure(&key_hex);
-                        crate::fs_utils::app_log(
-                            data_dir,
-                            &format!(
-                                "agent-v3 加密通道被上游加密层拒绝（HTTP {code}，key 来源 {}），自动降级明文重发{}",
-                                source.as_str(),
-                                if tripped {
-                                    "；连续失败已达阈值，本进程后续请求直接走明文（更新 key 后自动恢复加密）"
-                                } else {
-                                    ""
-                                }
-                            ),
-                        );
-                        let req2 = agent_request_builder(
-                            &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
-                            machine_id,
-                        );
-                        send_agent_request(
-                            req2,
-                            body,
-                            &trace_id[..16],
-                            &request_id,
-                            "plaintext-fallback",
-                        )
-                    } else {
-                        Err((code, err_body, retry_after))
+                match send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext") {
+                    Ok(v) => Ok(v),
+                    Err((code, err_body, retry_after)) => {
+                        if super::trae_agent::is_encryption_layer_failure(&err_body) {
+                            super::trae_agent::set_encryption_required(true);
+                            super::trae_agent::set_transport_decision(None);
+                            crate::fs_utils::app_log(
+                                data_dir,
+                                &format!(
+                                    "agent-v3 明文直达被上游加密层拒绝（HTTP {code}，上游策略变更），切换加密通道重发"
+                                ),
+                            );
+                            // 活跃 key 解析（跳过熔断态）：熔断 key 再试必败，直接
+                            // 从下一级开始；全部级均熔断时上抛原错误（下一请求由
+                            // 探路守卫收敛为明文直发）
+                            match super::trae_agent::resolve_active_encryption_key(data_dir) {
+                                Some((key, source, key_hex)) => send_encrypted(
+                                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid,
+                                    device_id, machine_id, data_dir, body, &key, &source, &key_hex,
+                                ),
+                                None => Err((code, err_body, retry_after)),
+                            }
+                        } else {
+                            Err((code, err_body, retry_after))
+                        }
                     }
                 }
             }
-        }
-        super::trae_agent::TransportMode::Plaintext(reason) => {
-            // 明文模式（首启落一次日志，防逐请求刷屏）
-            crate::fs_utils::app_log_once(data_dir, &format!("agent-v3 明文模式：{reason}"));
-            let req = agent_request_builder(
-                &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+        };
+    }
+
+    // 决策缓存未命中：明文探路（用户指定明文优先）。ENCRYPTION_REQUIRED 置位时
+    // resolve_transport_mode 应返回加密形态，落到此处 = 已确认上游要求加密但
+    // 全部 key 均处于熔断态（resolve_active_encryption_key 返回 None）——
+    // 明文直发一次即返回，不进加密瀑布：否则每请求「明文探路 + 全级加密 +
+    // 明文兜底」最多 6 次上游尝试且永不收敛（审查修复：熔断稳态收敛，
+    // 更新有效 key 后自动恢复加密）
+    if super::trae_agent::encryption_required() {
+        crate::fs_utils::app_log_once(
+            data_dir,
+            "agent-v3 已确认上游要求加密但全部 key 均熔断，本请求明文直发（更新有效 key 后自动恢复加密）",
+        );
+        let req = agent_request_builder(
+            &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+        );
+        return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-nokey");
+    }
+    let req = agent_request_builder(
+        &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+    );
+    match send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-probe") {
+        Ok(v) => {
+            // 明文探路通过：记忆明文直达，后续请求免验证
+            super::trae_agent::set_transport_decision(Some(None));
+            crate::fs_utils::app_log(
+                data_dir,
+                "agent-v3 明文探路通过，已记忆明文直达（后续请求不再逐次验证）",
             );
-            send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext")
+            Ok(v)
+        }
+        Err((code, err_body, retry_after)) => {
+            // 明文被上游加密层拒绝（上游要求加密）：置位加密必需标志（后续请求
+            // 跳过明文探路）+ 切加密瀑布重发并回写缓存
+            if super::trae_agent::is_encryption_layer_failure(&err_body) {
+                super::trae_agent::set_encryption_required(true);
+                // 活跃 key 解析（跳过熔断态 key）：明文已被证明拒绝，熔断 key 再试
+                // 必败；全部级均熔断时直接上抛原错误（不进瀑布做无谓的明文兜底）
+                let Some((key, source, key_hex)) = super::trae_agent::resolve_active_encryption_key(data_dir) else {
+                    return Err((code, err_body, retry_after));
+                };
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!(
+                        "agent-v3 明文探路被上游加密层拒绝（HTTP {code}），已置位加密必需，切换加密通道重发（key 来源 {}）",
+                        source.as_str()
+                    ),
+                );
+                let result = send_encrypted(
+                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
+                    machine_id, data_dir, body, &key, &source, &key_hex,
+                );
+                if result.is_ok() {
+                    // 加密探路通过：记忆加密直达。send_encrypted 瀑布换级成功时
+                    // 已在内部回写决策缓存（最终成功级 key）；此处仅在缓存仍为空
+                    // （首级直接成功）时补写——不得用传入 key_hex 无条件覆盖，
+                    // 防已失败的旧级覆盖瀑布换级写入的新级
+                    let effective_hex = match super::trae_agent::transport_decision_cached() {
+                        Some(Some(h)) => h,
+                        _ => {
+                            super::trae_agent::set_transport_decision(Some(Some(key_hex.clone())));
+                            key_hex.clone()
+                        }
+                    };
+                    crate::fs_utils::app_log(
+                        data_dir,
+                        &format!(
+                            "agent-v3 加密通道探路通过（key {}），已记忆加密直达（后续请求不再逐次验证）",
+                            super::trae_agent::key_masked(&effective_hex)
+                        ),
+                    );
+                }
+                result
+            } else {
+                // 非加密层错误（网络/429/5xx/业务码）：不缓存不降级，保持既有语义
+                Err((code, err_body, retry_after))
+            }
+        }
+    }
+}
+
+/// 加密发送 + 加密层拒绝处置（决策缓存命中直达 / 明文探路切加密共用）：
+/// 加密层拒绝 → **key 瀑布换级重试**（跳过已失败 hex，手动 → 环境变量 → 自动
+/// 提取 → 内置参考常量，最多再试三级）+ 清决策缓存 + 熔断计数；全部级失败或
+/// 加密内部失败 → 本请求明文兜底重发；非加密层错误原样上抛
+#[allow(clippy::too_many_arguments)]
+fn send_encrypted(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: &str,
+    trace_id: &str,
+    request_id: &str,
+    jwt: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    data_dir: &std::path::Path,
+    body: &[u8],
+    key: &[u8; 32],
+    source: &super::trae_agent::KeySource,
+    key_hex: &str,
+) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
+    let mut cur_key = *key;
+    let mut cur_source = *source;
+    let mut cur_hex = key_hex.to_string();
+    let mut failed_hexes: Vec<String> = Vec::new();
+    loop {
+        let enc = match super::trae_agent::encrypt_body(&cur_key, body) {
+            Ok(e) => e,
+            // 加密内部失败（系统时钟异常等极端形态）：明文不依赖时间戳，兜底明文
+            Err(e) => {
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!("agent-v3 请求体加密失败（{e}），明文兜底重发"),
+                );
+                let req = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id);
+                return send_agent_request(req, body, &trace_id[..16], request_id, "plaintext-fallback");
+            }
+        };
+        let req = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id)
+            .set("x-request-pin", &enc.pin)
+            .set("x-requested-at", &enc.requested_at)
+            .set("x-requested-at-ms", &enc.requested_at_ms);
+        match send_agent_request(
+            req,
+            enc.body_b64.as_bytes(),
+            &trace_id[..16],
+            request_id,
+            &format!("encrypted({})", cur_source.as_str()),
+        ) {
+            Ok(v) => {
+                // 加密成功：复位连续失败计数
+                super::trae_agent::note_encryption_success(&cur_hex);
+                // 瀑布中途换级成功 → 新 key 回写决策缓存（直达），失败的旧级留在
+                // 熔断计数里不再重试
+                if !failed_hexes.is_empty() {
+                    super::trae_agent::set_transport_decision(Some(Some(cur_hex.clone())));
+                }
+                return Ok(v);
+            }
+            Err((code, err_body, retry_after)) => {
+                if !super::trae_agent::is_encryption_layer_failure(&err_body) {
+                    return Err((code, err_body, retry_after));
+                }
+                // 当前级 key 被加密层拒绝：记录失败 + 熔断计数 + 清决策缓存
+                // （缓存可能记着别的形态/旧 key，统一失效重新决策）
+                super::trae_agent::set_transport_decision(None);
+                let tripped = super::trae_agent::note_encryption_failure(&cur_hex);
+                crate::fs_utils::app_log(
+                    data_dir,
+                    &format!(
+                        "agent-v3 加密通道被上游加密层拒绝（HTTP {code}，key 来源 {}），清除传输决策缓存{}",
+                        cur_source.as_str(),
+                        if tripped {
+                            "；该 key 连续失败已达熔断阈值"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+                failed_hexes.push(cur_hex.clone());
+                match super::trae_agent::resolve_encryption_key_skipping(data_dir, &failed_hexes) {
+                    Some((next_key, next_source, next_hex)) => {
+                        // 换下一级 key 重试（瀑布，本请求内完成不拖到下请求）
+                        crate::fs_utils::app_log(
+                            data_dir,
+                            &format!(
+                                "agent-v3 加密 key 瀑布换级重试：{} → {}",
+                                cur_source.as_str(),
+                                next_source.as_str()
+                            ),
+                        );
+                        cur_key = next_key;
+                        cur_source = next_source;
+                        cur_hex = next_hex;
+                    }
+                    None => {
+                        // 全部级（含内置常量）都已失败：明文兜底，不缓存任何形态
+                        //（下一请求重探路；若上游其实只认新 key，用户配置后生效）。
+                        // 兜底明文自身的失败原样上抛（其错误形态对调用方更有诊断价值）
+                        crate::fs_utils::app_log(
+                            data_dir,
+                            "agent-v3 加密 key 全部级已被上游加密层拒绝，明文兜底重发（下一请求重新探路）",
+                        );
+                        let req2 = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id);
+                        return send_agent_request(req2, body, &trace_id[..16], request_id, "plaintext-fallback");
+                    }
+                }
+            }
         }
     }
 }

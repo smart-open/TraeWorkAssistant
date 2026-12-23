@@ -939,18 +939,81 @@ pub fn trae_agent_base_key_probe(state: State<AppState>) -> TraeAgentKeyStatus {
     let env_key = std::env::var(ta::BASE_KEY_ENV)
         .ok()
         .and_then(|s| ta::parse_key_hex(&s));
-    let auto_key = st
-        .auto_key
-        .as_ref()
-        .and_then(|s| ta::parse_key_hex(s));
-    let Some(key) = manual.or(env_key).or(auto_key) else {
-        // 明文模式（无任何 key 来源）：加密探针无对象——明文形态不需要 key
-        st.probe_result = Some(ProbeOutcome {
-            ok: false,
-            message: Some(
-                "当前为明文通道（未配置 BASE_KEY），无需探针。配置 key 后可再探针验证加密通道".to_string(),
-            ),
-        });
+    let Some(key) = manual.or(env_key) else {
+        // 无显式 key 来源（手动/环境变量均未配置）：harness.dll 扫描候选可能不止
+        // 一个且首个未必是 BASE_KEY——逐个零积分探针，首个通过者生效（此前只探
+        // 解析链首个候选，扫到错误 hex 即整体失败，正确候选排后时永远探不到）
+        let mut cands = st
+            .exe_found
+            .then(|| {
+                app_locate_inner(&state, "trae")
+                    .exe
+                    .and_then(|exe| ta::auto_extract(&exe).ok())
+            })
+            .flatten()
+            .unwrap_or_default();
+        // 客户端新版（2026-12-21 起）已不再静态嵌入 BASE_KEY（全形态扫描实证：
+        // ASCII/UTF16/raw32/XOR 均无），dll 候选可能全部为假阳性——追加参考
+        // 常量（2026-12-23 线上探针验证可用）作为末位候选，探针通过才生效，
+        // 纪律同扫描候选（未通过验证绝不进解析链）
+        if !cands.iter().any(|c| c == ta::DEFAULT_BASE_KEY_HEX) {
+            cands.push(ta::DEFAULT_BASE_KEY_HEX.to_string());
+        }
+        let accounts = crate::vault::load_accounts(&state);
+        let probe_acct = accounts
+            .accounts
+            .iter()
+            .find(|a| !a.jwt.trim().is_empty() && a.user_id.as_deref().map(|u| !u.is_empty()).unwrap_or(false))
+            .cloned();
+        let Some(acct) = probe_acct else {
+            // cands 恒非空（末位必追加内置参考常量）：给出含参考 key 的可读提示
+            st.probe_result = Some(ProbeOutcome {
+                ok: false,
+                message: Some("扫描到候选 key（含内置参考 key）但池内暂无 Trae 账号，无法探针（先导入账号）".to_string()),
+            });
+            return st;
+        };
+        let uid = acct.user_id.unwrap_or_default();
+        let device_id = crate::commands::accounts::derive_device(&uid).device_id;
+        let machine_id = crate::api_server::pool::seeded_hex(64, &uid, "mach");
+        let mut last_err: Option<String> = None;
+        for c in cands {
+            let Some(k) = ta::parse_key_hex(&c) else {
+                continue;
+            };
+            match ta::probe_key(&acct.jwt, &uid, &device_id, &machine_id, &k).map(|()| {
+                k.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            }) {
+                Ok(key_hex) => {
+                    ta::set_auto_key(Some(key_hex.clone()));
+                    ta::note_encryption_success(&key_hex);
+                    // 同步刷新 auto_key 字段：前端探针成功且 manual/env 均未配置时
+                    // 以 auto_key 自动回填输入框（Settings autoFetchBaseKey）——
+                    // 候选瀑布新探通过的 key 不回写会让回填链路断裂（审查修复）
+                    st.auto_key = Some(key_hex.clone());
+                    if !st.resolved_valid {
+                        st.resolved_source = ta::KeySource::Auto.as_str().to_string();
+                        st.resolved_valid = true;
+                        st.resolved_key_masked = ta::key_masked(&key_hex);
+                        st.guidance = None;
+                    }
+                    st.probe_result = Some(ProbeOutcome { ok: true, message: None });
+                    return st;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(e) = last_err {
+            st.probe_result = Some(ProbeOutcome { ok: false, message: Some(e) });
+        } else if !st.manual_set && !st.env_set && !st.resolved_valid {
+            // 无候选也无任何 key 来源：保持明文通道语义（无需探针）
+            st.probe_result = Some(ProbeOutcome {
+                ok: false,
+                message: Some(
+                    "当前为明文通道（未配置 BASE_KEY），无需探针。配置 key 后可再探针验证加密通道".to_string(),
+                ),
+            });
+        }
         return st;
     };
 
@@ -1014,7 +1077,12 @@ pub fn trae_agent_startup_key_extract(state: &AppState) -> Result<Option<String>
     let Some(exe) = loc.exe else {
         return Ok(None);
     };
-    let cands = ta::auto_extract(&exe)?;
+    let mut cands = ta::auto_extract(&exe)?;
+    // 客户端新版已不再静态嵌入 BASE_KEY（dll 候选可能全部假阳性）——追加参考
+    // 常量作末位候选，探针通过才持久化，纪律同扫描候选
+    if !cands.iter().any(|c| c == ta::DEFAULT_BASE_KEY_HEX) {
+        cands.push(ta::DEFAULT_BASE_KEY_HEX.to_string());
+    }
     // 探针身份：池内首个带 JWT 账号（vault::load_accounts 回填；启动时 vault 迁移已完成）
     let accounts = crate::vault::load_accounts(state);
     let probe_acct = accounts.accounts.iter().find(|a| {
