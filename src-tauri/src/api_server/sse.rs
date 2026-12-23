@@ -214,8 +214,18 @@ fn parse_solo_line(event: &str, data: &str, tool_idx: &mut u64) -> Option<SoloEv
             }
         }
         "error" => {
-            ev.error_code = obj.get("code").and_then(|v| v.as_i64());
-            ev.error_message = obj
+            // PR #302 移植：code 可能为数字或数字字符串；亦兼容 {"error":{"code",
+            // "message"}} 包装形态——顶层无 code 时回落 error 对象取值
+            let err_obj = match obj.get("error").and_then(Value::as_object) {
+                Some(e) if !obj.contains_key("code") => e,
+                _ => obj,
+            };
+            let code_val = err_obj.get("code");
+            ev.error_code = code_val.and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            });
+            ev.error_message = err_obj
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -3180,5 +3190,48 @@ mod agent_v3_tool_call_tests {
         assert_eq!(tc3[0]["function"]["arguments"], r#"{"q":1}"#);
         // 畸形（无工具名）→ None（不产出空 delta）
         assert!(parse_solo_line("tool_call", r#"{"toolcall_id":"c"}"#, &mut idx).is_none());
+    }
+
+    /// PR #302 移植：error 事件 code 兼容——数字字符串 code 与 {"error":{...}}
+    /// 包装形态均可解析；顶层 code 优先于 error 包装（不回改既有行为）
+    #[test]
+    fn t02_error_event_code_compat() {
+        let mut idx = 0u64;
+        // 数字字符串 code
+        let ev = parse_solo_line("error", r#"{"code":"8000001","message":"template missing"}"#, &mut idx)
+            .unwrap();
+        assert_eq!(ev.error_code, Some(8000001));
+        assert_eq!(ev.error_message, "template missing");
+        // {"error":{...}} 包装
+        let ev2 = parse_solo_line(
+            "error",
+            r#"{"error":{"code":5100000,"message":"unsupported agent"}}"#,
+            &mut idx,
+        )
+        .unwrap();
+        assert_eq!(ev2.error_code, Some(5100000));
+        assert_eq!(ev2.error_message, "unsupported agent");
+        // 包装 + 字符串 code 组合
+        let ev3 = parse_solo_line(
+            "error",
+            r#"{"error":{"code":"401","message":"unauthorized"}}"#,
+            &mut idx,
+        )
+        .unwrap();
+        assert_eq!(ev3.error_code, Some(401));
+        // 顶层 code 存在时不回落 error 包装（顶层优先）
+        let ev4 = parse_solo_line(
+            "error",
+            r#"{"code":429,"error":{"code":1,"message":"inner"}}"#,
+            &mut idx,
+        )
+        .unwrap();
+        assert_eq!(ev4.error_code, Some(429));
+        // 顶层优先：message 也取顶层（无则空串），不混用包装层字段
+        assert_eq!(ev4.error_message, "");
+        // 非 code 字段形态维持原状（None）
+        let ev5 = parse_solo_line("error", r#"{"message":"no code here"}"#, &mut idx).unwrap();
+        assert_eq!(ev5.error_code, None);
+        assert_eq!(ev5.error_message, "no code here");
     }
 }

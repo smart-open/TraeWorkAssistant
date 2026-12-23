@@ -21,6 +21,7 @@ pub mod routes;
 pub mod server;
 pub mod sse;
 pub mod trae_agent;
+pub mod trae_images;
 pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;

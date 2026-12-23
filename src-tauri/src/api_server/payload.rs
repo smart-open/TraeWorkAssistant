@@ -146,11 +146,44 @@ pub fn sanitize_openai_body(
 /// 作用于扁平化文本、工具参数与工具描述）。
 pub fn prepare_llm_chat_body(
     src: &[u8],
+    default_model: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    models: &[super::models_sync::ModelOption],
+    sanitize: bool,
+    templates: &[(String, String)],
+    variant_seed: u64,
+    aggressive: bool,
+) -> Vec<u8> {
+    // 无图便捷入口（对冲请求体等不含图场景）：图片映射恒为空
+    prepare_llm_chat_body_with_images(
+        src,
+        default_model,
+        uid,
+        device_id,
+        machine_id,
+        models,
+        &std::collections::HashMap::new(),
+        sanitize,
+        templates,
+        variant_seed,
+        aggressive,
+    )
+}
+
+/// 图片接入版（PR #302 移植）：`image_ids` = trae_images::prepare_images_for_account
+/// 产出的 url_hash → image_id（仅成功上传项）。已上传图片以
+/// user_input.messages 的 `{type:"image",image_id}` 分片承载，正文不再重复；
+/// 未上传成功的图片保留 `[image]` 文本占位降级。
+pub fn prepare_llm_chat_body_with_images(
+    src: &[u8],
     _default_model: &str,
     uid: &str,
     device_id: &str,
     _machine_id: &str,
     models: &[super::models_sync::ModelOption],
+    image_ids: &std::collections::HashMap<String, String>,
     sanitize: bool,
     templates: &[(String, String)],
     variant_seed: u64,
@@ -242,33 +275,51 @@ pub fn prepare_llm_chat_body(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let prompt = flatten_messages(&msgs, sanitize, templates, variant_seed);
+    // 图片引用提取（PR #302 口径）：请求内按出现顺序去重；仅成功上传（image_ids
+    // 有非空 image_id）的图片从正文剥离、以独立 image 分片承载
+    let image_refs = super::trae_images::image_refs_from_messages(&msgs);
+    let matched: std::collections::HashSet<String> = image_refs
+        .iter()
+        .filter(|(h, _)| image_ids.get(h).map_or(false, |id| !id.is_empty()))
+        .map(|(h, _)| h.clone())
+        .collect();
+    let prompt = flatten_messages(&msgs, &matched, sanitize, templates, variant_seed);
     // conversation_id 稳定派生键：首条 user 文本（同会话跨轮稳定）
     let first_user_text = msgs
         .iter()
         .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|m| content_plain_text(m.get("content").unwrap_or(&Value::Null)))
+        .map(|m| content_plain_text_matched(m.get("content").unwrap_or(&Value::Null), &matched))
         .unwrap_or_default();
 
     // 模型映射：config_name = 标准模型名（未收录原样透传）；
-    // model_name = config_name__dev（Max Mode 用 __max）
+    // model_name = model_config 第二元素（PR #302 移植：部分模型内部名与展示名
+    // 不同形，如 deepseek-v4-flash 实证形态为下划线风格 deepseek_v4_flash__dev，
+    // 拼接 config_name__dev 会路由到错误模型报 4023）剥 __dev 后按 Max Mode 重拼
     let model = obj
         .get("model")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| _default_model.to_string());
-    let config_name = model_config(&model)
-        .map(|(c, _)| c.to_string())
-        .unwrap_or_else(|| model.trim().to_string());
+    let (config_name, base_name): (String, String) = match model_config(&model) {
+        Some((c, m)) => (c.to_string(), m.to_string()),
+        None => {
+            let c = model.trim().to_string();
+            (c.clone(), format!("{c}__dev"))
+        }
+    };
     let max_mode = obj
         .get("is_max_mode")
         .map(|v| v.as_bool().unwrap_or(false) || v.as_i64() == Some(1))
         .unwrap_or(false);
-    let model_name = format!(
-        "{config_name}{}",
-        if max_mode { "__max" } else { "__dev" }
-    );
+    let model_name = if max_mode {
+        base_name
+            .strip_suffix("__dev")
+            .map(|s| format!("{s}__max"))
+            .unwrap_or_else(|| base_name.clone())
+    } else {
+        base_name
+    };
 
     // function：模型目录查表（官方新上架免改代码）+ cloud_agent 白名单
     //（chat_v3 不暴露 MCP 工具，工具调用场景必须兜回 solo_agent）
@@ -287,6 +338,16 @@ pub fn prepare_llm_chat_body(
     let input_id = uuid::Uuid::new_v4().simple().to_string();
     // variables.user_input 与 user_input.messages 同源（扁平化结果复用，防两处漂移）
     let prompt_for_vars = prompt.clone();
+    // image 分片（PR #302 移植）：按请求内出现顺序追加在文本分片之后；
+    // image_id 为账号维度资源（选定账号后由 trae_images 上传，换号重传）
+    let mut input_messages: Vec<Value> = vec![json!({ "type": "text", "text_content": prompt })];
+    for (hash, _) in &image_refs {
+        if let Some(id) = image_ids.get(hash) {
+            if !id.is_empty() {
+                input_messages.push(json!({ "type": "image", "image_id": id }));
+            }
+        }
+    }
 
     // 深度思考档位透传（字段名与 agent-v3 同名，值 light/high/extra_high；
     // inject_trae_outbound 在 prepare 之前注入——上游未知字段容忍性未逐档验证，
@@ -309,7 +370,7 @@ pub fn prepare_llm_chat_body(
         "ide_version": super::trae_agent::AGENT_V3_VERSION,
         "user_input": {
             "id": &input_id[..24],
-            "messages": [{ "type": "text", "text_content": prompt }],
+            "messages": input_messages,
         },
         "render_context": {
             // variables 为字符串化 JSON（非对象）：服务端模板从 variables.user_input
@@ -331,16 +392,39 @@ pub fn prepare_llm_chat_body(
     serde_json::to_vec(&body).unwrap_or_else(|_| src.to_vec())
 }
 
-/// OpenAI content（字符串 / 文本块数组）→ 纯文本（仅取 text 块；图片块丢弃——
-/// cloud_agent v1 不透传图片，user_input.messages 仅验证过 type:text 形态）
-fn content_plain_text(content: &Value) -> String {
+/// OpenAI content（字符串 / 块数组）→ 纯文本（PR #302 口径）：text 块取文本；
+/// 图片块按上传结果分流——已上传（hash 在 matched）由 user_input.messages 的
+/// image 分片承载、正文跳过；未上传成功保留 `[image]` 文本占位降级
+fn content_plain_text_matched(content: &Value, matched: &std::collections::HashSet<String>) -> String {
     match content {
         Value::String(s) => s.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
+        Value::Array(blocks) => {
+            let mut parts: Vec<String> = Vec::new();
+            for b in blocks {
+                match b.get("type").and_then(Value::as_str) {
+                    Some("text") | Some("input_text") | Some("output_text") => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    _ => {
+                        // image_url / input_image / image 块（image_block_url 按
+                        // type 判定，非图片块返回 None 不产出占位）
+                        if let Some(url) = super::trae_images::image_block_url(b) {
+                            let h = super::trae_images::url_hash(&url);
+                            if !matched.contains(&h) {
+                                parts.push("[image]".to_string());
+                            }
+                        } else if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            // 审查修复（行为回归）：旧实现收录任何带 text 字段的块——
+                            // 缺 type 但带 text 的畸形块不得静默丢弃
+                            parts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            parts.join("")
+        }
         _ => String::new(),
     }
 }
@@ -367,6 +451,7 @@ fn render_tool_calls(tcs: &[Value]) -> String {
 /// 透传原文（模板注入语义与单轮探针完全一致）
 fn flatten_messages(
     msgs: &[Value],
+    matched: &std::collections::HashSet<String>,
     sanitize: bool,
     templates: &[(String, String)],
     seed: u64,
@@ -384,7 +469,10 @@ fn flatten_messages(
     let mut current: Option<(String, String)> = None;
     for (i, m) in msgs.iter().enumerate() {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        let mut text = wash(&content_plain_text(m.get("content").unwrap_or(&Value::Null)));
+        let mut text = wash(&content_plain_text_matched(
+            m.get("content").unwrap_or(&Value::Null),
+            matched,
+        ));
         // assistant 历史轮工具调用：文本化为工具名+参数行
         if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
             let calls = render_tool_calls(tcs);
@@ -985,6 +1073,115 @@ mod tests {
         let vars: Value = serde_json::from_str(out["render_context"]["variables"].as_str().unwrap()).unwrap();
         assert_eq!(vars["user_input"], "hi");
         assert!(vars["date"].as_str().unwrap().contains('-'));
+    }
+
+    /// PR #302 移植：model_name 使用 model_config 第二元素（内部名与展示名不同形
+    /// 的模型——deepseek-v4-flash/v4-pro 实证为下划线风格，拼展示名会 4023）
+    #[test]
+    fn agent_body_model_name_uses_internal_name() {
+        let src = json!({
+            "model": "deepseek-v4-flash",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out["config_name"], "DeepSeek-V4-Flash");
+        assert_eq!(out["model_name"], "deepseek_v4_flash__dev");
+
+        // Max Mode：剥 __dev 重拼 __max
+        let src_max = json!({
+            "model": "deepseek-v4-flash",
+            "is_max_mode": 1,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out_max: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src_max).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out_max["model_name"], "deepseek_v4_flash__max");
+
+        // 内部名与展示名同形的模型不受影响
+        let src2 = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out2: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src2).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out2["model_name"], "deepseek-v4.1-flash__dev");
+    }
+
+    /// PR #302 移植：图片接入——已上传图片以 user_input.messages 的 image 分片
+    /// 承载（正文不再重复）；未上传成功降级正文 [image] 文本占位
+    #[test]
+    fn agent_body_images_carried_as_fragments() {
+        let url = "https://example.com/cat.png";
+        let hash = super::super::trae_images::url_hash(url);
+        let src = json!({
+            "model": "qwen3.8-flash",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "这张图里是什么？"},
+                {"type": "image_url", "image_url": {"url": url}}
+            ]}]
+        });
+        let body = serde_json::to_vec(&src).unwrap();
+
+        // 上传成功：image 分片 + 正文无占位
+        let mut ids = std::collections::HashMap::new();
+        ids.insert(hash.clone(), "res_123".to_string());
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body_with_images(
+            body.as_slice(), "DeepSeek-V4-Flash", "u", "d", "m", &[], &ids, true, &[], 0, false,
+        ))
+        .unwrap();
+        let msgs = out["user_input"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["type"], "text");
+        assert_eq!(msgs[0]["text_content"], "这张图里是什么？");
+        assert_eq!(msgs[1]["type"], "image");
+        assert_eq!(msgs[1]["image_id"], "res_123");
+        assert!(!msgs[0]["text_content"].as_str().unwrap().contains("[image]"));
+
+        // 上传失败（空映射）：无 image 分片，正文降级 [image] 占位
+        let out2: Value = serde_json::from_slice(&prepare_llm_chat_body_with_images(
+            body.as_slice(), "DeepSeek-V4-Flash", "u", "d", "m", &[],
+            &std::collections::HashMap::new(), true, &[], 0, false,
+        ))
+        .unwrap();
+        let msgs2 = out2["user_input"]["messages"].as_array().unwrap();
+        assert_eq!(msgs2.len(), 1);
+        assert!(msgs2[0]["text_content"].as_str().unwrap().contains("[image]"));
+        // variables.user_input 同源降级
+        let vars: Value =
+            serde_json::from_str(out2["render_context"]["variables"].as_str().unwrap()).unwrap();
+        assert!(vars["user_input"].as_str().unwrap().contains("[image]"));
+    }
+
+    /// 审查修复（行为回归）：缺 type 但带 text 的畸形块不静默丢弃（旧实现
+    /// content_plain_text 收录任何带 text 字段的块）
+    #[test]
+    fn agent_body_untyped_text_block_preserved() {
+        let src = json!({
+            "model": "qwen3.8-flash",
+            "messages": [{"role": "user", "content": [
+                {"text": "无 type 的文本块"},
+                {"type": "text", "text": "标准块"}
+            ]}]
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(
+            out["user_input"]["messages"][0]["text_content"],
+            "无 type 的文本块标准块"
+        );
     }
 
     /// 空表（存量数据未重新同步）→ 硬编码回退 + cloud_agent 白名单：
