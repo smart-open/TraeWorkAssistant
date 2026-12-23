@@ -1925,6 +1925,21 @@ pub fn prepare_wb_chat_body(
             merged.push(msg);
         }
         for msg in merged.iter_mut() {
+            // issue #299 归一化：上游对 content 为 null/缺字段/空数组恒 4001，
+            // 只有空串合法表达「无内容」（非空数组 = 多模态 parts，不动）
+            match msg.get("content") {
+                None | Some(Value::Null) => {
+                    if let Some(o) = msg.as_object_mut() {
+                        o.insert("content".into(), json!(""));
+                    }
+                }
+                Some(Value::Array(a)) if a.is_empty() => {
+                    if let Some(o) = msg.as_object_mut() {
+                        o.insert("content".into(), json!(""));
+                    }
+                }
+                _ => {}
+            }
             if let Some(c) = msg.get_mut("content") {
                 sanitize_content(c, templates, sanitize, variant_seed);
             }
@@ -2374,6 +2389,32 @@ mod tests {
         let src = serde_json::to_vec(&v).unwrap();
         let out = prepare_wb_chat_body(&src, "glm-5.3", "4487568582777872", "conv-1", effort, true, NO_TPL, 0, false);
         serde_json::from_slice(&out).unwrap()
+    }
+
+    /// issue #299 content 归一化：null/缺字段/空数组 → 空串；空串与非空数组不动
+    /// （各形态独立请求验证；rewrite 会前置注入 system，user 消息在索引 1）
+    #[test]
+    fn wb_content_null_normalized_to_empty_string() {
+        // null → 空串
+        let out = rewrite(json!({"messages":[{"role":"user","content":null}]}), None);
+        assert_eq!(out["messages"][1]["content"], json!(""), "null content → 空串");
+        // 缺字段 → 空串
+        let out = rewrite(json!({"messages":[{"role":"user"}]}), None);
+        assert_eq!(out["messages"][1]["content"], json!(""), "缺 content 字段 → 空串");
+        // 空数组 → 空串
+        let out = rewrite(json!({"messages":[{"role":"user","content":[]}]}), None);
+        assert_eq!(out["messages"][1]["content"], json!(""), "空数组 content → 空串");
+        // 非空数组（多模态 parts）不动
+        let out = rewrite(json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"多模态非空数组"}]}]}), None);
+        assert_eq!(
+            out["messages"][1]["content"],
+            json!([{"type":"text","text":"多模态非空数组"}]),
+            "非空数组（多模态 parts）不动"
+        );
+        // 空串本就合法，保持不动
+        let out = rewrite(json!({"messages":[{"role":"user","content":""}]}), None);
+        assert_eq!(out["messages"][1]["content"], json!(""), "空串保持不动");
     }
 
     /// prompt_cache_key 按账号硬隔离：同账号+同会话稳定；跨账号键必不同

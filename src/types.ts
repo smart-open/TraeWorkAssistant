@@ -1174,6 +1174,8 @@ export interface ApiKeyEntry {
   dedicated_account: string;
   /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" */
   bind_pool: string;
+  /** 只调度所选池（默认 false = 优先走所选池，异常可回退）；仅 bind_pool 非空时有意义 */
+  bind_pool_strict?: boolean;
   /** 共享分组 id 白名单（shg_ 前缀）；空 = 不通过该维度限制。运行时实时展开并入
    * 白名单，与 allowed_tags 同时勾选时取交集（D5） */
   allowed_groups?: string[];

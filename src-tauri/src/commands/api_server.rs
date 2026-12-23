@@ -456,6 +456,16 @@ pub async fn do_start(
                 crate::commands::accounts::refresh_jwt_impl(&st, uid, true)
             })
         }),
+        // issue #298 P2：WB 网关 401 升级置位回调——同账号连续 401 且同池交叉判定
+        // 命中时借 AppHandle 取 AppState 落库 needs_relogin（此前网关侧 SessionDead
+        // 仅内存态，HTML 401 更是恒 SoftRate，看板徽标与取号剔除无感知）
+        wb_mark_needs_relogin: Some({
+            let app = app.clone();
+            std::sync::Arc::new(move |acct_id: &str, reason: &str| {
+                let st = app.state::<AppState>();
+                crate::tasks::wb_common::mark_needs_relogin(&st, acct_id, reason);
+            })
+        }),
         // Qoder 上游（p3-3）：专用池 + identity 回调注入。回调借 AppHandle 每次
         // 取 State 走 ensure_fresh 全防护链路（H-1 串行化锁 + PAT/客户端双通道
         // 惰性刷新 + 设备指纹合并注入）；凭证缺失返回 Err → 网关侧 SessionDead
@@ -3164,47 +3174,360 @@ pub async fn api_models_sync(
 #[tauri::command]
 pub async fn api_wb_catalog_sync(state: State<'_, AppState>) -> Result<usize, String> {
     // 阻塞网络请求放入阻塞线程池，避免卡住异步运行时
-    let data_dir = state.data_dir.clone();
+    let st = state.inner().clone();
     let accounts = crate::commands::workbuddy::wb_upstream_accounts(&state);
-    tauri::async_runtime::spawn_blocking(move || wb_catalog_sync_impl(&data_dir, &accounts))
+    tauri::async_runtime::spawn_blocking(move || wb_catalog_sync_impl(&st, &accounts))
         .await
         .map_err(|e| format!("同步任务执行失败: {e}"))?
 }
 
 /// WB 上游模型目录同步实现（手动命令与调度器 wb-catalog-sync 共用）：
 /// accounts 由调用方取好（wb_upstream_accounts，避免双读 pool/token store），
-/// 取首个可反查到真上游 uid 的账号拉取并替换目录；空列表时 Err（调度侧据此转静默跳过不计失败）
+/// 按池序逐可用账号尝试，任一成功即收口返回；全部失败才 Err（调度侧据此转
+/// 静默跳过不计失败）。state 仅在交叉确认后回写 needs_relogin 徽标用。
 pub(crate) fn wb_catalog_sync_impl(
-    data_dir: &std::path::Path,
+    state: &crate::state::AppState,
     accounts: &[crate::api_server::pool::WbSyncAccount],
+) -> Result<usize, String> {
+    wb_catalog_sync_impl_inner(state, accounts, |dir, uid, token, domain, eid, global| {
+        crate::api_server::wb_catalog::fetch_and_replace(dir, uid, token, domain, eid, global)
+    })
+}
+
+/// 逐号顺延核心逻辑（fetch 步骤注入化供单测）：state 仅在交叉确认后回写
+/// needs_relogin 徽标用。其余注释见 wb_catalog_sync_impl。
+fn wb_catalog_sync_impl_inner(
+    state: &crate::state::AppState,
+    accounts: &[crate::api_server::pool::WbSyncAccount],
+    fetch: impl Fn(
+        &std::path::Path,
+        &str,
+        &str,
+        &str,
+        &str,
+        bool,
+    ) -> Result<usize, String>,
 ) -> Result<usize, String> {
     // uid 必须换成上游真实用户 id（X-User-Id 头）：WbSyncAccount.uid 是池键，
     // 对 WB 账号而言是工具侧哈希 id（wb-xxxx），直接发上游会被 APISIX 判
     // invalid_token → 目录接口恒 401。积分路径（wb_credits → effective_creds）
     // 取的是账号池条目的真 uid，同一 token 正常，这正是「积分能刷新、模型目录
-    // 永远同步失败」的差异来源。此处按池键反查真 uid，并顺延选号：首个账号
-    // 若为缺真 uid 的旧条目（反查 None），直接用它仍恒 401，故顺延到第一个
-    // 能反查到真 uid 的账号。全部反查失败时退回首账号原值——旧数据/异常态
-    // 不引入新的同步失败面，行为与修复前一致（401 诊断会标注「疑似本地池键」）。
-    let chosen = accounts.iter().find_map(|a| {
-        crate::commands::workbuddy::wb_upstream_uid_of(data_dir, &a.uid).map(|real| (a, real))
-    });
-    let (acct, upstream_uid) = match chosen {
-        Some(pair) => pair,
-        None => {
-            let a = accounts.first().ok_or("无可用 WB 账号凭证，无法拉取上游目录")?;
-            (a, a.uid.clone())
+    // 永远同步失败」的差异来源。此处按池键反查真 uid（issue #286/#287）。
+    //
+    // 逐账号顺延（issue #297）：修复前 find_map 只按「能否反查到真 uid」选出
+    // 池内第一个账号调一次，首个账号 token 被吊销（needs_relogin=false 仍"健康"）
+    // 时目录同步永久失败，池内健康账号从不被尝试——与 codearts_catalog::run_task
+    // 的逐号 continue 范式对齐：反查过滤只决定单个账号「有没有资格被尝试」，
+    // 不再决定「全局只试这一个」。needs_relogin=true 的死号预过滤跳过（此前
+    // wb_upstream_accounts 拷贝该字段但从不使用）。
+    //
+    // 交叉置信回写徽标：单账号 401/403 但后续其他账号成功 → 该账号可判单号失效
+    // （同池其他账号成功 = 排除全池风控/端点变更），经 wb_common::mark_needs_relogin
+    // 回写徽标（网关取号与签到链路随之跳过）；全部账号都失败时不标记（可能
+    // 全池风控或端点变更，误杀风险高），透传 last_err 交调度器冷却重试。
+    // 交叉判定按档位（global_region）隔离：CN 与国际档上游域名不同，国际档同步
+    // 成功不能交叉确认 CN 账号失效（反向同理）——混合池下跨档回写会误杀死号
+    //（mark_needs_relogin 置位后需用户重新登录，不可逆，误杀代价高）。
+    // (池键, 账号名, HTTP 状态码)——状态码进 reason 文案，403 场景不误标「401」
+    let mut last_err: Option<String> = None;
+    let mut auth_fail_uids: Vec<(String, String, String, bool)> = Vec::new();
+    for a in accounts {
+        if a.needs_relogin {
+            last_err = Some(format!("账号 {} 已标记需重新登录，跳过", a.name));
+            continue;
         }
-    };
-    crate::api_server::wb_catalog::fetch_and_replace(
-        data_dir,
-        &upstream_uid,
-        &acct.token,
-        &acct.domain,
-        &acct.enterprise_id,
-        acct.global_region,
-    )
+        let Some(real_uid) = crate::commands::workbuddy::wb_upstream_uid_of(&state.data_dir, &a.uid)
+        else {
+            last_err = Some(format!("账号 {} 反查不到上游真 uid（疑似旧条目），跳过", a.name));
+            continue;
+        };
+        match fetch(
+            &state.data_dir,
+            &real_uid,
+            &a.token,
+            &a.domain,
+            &a.enterprise_id,
+            a.global_region,
+        ) {
+            Ok(n) => {
+                for (pool_key, name, code, global) in &auth_fail_uids {
+                    if *global != a.global_region {
+                        continue;
+                    }
+                    crate::tasks::wb_common::mark_needs_relogin(
+                        state,
+                        pool_key,
+                        &format!(
+                            "模型目录接口 HTTP {code}（同池同档账号 {name} 同步成功交叉确认，判定单号失效）"
+                        ),
+                    );
+                }
+                return Ok(n);
+            }
+            Err(e) => {
+                if let Some(code) = wb_catalog_auth_reject_code(&e) {
+                    auth_fail_uids.push((a.uid.clone(), a.name.clone(), code, a.global_region));
+                }
+                last_err = Some(format!("账号 {}: {e}", a.name));
+                continue;
+            }
+        }
+    }
+    // 全部账号无凭证时 accounts 为空（调用侧已判空跳过），此处仅剩「有账号但
+    // 全部失败」的路径；原实现「全部反查失败退回首账号原值硬试」在循环化后
+    // 不再保留——反查不到真 uid 的账号发上游必 401（#286 结论），硬试只是
+    // 浪费一次请求加噪音日志，改为逐账号计入 last_err 透传更诚实。
+    Err(last_err.unwrap_or_else(|| "无可用 WB 账号凭证，无法拉取上游目录".into()))
 }
+
+/// 目录接口鉴权拒绝判定（issue #297 交叉置信回写用）：fetch_and_replace 的错误
+/// 格式为 `目录接口 HTTP {code}: …`（wb_catalog.rs），返回命中的状态码字符串
+/// （401/403；含冒号匹配防「4010」这类更宽状态码被前缀误吞），None = 非
+/// 鉴权拒绝（网络/解析/5xx，不进交叉回写集）。独立小函数避免调用侧散落裸前缀字符串。
+fn wb_catalog_auth_reject_code(err: &str) -> Option<String> {
+    for code in ["401", "403"] {
+        if err.starts_with(&format!("目录接口 HTTP {code}:")) {
+            return Some(code.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod wb_catalog_sync_tests {
+    use super::{wb_catalog_sync_impl_inner, wb_catalog_auth_reject_code};
+    use crate::api_server::pool::WbSyncAccount;
+    use crate::state::AppState;
+
+    fn tmp_state(tag: &str) -> AppState {
+        let d = std::env::temp_dir().join(format!(
+            "twa_wbcat_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        AppState {
+            data_dir: d,
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+
+    fn acct(pool_key: &str, name: &str, needs_relogin: bool) -> WbSyncAccount {
+        WbSyncAccount {
+            uid: pool_key.into(),
+            name: name.into(),
+            token: "tok".into(),
+            domain: "www.workbuddy.cn".into(),
+            enterprise_id: String::new(),
+            global_region: false,
+            credits: None,
+            credits_expire_at: None,
+            credits_fetched_at: None,
+            needs_relogin,
+            group_id: String::new(),
+        }
+    }
+
+    /// 池内写入 wb_accounts（uid 反查数据源）：id=池键、uid=上游真 uid。
+    /// needs_relogin/relogin_reason 显式落默认值——wb_pool_load 直读行文档，
+    /// 缺字段的行读回 Null，断言口径须与落库形态一致。
+    fn seed_pool(state: &AppState, entries: &[(&str, &str)]) {
+        let mut pool = serde_json::json!({ "accounts": [] });
+        for (id, uid) in entries {
+            pool["accounts"].as_array_mut().unwrap().push(serde_json::json!({
+                "id": id, "uid": uid,
+                "needs_relogin": false, "relogin_reason": "",
+            }));
+        }
+        crate::store::docs::wb_pool_save(&crate::store::db(&state.data_dir), &pool).unwrap();
+    }
+
+    /// 回归（issue #297）：首账号 401 + 次账号成功 → 顺延次账号返回成功，
+    /// 且首账号经交叉确认回写 needs_relogin 徽标（此前 find_map 恒选首个账号
+    /// 调一次，401 直接 Err，健康账号从不被尝试）。
+    #[test]
+    fn first_account_401_falls_through_and_marks_badge() {
+        let st = tmp_state("fallthrough");
+        seed_pool(&st, &[("wb-aaa", "uid-aaa"), ("wb-bbb", "uid-bbb")]);
+        let accounts = vec![acct("wb-aaa", "死号", false), acct("wb-bbb", "活号", false)];
+        let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let t2 = tried.clone();
+        let out = wb_catalog_sync_impl_inner(&st, &accounts, move |_dir, uid, _tok, _dom, _eid, _g| {
+            t2.lock().unwrap().push(uid.to_string());
+            if uid == "uid-aaa" {
+                Err("目录接口 HTTP 401: body 摘要: <html>401 Authorization Required</html>".into())
+            } else {
+                Ok(19)
+            }
+        });
+        assert!(out.is_ok(), "次账号成功必须收口: {:?}", out.err());
+        assert_eq!(*tried.lock().unwrap(), vec!["uid-aaa", "uid-bbb"], "必须顺延尝试两个账号");
+        // 死号徽标回写：wb_pool 内 wb-aaa needs_relogin=true、reason 含交叉确认字样
+        let pool = crate::store::docs::wb_pool_load(&crate::store::db(&st.data_dir));
+        let aaa = pool["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "wb-aaa")
+            .unwrap();
+        assert_eq!(aaa["needs_relogin"], serde_json::json!(true));
+        assert!(
+            aaa["relogin_reason"].as_str().unwrap().contains("交叉确认"),
+            "reason 应含交叉确认归因: {}",
+            aaa["relogin_reason"]
+        );
+        let bbb = pool["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "wb-bbb")
+            .unwrap();
+        assert_eq!(bbb["needs_relogin"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// 全部账号 401（疑似全池风控/端点变更）→ Err 透传，且零标记（防误杀）。
+    #[test]
+    fn all_accounts_401_errs_without_marking() {
+        let st = tmp_state("allfail");
+        seed_pool(&st, &[("wb-aaa", "uid-aaa"), ("wb-bbb", "uid-bbb")]);
+        let accounts = vec![acct("wb-aaa", "甲", false), acct("wb-bbb", "乙", false)];
+        let tried = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let t2 = tried.clone();
+        let out = wb_catalog_sync_impl_inner(&st, &accounts, move |_dir, _uid, _tok, _dom, _eid, _g| {
+            *t2.lock().unwrap() += 1;
+            Err("目录接口 HTTP 401: body 摘要: <html>".into())
+        });
+        assert!(out.is_err(), "全部失败必须 Err: {:?}", out);
+        assert_eq!(*tried.lock().unwrap(), 2, "两个账号都应被尝试");
+        let pool = crate::store::docs::wb_pool_load(&crate::store::db(&st.data_dir));
+        for a in pool["accounts"].as_array().unwrap() {
+            assert_eq!(
+                a["needs_relogin"], serde_json::json!(false),
+                "全池失败不得标记任何账号（误杀风险）"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// needs_relogin=true 的死号预过滤跳过，不消耗一次 fetch；
+    /// 反查不到真 uid 的账号（旧条目）同样跳过并计入 last_err。
+    #[test]
+    fn relogin_badge_and_legacy_uidless_accounts_are_skipped() {
+        let st = tmp_state("skip");
+        seed_pool(&st, &[("wb-bbb", "uid-bbb")]); // wb-dead / wb-legacy 不入池
+        let accounts = vec![
+            acct("wb-dead", "死号", true),
+            acct("wb-legacy", "旧条目", false),
+            acct("wb-bbb", "活号", false),
+        ];
+        let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let t2 = tried.clone();
+        let out = wb_catalog_sync_impl_inner(&st, &accounts, move |_dir, uid, _tok, _dom, _eid, _g| {
+            t2.lock().unwrap().push(uid.to_string());
+            Ok(7)
+        });
+        assert!(out.is_ok());
+        assert_eq!(
+            *tried.lock().unwrap(),
+            vec!["uid-bbb"],
+            "死号与旧条目都不应发起 fetch，只有健康账号被尝试"
+        );
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// 401 分类判定：只认目录接口的鉴权拒绝形态（返回命中状态码供 reason 文案
+    /// 使用），网络/解析类失败不进交叉回写集。
+    #[test]
+    fn auth_reject_classifier_scoping() {
+        assert_eq!(
+            wb_catalog_auth_reject_code("目录接口 HTTP 401: body 摘要: <html>").as_deref(),
+            Some("401")
+        );
+        assert_eq!(
+            wb_catalog_auth_reject_code("目录接口 HTTP 403: body 摘要: x").as_deref(),
+            Some("403")
+        );
+        assert_eq!(wb_catalog_auth_reject_code("目录请求失败: connection refused"), None);
+        assert_eq!(wb_catalog_auth_reject_code("目录响应解析失败: bad json"), None);
+        assert_eq!(wb_catalog_auth_reject_code("目录接口 HTTP 500: body 摘要: x"), None);
+        assert_eq!(wb_catalog_auth_reject_code("目录接口 HTTP 4010: x"), None);
+    }
+
+    /// 403 交叉回写的 reason 必须携带真实状态码（此前硬编码「401」文案，
+    /// 账号级 403 场景落库徽标失真误导排障）。
+    #[test]
+    fn auth_reject_reason_carries_actual_status_code() {
+        let st = tmp_state("code403");
+        seed_pool(&st, &[("wb-aaa", "uid-aaa"), ("wb-bbb", "uid-bbb")]);
+        let accounts = vec![acct("wb-aaa", "死号", false), acct("wb-bbb", "活号", false)];
+        let out = wb_catalog_sync_impl_inner(&st, &accounts, |_dir, uid, _tok, _dom, _eid, _g| {
+            if uid == "uid-aaa" {
+                Err("目录接口 HTTP 403: body 摘要: forbidden".into())
+            } else {
+                Ok(5)
+            }
+        });
+        assert!(out.is_ok());
+        let pool = crate::store::docs::wb_pool_load(&crate::store::db(&st.data_dir));
+        let aaa = pool["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "wb-aaa")
+            .unwrap();
+        assert_eq!(aaa["needs_relogin"], serde_json::json!(true));
+        assert!(
+            aaa["relogin_reason"].as_str().unwrap().contains("HTTP 403"),
+            "reason 应含真实状态码 403: {}",
+            aaa["relogin_reason"]
+        );
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// 交叉判定跨档隔离（issue #298 审查修复②）：混合池下国际档账号先同步成功
+    /// 收口时，此前 CN 账号的 401 不得被国际档的成功「交叉确认」误标死号——
+    /// 上游域名不同，mark_needs_relogin 置位后需重新登录不可逆，误杀代价高。
+    /// 同档交叉回写行为由 first_account_401_falls_through_and_marks_badge 覆盖
+    #[test]
+    fn cross_confirm_isolated_by_region() {
+        let st = tmp_state("region-iso");
+        seed_pool(&st, &[("wb-cn1", "uid-cn1"), ("wb-intl", "uid-intl")]);
+        let mut intl = acct("wb-intl", "国际号", false);
+        intl.domain = "www.workbuddy.ai".into();
+        intl.global_region = true;
+        let accounts = vec![acct("wb-cn1", "CN死号", false), intl];
+        let out = wb_catalog_sync_impl_inner(&st, &accounts, |_dir, uid, _tok, _dom, _eid, global| {
+            if uid == "uid-cn1" {
+                Err("目录接口 HTTP 401: body 摘要: x".into())
+            } else {
+                assert!(global, "国际档应走 global 分支");
+                Ok(3) // 国际档成功收口——若跨档不隔离，CN 死号会被此处误标
+            }
+        });
+        assert!(out.is_ok());
+        let pool = crate::store::docs::wb_pool_load(&crate::store::db(&st.data_dir));
+        let cn1 = pool["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == serde_json::json!("wb-cn1"))
+            .unwrap();
+        assert_eq!(cn1["needs_relogin"], serde_json::json!(false),
+            "国际档成功不得交叉确认 CN 账号失效（跨档隔离）");
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+}
+
 
 /// 列出 wb_model_catalog.json 中的 WB 模型（Buddy API 服务页展示模型 id/倍率/档位）
 #[tauri::command]

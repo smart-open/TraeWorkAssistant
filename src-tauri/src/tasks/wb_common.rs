@@ -836,11 +836,9 @@ pub fn refresh_fail_msg(code: u16, resp: ureq::Response, fallback: &str) -> Stri
     }
 }
 
-/// 调 plugin refresh 端点（X-Refresh-Token 仅允许出现在此端点）。
-/// 成功返回新 Creds（expires 字段按 expiresIn/refreshExpiresIn 秒数回填）。
-pub fn refresh_token_once(agent: &ureq::Agent, creds: &Creds) -> Option<Creds> {
-    refresh_token_once_ex(agent, creds).0
-}
+// refresh_token_once（refresh_token_once_ex 的丢弃失败原因封装）已随 issue #298
+// P1-2 移除：ensure_fresh 改消费失败分类以置位 needs_relogin，全仓再无「只看成功
+// 与否」的调用点——保留该封装会诱导新调用点绕过失败分类（回到缺口 1 形态）
 
 /// expiresIn/refreshExpiresIn 秒数宽容解析（docker 审查第五/六轮收敛）：
 /// 数字或数字字符串；仅接受 0 < s < 10 年——负值/0 会算出过去时刻/立即过期的
@@ -958,6 +956,44 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
             &format!("账号 {acct_id}：{reason}。请重新扫码登录，签到与网关取号已跳过该账号"),
         );
     }
+}
+
+// ── 近期 401 时间表（issue #298 P2/P3 共享基座）────────────────────────────
+
+/// 近期 401 观察窗口（秒）：网关 chat / 积分链路每见 401 记一笔；窗口内的账号
+/// 视为「凭证可疑」，绕过惰性续期门强制探活一次（刷新成功即自愈或判死）
+pub const WB_401_PROBE_WINDOW_SECS: i64 = 6 * 3600;
+
+static RECENT_WB_401: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, i64>>,
+> = std::sync::OnceLock::new();
+
+fn recent_401_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    RECENT_WB_401.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 网关/积分链路观测到该账号 401 时记一笔（时间戳；重复记录覆盖为最新）
+pub fn note_wb_401(acct_id: &str) {
+    let mut guard = recent_401_map().lock().unwrap_or_else(|e| e.into_inner());
+    let now = chrono::Utc::now().timestamp();
+    guard.retain(|_, ts| now - *ts < WB_401_PROBE_WINDOW_SECS * 4);
+    guard.insert(acct_id.to_string(), now);
+}
+
+/// 该账号窗口内是否出现过 401（凭证可疑 → 惰性门放行探活，issue #298 P3）
+pub fn recent_wb_401(acct_id: &str) -> bool {
+    let guard = recent_401_map().lock().unwrap_or_else(|e| e.into_inner());
+    let now = chrono::Utc::now().timestamp();
+    guard
+        .get(acct_id)
+        .map(|ts| now - *ts < WB_401_PROBE_WINDOW_SECS)
+        .unwrap_or(false)
+}
+
+/// 观测到该账号恢复可用（2xx / 刷新成功）时清除可疑标记
+pub fn clear_wb_401(acct_id: &str) {
+    let mut guard = recent_401_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(acct_id);
 }
 
 // ── 本地 quota 端口发现兜底（T5.8/F-21）────────────────────────────────────
@@ -1141,7 +1177,10 @@ pub fn ensure_fresh(
     if let Some(exp) = creds.expires_at_ms {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let remain_h = (exp - now_ms) as f64 / 3_600_000.0;
-        if remain_h > lazy_hours as f64 {
+        // issue #298 P3 探活旁路：近期（WB_401_PROBE_WINDOW_SECS 内）观测到 401 的
+        // 账号不受惰性门限制——AT 剩余有效期再充足也可能是已被上游吊销的旧 token，
+        // 必须真发一次刷新（成功=自愈并清标记；失败=凭证级则置位 needs_relogin）
+        if remain_h > lazy_hours as f64 && !recent_wb_401(acct_id) {
             return (creds, false, "fresh");
         }
         if remain_h < 0.0 && creds.refresh_token.is_empty() {
@@ -1166,16 +1205,41 @@ pub fn ensure_fresh(
     if let Some(exp) = creds.expires_at_ms {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let remain_h = (exp - now_ms) as f64 / 3_600_000.0;
-        if remain_h > lazy_hours as f64 {
+        if remain_h > lazy_hours as f64 && !recent_wb_401(acct_id) {
             return (creds, false, "fresh");
         }
         if remain_h < 0.0 && creds.refresh_token.is_empty() {
             return (creds, false, "expired_needs_relogin");
         }
     }
-    if let Some(new) = refresh_token_once(agent, &creds) {
+    // issue #298 P1-2：改带失败原因版本——凭证级刷新失败在此直接置位 needs_relogin。
+    // 此前失败一律折叠为 "refresh_failed" 只落返回值，WB 全线唯一置位链在签到链
+    //（wb_checkin），签到关闭的部署（纯服务端网关）账号被吊销后 needs_relogin
+    // 永远为 false、界面无任何标识（issue #298 缺口 1）。
+    // 置位口径（审查修正 B）：Auth = refresh 端点 4xx 明确拒绝（真实凭证证据）；
+    // NoRefreshToken 仅在近期有 401 观测（recent_wb_401）时置位——对齐签到链
+    //「已 401 + 无 RT」口径。lazy 到期/探活旁路把「AT 未过期且无 RT」的账号送进
+    // 刷新段时并无 401 证据，若置位会把还有 ≤24h 生命且仅缺 RT 副本的健康账号
+    // 永久误杀（AT 仍可用）；只返回 refresh_failed 保留重试。瞬态失败
+    //（Network/BadResponse/Busy）一律不误标
+    let (new, fail, detail) = refresh_token_once_ex(agent, &creds);
+    if let Some(new) = new {
+        clear_wb_401(acct_id);
         let _ = save_token_store(state, acct_id, &new);
         return (new, true, "refreshed");
+    }
+    if matches!(fail, RefreshFail::Auth)
+        || (matches!(fail, RefreshFail::NoRefreshToken) && recent_wb_401(acct_id))
+    {
+        let mut reason = if matches!(fail, RefreshFail::Auth) {
+            "兜底续期刷新被上游拒绝（凭证级失效），需重新登录".to_string()
+        } else {
+            "网关观测到 401 且无 refreshToken（不可自愈），需重新登录".to_string()
+        };
+        if let Some(d) = detail.as_deref() {
+            reason.push_str(&format!("；上游: {d}（{}）", refresh_fail_hint(d)));
+        }
+        mark_needs_relogin(state, acct_id, &reason);
     }
     (creds, false, "refresh_failed")
 }
@@ -1345,6 +1409,22 @@ pub fn refresh_token_once_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== 近期 401 时间表（issue #298 P3） ====================
+
+    #[test]
+    fn recent_401_tracker_roundtrip_and_isolation() {
+        let a = "wb-test-401-a";
+        let b = "wb-test-401-b";
+        clear_wb_401(a);
+        clear_wb_401(b);
+        assert!(!recent_wb_401(a), "未记账时不可疑");
+        note_wb_401(a);
+        assert!(recent_wb_401(a), "记账后窗口内视为凭证可疑（惰性门放行探活）");
+        assert!(!recent_wb_401(b), "按账号隔离，不串扰其他账号");
+        clear_wb_401(a);
+        assert!(!recent_wb_401(a), "恢复可用（2xx/刷新成功）后清除标记");
+    }
 
     // ==================== 客户端指纹伪装（issue #48） ====================
 

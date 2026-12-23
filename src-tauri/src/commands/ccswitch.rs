@@ -345,6 +345,7 @@ fn ensure_ccswitch_key(data_dir: &std::path::Path) -> Result<String, String> {
         schedule_mode: String::new(),
         dedicated_account: String::new(),
         bind_pool: String::new(),
+        bind_pool_strict: false,
         daily_stats: Vec::new(),
         allowed_groups: Vec::new(),
         allowed_tags: Vec::new(),

@@ -79,12 +79,15 @@ export default function ApiKeysManager({
   const [listOrgPreview, setListOrgPreview] = useState<Record<string, Record<string, number>>>({});
   // issue #25 资源池绑定："" = 跟随全局调度 | "trae" | "buddy" | "buddy-ai" | "qoder"
   const [editBindPool, setEditBindPool] = useState('');
+  // 只调度所选池（默认 false = 优先走所选池，异常可回退）；仅绑定池时有意义
+  const [editBindStrict, setEditBindStrict] = useState(false);
   // issue #30：打开弹框时的原始白名单/专一值（未归一）。保存时若用户未改动勾选
   // （归一化后等价），写回原值——旧裸 uid 数据保持旧语义，避免「仅打开保存一次」
   // 就把 trae 侧从「不限」静默升级为「排除」（混合白名单零条目池 = 排除）
   const editOrigRef = useRef<{ allowed: string[]; dedicated: string }>({ allowed: [], dedicated: '' });
   // 新增 Key 时的资源池选择（issue #25）
   const [newBindPool, setNewBindPool] = useState('');
+  const [newBindStrict, setNewBindStrict] = useState(false);
   const [deleteForKey, setDeleteForKey] = useState<ApiKeyEntry | null>(null);
   // F8：关闭鉴权二次确认（全局安全开关，误触即放行所有无 Key 请求；重新开启不确认）
   const [authConfirmOpen, setAuthConfirmOpen] = useState(false);
@@ -179,9 +182,11 @@ export default function ApiKeysManager({
       toast('error', 'Key 值与现有条目重复');
       return;
     }
-    // 新增 Key 的资源池选择：选中池所属应用被隐藏时回落全局（新增不选隐藏池）
+    // 新增 Key 的资源池选择：选中池所属应用被隐藏时回落全局（新增不选隐藏池），
+    // 回落全局时 strict 一并强制 false（只调度所选池仅绑定池时有意义）
     const effNewBindPool =
       newBindPool === '' || isPoolVisible(settings, newBindPool) ? newBindPool : '';
+    const effNewBindStrict = effNewBindPool !== '' && newBindStrict;
     const entry: ApiKeyEntry = {
       id: crypto.randomUUID(),
       name,
@@ -195,6 +200,7 @@ export default function ApiKeysManager({
       schedule_mode: 'expire_first',
       dedicated_account: '',
       bind_pool: effNewBindPool,
+      bind_pool_strict: effNewBindStrict,
       allowed_groups: [],
       allowed_tags: [],
       daily_stats: [],
@@ -205,6 +211,7 @@ export default function ApiKeysManager({
       setNewKeyName('');
       setNewKeyLimit(0);
       setNewBindPool('');
+      setNewBindStrict(false);
       generateKeyValue();
     }
   };
@@ -237,6 +244,7 @@ export default function ApiKeysManager({
     setEditMode(k.schedule_mode || 'expire_first');
     setEditDedicated(norm(k.dedicated_account || ''));
     setEditBindPool(k.bind_pool || '');
+    setEditBindStrict(!!k.bind_pool_strict);
     setEditGroups(new Set(k.allowed_groups ?? []));
     setEditTags(new Set(k.allowed_tags ?? []));
     // 共享分组/标签候选（全局一份；含各池成员计数）
@@ -312,6 +320,7 @@ export default function ApiKeysManager({
             dedicated_account:
               editMode === 'dedicated' ? (dedicatedChanged ? editDedicated : editOrigRef.current.dedicated) : '',
             bind_pool: editBindPool,
+            bind_pool_strict: editBindPool !== '' && editBindStrict,
             allowed_groups: [...editGroups],
             allowed_tags: [...editTags],
           }
@@ -583,6 +592,8 @@ export default function ApiKeysManager({
   const switchBindPool = (p: string) => {
     if (p === editBindPool) return;
     setEditBindPool(p);
+    // 切回全局时 strict 失去意义，自动置 false（开关在全局态不可勾选）
+    if (p === '') setEditBindStrict(false);
     // 切换池清空已勾选账号与专一账号（uid 体系不同）
     setEditAllowed(new Set());
     setEditDedicated('');
@@ -670,6 +681,21 @@ export default function ApiKeysManager({
                 {p.label}
               </button>
             ))}
+            <label
+              className="mt-1 flex items-center gap-1.5 text-xs"
+              title={newBindPool === '' ? '全局调度无池绑定，此开关不可用' : '勾选后仅调度所选池，绑定池不可用即报错不回退'}
+            >
+              <input
+                type="checkbox"
+                className="accent-indigo-500"
+                checked={newBindPool !== '' && newBindStrict}
+                disabled={newBindPool === ''}
+                onChange={(e) => setNewBindStrict(e.target.checked)}
+              />
+              <span className={newBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
+                只调度所选池（默认优先走所选池）
+              </span>
+            </label>
           </div>
         </div>
         <button
@@ -789,6 +815,10 @@ export default function ApiKeysManager({
                       {k.bind_pool === 'codearts' && <Badge tone="cyan" className="ml-1">CodeArts 池</Badge>}
                       {/* issue #269：绑定自定义上游池徽标（此前缺失，绑定成功不可见） */}
                       {k.bind_pool === 'custom' && <Badge tone="blue" className="ml-1">自定义上游池</Badge>}
+                      {/* 只调度所选池徽标：绑定池 + strict，提示该 Key 不跨池回退 */}
+                      {k.bind_pool !== '' && k.bind_pool_strict && (
+                        <Badge tone="red" className="ml-1" title="只调度所选池：绑定池不可用即报错，不跨池回退">仅此池</Badge>
+                      )}
                       {/* 审查问题8（对齐 Qoder 上游未启用同口径）：绑定 custom 池但
                           自定义上游全部停用 → 取号必失败，警告徽标提示 */}
                       {k.bind_pool === 'custom' && customModels.length > 0 && !customModels.some((m) => m.enabled) && (
@@ -950,6 +980,22 @@ export default function ApiKeysManager({
                 </button>
               ))}
             </div>
+            {/* 只调度所选池（默认优先走所选池）：仅绑定池时可勾选，跟随全局调度禁用 */}
+            <label
+              className="mt-2 flex items-center gap-1.5 text-xs"
+              title={editBindPool === '' ? '跟随全局调度，无池绑定，此开关不可用' : '勾选后仅调度所选池，绑定池不可用即报错不回退'}
+            >
+              <input
+                type="checkbox"
+                className="accent-indigo-500"
+                checked={editBindPool !== '' && editBindStrict}
+                disabled={editBindPool === ''}
+                onChange={(e) => setEditBindStrict(e.target.checked)}
+              />
+              <span className={editBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
+                只调度所选池（默认优先走所选池）
+              </span>
+            </label>
             {/* §5.3：绑定 Qoder 池但上游未启用 → 弹框内即时提示 */}
             {editBindPool === 'qoder' && qoderEnabled === false && (
               <p className="mt-1.5 text-xs text-amber-500">

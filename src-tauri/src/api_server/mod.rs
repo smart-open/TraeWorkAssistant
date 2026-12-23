@@ -171,6 +171,12 @@ pub struct ApiSharedState {
     /// 入参 user_id，内部走 refresh_jwt_impl 全防护链路强制刷新并持久化。
     /// None（单测/降级构造）时 401 维持原「note_error + 换号」语义
     pub trae_jwt_refresh: Option<std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
+    /// WB 网关 401 升级置位回调（issue #298 P2；网关层无 AppState 引用，由启动方注入，
+    /// 对齐 trae_jwt_refresh/codearts_identity 注入模式）：入参 (acct_id, reason)。
+    /// 同一账号连续 401 且同池交叉判定命中（判定细节见 wb_route::note_wb_chat_401）
+    /// 时调用——内部走 wb_common::mark_needs_relogin（落库 + 桌面/渠道告警），
+    /// 让看板徽标与网关取号剔除即时生效。None（单测/未注入）时只计数不置位
+    pub wb_mark_needs_relogin: Option<std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>>,
     /// Trae 池参与调度开关（api_pool.json.trae_enabled，默认开）：关闭后 Trae 目录
     /// 模型不路由 Trae 池（每个资源池管理自己的开关，与 wb_enabled/qoder_enabled 同族）
     pub trae_enabled: std::sync::atomic::AtomicBool,
@@ -297,6 +303,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
         fallback_log_last_ms: Mutex::new(std::collections::HashMap::new()),
         trae_jwt_refresh: None,
+        wb_mark_needs_relogin: None,
         trae_enabled: std::sync::atomic::AtomicBool::new(true),
         qoder_pool: pool::ApiPool::new(),
         qoder_enabled: std::sync::atomic::AtomicBool::new(true),
@@ -1295,6 +1302,7 @@ mod inflight_tests {
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             fallback_log_last_ms: Mutex::new(std::collections::HashMap::new()),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
             trae_enabled: std::sync::atomic::AtomicBool::new(true),
             qoder_pool: pool::ApiPool::new(),
             qoder_enabled: std::sync::atomic::AtomicBool::new(true),

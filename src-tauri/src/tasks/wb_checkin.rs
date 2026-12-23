@@ -1562,6 +1562,16 @@ pub fn run_renew_only(state: &AppState, lazy_hours: i64) -> Value {
         if refreshed {
             sync_pool_expiry(state, &aid, &creds);
         }
+        // issue #298 P1-2：凭证已过期且无 refreshToken = 永久不可自愈态（ensure_fresh
+        // 内无法判断「过期」与本次调用 lazy 语义解耦，由调用方置位）——对齐签到链
+        // NoRefreshToken 口径，落 needs_relogin 让看板徽标与网关取号剔除同步生效
+        if note == "expired_needs_relogin" {
+            wb_common::mark_needs_relogin(
+                state,
+                &aid,
+                "凭证已过期且无 refreshToken（不可自愈），需重新登录",
+            );
+        }
         let mut item = json!({"user_id": aid, "refreshed": refreshed, "note": note});
         if creds.access_token.is_empty() && note != "vault_down" {
             // vault_down（issue #153 修复 2）不得被覆写为 no_credential——

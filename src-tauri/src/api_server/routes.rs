@@ -816,8 +816,13 @@ pub(crate) fn no_healthy_detail_with_model(
     // 拼进 503 响应体/日志，最小暴露面
     let name = if name.is_empty() { "unnamed" } else { name.as_str() };
     let bind = rk.bind_pool().unwrap_or("-");
+    let strict = if rk.bind_pool_strict && rk.bind_pool().is_some() {
+        " strict=no-fallback"
+    } else {
+        ""
+    };
     match rk.pool_constraints(pool.as_str()) {
-        None => format!("{base} key={name} bind={bind} constraint=none"),
+        None => format!("{base} key={name} bind={bind}{strict} constraint=none"),
         Some(c) => {
             let (_, healthy_scope) = pool_ref.selectable_stats_in(c.allowed.as_ref(), false);
             let wl = match &c.allowed {
@@ -879,7 +884,7 @@ pub(crate) fn no_healthy_detail_with_model(
                 String::new()
             };
             format!(
-                "{base} key={name} bind={bind} whitelist={wl} dedicated={ded} healthy_in_scope={healthy_scope}{hint}"
+                "{base} key={name} bind={bind}{strict} whitelist={wl} dedicated={ded} healthy_in_scope={healthy_scope}{hint}"
             )
         }
     }
@@ -1439,6 +1444,19 @@ pub async fn chat_completions(
             )
         }
     };
+    // issue #299：messages 缺失/空数组是调用方结构性错误，本地 400 给可读原因，
+    // 不占上游往返与换号重试（上游对空 messages 也只回语义模糊的 4001）
+    if peek
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .is_none_or(|a| a.is_empty())
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_request: messages must not be empty",
+        );
+    }
     let stream = peek.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let model = peek
         .get("model")
@@ -4629,6 +4647,7 @@ mod tests {
             buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
             trae_enabled: std::sync::atomic::AtomicBool::new(true),
             qoder_pool: super::super::pool::ApiPool::new(),
             qoder_enabled: std::sync::atomic::AtomicBool::new(true),

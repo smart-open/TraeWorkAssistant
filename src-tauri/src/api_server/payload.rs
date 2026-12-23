@@ -708,9 +708,10 @@ pub fn anthropic_to_openai(src: &[u8]) -> Vec<u8> {
                         messages.push(json!({ "role": role, "content": openai_content(text_parts, &image_parts) }));
                     }
                 } else if !tool_calls.is_empty() {
+                    // issue #299：上游对 content:null 恒 4001，空正文统一空串表达
                     let mut m = json!({
                         "role": "assistant",
-                        "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts.join("")) },
+                        "content": if text_parts.is_empty() { json!("") } else { json!(text_parts.join("")) },
                     });
                     m["tool_calls"] = json!(tool_calls);
                     messages.push(m);
@@ -836,6 +837,9 @@ mod tests {
         // tools → OpenAI function 格式
         assert_eq!(out["tools"][0]["type"], "function");
         assert_eq!(out["tools"][0]["function"]["name"], "get_weather");
+        // issue #299：带 tool_calls 的空 assistant 产空串而非 null
+        //（上游对 content:null 恒 4001）
+        assert_eq!(msgs[1]["content"], json!(""));
     }
 
     /// issue #154：image block（base64/url）→ OpenAI image_url；无图消息

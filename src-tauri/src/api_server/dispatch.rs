@@ -1005,6 +1005,9 @@ pub fn resolve_target(
     // 未绑定（""/非法值/无 Key）跟随全局调度，行为与改造前一致
     let key_rk = key_id.and_then(|id| super::api_keys::constraints_for(&state.data_dir, id));
     let bind = key_rk.as_ref().and_then(|rk| rk.bind_pool());
+    // bind_pool_strict（只调度所选池）：候选序仅绑定池（见下方 ④），跨池回退链
+    // 同步禁止——strict 是用户显式配置的硬限制，fallback 开关不得越过它
+    let bind_strict = key_rk.as_ref().is_some_and(|rk| rk.bind_pool_strict && rk.bind_pool().is_some());
     // 绑定 Key 的白名单健康预检（仅绑定池生效）：绑定池内若仅剩白名单外账号，
     // 选池阶段即判不健康走全局 fallback，而非取号阶段才失败。
     // issue #30 混合白名单：未绑定但带池前缀的 Key 同样预检感知（按前缀作用域
@@ -1024,7 +1027,9 @@ pub fn resolve_target(
 
     // ④ 候选序（v4 nodes 链，前移到粘性之前——粘性池必须属于当前有效链）：
     // - 前缀锁定：单池候选（不追加其他池，无跨池回退）
-    // - Key 绑定：绑定序 + POOL_FIXED_ORDER 尾补（issue #25 绑定语义保持不变）
+    // - Key 绑定：绑定序 + POOL_FIXED_ORDER 尾补（issue #25 绑定语义保持不变）；
+    //   bind_pool_strict（只调度所选池）时跳过尾补——候选序仅含绑定池，绑定池
+    //   不可用即走 NoHealthy 显式报错（归因指向绑定池），不跨池回退
     // - 其余：节点链展开——显式节点按链序保位；auto 原位对链上未出现的其余池
     //   按 smart 序兜底；显式空链 ≡ [auto]，缺省走存量映射。除 auto 展开外不再按
     //   POOL_FIXED_ORDER 无条件补尾（issue #239：per_model/显式链严格按链）
@@ -1032,9 +1037,15 @@ pub fn resolve_target(
         vec![p]
     } else if let Some(b) = bind {
         let mut o = bind_pool_order(b);
-        for p in POOL_FIXED_ORDER {
-            if !o.contains(&p) {
-                o.push(p);
+        if bind_strict {
+            // 只调度所选池：绑定序首位的同构兜底位（如 trae→buddy）也属跨池回退，
+            // 截断到绑定池本体——候选序仅含绑定池，绑定池不可用即显式报错
+            o.truncate(1);
+        } else {
+            for p in POOL_FIXED_ORDER {
+                if !o.contains(&p) {
+                    o.push(p);
+                }
             }
         }
         o
@@ -1179,6 +1190,7 @@ pub fn resolve_target(
                     // per_model 配置重复池场景，防链尾回头重试刚失败的胜出池）
                     if policy.fallback
                         && forced_pool.is_none()
+                        && !bind_strict
                         && !matches!(win, Some((TargetPool::Custom, ..)))
                         && !matches!(win, Some((p, ..)) if p == pool)
                         && !chain.iter().any(|c| c.pool == pool)
@@ -1342,8 +1354,14 @@ pub fn resolve_target(
     log_dispatch_exhausted(state, model, key_id, preferred, &pool_reasons);
     Err(DispatchError::NoHealthy(
         // issue #90 修复③a：前缀锁定池不可用时错误指向该池（而非兜底 Trae，
-        // 否则「qoder/xxx 但 qoder 池耗尽」报成 Trae 无健康账号，误导排障）
-        forced_pool.or(preferred).unwrap_or(TargetPool::Trae),
+        // 否则「qoder/xxx 但 qoder 池耗尽」报成 Trae 无健康账号，误导排障）；
+        // strict 绑定同口径：候选序仅绑定池，绑定池无源/不健康时 preferred 可为
+        // None，归因必须指向绑定池（兜底 Trae 会把「buddy strict 池耗尽」报成
+        // Trae 无健康账号，误导排障）
+        forced_pool
+            .or(preferred)
+            .or(if bind_strict { bind.and_then(TargetPool::parse) } else { None })
+            .unwrap_or(TargetPool::Trae),
         Some(pool_reasons.join(",")),
     ))
 }
@@ -1846,6 +1864,7 @@ mod tests {
             buddy_ai_probe_ts_ms: std::sync::atomic::AtomicI64::new(-1),
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
             trae_enabled: AtomicBool::new(true),
             // 遗留调度矩阵测试编码 Buddy/Trae 契约（§9.1）：按「Qoder 未启用」
             // 的部署形态构造；Qoder 参与调度的行为由 qoder 启用态的专属测试覆盖
@@ -1921,6 +1940,23 @@ mod tests {
 
         /// 同上，可指定调度模式与专一账号（trae_pool_constraints 等用例用）
         fn seed_key_cfg(&self, id: &str, bind_pool: &str, allowed: &[&str], mode: &str, dedicated: &str) {
+            self.seed_key_full(id, bind_pool, allowed, mode, dedicated, false)
+        }
+
+        /// bind_pool_strict（只调度所选池）Key 种子
+        fn seed_key_strict(&self, id: &str, bind_pool: &str) {
+            self.seed_key_full(id, bind_pool, &[], "", "", true)
+        }
+
+        fn seed_key_full(
+            &self,
+            id: &str,
+            bind_pool: &str,
+            allowed: &[&str],
+            mode: &str,
+            dedicated: &str,
+            strict: bool,
+        ) {
             let mut file = crate::store::docs::api_keys_load(&crate::store::db(&self.dir));
             file.keys.retain(|k| k.id != id);
             file.keys.push(super::super::api_keys::ApiKeyEntry {
@@ -1936,6 +1972,7 @@ mod tests {
                 schedule_mode: mode.into(),
                 dedicated_account: dedicated.into(),
                 bind_pool: bind_pool.into(),
+                bind_pool_strict: strict,
                 daily_stats: vec![],
                 allowed_groups: vec![],
                 allowed_tags: vec![],
@@ -3750,6 +3787,66 @@ mod tests {
         f.seed_healthy(false);
         f.seed_key("k1", "openai", &[]);
         assert_eq!(f.resolve_key("glm-5.3", "k1").unwrap().pool, TargetPool::Buddy);
+    }
+
+    /// bind_pool_strict（只调度所选池）：绑定池不健康 → 不回退，显式 NoHealthy
+    /// 归因绑定池——即使全局 fallback 开（strict 是用户显式配置的硬限制，越过
+    /// fallback 开关）
+    #[test]
+    fn t36a_bind_strict_no_fallback_on_unhealthy() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(false); // 仅 Buddy 健康，Trae 池耗尽
+        f.seed_key_strict("k1", "trae");
+        assert!(matches!(
+            f.resolve_key("glm-5.3", "k1").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::Trae, _)
+        ));
+    }
+
+    /// strict Key 绑定池健康时正常走绑定池（strict 只收紧回退，不改正向选池）
+    #[test]
+    fn t36b_bind_strict_uses_bound_pool_when_healthy() {
+        let f = fixture(&["glm-5.3"], Some(&["glm-5.3"]), Some(&policy_default()));
+        f.seed_healthy(true);
+        f.seed_key_strict("k1", "trae");
+        assert_eq!(f.resolve_key("glm-5.3", "k1").unwrap().pool, TargetPool::Trae);
+    }
+
+    /// strict 与 D2 偏好非过滤的交互：绑定 trae + 模型仅 Buddy 源 → strict 下
+    /// 不再路由唯一可用池（候选序仅 Trae，Trae 无该模型源 = 显式报错）；
+    /// 同配置非 strict 维持 D2 旧行为（走 Buddy）——语义分界回归
+    #[test]
+    fn t36c_bind_strict_overrides_preference_not_filter() {
+        // 非 strict：D2 旧行为，绑定池无模型源仍走唯一可用池
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.seed_key("k1", "trae", &[]);
+        assert_eq!(f.resolve_key("hy4", "k1").unwrap().pool, TargetPool::Buddy);
+
+        // strict：候选序仅 Trae，无源即报错
+        let f2 = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f2.seed_healthy(false);
+        f2.seed_key_strict("k1", "trae");
+        assert!(matches!(
+            f2.resolve_key("hy4", "k1").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::Trae, _)
+        ));
+    }
+
+    /// strict Key 绑定池无该模型源时 503 归因指向绑定池：bind=buddy strict +
+    /// 透传模型（不属于任何目录 → 仅 Trae 单源，Buddy 无源 → preferred=None）→
+    /// NoHealthy(Buddy) 而非兜底 Trae（误导排障——「buddy strict 池无源」报成
+    /// 「Trae 无健康账号」）
+    #[test]
+    fn t36d_bind_strict_no_source_attributes_bound_pool() {
+        // "zzz-pass" 不在任何目录：Trae 透传单源，Buddy 无源
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        f.seed_healthy(false);
+        f.seed_key_strict("k1", "buddy");
+        assert!(matches!(
+            f.resolve_key("zzz-pass", "k1").unwrap_err(),
+            DispatchError::NoHealthy(TargetPool::Buddy, _)
+        ));
     }
 
     /// routes::trae_pool_constraints 四种作用域（复用本模块 Fixture 构造状态）：
