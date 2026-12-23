@@ -33,6 +33,7 @@ pub mod wb_sse;
 pub mod wb_sticky;
 pub mod wb_toolexec;
 pub mod wb_upstream;
+pub mod trae_images;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -44,9 +45,14 @@ pub use pool::ApiPool;
 /// llm_utils_chat 使用 trae-api-cn.mchost.guru（通用积分 product_id 208）
 pub const AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
 pub const EP_LLM_CHAT: &str = "/api/agent/v3/llm_utils_chat";
+/// cloud_agent 新通道（Trae CN 3.4.x 客户端）：Trae 池出站主端点
+pub const EP_AGENT_TASK: &str = "/api/agent/v3/create_agent_task";
+/// cloud_agent 协议版本：必须 v3 才能命中服务端 prompt 模板
+pub const AGENT_VERSION: &str = "v3";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
-pub const IDE_VERSION: &str = "0.1.50";
-pub const IDE_VERSION_CODE: &str = "20260811";
+/// 对齐 Trae CN 3.4.42 / 20261217 客户端身份头
+pub const IDE_VERSION: &str = "3.4.42";
+pub const IDE_VERSION_CODE: &str = "20261217";
 pub const FUNCTION: &str = "solo_work_lite";
 pub const DEFAULT_MODEL: &str = "deepseek-v4-flash";
 pub const REFERER_BASE: &str = "https://trae-api-cn.mchost.guru";
@@ -962,6 +968,12 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     // 60s 账号短冷却。原兜底 c>=400 → Client 10 分钟冷却会误杀健康账号（12 账号
     // 池遇单模型持续 4054 会被逐步误杀到 no healthy account）；对齐
     // classify_wb_error 的 #212/#151 口径
+    // cloud_agent 请求级错误（issue #277 社区实测方案）：
+    // 8000001 = prompt 渲染失败（模板/字段不合规），5100000 = 不支持的 agent。
+    // 属请求构造问题而非账号健康度 → 不换号、不冷却账号（ErrKind::None）
+    if code == 8000001 || code == 5100000 {
+        return ErrKind::None;
+    }
     if code == 4054 {
         return ErrKind::SoftRate;
     }

@@ -327,6 +327,326 @@ pub fn prepare_llm_chat_body(
     serde_json::to_vec(&obj).unwrap_or_else(|_| src.to_vec())
 }
 
+// ==================== cloud_agent（create_agent_task）请求体 ====================
+// Trae CN 3.4.x 起官方客户端改走 cloud_agent 通道；旧 llm_utils_chat 对新版
+// 账号/请求体普遍返回限流或 4011。以下构造与官方客户端同形的请求体：
+//   - 模型映射 config_name（=模型名）/ model_name（config__dev，Max Mode 用 __max）
+//   - messages 扁平化进 render_context.variables.user_input（cloud_agent 不按
+//     conversation_id 自动保留历史，system/历史/tool 结果由网关侧拼进文本）
+//   - OpenAI tools[] → mcp_tool_list / available_tool_list / mcp_tool_name
+// 返回体直接交 make_upstream_request 发送到 EP_AGENT_TASK。
+pub fn prepare_cloud_agent_body(
+    src: &[u8],
+    default_model: &str,
+    uid: &str,
+    device_id: &str,
+    models: &[super::models_sync::ModelOption],
+    image_ids: &std::collections::HashMap<String, String>,
+    sanitize: bool,
+    templates: &[(String, String)],
+    variant_seed: u64,
+    aggressive: bool,
+) -> Vec<u8> {
+    let aggressive_rules: Vec<(String, String)>;
+    let templates: &[(String, String)] = if aggressive && sanitize {
+        let mut v = templates.to_vec();
+        v.extend(super::wb_payload::aggressive_template_rules());
+        aggressive_rules = v;
+        &aggressive_rules
+    } else {
+        templates
+    };
+    let mut obj: Value = match serde_json::from_slice(src) {
+        Ok(v) => v,
+        Err(_) => return src.to_vec(),
+    };
+    let Some(obj_mut) = obj.as_object_mut() else {
+        return src.to_vec();
+    };
+
+    let model = obj_mut
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_model.to_string());
+    let is_max = obj_mut
+        .get("is_max_mode")
+        .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n == 1)))
+        .unwrap_or(false);
+    let (config_name, base_model_name): (String, String) = match model_config(&model) {
+        Some((c, m)) => (c.to_string(), m.to_string()),
+        None => {
+            let c = model.trim().to_string();
+            (c.clone(), format!("{c}__dev"))
+        }
+    };
+    let model_name = if is_max {
+        base_model_name
+            .strip_suffix("__dev")
+            .map(|s| format!("{s}__max"))
+            .unwrap_or_else(|| base_model_name.clone())
+    } else {
+        base_model_name.clone()
+    };
+    let function = super::models_sync::function_for_model_in(models, &model.to_lowercase());
+
+    // ── 消息扁平化 ──
+    let msgs: Vec<Value> = obj_mut
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let image_refs = super::trae_images::image_refs_from_messages(&msgs);
+    let matched_hashes: std::collections::HashSet<String> = image_refs
+        .iter()
+        .filter(|(h, _)| image_ids.get(h).map_or(false, |id| !id.is_empty()))
+        .map(|(h, _)| h.clone())
+        .collect();
+    let mut systems: Vec<String> = Vec::new();
+    let mut chat_msgs: Vec<&Value> = Vec::new();
+    for m in &msgs {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role == "system" || role == "developer" {
+            let mut t = cloud_content_text(m.get("content"), &matched_hashes);
+            if sanitize {
+                t = sanitize_text(&t, templates, variant_seed);
+            }
+            if !t.is_empty() {
+                systems.push(t);
+            }
+        } else {
+            chat_msgs.push(m);
+        }
+    }
+    let user_input: String = if systems.is_empty()
+        && chat_msgs.len() == 1
+        && chat_msgs[0].get("role").and_then(|r| r.as_str()) == Some("user")
+    {
+        let mut t = cloud_content_text(chat_msgs[0].get("content"), &matched_hashes);
+        if sanitize {
+            t = sanitize_text(&t, templates, variant_seed);
+        }
+        t
+    } else {
+        let last_user = chat_msgs
+            .iter()
+            .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"));
+        let mut sections: Vec<String> = Vec::new();
+        if !systems.is_empty() {
+            sections.push(format!("[System Instructions]\n{}", systems.join("\n")));
+        }
+        let render = |m: &Value| -> String {
+            cloud_message_line(m, sanitize, templates, variant_seed, &matched_hashes)
+        };
+        let hist_end = last_user.unwrap_or(chat_msgs.len());
+        let hist: Vec<String> = chat_msgs[..hist_end].iter().map(|m| render(m)).filter(|s| !s.is_empty()).collect();
+        if !hist.is_empty() {
+            sections.push(format!("[Conversation History]\n{}", hist.join("\n")));
+        }
+        if let Some(pos) = last_user {
+            let cur: Vec<String> = chat_msgs[pos..].iter().map(|m| render(m)).filter(|s| !s.is_empty()).collect();
+            if !cur.is_empty() {
+                sections.push(format!("[Current User Request]\n{}", cur.join("\n")));
+            }
+        }
+        sections.join("\n\n")
+    };
+
+    // ── 工具定义映射 ──
+    let mut mcp_tools: Vec<Value> = Vec::new();
+    let mut available_tool_list: Vec<String> = Vec::new();
+    let mut mcp_names: Vec<String> = Vec::new();
+    if let Some(tools) = obj_mut.get("tools").and_then(|t| t.as_array()) {
+        for t in tools {
+            let f = match t.get("function") {
+                Some(f) if f.is_object() => f,
+                _ => t,
+            };
+            let name = f
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let mut desc = f
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if sanitize {
+                desc = super::wb_payload::apply_template_map_seeded(&desc, templates, variant_seed);
+            }
+            let schema = match f.get("parameters") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                None => "{}".into(),
+            };
+            let full_label = format!("mcp__local__{name}");
+            available_tool_list.push(full_label.clone());
+            mcp_names.push(name.clone());
+            mcp_tools.push(json!({
+                "name": name,
+                "full_label": full_label,
+                "label": name,
+                "description": desc,
+                "input_schema": schema,
+            }));
+        }
+    }
+    let mcp_tool_list = if mcp_tools.is_empty() {
+        json!([])
+    } else {
+        json!([{
+            "server_name": "local",
+            "server_label": "local",
+            "description": "local tools",
+            "tools": mcp_tools,
+        }])
+    };
+    let mcp_tool_name = if mcp_names.is_empty() {
+        json!({})
+    } else {
+        json!({ "local": mcp_names })
+    };
+
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let vars = json!({
+        "user_input": user_input,
+        "date": date,
+        "workspace_path": "",
+    });
+    let vars_str = serde_json::to_string(&vars).unwrap_or_else(|_| "{}".into());
+    let input_id = gen_uuid_like();
+    let mut input_messages: Vec<Value> = vec![json!({ "type": "text", "text_content": user_input })];
+    for (hash, _) in &image_refs {
+        if let Some(id) = image_ids.get(hash) {
+            if !id.is_empty() {
+                input_messages.push(json!({ "type": "image", "image_id": id }));
+            }
+        }
+    }
+    let body = json!({
+        "conversation_id": gen_uuid_like(),
+        "session_id": gen_uuid_like(),
+        "user_id": uid,
+        "agent_type": function,
+        "agent_id": function,
+        "agent_name": function,
+        "config_name": config_name,
+        "model_name": model_name,
+        "function": function,
+        "config_source": 1,
+        "agent_version": super::AGENT_VERSION,
+        "mode_type": 0,
+        "access_type": 1,
+        "device_id": device_id,
+        "ide_version": super::IDE_VERSION,
+        "user_input": {
+            "id": input_id,
+            "messages": input_messages,
+        },
+        "render_context": { "variables": vars_str },
+        "available_tool_list": available_tool_list,
+        "mcp_tool_list": mcp_tool_list,
+        "mcp_tool_name": mcp_tool_name,
+    });
+    serde_json::to_vec(&body).unwrap_or_else(|_| src.to_vec())
+}
+
+/// content（字符串或文本块数组）→ 纯文本；图片降级为文本占位/外链
+fn cloud_content_text(content: Option<&Value>, matched: &std::collections::HashSet<String>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(blocks)) => {
+            let mut parts: Vec<String> = Vec::new();
+            for b in blocks {
+                match b.get("type").and_then(|t| t.as_str()) {
+                    Some("text") | Some("input_text") | Some("output_text") => {
+                        if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                    Some("image_url") | Some("input_image") | Some("image") => {
+                        if let Some(url) = super::trae_images::image_block_url(b) {
+                            let h = super::trae_images::url_hash(&url);
+                            if !matched.contains(&h) {
+                                // 未上传成功的图片保留文本占位；已上传的由 user_input 的 image 分片承载
+                                parts.push("[image]".to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            parts.join("")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 单条消息 → 扁平化文本行（assistant 的 tool_calls 与 tool 结果以文本保留）
+fn cloud_message_line(
+    m: &Value,
+    sanitize: bool,
+    templates: &[(String, String)],
+    seed: u64,
+    matched: &std::collections::HashSet<String>,
+) -> String {
+    let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+    let mut text = cloud_content_text(m.get("content"), matched);
+    if sanitize {
+        text = sanitize_text(&text, templates, seed);
+    }
+    match role {
+        "assistant" => {
+            let mut out = String::new();
+            if !text.is_empty() {
+                out.push_str(&format!("assistant: {text}"));
+            }
+            if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc in tcs {
+                    let name = tc
+                        .pointer("/function/name")
+                        .or_else(|| tc.pointer("/function_call/name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut args = tc
+                        .pointer("/function/arguments")
+                        .or_else(|| tc.pointer("/function_call/arguments"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if sanitize {
+                        args = super::wb_payload::apply_template_map_seeded(&args, templates, seed);
+                    }
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("assistant tool_call name={name} arguments={args}"));
+                }
+            }
+            if out.is_empty() {
+                out.push_str("assistant: (empty)");
+            }
+            out
+        }
+        "tool" | "function" => {
+            let id = m
+                .get("tool_call_id")
+                .or_else(|| m.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            format!("tool result ({id}): {text}")
+        }
+        "user" => format!("user: {text}"),
+        other => format!("{other}: {text}"),
+    }
+}
+
 fn normalize_tool_choice(obj: &mut serde_json::Map<String, Value>) {
     let suppress = |obj: &mut serde_json::Map<String, Value>| {
         obj.remove("tools");

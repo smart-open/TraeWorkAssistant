@@ -43,6 +43,8 @@ impl SoloEvent {
 struct SseState {
     event: String,
     data: String,
+    /// cloud_agent 独立 tool_call 事件序号（跨事件递增；每个事件是一个完整调用）
+    tool_idx: u32,
 }
 
 impl SseState {
@@ -50,6 +52,7 @@ impl SseState {
         Self {
             event: String::new(),
             data: String::new(),
+            tool_idx: 0,
         }
     }
 
@@ -72,8 +75,21 @@ fn scan_line(st: &mut SseState, line: &str) -> Option<SoloEvent> {
             st.reset();
             return None;
         }
-        let ev = parse_solo_line(&st.event, &st.data);
+        let mut ev = parse_solo_line(&st.event, &st.data);
+        let idx = st.tool_idx;
         st.reset();
+        if let Some(e) = ev.as_mut() {
+            if e.event == "tool_call" {
+                if let Some(arr) = e.tool_calls.as_mut().and_then(Value::as_array_mut) {
+                    for call in arr.iter_mut() {
+                        if let Some(o) = call.as_object_mut() {
+                            o.insert("index".into(), json!(idx));
+                        }
+                        st.tool_idx = st.tool_idx.wrapping_add(1);
+                    }
+                }
+            }
+        }
         return ev;
     }
     if let Some(rest) = line.strip_prefix("event:") {
@@ -126,6 +142,55 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
                 }
             }
         }
+        "tool_call" => {
+            // cloud_agent 独立工具调用事件：
+            //   solo_work_lite / solo_agent_lite: tool_name = mcp__local__<name>
+            //   solo_agent: tool_name = run_mcp，arguments 内层 {args,server_name,tool_name}
+            // 统一归一为 OpenAI tool_calls 分片形态（index 由 scan_line 递增分配）
+            let id = obj
+                .get("toolcall_id")
+                .or_else(|| obj.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_name = obj
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_args = match obj.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => serde_json::to_string(v).unwrap_or_default(),
+                None => String::new(),
+            };
+            let (name, args) = if raw_name == "run_mcp" {
+                match serde_json::from_str::<Value>(&raw_args) {
+                    Ok(v) => {
+                        let inner = v
+                            .get("tool_name")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let inner_args = match v.get("args") {
+                            Some(a) => serde_json::to_string(a).unwrap_or_else(|_| "{}".into()),
+                            None => "{}".to_string(),
+                        };
+                        (inner, inner_args)
+                    }
+                    Err(_) => (raw_name.clone(), raw_args.clone()),
+                }
+            } else if let Some(stripped) = raw_name.strip_prefix("mcp__local__") {
+                (stripped.to_string(), raw_args)
+            } else {
+                (raw_name, raw_args)
+            };
+            ev.tool_calls = Some(json!([{
+                "index": 0,
+                "id": id,
+                "type": "function",
+                "function": { "name": name, "arguments": args }
+            }]));
+        }
         "token_usage" => {
             ev.usage = Some(raw.clone());
         }
@@ -146,8 +211,17 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
             ev.finish_reason = if fr == "max_tokens" { "length" } else { fr }.to_string();
         }
         "error" => {
-            ev.error_code = obj.get("code").and_then(|v| v.as_i64());
-            ev.error_message = obj
+            // code 可能为数字或数字字符串；亦兼容 {"error":{"code","message"}} 包装
+            let err_obj = match obj.get("error").and_then(|e| e.as_object()) {
+                Some(e) if !obj.contains_key("code") => e,
+                _ => obj,
+            };
+            let code_val = err_obj.get("code");
+            ev.error_code = code_val.and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            });
+            ev.error_message = err_obj
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -245,7 +319,7 @@ fn stream_convert_src(
         };
         if let Some(ev) = scan_line(&mut st, &line.trim_end()) {
             match ev.event.as_str() {
-                "output" | "thought" => {
+                "output" | "thought" | "tool_call" => {
                     let mut delta = Map::new();
                     if !ev.response.is_empty() {
                         delta.insert("content".into(), json!(ev.response));
@@ -507,7 +581,7 @@ fn stream_convert_text_src(
         };
         if let Some(ev) = scan_line(&mut st, &line.trim_end()) {
             match ev.event.as_str() {
-                "output" | "thought" => {
+                "output" | "thought" | "tool_call" => {
                     if !ev.response.is_empty() {
                         has_content = true;
                         let data = write_chunk(&ev.response, "", &pending_usage);
@@ -744,7 +818,7 @@ fn collect_plain<R: Read + Send>(reader: R) -> PlainCollect {
         };
         if let Some(ev) = scan_line(&mut st, &line.trim_end()) {
             match ev.event.as_str() {
-                "output" | "thought" => {
+                "output" | "thought" | "tool_call" => {
                     out.content.push_str(&ev.response);
                     out.reasoning.push_str(&ev.reasoning);
                     // 审查修复（M6）：非流式聚合补 tool_calls 跨事件合并——此前
@@ -1249,7 +1323,7 @@ fn stream_convert_anthropic_src(
         };
         if let Some(ev) = scan_line(&mut st, &line.trim_end()) {
             match ev.event.as_str() {
-                "output" | "thought" => {
+                "output" | "thought" | "tool_call" => {
                     // 迟到事件守卫（docker 审查 #2）：done 已收口（message_stop 已发）
                     // 后上游仍滴出的 output/thought 会重开 content_block 且永不闭合
                     // ——message_stop 后协议违规，严格客户端挂起/报错。静默忽略
@@ -1520,7 +1594,7 @@ pub fn aggregate_anthropic<R: Read + Send>(
         };
         if let Some(ev) = scan_line(&mut st, &line.trim_end()) {
             match ev.event.as_str() {
-                "output" | "thought" => {
+                "output" | "thought" | "tool_call" => {
                     // thinking 聚合：reasoning_content 以未签名 thinking 块输出
                     //（安全性同流式侧函数注释）；按事件时序追加段，相邻同类合并
                     if !ev.reasoning.is_empty() {
