@@ -41,12 +41,17 @@ pub use api_logger::{ApiLogRecentResult, ApiLogger};
 pub use pool::ApiPool;
 
 /// SOLO 上游常量
-/// llm_utils_chat 使用 trae-api-cn.mchost.guru（通用积分 product_id 208）
+/// cloud_agent 通道：官方 Trae CN 3.4.42 起统一走 create_agent_task
+///（llm_utils_chat 旧通道对新版本客户端返回 4011/429）
 pub const AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
-pub const EP_LLM_CHAT: &str = "/api/agent/v3/llm_utils_chat";
+pub const EP_AGENT_TASK: &str = "/api/agent/v3/create_agent_task";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
-pub const IDE_VERSION: &str = "0.1.50";
-pub const IDE_VERSION_CODE: &str = "20260811";
+/// SOLO 客户端身份：对齐 Trae CN 3.4.42 / 20261217
+///（cloud_agent 通道按客户端版本校验；v3 为当前可用的 cloud agent 协议版本）
+pub const IDE_VERSION: &str = "3.4.42";
+pub const IDE_VERSION_CODE: &str = "20261217";
+/// create_agent_task 协议版本：v3 命中服务端 prompt 模板（v4/v5 当前无模板）
+pub const AGENT_VERSION: &str = "v3";
 pub const FUNCTION: &str = "solo_work_lite";
 pub const DEFAULT_MODEL: &str = "deepseek-v4-flash";
 pub const REFERER_BASE: &str = "https://trae-api-cn.mchost.guru";
@@ -977,6 +982,11 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     }
     // 4001: 模型配置不存在（model config is empty）→ 不冷却账号，是模型问题非账号问题
     if code == 4001 || msg_lower.contains("model config is empty") {
+        return ErrKind::None;
+    }
+    // cloud_agent 请求级错误：prompt 渲染失败（8000001）/ 不支持的 agent（5100000）
+    // 与账号无关，换号无意义且不得冷却健康账号
+    if code == 8000001 || code == 5100000 {
         return ErrKind::None;
     }
     // 积分耗尽（issue #67）：流内 message 短语 → 硬冷却（次日 04:00），

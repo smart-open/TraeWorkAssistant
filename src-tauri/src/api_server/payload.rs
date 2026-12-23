@@ -140,16 +140,76 @@ pub fn sanitize_openai_body(
     obj
 }
 
-/// OpenAI 请求体 → llm_utils_chat 请求体改写
-/// llm_utils_chat 消耗通用积分(product_id 208)
-/// `models` 为同步落库的模型目录（查表定 function，热路径有缓存）
-/// `sanitize`：指纹清洗开关（沿用全局 wb_sanitize，issue #57——Trae 池此前
-/// 从不清洗，客户端 harness 身份句原样透传上游，进入风控名单即全量 11128）
-/// `templates`：热更新的指纹改写规则表（load_templates）
-/// `variant_seed`：多候选改写种子（issue #122 方案 C1，wb_payload::variant_seed
-/// 生成——会话键+请求时间戳绑定请求、attempt 随换号轮换递增）；`aggressive`：
-/// 激进清洗开关（issue #122 方案 C2，空完成换号重试/池级指纹拦截 TTL 内为
-/// true，追加短前缀规则兜未知身份句变体；sanitize 关闭时不生效）
+/// OpenAI content（字符串或 content parts 数组）→ 纯文本
+fn content_to_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                if let Some(s) = p.as_str() {
+                    out.push(s.to_string());
+                    continue;
+                }
+                let typ = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+                if matches!(typ, "text" | "input_text" | "output_text") {
+                    if let Some(s) = p
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .or_else(|| p.get("text_content").and_then(|t| t.as_str()))
+                    {
+                        out.push(s.to_string());
+                    }
+                } else if matches!(typ, "image_url" | "input_image") {
+                    out.push("[image]".to_string());
+                }
+            }
+            out.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 工具参数 schema（对象/字符串）→ JSON 字符串（MCP input_schema 要求字符串）
+fn tool_schema_string(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(Value::Object(_)) | Some(Value::Array(_)) => {
+            serde_json::to_string(v.unwrap()).unwrap_or_else(|_| "{}".into())
+        }
+        _ => "{\"type\":\"object\",\"properties\":{}}".to_string(),
+    }
+}
+
+/// 工具名净化：MCP full_label 形态 mcp__<server>__<tool> 仅允许安全字符；
+/// 原始客户端名保存在 label 字段供响应侧逆映射。
+fn sanitize_tool_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        out.push_str("tool");
+    }
+    out
+}
+
+/// OpenAI 请求体 → cloud_agent create_agent_task 请求体
+///
+/// 2026-12 服务端架构升级：旧 llm_utils_chat 通道对所有模型返回 4011/429，
+/// 官方客户端统一走 /api/agent/v3/create_agent_task（agent_version=v3 命中
+/// 服务端 prompt 模板）。请求体映射要点：
+/// - messages/system/历史/tool 结果扁平化到 render_context.variables.user_input
+///   （服务端按模板渲染 <user_input> 与 system-reminder，variables 为 JSON 字符串）
+/// - OpenAI tools → mcp_tool_list（server_name=local，full_label=mcp__local__<name>）
+///   + available_tool_list + mcp_tool_name；solo_work_lite/solo_agent_lite 直接
+///   暴露 MCP 工具，solo_agent 经 run_mcp 调用（响应侧统一归一）
+/// - config_name/model_name/function/config_source/agent_version/device_id/uid 等
+///   逐账号注入，支持换号重试按账号重建
 pub fn prepare_llm_chat_body(
     src: &[u8],
     default_model: &str,
@@ -182,70 +242,20 @@ pub fn prepare_llm_chat_body(
         None => return src.to_vec(),
     };
 
-    // messages content string → [{type:text, text:...}]
-    if let Some(msgs) = obj_mut.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        for mi in msgs.iter_mut() {
-            if let Some(m) = mi.as_object_mut() {
-                let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("").to_string();
-
-                // assistant tool_calls: function → function_call
-                if role == "assistant" {
-                    if let Some(tcs) = m.get_mut("tool_calls").and_then(|t| t.as_array_mut()) {
-                        // 指纹清洗：function arguments 为 JSON 字符串，仅模板映射
-                        //（此时尚未改名 function → function_call，先清洗再改名）
-                        if sanitize {
-                            for tc in tcs.iter_mut() {
-                                if let Some(Value::String(args)) =
-                                    tc.pointer_mut("/function/arguments")
-                                {
-                                    *args = super::wb_payload::apply_template_map_seeded(
-                                        args, templates, variant_seed,
-                                    );
-                                }
-                            }
-                        }
-                        let kept: Vec<Value> = tcs
-                            .iter_mut()
-                            .filter_map(|tc| {
-                                let tcm = tc.as_object_mut()?;
-                                if let Some(fn_val) = tcm.remove("function") {
-                                    tcm.insert("function_call".into(), fn_val);
-                                }
-                                let has_name = tcm
-                                    .get("function_call")
-                                    .and_then(|fc| fc.get("name"))
-                                    .and_then(|n| n.as_str())
-                                    .map(|s| !s.trim().is_empty())
-                                    .unwrap_or(false);
-                                if has_name { Some(tc.clone()) } else { None }
-                            })
-                            .collect();
-                        if kept.is_empty() {
-                            m.remove("tool_calls");
-                        } else {
-                            *tcs = kept;
-                        }
-                    }
-                }
-
-                // content string → array
-                if let Some(content) = m.get("content") {
-                    if let Some(s) = content.as_str() {
-                        m.insert(
-                            "content".into(),
-                            json!([{ "type": "text", "text": s }]),
-                        );
-                    }
-                }
-                // 指纹清洗：文本块 strip_cc + 模板映射
-                if sanitize {
-                    if let Some(content) = m.get_mut("content") {
-                        sanitize_content(content, templates, variant_seed);
-                    }
-                }
-            }
+    let wash = |s: &str| -> String {
+        if sanitize {
+            sanitize_text(s, templates, variant_seed)
+        } else {
+            s.to_string()
         }
-    }
+    };
+    let wash_desc = |s: &str| -> String {
+        if sanitize {
+            super::wb_payload::apply_template_map_seeded(s, templates, variant_seed)
+        } else {
+            s.to_string()
+        }
+    };
 
     // model → config_name + model_name (大小写不敏感，规范化为 Trae 客户端使用的标准名称)
     let model = obj_mut
@@ -254,163 +264,341 @@ pub fn prepare_llm_chat_body(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| default_model.to_string());
-    let (config_name, model_name): (std::borrow::Cow<str>, std::borrow::Cow<str>) =
-        match model_config(&model) {
-            Some((c, m)) => (c.into(), m.into()),
-            None => {
-                // 未收录模型（官方新上架等）原样透传：实证规律
-                // model_name = config_name__dev（solo_agent/solo_work_lite 位均成立，
-                // 仅 deepseek-v4.1-flash 例外且已有显式映射）
-                let c = model.trim();
-                (c.into(), format!("{c}__dev").into())
-            }
-        };
-
-    // normalize tool_choice and tools (reuse existing logic)
-    normalize_tool_choice(obj_mut);
-    normalize_tools(obj_mut);
-
-    // 指纹清洗：工具描述仅模板映射（客户端 harness 常在工具描述注入身份痕迹）
-    if sanitize {
-        if let Some(tools) = obj_mut.get_mut("tools").and_then(|t| t.as_array_mut()) {
-            for tool in tools.iter_mut() {
-                if let Some(Value::String(desc)) =
-                    tool.pointer_mut("/function/description")
-                {
-                    *desc = super::wb_payload::apply_template_map_seeded(
-                        desc, templates, variant_seed,
-                    );
-                }
-            }
+    let (config_name, model_name_base): (String, String) = match model_config(&model) {
+        Some((c, m)) => (c.to_string(), m.to_string()),
+        None => {
+            // 未收录模型（官方新上架等）原样透传：实证规律 model_name = config_name__dev
+            let c = model.trim().to_string();
+            (c.clone(), format!("{c}__dev"))
         }
-    }
-
-    // 添加 llm_utils_chat 必需字段
-    obj_mut.insert("config_name".into(), json!(config_name));
-    obj_mut.insert("model_name".into(), json!(model_name));
-    obj_mut.insert("stream".into(), json!(true));
-    // 部分客户端内置模型仅在 solo_agent 下可用（实测），按模型分发 function：
-    // 同步落库的来源视图优先（官方新上架免改代码），表内无视图时回退硬编码
-    let function = super::models_sync::function_for_model_in(models, &model.to_lowercase());
-    obj_mut.insert("function".into(), json!(function));
-    // max_tokens：尊重客户端显式值（含 Anthropic max_tokens 透传，P2 修复），
-    // 缺省兜底 4096（上游必需字段）
-    let max_tokens = obj_mut
-        .get("max_tokens")
-        .or_else(|| obj_mut.get("max_completion_tokens"))
-        .cloned()
-        .filter(|v| v.as_u64().map_or(false, |n| n > 0))
-        .unwrap_or_else(|| json!(4096));
-    obj_mut.insert("max_tokens".into(), max_tokens);
-    obj_mut.insert("conversation_id".into(), json!(gen_uuid_like()));
-    obj_mut.insert("user_id".into(), json!(uid));
-    obj_mut.insert("session_id".into(), json!(gen_uuid_like()));
-    obj_mut.insert("device_id".into(), json!(device_id));
-    obj_mut.insert("machine_id".into(), json!(machine_id));
-    obj_mut.insert("project_id".into(), json!(gen_uuid_like()));
-    obj_mut.insert("workspace_id".into(), json!("e04cdd"));
-    // prompt_max_tokens：固定 168000（dev 通道实测值，issue #31）。
-    // 2026-09-26 真机实证矩阵（issue #38 复测链路）：
-    //   is_max_mode:true + prompt_max_tokens:168000 → 200 ✅
-    //   is_max_mode:true + 省略该字段              → 4001（上游必填）
-    //   is_max_mode:true + prompt_max_tokens:1M    → 4001（上游拒绝 1M 值）
-    // 1M 兑现已验证：`-max` 通路（注入 is_max_mode:true + 本字段 168000）实测
-    // 180051 prompt_tokens（>168000）HTTP 200——Max Mode 下该字段不钳制实际上下文，
-    // 1M 窗口由上游内部决策，网关侧固定 168000 即可
-    obj_mut.insert("prompt_max_tokens".into(), json!(168_000));
-    obj_mut.insert("mode".into(), json!("FunctionCall"));
-    obj_mut.insert("ide_version".into(), json!(super::IDE_VERSION));
-    obj_mut.insert("ide_version_code".into(), json!(super::IDE_VERSION_CODE));
-    obj_mut.insert("app_id".into(), json!(super::APP_ID));
-    obj_mut.insert("package_type".into(), json!("stable_cn"));
-
-    serde_json::to_vec(&obj).unwrap_or_else(|_| src.to_vec())
-}
-
-fn normalize_tool_choice(obj: &mut serde_json::Map<String, Value>) {
-    let suppress = |obj: &mut serde_json::Map<String, Value>| {
-        obj.remove("tools");
-        obj.remove("functions");
     };
-    let tc = match obj.remove("tool_choice") {
-        Some(v) => v,
-        None => return,
-    };
-    match tc {
-        Value::String(s) => {
-            if s.trim().eq_ignore_ascii_case("none") {
-                suppress(obj);
-            } else {
-                obj.insert("tool_choice".into(), Value::String(s));
-            }
-        }
-        Value::Object(map) => {
-            let typ = map
-                .get("type")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_lowercase())
-                .unwrap_or_default();
-            match typ.as_str() {
-                "none" => suppress(obj),
-                "auto" | "required" => {
-                    obj.insert("tool_choice".into(), Value::String(typ));
-                }
-                "function" => {
-                    let name = map
-                        .get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .or_else(|| map.get("name").and_then(|n| n.as_str()))
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "auto".to_string());
-                    obj.insert("tool_choice".into(), Value::String(name));
-                }
-                _ => {}
-            }
-        }
-        _ => {}
-    }
-}
-
-fn normalize_tools(obj: &mut serde_json::Map<String, Value>) {
-    let raw = match obj.get_mut("tools") {
-        Some(v) => v,
-        None => return,
-    };
-    let list = match raw.as_array_mut() {
-        Some(a) => a,
-        None => return,
-    };
-    if list.is_empty() {
-        obj.remove("tools");
-        return;
-    }
-    let mut out = Vec::new();
-    for item in list.iter_mut() {
-        let t = match item.as_object_mut() {
-            Some(o) => o,
-            None => continue,
-        };
-        let fn_obj = match t.get_mut("function").and_then(|f| f.as_object_mut()) {
-            Some(o) => o,
-            None => continue,
-        };
-        // parameters object → JSON string
-        if let Some(params) = fn_obj.get("parameters") {
-            if params.is_object() {
-                if let Ok(s) = serde_json::to_string(params) {
-                    fn_obj.insert("parameters".into(), Value::String(s));
-                }
-            }
-        }
-        out.push(item.clone());
-    }
-    if out.is_empty() {
-        obj.remove("tools");
+    let is_max = obj_mut
+        .get("is_max_mode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let model_name = if is_max && model_name_base.ends_with("__dev") {
+        format!("{}__max", model_name_base.trim_end_matches("__dev"))
     } else {
-        *raw = Value::Array(out);
+        model_name_base
+    };
+
+    // ==================== tools → mcp_tool_list ====================
+    let tool_choice = obj_mut.get("tool_choice").cloned();
+    let tool_choice_none = match &tool_choice {
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("none"),
+        Some(Value::Object(m)) => m
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|s| s.eq_ignore_ascii_case("none"))
+            .unwrap_or(false),
+        _ => false,
+    };
+    let tool_choice_specific: Option<String> = match &tool_choice {
+        Some(Value::Object(m))
+            if m.get("type")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("function"))
+                .unwrap_or(false) =>
+        {
+            m.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| m.get("name").and_then(Value::as_str))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+        Some(Value::String(s))
+            if !s.eq_ignore_ascii_case("auto")
+                && !s.eq_ignore_ascii_case("required")
+                && !s.eq_ignore_ascii_case("none") =>
+        {
+            Some(s.trim().to_string())
+        }
+        _ => None,
+    };
+    let mut raw_tools: Vec<(String, String, String)> = Vec::new(); // (name, desc, schema)
+    if !tool_choice_none {
+        if let Some(arr) = obj_mut.get("tools").and_then(Value::as_array) {
+            for t in arr {
+                let f = t.get("function").unwrap_or(t);
+                let Some(name) = f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let desc = f
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let schema = tool_schema_string(
+                    f.get("parameters").or_else(|| f.get("input_schema")),
+                );
+                raw_tools.push((name.to_string(), desc, schema));
+            }
+        } else if let Some(arr) = obj_mut.get("functions").and_then(Value::as_array) {
+            for f in arr {
+                let Some(name) = f
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let desc = f
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let schema = tool_schema_string(f.get("parameters"));
+                raw_tools.push((name.to_string(), desc, schema));
+            }
+        }
     }
+    let mut tool_entries: Vec<Value> = Vec::new();
+    let mut available: Vec<String> = Vec::new();
+    let mut mcp_names: Vec<String> = Vec::new();
+    let mut name_to_upstream: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (orig_name, desc, schema) in &raw_tools {
+        if let Some(sel) = &tool_choice_specific {
+            if sel != orig_name {
+                continue;
+            }
+        }
+        let mut base = sanitize_tool_name(orig_name);
+        if used_names.contains(&base) {
+            let mut i = 2usize;
+            loop {
+                let cand = format!("{base}_{i}");
+                if !used_names.contains(&cand) {
+                    base = cand;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        used_names.insert(base.clone());
+        let full_label = format!("mcp__local__{base}");
+        tool_entries.push(json!({
+            "name": base,
+            "full_label": full_label,
+            "label": orig_name,
+            "description": wash_desc(desc),
+            "input_schema": schema,
+        }));
+        available.push(full_label.clone());
+        mcp_names.push(base);
+        name_to_upstream.insert(orig_name.clone(), full_label);
+    }
+
+    // ==================== messages → 扁平化 prompt ====================
+    let mut system_parts: Vec<String> = Vec::new();
+    let mut rendered_msgs: Vec<(String, String)> = Vec::new();
+    let mut last_user_text = String::new();
+    let mut last_user_idx: Option<usize> = None;
+    let mut call_id_to_name: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(msgs) = obj_mut.get("messages").and_then(Value::as_array) {
+        // 先扫描 assistant tool_calls 建 call_id→upstream tool name 映射
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "assistant" {
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let id = tc.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = tc
+                            .pointer("/function/name")
+                            .and_then(Value::as_str)
+                            .or_else(|| tc.pointer("/function_call/name").and_then(Value::as_str))
+                            .unwrap_or("")
+                            .to_string();
+                        if !id.is_empty() && !name.is_empty() {
+                            let mapped = name_to_upstream.get(&name).cloned().unwrap_or(name);
+                            call_id_to_name.insert(id, mapped);
+                        }
+                    }
+                }
+            }
+        }
+        for m in msgs {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            let text = wash(&content_to_text(m.get("content").unwrap_or(&Value::Null)));
+            match role {
+                "system" | "developer" => {
+                    if !text.trim().is_empty() {
+                        system_parts.push(text);
+                    }
+                }
+                "assistant" => {
+                    if !text.trim().is_empty() {
+                        rendered_msgs.push(("Assistant".into(), text));
+                    }
+                    if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                            let name = tc
+                                .pointer("/function/name")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    tc.pointer("/function_call/name").and_then(Value::as_str)
+                                })
+                                .unwrap_or("");
+                            let args = tc
+                                .pointer("/function/arguments")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    tc.pointer("/function_call/arguments").and_then(Value::as_str)
+                                })
+                                .unwrap_or("");
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let mapped = name_to_upstream
+                                .get(name)
+                                .cloned()
+                                .unwrap_or_else(|| name.to_string());
+                            rendered_msgs.push((
+                                "Assistant".into(),
+                                format!("[tool call id={id}] {mapped}({})", wash(args)),
+                            ));
+                        }
+                    }
+                }
+                "tool" | "function" => {
+                    let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                    let name = call_id_to_name
+                        .get(id)
+                        .cloned()
+                        .or_else(|| m.get("name").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    let label = if name.is_empty() {
+                        format!("[Tool result id={id}]")
+                    } else {
+                        format!("[Tool result id={id} name={name}]")
+                    };
+                    rendered_msgs.push((label, text));
+                }
+                "user" => {
+                    rendered_msgs.push(("User".into(), text.clone()));
+                    last_user_text = text;
+                    last_user_idx = Some(rendered_msgs.len() - 1);
+                }
+                _ => {
+                    if !text.trim().is_empty() {
+                        rendered_msgs.push((role.to_string(), text));
+                    }
+                }
+            }
+        }
+    }
+    let prompt = if system_parts.is_empty() && rendered_msgs.len() <= 1 && last_user_idx.is_some()
+    {
+        // 单轮纯对话：保持原始 query，避免给服务端模板增加无关包装
+        last_user_text.clone()
+    } else {
+        let mut out = String::new();
+        if !system_parts.is_empty() {
+            out.push_str("[System Instructions]\n");
+            out.push_str(&system_parts.join("\n\n"));
+            out.push_str("\n\n");
+        }
+        let mut history_lines: Vec<String> = Vec::new();
+        for (i, (role, text)) in rendered_msgs.iter().enumerate() {
+            if Some(i) == last_user_idx || text.trim().is_empty() {
+                continue;
+            }
+            history_lines.push(format!("{role}: {text}"));
+        }
+        if !history_lines.is_empty() {
+            out.push_str("[Conversation History]\n");
+            out.push_str(&history_lines.join("\n"));
+            out.push_str("\n\n");
+        }
+        if last_user_idx.is_some() {
+            out.push_str("[Current User Request]\n");
+            out.push_str(&last_user_text);
+        } else if out.is_empty() {
+            for (_, t) in &rendered_msgs {
+                if !t.is_empty() {
+                    out.push_str(t);
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    };
+    let last_user_for_input = if last_user_idx.is_some() {
+        last_user_text.clone()
+    } else {
+        prompt.clone()
+    };
+
+    // ==================== cloud_agent 请求体 ====================
+    let function = super::models_sync::function_for_model_in(models, &model.to_lowercase());
+    let effort_level = obj_mut
+        .get("reasoning_effort_level")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let variables = json!({
+        "user_input": prompt,
+        "date": date,
+        "workspace_path": "",
+    });
+    let mut out = serde_json::Map::new();
+    out.insert("conversation_id".into(), json!(gen_uuid_like()));
+    out.insert("session_id".into(), json!(gen_uuid_like()));
+    out.insert("user_id".into(), json!(uid));
+    out.insert("agent_type".into(), json!(function));
+    out.insert("agent_id".into(), json!(function));
+    out.insert("agent_name".into(), json!(function));
+    out.insert("config_name".into(), json!(config_name));
+    out.insert("model_name".into(), json!(model_name));
+    out.insert("function".into(), json!(function));
+    out.insert("config_source".into(), json!(1));
+    out.insert("agent_version".into(), json!(super::AGENT_VERSION));
+    out.insert("mode_type".into(), json!(0));
+    out.insert("access_type".into(), json!(1));
+    out.insert("device_id".into(), json!(device_id));
+    out.insert("ide_version".into(), json!(super::IDE_VERSION));
+    out.insert(
+        "user_input".into(),
+        json!({
+            "id": gen_uuid_like(),
+            "messages": [{"type": "text", "text_content": last_user_for_input}],
+        }),
+    );
+    out.insert(
+        "render_context".into(),
+        json!({"variables": variables.to_string()}),
+    );
+    out.insert("available_tool_list".into(), json!(available));
+    if !tool_entries.is_empty() {
+        out.insert(
+            "mcp_tool_list".into(),
+            json!([{
+                "server_name": "local",
+                "server_label": "local",
+                "description": "Client-provided tools",
+                "tools": tool_entries,
+            }]),
+        );
+        out.insert("mcp_tool_name".into(), json!({"local": mcp_names}));
+    }
+    if let Some(e) = effort_level {
+        if !e.is_empty() {
+            out.insert("reasoning_effort_level".into(), json!(e));
+        }
+    }
+    // machine_id 暂未在 cloud_agent 请求体中使用（保留参数兼容既有调用）
+    let _ = machine_id;
+    serde_json::to_vec(&Value::Object(out)).unwrap_or_else(|_| src.to_vec())
 }
 
 // ==================== Anthropic 协议输入（F-39：+Anthropic 适配） ====================
@@ -933,16 +1121,15 @@ mod tests {
             .unwrap();
             out
         };
-        // dev 请求：168000
+        // cloud_agent：Max Mode 通过 model_name __dev→__max 表达（协议无 is_max_mode 字段）
         let dev = mk(Value::Null);
-        assert_eq!(dev["prompt_max_tokens"], 168_000);
-        // Max Mode（布尔 true / 数值 1）：字段保留到上游，prompt_max_tokens 不变
+        assert_eq!(dev["model_name"], "glm-5.3__dev");
+        assert_eq!(dev["agent_version"], "v3");
         let max = mk(json!(true));
-        assert_eq!(max["prompt_max_tokens"], 168_000);
-        assert_eq!(max["is_max_mode"], true);
+        assert_eq!(max["model_name"], "glm-5.3__max");
+        // 非布尔 legacy 值不触发 max 切换
         let legacy = mk(json!(1));
-        assert_eq!(legacy["prompt_max_tokens"], 168_000);
-        assert_eq!(legacy["is_max_mode"], 1);
+        assert_eq!(legacy["model_name"], "glm-5.3__dev");
     }
 
     /// 指纹清洗（issue #57）：文本块 strip_cc + 模板映射、tool_calls arguments
@@ -976,24 +1163,17 @@ mod tests {
             "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &templates, 0, false,
         ))
         .unwrap();
+        let vars: Value =
+            serde_json::from_str(wash["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let prompt = vars["user_input"].as_str().unwrap();
         // 模板映射：身份句改写
+        assert!(prompt.contains("You are a coding assistant, a generic CLI tool."));
+        // 模板映射：文本块 + assistant tool_call arguments
+        assert!(prompt.contains("see Default branch (you will usually use this with PRs)"));
+        assert!(prompt.contains("Default branch"));
+        // 模板映射：工具描述（mcp_tool_list）
         assert_eq!(
-            wash["messages"][0]["content"][0]["text"],
-            "You are a coding assistant, a generic CLI tool."
-        );
-        // 模板映射：文本块
-        assert_eq!(
-            wash["messages"][1]["content"][0]["text"],
-            "see Default branch (you will usually use this with PRs)"
-        );
-        // 模板映射：function_call arguments（function → function_call 改名后仍命中）
-        assert!(wash["messages"][2]["tool_calls"][0]["function_call"]["arguments"]
-            .as_str()
-            .unwrap()
-            .contains("Default branch"));
-        // 模板映射：工具描述
-        assert_eq!(
-            wash["tools"][0]["function"]["description"],
+            wash["mcp_tool_list"][0]["tools"][0]["description"],
             "Default branch (you will usually use this with PRs)"
         );
 
@@ -1002,9 +1182,13 @@ mod tests {
             "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &templates, 0, false,
         ))
         .unwrap();
+        let raw_vars: Value =
+            serde_json::from_str(raw["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let raw_prompt = raw_vars["user_input"].as_str().unwrap();
+        assert!(raw_prompt.contains("see Main branch (you will usually use this with PRs)"));
         assert_eq!(
-            raw["messages"][1]["content"][0]["text"],
-            "see Main branch (you will usually use this with PRs)"
+            raw["mcp_tool_list"][0]["tools"][0]["description"],
+            "Main branch (you will usually use this with PRs)"
         );
     }
 
@@ -1023,18 +1207,22 @@ mod tests {
         ))
         .unwrap();
         // 激进规则改写未知变体前缀
-        assert_eq!(
-            on["messages"][0]["content"][0]["text"],
-            "You are a terminal-based assistant tool for coding."
-        );
+        let on_vars: Value =
+            serde_json::from_str(on["render_context"]["variables"].as_str().unwrap()).unwrap();
+        assert!(on_vars["user_input"]
+            .as_str()
+            .unwrap()
+            .contains("You are a terminal-based assistant tool for coding."));
         let off: Value = serde_json::from_slice(&prepare_llm_chat_body(
             &body, "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, true,
         ))
         .unwrap();
-        assert_eq!(
-            off["messages"][0]["content"][0]["text"],
-            "You are an interactive CLI tool for coding."
-        );
+        let off_vars: Value =
+            serde_json::from_str(off["render_context"]["variables"].as_str().unwrap()).unwrap();
+        assert!(off_vars["user_input"]
+            .as_str()
+            .unwrap()
+            .contains("You are an interactive CLI tool for coding."));
     }
 
     /// issue #122 缺口1：Trae 池多候选改写按种子稳定选一（同种子可复现）、
@@ -1055,15 +1243,67 @@ mod tests {
                 &body, "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &templates, seed, false,
             ))
             .unwrap();
-            out["messages"][0]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .to_string()
+            let vars: Value =
+                serde_json::from_str(out["render_context"]["variables"].as_str().unwrap())
+                    .unwrap();
+            vars["user_input"].as_str().unwrap().to_string()
         };
         let s0 = pick(0);
         assert_eq!(s0, pick(0)); // 同种子可复现
         assert_ne!(s0, pick(1)); // 跨种子候选变化
-        assert!(s0.starts_with("Candidate "));
+        assert!(s0.contains("Candidate "));
+    }
+
+    /// cloud_agent create_agent_task 请求体：字段映射 / 工具转 MCP / 历史扁平化
+    #[test]
+    fn cloud_agent_body_maps_tools_and_conversation() {
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [
+                {"role": "system", "content": "You are helpful."},
+                {"role": "user", "content": "What is the weather?"},
+                {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Beijing\"}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\":5}"},
+                {"role": "user", "content": "Summarize it."}
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather",
+                "description": "Get weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }}]
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "uid1", "dev1", "mach1", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out["agent_version"], "v3");
+        assert_eq!(out["config_name"], "kimi-k3.2-flash");
+        assert_eq!(out["model_name"], "kimi-k3.2-flash__dev");
+        assert_eq!(out["user_id"], "uid1");
+        assert_eq!(out["device_id"], "dev1");
+        assert_eq!(out["ide_version"], super::super::IDE_VERSION);
+        assert_eq!(out["mcp_tool_list"][0]["server_name"], "local");
+        assert_eq!(
+            out["mcp_tool_list"][0]["tools"][0]["full_label"],
+            "mcp__local__get_weather"
+        );
+        assert!(out["mcp_tool_list"][0]["tools"][0]["input_schema"]
+            .as_str()
+            .unwrap()
+            .contains("city"));
+        assert_eq!(out["available_tool_list"][0], "mcp__local__get_weather");
+        let vars: Value =
+            serde_json::from_str(out["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let prompt = vars["user_input"].as_str().unwrap();
+        assert!(prompt.contains("[System Instructions]"));
+        assert!(prompt.contains("What is the weather?"));
+        assert!(prompt.contains("mcp__local__get_weather"));
+        assert!(prompt.contains("[Tool result id=call_1 name=mcp__local__get_weather]"));
+        assert!(prompt.contains("[Current User Request]\nSummarize it."));
     }
 
     /// sanitize_openai_body（issue #158 P1-1，Qoder 池入口）：工具描述同样仅模板

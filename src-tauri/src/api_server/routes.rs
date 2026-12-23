@@ -24,7 +24,7 @@ use super::wb_route;
 use super::wb_sticky::SessionKey;
 use super::{classify_error, classify_solo_error, streaming_agent, ApiSharedState, ErrKind,
             InflightGuard,
-            AGENT_HOST, APP_ID, EP_LLM_CHAT, IDE_VERSION, IDE_VERSION_CODE, REFERER_BASE};
+            AGENT_HOST, APP_ID, EP_AGENT_TASK, IDE_VERSION, IDE_VERSION_CODE, REFERER_BASE};
 
 // 审查修复（L3）：备案注释——Trae 池轮换上限有意收窄为 3，与 WB/Qoder 池的
 // 全池轮换（while 循环不限次）口径不同系有意为之，非遗漏：Trae 上游建连成本高
@@ -2458,13 +2458,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                 sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
             );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
-            }
+            // 工具别名正向改写（issue #150）：逆映射供响应侧回改；cloud_agent
+            // 形态即使 rules 为空也返回 mcp__local__ 工具名逆映射，故无条件调用
+            let mut tool_alias: Option<std::collections::HashMap<String, String>> =
+                super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
             if sanitize {
@@ -3207,13 +3204,10 @@ async fn run_trae_aggregate_inner(
                 sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
             );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
-            }
+            // 工具别名正向改写（issue #150）：逆映射供响应侧回改；cloud_agent
+            // 形态即使 rules 为空也返回 mcp__local__ 工具名逆映射，故无条件调用
+            let mut tool_alias: Option<std::collections::HashMap<String, String>> =
+                super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
             if sanitize {
@@ -4034,19 +4028,23 @@ fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &st
 
 fn make_upstream_request(
     jwt: &str,
-    _uid: &str,
+    uid: &str,
     device_id: &str,
     machine_id: &str,
     body: &[u8],
 ) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
-    let url = format!("{}{}", AGENT_HOST, EP_LLM_CHAT);
-    let referer = format!("{}{}", REFERER_BASE, EP_LLM_CHAT);
+    let url = format!("{}{}", AGENT_HOST, EP_AGENT_TASK);
+    let referer = format!("{}{}", REFERER_BASE, EP_AGENT_TASK);
     let trace_id = format!(
         "00-{}-{}-01",
         uuid_like_id(),
         uuid_like_id()
     );
     let request_id = format!("req_{}", uuid_like_id());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|_| "0".to_string());
 
     let resp = streaming_agent()
         .post(&url)
@@ -4055,8 +4053,9 @@ fn make_upstream_request(
         .set("accept-encoding", "gzip, deflate, br, zstd")
         .set("user-agent", "TraeClient/TTNet")
         .set("x-ide-token", jwt)
+        .set("x-uid", uid)
         .set("x-app-id", APP_ID)
-        .set("x-app-version", "default")
+        .set("x-app-version", IDE_VERSION)
         .set("x-app-version-code", IDE_VERSION_CODE)
         .set("x-ide-version", IDE_VERSION)
         .set("x-ide-version-code", IDE_VERSION_CODE)
@@ -4069,6 +4068,11 @@ fn make_upstream_request(
         .set("x-os-version", "Windows 11 Home China")
         .set("request-traffic-type", "prod")
         .set("package-type", "stable_cn")
+        .set("x-bridge-transport", "aha")
+        .set("x-harness", "1")
+        .set("x-agent-host-type", "0")
+        .set("x-user-region", "CN")
+        .set("x-requested-at-ms", &now_ms)
         .set("x-lgw-req-sdk-type", "3")
         .set("x-lscbd-aid", "787976")
         .set("x-lscbd-platform", "windows")

@@ -39,10 +39,28 @@ impl SoloEvent {
     }
 }
 
+/// 累积中的 cloud_agent tool_call：上游会把 `arguments` 拆成多条字段级 JSON 片段
+/// （实测长参数按 `{"query":"片段"}` 连续多事件下发，同字段续写需拼接），
+/// 不能把每个片段当完整参数直接下发；按 toolcall_id 累积合并后再转 OpenAI tool_call。
+struct PendingToolCall {
+    id: String,
+    name: String,
+    args: Map<String, Value>,
+    raw: String,
+    used_raw: bool,
+}
+
 /// SSE 跨行状态
 struct SseState {
     event: String,
     data: String,
+    /// 已拼装完成的 tool_call 依次分配 index（OpenAI 流式工具调用需要 index 区分多条）
+    tool_call_idx: usize,
+    pending_tool_calls: Vec<PendingToolCall>,
+    /// scan_line 线性处理行但可能一次产出多个事件（先 flush tool_call 再完成帧）：
+    /// 用内部队列暂存，下一次调用继续吐出，不丢失调用方传入的新行
+    queued_lines: std::collections::VecDeque<String>,
+    queued_events: std::collections::VecDeque<SoloEvent>,
 }
 
 impl SseState {
@@ -50,6 +68,10 @@ impl SseState {
         Self {
             event: String::new(),
             data: String::new(),
+            tool_call_idx: 0,
+            pending_tool_calls: Vec::new(),
+            queued_lines: std::collections::VecDeque::new(),
+            queued_events: std::collections::VecDeque::new(),
         }
     }
 
@@ -59,29 +81,195 @@ impl SseState {
     }
 }
 
+/// 递归合并字段级参数片段：同字段字符串续写拼接（对象递归、数组追加，其余覆盖）
+fn merge_tool_arg_patch(acc: &mut Map<String, Value>, patch: Map<String, Value>) {
+    for (k, v) in patch {
+        match (acc.get_mut(&k), v) {
+            (Some(Value::String(a)), Value::String(b)) => a.push_str(&b),
+            (Some(Value::Object(a)), Value::Object(b)) => merge_tool_arg_patch(a, b),
+            (Some(Value::Array(a)), Value::Array(mut b)) => a.append(&mut b),
+            (_, v) => {
+                acc.insert(k, v);
+            }
+        }
+    }
+}
+
+fn accumulate_tool_call_event(st: &mut SseState, data: &str) {
+    let Ok(raw) = serde_json::from_str::<Value>(data) else { return };
+    let Some(obj) = raw.as_object() else { return };
+    let name = obj.get("tool_name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let id = obj
+        .get("toolcall_id")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let args_val = obj.get("arguments").cloned().unwrap_or(Value::Null);
+    let pos = if !id.is_empty() {
+        st.pending_tool_calls.iter().position(|p| p.id == id)
+    } else if !name.is_empty() {
+        st.pending_tool_calls.iter().rposition(|p| p.name == name)
+    } else if !st.pending_tool_calls.is_empty() {
+        Some(st.pending_tool_calls.len() - 1)
+    } else {
+        None
+    };
+    let idx = match pos {
+        Some(i) => i,
+        None => {
+            st.pending_tool_calls.push(PendingToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                args: Map::new(),
+                raw: String::new(),
+                used_raw: false,
+            });
+            st.pending_tool_calls.len() - 1
+        }
+    };
+    let p = &mut st.pending_tool_calls[idx];
+    if p.id.is_empty() && !id.is_empty() {
+        p.id = id;
+    }
+    if p.name.is_empty() && !name.is_empty() {
+        p.name = name;
+    }
+    match args_val {
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                return;
+            }
+            if p.used_raw {
+                p.raw.push_str(&s);
+                return;
+            }
+            match serde_json::from_str::<Value>(s.trim()) {
+                Ok(Value::Object(patch)) => merge_tool_arg_patch(&mut p.args, patch),
+                _ => {
+                    p.used_raw = true;
+                    p.raw.push_str(&s);
+                }
+            }
+        }
+        Value::Object(patch) => merge_tool_arg_patch(&mut p.args, patch),
+        Value::Null => {}
+        other => {
+            p.used_raw = true;
+            p.raw = other.to_string();
+        }
+    }
+}
+
+/// 把累积的 tool_call 统一转成一条 OpenAI `tool_calls` 事件（多调用 index 递增）
+fn flush_pending_tool_calls(st: &mut SseState) -> Option<SoloEvent> {
+    if st.pending_tool_calls.is_empty() {
+        return None;
+    }
+    let pending = std::mem::take(&mut st.pending_tool_calls);
+    let mut calls = Vec::with_capacity(pending.len());
+    for p in pending {
+        let idx = st.tool_call_idx;
+        st.tool_call_idx += 1;
+        let merged = if p.used_raw && !p.raw.trim().is_empty() {
+            match serde_json::from_str::<Value>(p.raw.trim()) {
+                Ok(Value::Object(m)) => Value::Object(m),
+                _ if !p.args.is_empty() => Value::Object(p.args),
+                _ => Value::String(p.raw),
+            }
+        } else {
+            Value::Object(p.args)
+        };
+        let (name, arguments) = if p.name == "run_mcp" {
+            let inner_name = merged
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let inner_args = merged.get("args").cloned().unwrap_or_else(|| json!({}));
+            (
+                if inner_name.is_empty() { p.name.clone() } else { inner_name },
+                serde_json::to_string(&inner_args).unwrap_or_else(|_| "{}".to_string()),
+            )
+        } else {
+            let stripped = p
+                .name
+                .strip_prefix("mcp__local__")
+                .unwrap_or(&p.name)
+                .to_string();
+            (
+                stripped,
+                serde_json::to_string(&merged).unwrap_or_else(|_| "{}".to_string()),
+            )
+        };
+        calls.push(json!({
+            "index": idx,
+            "id": p.id,
+            "type": "function",
+            "function": { "name": name, "arguments": arguments }
+        }));
+    }
+    let mut ev = SoloEvent::new("output");
+    ev.tool_calls = Some(Value::Array(calls));
+    Some(ev)
+}
+
 /// 行源抽象（P1 修复2）：上游已经 wb_upstream::lines_with_first_byte_timeout
 /// 包装（首字节 10s 超时 → 故障转移）产出的可中断行源。读错误等同 EOF
 /// 终止转换（包装层已把读错误折叠为流结束）；上游停滞期间转换循环可通过
 /// next_timeout 周期性醒来检查客户端断连
 type LineSrc = InterruptibleLines;
 
-/// 处理一行，返回触发的事件（空行时解析并返回）
+/// 处理一行，返回触发的事件（空行时解析并返回）。
+/// cloud_agent tool_call 片段先累积，遇到下一个事件边界再 flush 成完整 tool_calls
+/// 事件并排队，随后再处理该边界事件（一次扫描可能产出多个事件，队列保证行不丢失）。
 fn scan_line(st: &mut SseState, line: &str) -> Option<SoloEvent> {
-    if line.is_empty() {
-        if st.event.is_empty() {
-            st.reset();
-            return None;
+    st.queued_lines.push_back(line.to_string());
+    loop {
+        if let Some(ev) = st.queued_events.pop_front() {
+            return Some(ev);
         }
-        let ev = parse_solo_line(&st.event, &st.data);
-        st.reset();
-        return ev;
+        let Some(line) = st.queued_lines.pop_front() else {
+            return None;
+        };
+        if line.is_empty() {
+            if st.event.is_empty() {
+                st.reset();
+                continue;
+            }
+            let event = std::mem::take(&mut st.event);
+            let data = std::mem::take(&mut st.data);
+            st.reset();
+            if event.trim() == "tool_call" {
+                accumulate_tool_call_event(st, &data);
+                continue;
+            }
+            let cur = parse_solo_line(&event, &data);
+            if event.trim() == "error" {
+                // 错误优先：丢弃未完成的 tool_call 片段，仅下发错误事件
+                st.pending_tool_calls.clear();
+                if let Some(ev) = cur {
+                    st.queued_events.push_back(ev);
+                }
+                continue;
+            }
+            if !st.pending_tool_calls.is_empty() {
+                if let Some(flush) = flush_pending_tool_calls(st) {
+                    st.queued_events.push_back(flush);
+                }
+            }
+            if let Some(ev) = cur {
+                st.queued_events.push_back(ev);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            st.event = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            st.data.push_str(rest);
+        }
     }
-    if let Some(rest) = line.strip_prefix("event:") {
-        st.event = rest.trim().to_string();
-    } else if let Some(rest) = line.strip_prefix("data:") {
-        st.data.push_str(rest);
-    }
-    None
 }
 
 fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
@@ -126,6 +314,9 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
                 }
             }
         }
+        "tool_call" => {
+            // 由 scan_line 累积处理（参数分片拼接后 flush），此处不再单独解析
+        }
         "token_usage" => {
             ev.usage = Some(raw.clone());
         }
@@ -146,8 +337,16 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
             ev.finish_reason = if fr == "max_tokens" { "length" } else { fr }.to_string();
         }
         "error" => {
-            ev.error_code = obj.get("code").and_then(|v| v.as_i64());
-            ev.error_message = obj
+            // code 可能为数字或数字字符串；亦兼容 {"error":{"code","message"}} 包装
+            let err_obj = match obj.get("error").and_then(|e| e.as_object()) {
+                Some(e) if !obj.contains_key("code") => e,
+                _ => obj,
+            };
+            ev.error_code = err_obj.get("code").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            });
+            ev.error_message = err_obj
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -3062,5 +3261,102 @@ mod tests {
         assert!(joined.contains("\"type\":\"tool_use\""), "{joined}");
         assert!(joined.contains("ask_user_question"), "{joined}");
         assert!(!joined.contains("\"ask_user\""), "别名不得残留: {joined}");
+    }
+
+    /// cloud_agent create_agent_task：tool_call 事件归一为 OpenAI tool_calls
+    /// （mcp__local__ 前缀剥离 / run_mcp 解包 / 多工具 index 递增 / finish_reason 升级）
+    #[test]
+    fn cloud_agent_tool_call_events_convert_to_openai_tool_calls() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let input = "event: tool_call\ndata: {\"toolcall_id\":\"call_1\",\"tool_name\":\"mcp__local__get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Beijing\\\"}\"}\n\n\
+                     event: tool_call\ndata: {\"toolcall_id\":\"call_2\",\"tool_name\":\"run_mcp\",\"arguments\":\"{\\\"args\\\":{\\\"q\\\":1},\\\"server_name\\\":\\\"local\\\",\\\"tool_name\\\":\\\"search\\\"}\"}\n\n\
+                     event: turn_completion\ndata: {\"task_completion\":false}\n\n";
+        let (error_info, sent_any, _) = stream_convert_lines(
+            InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
+            tx,
+            "chatcmpl-t",
+            None,
+        );
+        assert_eq!(error_info, None);
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(joined.contains("\"name\":\"get_weather\""), "{joined}");
+        assert!(joined.contains("\"name\":\"search\""), "{joined}");
+        assert!(joined.contains("\"index\":0"), "{joined}");
+        assert!(joined.contains("\"index\":1"), "{joined}");
+        assert!(joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+    }
+
+    /// cloud_agent 长参数 tool_call：上游把 arguments 拆成多条字段级 JSON 片段
+    /// （同字段字符串续写），需按 toolcall_id 累积并合并字段后下发合法 JSON，
+    /// 不能再把每个片段当成独立 tool_call（此前 DSH 报 arguments 非 JSON）。
+    #[test]
+    fn cloud_agent_fragmented_tool_call_arguments_are_merged() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let input = "event: tool_call\ndata: {\"toolcall_id\":\"call_f1\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"description\\\":\\\"Inspect session log\\\"}\"}\n\n\
+                     event: tool_call\ndata: {\"toolcall_id\":\"call_f1\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"description\\\":\\\" for interruptions\\\",\\\"query\\\":\\\"You are\\\"}\"}\n\n\
+                     event: tool_call\ndata: {\"toolcall_id\":\"call_f1\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"query\\\":\\\" working now\\\"}\"}\n\n\
+                     event: turn_completion\ndata: {\"task_completion\":false}\n\n";
+        let (error_info, sent_any, _) = stream_convert_lines(
+            InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
+            tx,
+            "chatcmpl-frag",
+            None,
+        );
+        assert_eq!(error_info, None);
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(joined.contains("\"finish_reason\":\"tool_calls\""), "{joined}");
+        // 找到一个 tool_calls delta 并校验合并后的 arguments
+        let mut found = false;
+        for line in joined.lines() {
+            let Some(data) = line.strip_prefix("data: ") else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            if let Some(tc) = v["choices"][0]["delta"].get("tool_calls") {
+                let arr = tc.as_array().unwrap();
+                assert_eq!(arr.len(), 1, "片段不得拆成多条 tool_calls: {joined}");
+                let args = arr[0]["function"]["arguments"].as_str().unwrap();
+                let parsed: Value = serde_json::from_str(args).expect("合并后 arguments 必须合法 JSON");
+                assert_eq!(parsed["description"], "Inspect session log for interruptions");
+                assert_eq!(parsed["query"], "You are working now");
+                found = true;
+            }
+        }
+        assert!(found, "应产出 tool_calls: {joined}");
+    }
+
+    /// cloud_agent 错误事件：code 兼容数字字符串与 {"error":{code,message}} 包装
+    #[test]
+    fn cloud_agent_error_code_tolerates_string_and_wrapped_shape() {
+        let ev1 = parse_solo_line("error", r#"{"code":"8000001","message":"render failed"}"#)
+            .expect("error event");
+        assert_eq!(ev1.error_code, Some(8000001));
+        assert_eq!(ev1.error_message, "render failed");
+        let ev2 = parse_solo_line(
+            "error",
+            r#"{"error":{"code":"5100000","message":"unsupported agent"}}"#,
+        )
+        .expect("wrapped error event");
+        assert_eq!(ev2.error_code, Some(5100000));
+        assert_eq!(ev2.error_message, "unsupported agent");
+    }
+
+    /// cloud_agent tool_call：toolcall_id 缺失时回退读 id 字段，分片仍能合并
+    #[test]
+    fn cloud_agent_tool_call_falls_back_to_id_field() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let input = "event: tool_call\ndata: {\"id\":\"call_i\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"query\\\":\\\"You are\\\"}\"}\n\n\
+                     event: tool_call\ndata: {\"id\":\"call_i\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"query\\\":\\\" here\\\"}\"}\n\n\
+                     event: turn_completion\ndata: {\"task_completion\":false}\n\n";
+        let (error_info, sent_any, _) = stream_convert_lines(
+            InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
+            tx,
+            "chatcmpl-id",
+            None,
+        );
+        assert_eq!(error_info, None);
+        assert!(sent_any);
+        let joined = collect_events(rx).join("\n");
+        assert!(joined.contains("You are here"), "{joined}");
     }
 }

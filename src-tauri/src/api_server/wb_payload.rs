@@ -780,6 +780,14 @@ pub fn apply_tool_alias_forward_value(
     v: &mut Value,
     rules: &[(String, String)],
 ) -> Option<std::collections::HashMap<String, String>> {
+    // cloud_agent create_agent_task 形态：工具位于 mcp_tool_list[].tools[]，
+    // 别名改写 + 逆映射（full_label / 裸工具名 → 客户端原名）由独立分支处理；
+    // 即使 rules 为空也需返回逆映射（mcp__local__<name> → 客户端原名）。
+    if let Some(obj) = v.as_object_mut() {
+        if obj.contains_key("mcp_tool_list") {
+            return apply_mcp_tool_alias_forward(obj, rules);
+        }
+    }
     if rules.is_empty() {
         return None;
     }
@@ -976,6 +984,129 @@ pub fn apply_tool_alias_forward_value(
         return None;
     }
     Some(reverse)
+}
+
+/// cloud_agent create_agent_task 请求体工具别名改写：
+/// - `mcp_tool_list[].tools[]` 每项：label=客户端原名，name=暴露名，
+///   full_label=mcp__<server>__<暴露名>
+/// - 逆映射同时收录 full_label 与裸暴露名（solo_agent run_mcp 形态回传裸名）
+/// - 同步更新 available_tool_list / mcp_tool_name 中的暴露名
+fn apply_mcp_tool_alias_forward(
+    obj: &mut serde_json::Map<String, Value>,
+    rules: &[(String, String)],
+) -> Option<std::collections::HashMap<String, String>> {
+    let resolve = |name: &str| -> Option<String> {
+        for (from, to) in rules {
+            if to.is_empty() {
+                continue;
+            }
+            if let Some(prefix) = from.strip_suffix('*') {
+                if !prefix.is_empty() {
+                    if let Some(rest) = name.strip_prefix(prefix) {
+                        let alias = format!("{to}{rest}");
+                        if alias != name {
+                            return Some(alias);
+                        }
+                    }
+                }
+            } else if from == name && to != name {
+                return Some(to.clone());
+            }
+        }
+        None
+    };
+    let mut reverse: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut full_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut name_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let servers = obj.get_mut("mcp_tool_list")?.as_array_mut()?;
+    for server in servers.iter_mut() {
+        let Some(server_obj) = server.as_object_mut() else {
+            continue;
+        };
+        let server_label = server_obj
+            .get("server_label")
+            .and_then(Value::as_str)
+            .or_else(|| server_obj.get("server_name").and_then(Value::as_str))
+            .unwrap_or("local")
+            .to_string();
+        let Some(tools) = server_obj.get_mut("tools").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for tool in tools.iter_mut() {
+            let Some(tobj) = tool.as_object_mut() else {
+                continue;
+            };
+            let orig = tobj
+                .get("label")
+                .and_then(Value::as_str)
+                .or_else(|| tobj.get("name").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string();
+            if orig.is_empty() {
+                continue;
+            }
+            let current_name = tobj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let old_full = tobj
+                .get("full_label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let alias = resolve(&orig);
+            let new_name = alias.clone().unwrap_or_else(|| current_name.clone());
+            let new_full = format!("mcp__{server_label}__{new_name}");
+            if alias.is_some() {
+                tobj.insert("name".into(), json!(new_name));
+                tobj.insert("full_label".into(), json!(new_full));
+                record_alias_hit(&orig, &new_name);
+            } else if old_full != new_full {
+                tobj.insert("full_label".into(), json!(new_full));
+            }
+            if !old_full.is_empty() {
+                full_map.insert(old_full, new_full.clone());
+            }
+            if !current_name.is_empty() {
+                name_map.insert(current_name.clone(), new_name.clone());
+            }
+            reverse.insert(new_full, orig.clone());
+            if !new_name.is_empty() {
+                reverse.insert(new_name, orig);
+            }
+        }
+    }
+    if let Some(arr) = obj.get_mut("available_tool_list").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            if let Some(s) = item.as_str() {
+                if let Some(new) = full_map.get(s) {
+                    *item = json!(new);
+                }
+            }
+        }
+    }
+    if let Some(map) = obj.get_mut("mcp_tool_name").and_then(Value::as_object_mut) {
+        for (_, v) in map.iter_mut() {
+            if let Some(arr) = v.as_array_mut() {
+                for item in arr.iter_mut() {
+                    if let Some(s) = item.as_str() {
+                        if let Some(new) = name_map.get(s) {
+                            *item = json!(new);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if reverse.is_empty() {
+        None
+    } else {
+        Some(reverse)
+    }
 }
 
 /// 模板映射命中计数（issue #57 指纹反查）：
