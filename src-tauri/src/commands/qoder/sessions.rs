@@ -157,6 +157,7 @@ pub(crate) fn aggregate_session_rows(
                     cache_write_tokens: 0,
                     preview: a.preview,
                     record_id: String::new(),
+                    ..Default::default()
                 },
             )
         })
@@ -246,6 +247,7 @@ pub fn qoder_sessions_query(
         page_size,
         rows,
         models: models.into_iter().collect(),
+        calls_total: total,
     })
 }
 
@@ -336,6 +338,9 @@ pub fn qoder_session_detail_query(
                 cache_write_tokens: 0,
                 preview: row_preview,
                 record_id,
+                call_count: 1,
+                ts_end: ts,
+                group_id: String::new(),
             });
         }
         Ok(rows)

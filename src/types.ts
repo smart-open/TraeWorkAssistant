@@ -208,6 +208,12 @@ export interface UsageSessionView {
   preview: string;
   /** 轮键（Qoder 展开明细行返回 chat_record_id；会话级行与 Trae/Buddy 为空） */
   record_id?: string;
+  /** 会话内子明细条数（0 = 未知，官网 primary 不返回；展开时懒加载） */
+  call_count?: number;
+  /** 会话最后活动时间（Unix 秒；普通行 = ts） */
+  ts_end?: number;
+  /** 会话聚合组稳定 id（前端展开下钻用；普通行为空） */
+  group_id?: string;
 }
 
 export interface UsageSessionsResult {
@@ -222,6 +228,8 @@ export interface UsageSessionsResult {
   rows: UsageSessionView[];
   /** 区间内出现过的模型清单（筛选下拉用） */
   models: string[];
+  /** 过滤后请求总数（会话口径下 = 会话数） */
+  calls_total?: number;
 }
 
 /** CodeArts 会话明细查询结果（官方每日用量落库；天×账号×模型聚合行模拟会话） */

@@ -58,6 +58,195 @@ fn gen_uuid_like() -> String {
     )
 }
 
+/// 由稳定 key 派生确定性 UUID-like 字符串（无锚点请求兜底会话用）
+fn deterministic_uuid_from_key(key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// 机器注入文本前缀（与网关历史口径一致）：非人工指令，不能作为会话锚点
+const MACHINE_INJECTION_PREFIXES: &[&str] = &[
+    "Time sampled while preparing turn",
+    "REVIEW_POLICY",
+    "Team message from",
+    "Background subagent",
+    "background job",
+    "You are an AI agent built on DeepSeek Harness",
+    "You are repeating the exact same tool call",
+    "Current runtime context.",
+    "Update the session t",
+    "Generate the session t",
+    "Image \"",
+    "Attached image(s) from tool result:",
+];
+
+fn is_machine_injected_text(text: &str) -> bool {
+    let t = text.trim_start();
+    MACHINE_INJECTION_PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
+/// 剥掉客户端注入的 `<system-reminder>` 块与 `<user_input>` 包裹标签
+fn strip_client_reminders(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    loop {
+        let Some(i) = rest.find("<system-reminder") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        match tail.find("</system-reminder>") {
+            Some(end) => rest = &tail[end + "</system-reminder>".len()..],
+            None => break,
+        }
+    }
+    loop {
+        let Some(i) = out.find("<user_input") else { break };
+        let Some(rel) = out[i..].find('>') else { break };
+        out.replace_range(i..i + rel + 1, " ");
+    }
+    out = out.replace("</user_input>", " ");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 提取可作为 cloud_agent `user_input.messages[0].text_content` 的人工文本：
+/// 纯 `<system-reminder>` / `<user_input>` 包装剥离后无正文或机器注入前缀时返回
+/// None（调用方回退到最近一条人工消息），避免上游把注入块前 20 字符当会话标题。
+fn human_input_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned = if trimmed.contains("<system-reminder") || trimmed.starts_with("<user_input") {
+        strip_client_reminders(trimmed)
+    } else {
+        trimmed.to_string()
+    };
+    if cleaned.trim().is_empty() || is_machine_injected_text(&cleaned) {
+        return None;
+    }
+    Some(cleaned)
+}
+
+/// harness 注入块内首条人工消息的 rpcId 归一前缀（历史增长不变）
+fn harness_rpc_identity(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    if !t.starts_with("ENVIRONMENT") || !t.contains("FILTERED_HISTORY") {
+        return None;
+    }
+    let needle = "\"rpcId\"";
+    let at = t.find(needle)? + needle.len();
+    let rest = &t[at..];
+    let after = &rest[rest.find(':')? + 1..];
+    let body = &after[after.find('"')? + 1..];
+    let raw: String = body.chars().take_while(|c| *c != '"').collect();
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(raw.split('-').next().unwrap_or(&raw).chars().take(16).collect())
+}
+
+/// 任务指纹助手：sha256(tag | parts 逐项以 \0 分隔) 前 32 hex
+fn sess_key_hex(tag: &str, parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(tag.as_bytes());
+    for p in parts {
+        hasher.update([0u8]);
+        hasher.update(p.as_bytes());
+    }
+    format!("{:x}", hasher.finalize()).chars().take(32).collect()
+}
+
+/// 由请求体派生 Trae 会话级身份指纹（用于稳定上游 conversation_id）：
+/// P1 显式 conversation_id → P2 harness 注入块 rpcId → P3 首条人工指令文本。
+/// 无锚点请求返回空串，由调用方回退确定性兜底会话。
+fn trae_session_key(obj: &Value, uid: &str, model: &str) -> String {
+    if let Some(cid) = obj
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cid_norm: String = cid.chars().take(128).collect();
+        return sess_key_hex("trae-ctx", &[&cid_norm]);
+    }
+    let Some(msgs) = obj.get("messages").and_then(Value::as_array) else {
+        return String::new();
+    };
+    for m in msgs {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let text = content_to_text(
+            m.get("content").unwrap_or(&Value::Null),
+            &std::collections::HashSet::new(),
+        );
+        if text.trim().is_empty() {
+            continue;
+        }
+        if let Some(identity) = harness_rpc_identity(&text) {
+            return sess_key_hex("trae-ctx", &[&identity]);
+        }
+        let stripped = strip_client_reminders(&text);
+        if stripped.trim().is_empty() || is_machine_injected_text(&stripped) {
+            continue;
+        }
+        let substantial = stripped.chars().filter(|c| !c.is_whitespace()).count() >= 8;
+        return if substantial {
+            sess_key_hex("trae-task", &[uid, &stripped])
+        } else {
+            sess_key_hex("trae-task", &[uid, model, &stripped])
+        };
+    }
+    String::new()
+}
+
+/// 上游 conversation_id 复用窗口（秒）：同一会话身份在滚动窗口内复用同一个
+/// conversation_id，让官网用量 primary_aggregation_id 把同一会话的多轮请求归为
+/// 一个会话。2 小时与本地会话拆段阈值同口径；超时后视作新会话。
+const CONV_REUSE_TTL_SECS: i64 = 7_200;
+
+static CONV_ID_MAP: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (String, i64)>>,
+> = std::sync::OnceLock::new();
+
+/// 按会话身份取稳定的上游 conversation_id（滚动 TTL）；身份为空退化为每请求随机 UUID。
+fn stable_conversation_id(sess_key: &str) -> String {
+    if sess_key.is_empty() {
+        return gen_uuid_like();
+    }
+    let now = chrono::Local::now().timestamp();
+    let mut map = CONV_ID_MAP
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, last_seen)| now.saturating_sub(*last_seen) < CONV_REUSE_TTL_SECS);
+    if let Some((id, last_seen)) = map.get_mut(sess_key) {
+        *last_seen = now;
+        return id.clone();
+    }
+    let id = gen_uuid_like();
+    map.insert(sess_key.to_string(), (id.clone(), now));
+    id
+}
+
 /// 文本指纹清洗（issue #57）：strip_cc + 模板映射（与 WB 管线同一套规则表）；
 /// seed 透传多候选改写选择（issue #122 方案 C1）
 fn sanitize_text(s: &str, templates: &[(String, String)], seed: u64) -> String {
@@ -288,6 +477,14 @@ pub fn prepare_llm_chat_body_ex(
         Ok(v) => v,
         Err(_) => return src.to_vec(),
     };
+    // model 与稳定会话身份先于可变借用计算
+    let model = obj
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_model.to_string());
+    let conv_sess_key = trae_session_key(&obj, uid, &model);
     let obj_mut = match obj.as_object_mut() {
         Some(m) => m,
         None => return src.to_vec(),
@@ -309,12 +506,6 @@ pub fn prepare_llm_chat_body_ex(
     };
 
     // model → config_name + model_name (大小写不敏感，规范化为 Trae 客户端使用的标准名称)
-    let model = obj_mut
-        .get("model")
-        .and_then(|m| m.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_model.to_string());
     let (config_name, model_name_base): (String, String) = match model_config(&model) {
         Some((c, m)) => (c.to_string(), m.to_string()),
         None => {
@@ -453,6 +644,9 @@ pub fn prepare_llm_chat_body_ex(
     let mut rendered_msgs: Vec<(String, String)> = Vec::new();
     let mut last_user_text = String::new();
     let mut last_user_idx: Option<usize> = None;
+    // 最近一条可展示的人工文本（跳过纯 system-reminder/机器注入），供
+    // user_input.messages[0].text_content 与上游标题使用
+    let mut last_human_input: Option<String> = None;
     let mut call_id_to_name: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     // 请求体中的图片（按出现顺序去重），键为 trae_images::image_key
@@ -552,6 +746,9 @@ pub fn prepare_llm_chat_body_ex(
                     rendered_msgs.push((label, text));
                 }
                 "user" => {
+                    if let Some(human) = human_input_text(&text) {
+                        last_human_input = Some(human);
+                    }
                     rendered_msgs.push(("User".into(), text.clone()));
                     last_user_text = text;
                     last_user_idx = Some(rendered_msgs.len() - 1);
@@ -600,13 +797,24 @@ pub fn prepare_llm_chat_body_ex(
         }
         out
     };
-    let last_user_for_input = if last_user_idx.is_some() {
+    let last_user_for_input = if let Some(human) = last_human_input {
+        human
+    } else if last_user_idx.is_some() {
         last_user_text.clone()
     } else {
         prompt.clone()
     };
 
     // ==================== cloud_agent 请求体 ====================
+    // 稳定会话 id：同一会话的多轮请求复用同一 conversation_id（上游用量按它做
+    // primary_aggregation_id 会话聚合）；无锚点请求按账号+模型+本地日聚合到确定性
+    // 兜底会话，避免每请求随机 UUID 在会话明细里碎成大量单行会话。
+    let conversation_id = if conv_sess_key.is_empty() {
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        deterministic_uuid_from_key(&format!("trae-noanchor|{}|{}|{}", uid, model, day))
+    } else {
+        stable_conversation_id(&conv_sess_key)
+    };
     let function = super::models_sync::function_for_model_in(models, &model.to_lowercase());
     let effort_level = obj_mut
         .get("reasoning_effort_level")
@@ -619,7 +827,7 @@ pub fn prepare_llm_chat_body_ex(
         "workspace_path": "",
     });
     let mut out = serde_json::Map::new();
-    out.insert("conversation_id".into(), json!(gen_uuid_like()));
+    out.insert("conversation_id".into(), json!(conversation_id));
     out.insert("session_id".into(), json!(gen_uuid_like()));
     out.insert("user_id".into(), json!(uid));
     out.insert("agent_type".into(), json!(function));
@@ -1464,5 +1672,123 @@ mod tests {
             out_plain["user_input"]["messages"].as_array().unwrap().len(),
             1
         );
+    }
+
+    /// cloud_agent 稳定 conversation_id：同一会话多轮请求复用同一 id，不同主题/账号
+    /// 得到不同 id，中途换模型仍复用同一 id，session_id 保持每请求随机
+    #[test]
+    fn cloud_agent_conversation_id_stable_across_turns() {
+        let turn1 = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "稳定会话合并测试-唯一起点-20261223-0931"}
+            ]
+        });
+        let turn2 = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "稳定会话合并测试-唯一起点-20261223-0931"},
+                {"role": "assistant", "content": "先看一下代码"},
+                {"role": "tool", "tool_call_id": "t1", "content": "file"},
+                {"role": "user", "content": "继续"}
+            ]
+        });
+        let out1 = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&turn1).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u-stable", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let out2 = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&turn2).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u-stable", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out1["conversation_id"], out2["conversation_id"]);
+        let other = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": "另一段完全不同的稳定会话测试提示词"}]
+        });
+        let out3 = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&other).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u-stable", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_ne!(out1["conversation_id"], out3["conversation_id"]);
+        let out4 = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&turn1).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u-stable-other", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_ne!(out1["conversation_id"], out4["conversation_id"]);
+        let out5 = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&turn1).unwrap().as_slice(),
+            "deepseek-v4.1-flash", "u-stable", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out1["conversation_id"], out5["conversation_id"]);
+        assert_ne!(out1["session_id"], out2["session_id"]);
+    }
+
+    /// 首条 user 消息是纯 <system-reminder> 注入块时跳过，取后续真实人工指令作锚点；
+    /// 全为注入块时无锚点，不伪造 sess_key
+    #[test]
+    fn trae_session_key_skips_pure_reminder_and_finds_human_message() {
+        let reminder_first = json!({"messages": [
+            {"role": "user", "content": "<system-reminder>\nTime sampled while preparing turn 1, step 1: 2026-12-23T16:30:15+08:00\n</system-reminder>"},
+            {"role": "user", "content": "你好，本会话是我测试api会出总出现中断问题的会话"}
+        ]});
+        let k1 = trae_session_key(&reminder_first, "u1", "deepseek-v4.1-flash");
+        assert!(!k1.is_empty());
+        let plain = json!({"messages": [{"role": "user", "content": "你好，本会话是我测试api会出总出现中断问题的会话"}]});
+        let k2 = trae_session_key(&plain, "u1", "deepseek-v4.1-flash");
+        assert_eq!(k1, k2);
+        let only_reminder = json!({"messages": [
+            {"role": "user", "content": "<system-reminder>Time sampled while preparing turn 1</system-reminder>"}
+        ]});
+        assert!(trae_session_key(&only_reminder, "u1", "deepseek-v4.1-flash").is_empty());
+    }
+
+    /// 无锚点请求（标题维护/纯注入块）：同账号+模型+当天复用确定性兜底 conversation_id，
+    /// 不同账号隔离
+    #[test]
+    fn cloud_agent_anchorless_requests_share_deterministic_conversation_id() {
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "<system-reminder>Time sampled while preparing turn 1</system-reminder>"}]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let a = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            &bytes, "deepseek-v4.1-flash", "u-anchorless", "d", "m", &[], false, &[], 0, false,
+        )).unwrap();
+        let b = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            &bytes, "deepseek-v4.1-flash", "u-anchorless", "d", "m", &[], false, &[], 0, false,
+        )).unwrap();
+        assert_eq!(a["conversation_id"], b["conversation_id"]);
+        let c = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            &bytes, "deepseek-v4.1-flash", "u-other", "d", "m", &[], false, &[], 0, false,
+        )).unwrap();
+        assert_ne!(a["conversation_id"], c["conversation_id"], "账号隔离");
+    }
+
+    /// 末条 user 消息是纯 system-reminder 时，user_input 文本分片回退到最近一条人工消息
+    #[test]
+    fn cloud_agent_user_input_text_uses_human_message_not_trailing_reminder() {
+        let body = json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [
+                {"role": "user", "content": "你好，本会话是我测试api会出总出现中断问题的会话，咱们就正常进行对话就行"},
+                {"role": "assistant", "content": "好的"},
+                {"role": "user", "content": "<system-reminder>\nTime sampled while preparing turn 2, step 1\n</system-reminder>"}
+            ]
+        });
+        let out = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&body).unwrap().as_slice(),
+            "deepseek-v4.1-flash", "u-title", "d", "m", &[], false, &[], 0, false,
+        )).unwrap();
+        let text = out["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(text.starts_with("你好，本会话是我测试api"), "实际: {text}");
+        assert!(!text.contains("<system-reminder>"));
     }
 }

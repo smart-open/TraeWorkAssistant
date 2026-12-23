@@ -572,6 +572,7 @@ fn main() {
             commands::trae_apps::accounts_backfill_dc_ids,
             commands::usage_history::usage_history_fetch,
             commands::usage_history::usage_sessions_query,
+            commands::sessions_admin::sessions_detail_clear,
             commands::usage_history::trae_expired_ents,
             commands::updater::update_check,
             commands::updater::update_download,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, MessagesSquare } from 'lucide-react';
 import { Badge, EmptyState, Spinner } from '../../components/ui';
+import SessionsClearButton from '../../components/SessionsClearButton';
 import { api } from '../../lib/tauri';
 import { fmtCredits, fmtTokens } from '../../lib/format';
 import { useAppStore } from '../../store';
@@ -61,7 +62,9 @@ export default function SessionsTab({
   // 选中某模型后下拉只剩该模型，无法直接切回其它模型（需先清筛选）。
   // 改为跨查询累计并集（切换平台时重置），下拉始终可选全部出现过的模型
   const [modelsUnion, setModelsUnion] = useState<string[]>([]);
-  // 会话展开明细（Qoder 专属）：expandedKey = 当前展开行 key；查询失败保留上次结果
+  // 清理明细后强制重查缓存（纯本地态自增）
+  const [localTick, setLocalTick] = useState(0);
+  // 会话展开明细（Qoder 各轮 / Trae 官网会话子明细）：查询失败保留上次结果
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [detail, setDetail] = useState<UsageSessionView[] | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -86,8 +89,23 @@ export default function SessionsTab({
     setDetail(null);
     setDetailError(null);
     setDetailLoading(true);
-    api.qoder
-      .sessionDetail({ date: r.date, uid: r.user_id, sessionId: r.session_id, preview: r.preview })
+    const req =
+      scope === 'trae' && r.group_id
+        ? api.accounts
+            .usageSessions({
+              start,
+              end,
+              model: model || null,
+              userId: userId || null,
+              page: 1,
+              pageSize: 200,
+              grouped: true,
+              groupId: r.group_id,
+            })
+            .then((res) => res.rows)
+        : api.qoder
+            .sessionDetail({ date: r.date, uid: r.user_id, sessionId: r.session_id, preview: r.preview });
+    req
       .then((rows) => {
         if (seq !== detailSeqRef.current) return;
         setDetail(rows);
@@ -188,7 +206,7 @@ export default function SessionsTab({
     return () => {
       cancelled = true;
     };
-  }, [scope, start, end, model, userId, page, refreshKey, refreshTick, pushToast]);
+  }, [scope, start, end, model, userId, page, refreshKey, refreshTick, localTick, pushToast]);
 
   const totalPages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
   // issue #82 问题2：Buddy 官网请求级行无 token、费用字段 → 隐藏这两列（恒显示 '—' 无信息量）。
@@ -279,6 +297,13 @@ export default function SessionsTab({
                 : '从未同步'}
           </span>
         )}
+        <SessionsClearButton
+          scope={scope}
+          onCleared={() => {
+            setPage(1);
+            setLocalTick((t) => t + 1);
+          }}
+        />
       </div>
 
       {error && (
@@ -347,7 +372,7 @@ export default function SessionsTab({
             <table className="w-full text-sm">
               <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
                 <tr>
-                  {scope === 'qoder' && <th className="w-8" />}
+                  {(scope === 'qoder' || scope === 'trae') && <th className="w-8" />}
                   <th className="px-4 py-2 text-left">时间</th>
                   <th className="px-4 py-2 text-left">账号</th>
                   <th className="px-4 py-2 text-left">会话说明</th>
@@ -398,7 +423,7 @@ export default function SessionsTab({
                 {data && data.rows.length === 0 && (
                   <tr>
                     <td
-                      colSpan={5 + (richColumns ? 1 : 0) + (showCacheCost ? 2 : 0) + (scope === 'qoder' ? 1 : 0)}
+                      colSpan={5 + (richColumns ? 1 : 0) + (showCacheCost ? 2 : 0) + (scope === 'qoder' || scope === 'trae' ? 1 : 0)}
                       className="px-4 py-6 text-center text-xs text-slate-400"
                     >
                       当前筛选条件下无会话记录
@@ -469,7 +494,7 @@ function RowWithDetail({
   detailError: string | null;
   onToggle: () => void;
 }) {
-  const expandable = scope === 'qoder';
+  const expandable = scope === 'qoder' || (scope === 'trae' && !!r.group_id);
   const span = 5 + (richColumns ? 1 : 0) + (showCacheCost ? 2 : 0) + (expandable ? 1 : 0);
   return (
     <>
@@ -478,7 +503,15 @@ function RowWithDetail({
           <td className="px-2 py-2 text-center">
             <button
               className="btn-ghost !p-1 text-slate-400"
-              title={expanded ? '收起各轮明细' : '展开各轮请求明细'}
+              title={
+                scope === 'trae'
+                  ? expanded
+                    ? '收起子明细'
+                    : '展开子明细'
+                  : expanded
+                    ? '收起各轮明细'
+                    : '展开各轮请求明细'
+              }
               onClick={onToggle}
             >
               {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}

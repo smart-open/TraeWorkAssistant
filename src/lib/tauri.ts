@@ -285,6 +285,12 @@ export const api = {
       userId?: string | null;
       page?: number;
       pageSize?: number;
+      /** 合并显示：连续 Agent 步骤聚合成任务行 */
+      grouped?: boolean;
+      /** 聚类最大间隔（秒） */
+      gapSeconds?: number;
+      /** 下钻：取指定聚合组的成员明细 */
+      groupId?: string;
     }) =>
       invoke<UsageSessionsResult>('usage_sessions_query', {
         start: opts.start,
@@ -293,7 +299,15 @@ export const api = {
         userId: opts.userId ?? null,
         page: opts.page ?? null,
         pageSize: opts.pageSize ?? null,
+        grouped: opts.grouped ?? null,
+        gapSeconds: opts.gapSeconds ?? null,
+        groupId: opts.groupId ?? null,
       }),
+  },
+  sessions: {
+    // 清理各平台会话明细缓存：beforeDate=null 清空全部；YYYY-MM-DD 删除该日期前记录
+    clearDetail: (scope: string, beforeDate: string | null) =>
+      invoke<number>('sessions_detail_clear', { scope, beforeDate }),
   },
   traeApps: {
     localEntitlement: () => invoke<AppEntitlement>('apps_entitlement_read'),

@@ -282,6 +282,16 @@ const DDL: &[&str] = &[
         PRIMARY KEY (uid, date)
     )",
     "CREATE INDEX IF NOT EXISTS idx_usage_history_sessions_date ON usage_history_sessions(date)",
+    // Trae 官网新用量接口（query_user_usage_primary）会话级缓存：
+    // data = Vec<UsageConversationRow> JSON，一行 = uid×date 当日会话列表；
+    // 与旧 usage_history_sessions（逐请求行）并存，schema v2 起作为 Trae 会话明细主数据源
+    "CREATE TABLE IF NOT EXISTS usage_history_conversations (
+        uid  TEXT NOT NULL,
+        date TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (uid, date)
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_usage_history_conversations_date ON usage_history_conversations(date)",
     // issue #82 问题5：Qoder 网关请求级会话流水（官网无会话明细，转发请求时本地按记录）。
     // request_id 主键 = UPSERT 幂等（同信封重试复用 rid，后到的成功尝试按 ts 覆盖失败行）；
     // ts = Unix 秒；stream/ok 存 0/1；

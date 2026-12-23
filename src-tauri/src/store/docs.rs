@@ -100,7 +100,7 @@ pub fn usage_history_load(s: &Store) -> Value {
     for (uid, name, ts) in metas {
         out.insert(
             uid.clone(),
-            json!({"name": name, "last_fetch_end_ts": ts, "daily": {}, "sessions": {}}),
+            json!({"name": name, "last_fetch_end_ts": ts, "daily": {}, "sessions": {}, "conversations": {}}),
         );
     }
     let days = s
@@ -146,9 +146,32 @@ pub fn usage_history_load(s: &Store) -> Value {
             }
         }
     }
+    // 会话级缓存（新用量接口 query_user_usage_primary，schema v2）：旧库无该表时返回空集
+    let conversations = s
+        .with_conn(|c| {
+            let mut stmt = c.prepare("SELECT uid, date, data FROM usage_history_conversations")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    for (uid, date, data) in conversations {
+        if let Some(acc) = out.get_mut(&uid).and_then(Value::as_object_mut) {
+            if let Some(list) = acc.get_mut("conversations").and_then(Value::as_object_mut) {
+                list.insert(
+                    date,
+                    serde_json::from_str::<Value>(&data).unwrap_or(Value::Array(vec![])),
+                );
+            }
+        }
+    }
     let meta: Value = s.kv_get("usage_history_meta");
     json!({
         "fetched_at": meta.get("fetched_at").and_then(Value::as_i64),
+        "schema": meta.get("schema").and_then(Value::as_u64),
         "accounts": out,
     })
 }
@@ -156,10 +179,12 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
     let empty_map = serde_json::Map::new();
     let accounts = root.get("accounts").and_then(Value::as_object).unwrap_or(&empty_map);
     let fetched_at = root.get("fetched_at").cloned().unwrap_or(Value::Null);
+    let schema = root.get("schema").cloned().unwrap_or(Value::Null);
     // 序列化在事务外完成（闭包内仅做 rusqlite 操作）
     let mut metas: Vec<(String, String, Option<i64>)> = Vec::with_capacity(accounts.len());
     let mut day_rows: Vec<(String, String, String)> = Vec::new();
     let mut session_rows: Vec<(String, String, String)> = Vec::new();
+    let mut conversation_rows: Vec<(String, String, String)> = Vec::new();
     for (uid, acc) in accounts {
         metas.push((
             uid.clone(),
@@ -185,6 +210,32 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
                 ));
             }
         }
+        // 新接口会话级缓存（schema v2）：缺键 = 旧调用方/旧缓存，视为无会话行
+        if let Some(conversations) = acc.get("conversations").and_then(Value::as_object) {
+            for (date, list) in conversations {
+                conversation_rows.push((
+                    uid.clone(),
+                    date.clone(),
+                    serde_json::to_string(list).map_err(|e| format!("序列化失败: {e}"))?,
+                ));
+            }
+        }
+    }
+    // 内存快照中各账号保留的日期集合：事务内据此清理已从快照消失的旧日期行
+    let mut day_keys: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for (uid, date, _) in &day_rows {
+        day_keys.entry(uid.clone()).or_default().insert(date.clone());
+    }
+    let mut session_keys: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for (uid, date, _) in &session_rows {
+        session_keys.entry(uid.clone()).or_default().insert(date.clone());
+    }
+    let mut conversation_keys: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for (uid, date, _) in &conversation_rows {
+        conversation_keys.entry(uid.clone()).or_default().insert(date.clone());
     }
     // 增量 UPSERT（午夜窗口缩短持锁）：原实现整表 `DELETE + 全量 INSERT`，
     // 在 23:45–23:50 重任务窗口会长时间占住单连接锁，与主线程轮询命令争用。
@@ -213,6 +264,10 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
                 "INSERT INTO usage_history_sessions(uid, date, data) VALUES(?1, ?2, ?3)
                  ON CONFLICT(uid, date) DO UPDATE SET data = excluded.data",
             )?;
+            let mut conv = c.prepare(
+                "INSERT INTO usage_history_conversations(uid, date, data) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(uid, date) DO UPDATE SET data = excluded.data",
+            )?;
             for (uid, name, ts) in &metas {
                 meta.execute(rusqlite::params![uid, name, ts])?;
             }
@@ -221,6 +276,33 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
             }
             for (uid, date, text) in &session_rows {
                 sess.execute(rusqlite::params![uid, date, text])?;
+            }
+            for (uid, date, text) in &conversation_rows {
+                conv.execute(rusqlite::params![uid, date, text])?;
+            }
+            // 精确快照同步：删除内存快照中已不存在的日期行（增量替换清空某日时
+            // 若只 UPSERT，下次 load 会把数据库里的旧日期重新复活）
+            for (uid, _, _) in &metas {
+                for (table, keys) in [
+                    ("usage_history_days", &day_keys),
+                    ("usage_history_sessions", &session_keys),
+                    ("usage_history_conversations", &conversation_keys),
+                ] {
+                    let existing: Vec<String> = {
+                        let mut sel = c.prepare(&format!("SELECT date FROM {table} WHERE uid = ?1"))?;
+                        let rows = sel.query_map([uid], |r| r.get::<_, String>(0))?;
+                        rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    let keep_set = keys.get(uid);
+                    for d in existing {
+                        if !keep_set.is_some_and(|s| s.contains(&d)) {
+                            c.execute(
+                                &format!("DELETE FROM {table} WHERE uid = ?1 AND date = ?2"),
+                                rusqlite::params![uid, d],
+                            )?;
+                        }
+                    }
+                }
             }
             // 幽灵行清理（原整表 DELETE 的等价语义）：本次快照是「当前全量账号集」，
             // 不在集合内的 uid 行应被移除（账号被删/改名），否则旧 uid 的
@@ -231,13 +313,19 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
                 c.execute("DELETE FROM usage_history_accounts", [])?;
                 c.execute("DELETE FROM usage_history_days", [])?;
                 c.execute("DELETE FROM usage_history_sessions", [])?;
+                c.execute("DELETE FROM usage_history_conversations", [])?;
             } else {
                 let placeholders = keep
                     .iter()
                     .map(|_| "?")
                     .collect::<Vec<_>>()
                     .join(",");
-                for table in ["usage_history_accounts", "usage_history_days", "usage_history_sessions"] {
+                for table in [
+                    "usage_history_accounts",
+                    "usage_history_days",
+                    "usage_history_sessions",
+                    "usage_history_conversations",
+                ] {
                     let sql = format!("DELETE FROM {table} WHERE uid NOT IN ({placeholders})");
                     let mut stmt = c.prepare(&sql)?;
                     stmt.execute(rusqlite::params_from_iter(keep.iter()))?;
@@ -258,10 +346,31 @@ pub fn usage_history_save(s: &Store, root: &Value) -> Result<(), String> {
     s.with_conn(|c| {
         c.execute("DELETE FROM usage_history_days WHERE date < ?1", [cutoff.as_str()])?;
         c.execute("DELETE FROM usage_history_sessions WHERE date < ?1", [cutoff.as_str()])?;
+        c.execute("DELETE FROM usage_history_conversations WHERE date < ?1", [cutoff.as_str()])?;
         Ok(())
     })?;
-    // fetched_at 回写 kv（原文件顶层字段）
-    s.kv_set("usage_history_meta", &json!({ "fetched_at": fetched_at }))
+    // fetched_at / schema 回写 kv（原文件顶层字段）
+    s.kv_set("usage_history_meta", &json!({ "fetched_at": fetched_at, "schema": schema }))
+}
+
+/// 清空 Trae 用量缓存四表（schema 迁移重建用）：旧历史统计无保留价值，
+/// 迁移到新接口时整体丢弃后按新口径重拉。
+pub fn usage_history_reset(s: &Store) -> Result<(), String> {
+    s.with_conn(|c| {
+        c.execute_batch(
+            "BEGIN;
+             DELETE FROM usage_history_accounts;
+             DELETE FROM usage_history_days;
+             DELETE FROM usage_history_sessions;
+             DELETE FROM usage_history_conversations;
+             COMMIT;",
+        )?;
+        Ok(())
+    })
+    .or_else(|e| {
+        s.rollback_cleanup();
+        Err(e)
+    })
 }
 
 // ── P6 流水迁出：会话粘性绑定（原 kv wb_sticky_sessions）─────────────────────

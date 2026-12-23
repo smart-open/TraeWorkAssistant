@@ -1796,6 +1796,11 @@ pub fn buddy_ai_sessions_query(
 
     let mut rows: Vec<UsageSessionView> = Vec::new();
     let mut models: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // 清空全部后的水位线过滤：刷新/重拉写回的旧请求行不再展示，清空后新请求正常展示
+    let cutoff = crate::commands::sessions_admin::sessions_clear_cutoff(
+        state.inner(),
+        "buddy-ai",
+    );
     for (acct_id, bucket) in cache.get("accounts").and_then(Value::as_object).into_iter().flatten() {
         if !pool_ids.contains(acct_id) || uid_filter.is_some_and(|f| acct_id != f) {
             continue;
@@ -1803,6 +1808,9 @@ pub fn buddy_ai_sessions_query(
         let name = bucket.get("name").and_then(Value::as_str).unwrap_or("");
         for r in bucket.get("rows").and_then(Value::as_array).into_iter().flatten() {
             let ts = r.get("ts").and_then(Value::as_i64).unwrap_or(0);
+            if cutoff > 0 && ts < cutoff {
+                continue;
+            }
             let date = chrono::DateTime::from_timestamp(ts, 0)
                 .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
@@ -1831,6 +1839,9 @@ pub fn buddy_ai_sessions_query(
                 cache_write_tokens: 0,
                 preview: r.get("preview").and_then(Value::as_str).unwrap_or("").to_string(),
                 record_id: String::new(),
+                call_count: 1,
+                ts_end: ts,
+                group_id: String::new(),
             });
         }
     }
@@ -1851,6 +1862,7 @@ pub fn buddy_ai_sessions_query(
         page_size,
         rows,
         models: models.into_iter().collect(),
+        calls_total: total,
     })
 }
 
