@@ -2,9 +2,26 @@
 //!
 //! 旧 `/api/agent/v3/llm_utils_chat` 端点被上游 4011/429 端点级限制（#277 维护者
 //! 确认为服务端通道升级，与账号健康度无关）；官方 Trae CN 3.4.x 客户端已改走
-//! `POST /api/agent/v3/create_agent_task`（cloud_agent），请求体经 AES-256-GCM
-//! 加密（明文 JSON 实测返回 400 `base64 decode failed`，#277 贡献者报告的
-//! 「明文可用」已被本仓探针证伪）。
+//! `POST /api/agent/v3/create_agent_task`（cloud_agent）。
+//!
+//! **双模式（2026-12-23 全组合复核结论）**：上游按请求头 `X-Request-Pin` 存在性
+//! 分流——带 pin 头走 base64+AES-256-GCM 解密（请求体=加密信封）；不带 pin 头
+//! 直接按明文 JSON 解析（#277 贡献者路径）。两形态均实测 200 出字、工具调用正常，
+//! 此前「明文不可行」系旧探针明文分支仍带随机 pin 头的污染误判。
+//!
+//! 传输形态选择（用户指定优先级，`resolve_transport_mode`）：
+//! 1. 环境配置页手动录入（settings.trae_agent_base_key）或环境变量
+//!    `TRAE_AGENT_BASE_KEY` 或本地客户端自动提取（进程内探针验证缓存）
+//!    任一存在 → 加密通道；
+//! 2. 全部未配置 → 明文通道（不再使用内置常量兜底加密）；
+//! 3. 加密通道被上游加密层拒绝（crypto decrypt failed / base64 decode failed /
+//!    Signature invalid）或加密内部失败 → 传输层自动降级明文重发（routes 侧）；
+//!    同一 key 连续失败达 ENC_FAILURE_LIMIT 熔断，本进程直接走明文，
+//!    key 更换后自动恢复加密尝试（成功复位计数）。
+//!
+//! 启动时（main.rs setup）经 `trae_agent_startup_key_extract`（commands::env）
+//! 从本地 Trae 客户端 harness.dll 扫描候选并逐个零积分探针验证，通过者写入
+//! 环境配置字段持久化。
 //!
 //! 加密方案（trae2api-hub v1.13.0，本仓 Python 探针逐字段复现验证）：
 //! - BASE_KEY = 32 字节 hex 全局常量（所有账号共用，非账号级）；
@@ -12,10 +29,6 @@
 //!   salt hex 即请求头 `X-Request-Pin`（16 字符）；
 //! - nonce 12 字节随机；AAD = `X-Requested-At`（unix 秒 ASCII）；
 //! - 请求体 = base64(nonce ‖ ciphertext ‖ tag)。
-//!
-//! BASE_KEY 解析优先级（用户指定）：环境配置页手动录入（settings.trae_agent_base_key）
-//! ＞ 环境变量 `TRAE_AGENT_BASE_KEY` ＞ 本地客户端自动提取（harness.dll 扫描回填）；
-//! 全部失败回退内置 key（上游换版后可能失效，UI 给出指引提示）。
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,13 +44,15 @@ pub const AGENT_V3_VERSION_CODE: &str = "20261217";
 pub const AGENT_PROTOCOL_VERSION: &str = "v3";
 /// BASE_KEY 环境变量覆盖口（上游换版时全体账号同时失效的快速换 key 通道）
 pub const BASE_KEY_ENV: &str = "TRAE_AGENT_BASE_KEY";
-/// 内置 BASE_KEY（2026-12-23 线上探针验证可用；上游换版后需经手动/环境变量/自动提取覆盖）
+/// 参考常量（2026-12-23 线上探针验证可用；**不再作为解析链兜底自动启用**——
+/// 未显式配置 key 时传输层走明文通道。仅作测试向量与 UI 参考保留）
+#[cfg_attr(not(test), allow(dead_code))]
 pub const DEFAULT_BASE_KEY_HEX: &str =
     "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955";
 /// settings kv 中手动录入键的字段名（Trae · 环境配置页）
 pub const BASE_KEY_SETTINGS_FIELD: &str = "trae_agent_base_key";
-/// 全部解析路径失败时的 UI 指引文案
-pub const BASE_KEY_GUIDANCE: &str = "未找到 Agent 通道 BASE_KEY：可在下方输入框手动录入（64 位 hex），或设置环境变量 TRAE_AGENT_BASE_KEY。获取方式：点击「自动获取」从本机 Trae CN 客户端提取，或从客户端安装目录 resources/app/modules/ai-agent/harness.dll 中查找 64 位 hex 常量。当前回退使用内置 key（上游换版后可能失效）。";
+/// 全部解析路径失败（明文模式）时的 UI 指引文案
+pub const BASE_KEY_GUIDANCE: &str = "未配置 Agent 通道 BASE_KEY，当前走明文 JSON 通道。可点击「自动获取」从本机 Trae CN 客户端提取（启动时也会自动尝试并回填本输入框），或手动录入 64 位 hex（从客户端安装目录 resources/app/modules/ai-agent/harness.dll 中查找），或设置环境变量 TRAE_AGENT_BASE_KEY。配置后自动切换 AES-256-GCM 加密通道（贴近官方客户端形态），加密失败自动降级明文重发。";
 
 /// harness.dll 相对探测路径（官方客户端安装布局）
 const HARNESS_DLL_RELPATHS: &[&str] = &[
@@ -54,14 +69,12 @@ const MANUAL_KEY_TTL: Duration = Duration::from_secs(10);
 /// BASE_KEY 来源（UI 徽标 + 可观测）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySource {
-    /// 环境配置页手动录入
+    /// 环境配置页手动录入（含启动时自动提取回填的持久化值）
     Manual,
     /// 环境变量 TRAE_AGENT_BASE_KEY
     Env,
-    /// 本地客户端自动提取（harness.dll 扫描）
+    /// 本地客户端自动提取（harness.dll 扫描 + 探针验证的进程内缓存）
     Auto,
-    /// 内置常量兜底
-    Builtin,
 }
 
 impl KeySource {
@@ -70,9 +83,17 @@ impl KeySource {
             KeySource::Manual => "manual",
             KeySource::Env => "env",
             KeySource::Auto => "auto",
-            KeySource::Builtin => "builtin",
         }
     }
+}
+
+/// cloud_agent 传输形态（2026-12-23 双模式裁决：明文与加密上游同时在线）
+#[derive(Debug, Clone)]
+pub enum TransportMode {
+    /// 加密通道：请求体 AES-256-GCM 信封（key + 来源 + hex，供日志/探针）
+    Encrypted([u8; 32], KeySource, String),
+    /// 明文通道：请求体裸 JSON（不带 pin/requested-at 头组）；携带原因供可观测
+    Plaintext(String),
 }
 
 /// 校验并解析 64 位 hex BASE_KEY（容忍 0x 前缀与首尾空白；长度/字符不符返回 None，
@@ -134,7 +155,16 @@ pub fn set_auto_key(key: Option<String>) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = key;
 }
 
-fn auto_key_cached() -> Option<String> {
+/// 手动键缓存清除（启动提取回填环境配置字段后立即生效，不等 10s TTL）
+pub fn invalidate_manual_cache() {
+    let cache = MANUAL_CACHE.get_or_init(|| Mutex::new(None));
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 探针验证缓存读取（与传输层 resolve_base_key「自动提取」级同源）。
+/// pub 供 env.rs 状态组装复用——UI 显示的生效来源必须与传输层一致：
+/// 扫描候选未经验证不入此缓存，状态面不得据此谎报「自动提取生效」
+pub fn auto_key_cached() -> Option<String> {
     let slot = AUTO_KEY.get_or_init(|| Mutex::new(None));
     slot.lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -142,29 +172,112 @@ fn auto_key_cached() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// BASE_KEY 解析（优先级：手动 > 环境变量 > 自动提取 > 内置兜底；任一级格式非法
-/// 视为未配置继续降级，绝不因坏输入中断请求链路）
-pub fn resolve_base_key(data_dir: &std::path::Path) -> ([u8; 32], KeySource, String) {
+/// BASE_KEY 解析（优先级：手动 > 环境变量 > 自动提取缓存；任一级格式非法视为
+/// 未配置继续降级。**无内置兜底**——全部未配置返回 None，传输层走明文模式）
+pub fn resolve_base_key(data_dir: &std::path::Path) -> Option<([u8; 32], KeySource, String)> {
     if let Some(s) = manual_key_cached(data_dir) {
         if let Some(k) = parse_key_hex(&s) {
-            return (k, KeySource::Manual, s);
+            return Some((k, KeySource::Manual, s));
         }
     }
     if let Ok(v) = std::env::var(BASE_KEY_ENV) {
         if let Some(k) = parse_key_hex(&v) {
-            return (k, KeySource::Env, v);
+            return Some((k, KeySource::Env, v));
         }
     }
     if let Some(s) = auto_key_cached() {
         if let Some(k) = parse_key_hex(&s) {
-            return (k, KeySource::Auto, s);
+            return Some((k, KeySource::Auto, s));
         }
     }
-    (
-        parse_key_hex(DEFAULT_BASE_KEY_HEX).expect("内置 BASE_KEY 常量必须合法"),
-        KeySource::Builtin,
-        DEFAULT_BASE_KEY_HEX.to_string(),
+    None
+}
+
+/// 传输形态判定（纯函数便于单测）：手动/环境变量/自动提取任一有效 → 加密；
+/// 全部未配置 → 明文（原因文案供可观测）
+pub fn transport_mode_from_parts(
+    manual: Option<&str>,
+    env: Option<&str>,
+    auto: Option<&str>,
+) -> TransportMode {
+    for (source, value) in [
+        (KeySource::Manual, manual),
+        (KeySource::Env, env),
+        (KeySource::Auto, auto),
+    ] {
+        if let Some(v) = value {
+            if let Some(k) = parse_key_hex(v) {
+                return TransportMode::Encrypted(k, source, v.trim().to_string());
+            }
+        }
+    }
+    TransportMode::Plaintext(format!(
+        "未配置 {BASE_KEY_SETTINGS_FIELD} / {BASE_KEY_ENV}（且无自动提取缓存）"
+    ))
+}
+
+/// 传输形态解析（请求时调用）
+pub fn resolve_transport_mode(data_dir: &std::path::Path) -> TransportMode {
+    let env = std::env::var(BASE_KEY_ENV).ok();
+    transport_mode_from_parts(
+        manual_key_cached(data_dir).as_deref(),
+        env.as_deref(),
+        auto_key_cached().as_deref(),
     )
+}
+
+/// 上游加密层拒绝形态判别（加密失败 → 明文兜底重发的触发条件）。注意
+/// 8000001/5100000 等**不是**加密层失败——能返回它们说明解密已通过、key 正确
+pub fn is_encryption_layer_failure(body: &str) -> bool {
+    body.contains("crypto decrypt failed")
+        || body.contains("base64 decode failed")
+        || body.contains("Signature invalid")
+}
+
+// ==================== 加密失败熔断 ====================
+//
+// key「格式合法但值不合法」（上游换版旧 key / 误录 hex）时，仅有 per-request
+// 明文兜底会让每个请求都付出「加密尝试失败 → 明文重发」的双倍代价且永不收敛。
+// 连续失败达阈值后本进程对该 key 直接走明文；key 变更（手动缓存 TTL 刷新 /
+// set_auto_key / 环境变量重启生效）后 hex 不一致自动复位恢复加密尝试。
+
+/// 连续加密层失败熔断阈值
+pub const ENC_FAILURE_LIMIT: u32 = 3;
+
+static ENC_BREAKER: OnceLock<Mutex<Option<(String, u32)>>> = OnceLock::new();
+
+/// 记一次加密层失败；返回 true = 连续失败达阈值，本请求起对该 key 熔断走明文
+pub fn note_encryption_failure(key_hex: &str) -> bool {
+    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some((hex, fails)) if hex == key_hex => {
+            *fails += 1;
+            *fails >= ENC_FAILURE_LIMIT
+        }
+        _ => {
+            *guard = Some((key_hex.to_string(), 1));
+            false
+        }
+    }
+}
+
+/// 加密成功（HTTP 200）：复位同 key 连续失败计数；key 已换则清空旧状态
+pub fn note_encryption_success(key_hex: &str) {
+    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some((hex, fails)) if hex == key_hex => *fails = 0,
+        _ => *guard = None,
+    }
+}
+
+/// 熔断是否打开（对该 key）。key 与熔断记录不一致（用户已换 key）视为未熔断，
+/// 自动恢复加密尝试——更新 key 无需重启
+pub fn encryption_breaker_open(key_hex: &str) -> bool {
+    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(None));
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(&*guard, Some((hex, fails)) if hex == key_hex && *fails >= ENC_FAILURE_LIMIT)
 }
 
 // ==================== AES-256-GCM 请求体加密 ====================
@@ -443,7 +556,7 @@ mod tests {
 
     #[test]
     fn parse_key_hex_accepts_valid_and_rejects_bad() {
-        let k = parse_key_hex(DEFAULT_BASE_KEY_HEX).expect("内置 key 必须可解析");
+        let k = parse_key_hex(DEFAULT_BASE_KEY_HEX).expect("参考常量必须可解析");
         assert_eq!(k.len(), 32);
         assert_eq!(k[0], 0x61);
         // 0x 前缀与空白容忍
@@ -455,9 +568,78 @@ mod tests {
         assert!(parse_key_hex(&"a".repeat(63)).is_none());
     }
 
+    /// 参考常量（2026-12-23 探针验证可用）仍是合法 64 位 hex——保留作测试向量
     #[test]
-    fn builtin_default_key_is_valid_hex() {
+    fn reference_default_key_is_valid_hex() {
         assert!(parse_key_hex(DEFAULT_BASE_KEY_HEX).is_some());
+    }
+
+    /// 传输形态判定：手动 > 环境变量 > 自动提取任一有效 → 加密；全部未配置 → 明文；
+    /// 高优先级格式非法时降级到下一级有效来源
+    #[test]
+    fn transport_mode_parts_priority_and_plaintext() {
+        let k = DEFAULT_BASE_KEY_HEX;
+        // 全部未配置 → 明文
+        let pt = transport_mode_from_parts(None, None, None);
+        assert!(matches!(pt, TransportMode::Plaintext(_)));
+        // 手动优先
+        let m = transport_mode_from_parts(Some(k), None, None);
+        assert!(matches!(m, TransportMode::Encrypted(_, KeySource::Manual, _)));
+        // 手动非法 → 降级环境变量
+        let m = transport_mode_from_parts(Some("abcd"), Some(k), None);
+        assert!(matches!(m, TransportMode::Encrypted(_, KeySource::Env, _)));
+        // 手动/环境变量均无 → 自动提取
+        let m = transport_mode_from_parts(None, None, Some(k));
+        assert!(matches!(m, TransportMode::Encrypted(_, KeySource::Auto, _)));
+        // 手动非法 + 环境变量非法 + 自动提取有效 → 自动提取
+        let m = transport_mode_from_parts(Some("zz"), Some(&"a".repeat(63)), Some(k));
+        assert!(matches!(m, TransportMode::Encrypted(_, KeySource::Auto, _)));
+        // 仅非法输入 → 明文
+        let pt = transport_mode_from_parts(Some("abcd"), Some(&"a".repeat(63)), Some(""));
+        assert!(matches!(pt, TransportMode::Plaintext(_)));
+    }
+
+    /// 加密层拒绝形态判别：三种加密层错误命中；8000001/模板缺失/业务码**不是**
+    /// 加密层失败（解密已通过），不得触发明文兜底
+    #[test]
+    fn encryption_layer_failure_keywords() {
+        assert!(is_encryption_layer_failure(r#"{"error":"crypto decrypt failed"}"#));
+        assert!(is_encryption_layer_failure(r#"{"error":"base64 decode failed"}"#));
+        assert!(is_encryption_layer_failure("403 Signature invalid"));
+        assert!(!is_encryption_layer_failure(
+            r#"{"code":8000001,"message":"no user input prompt template found for agent type: solo_agent"}"#
+        ));
+        assert!(!is_encryption_layer_failure(r#"{"code":4001,"message":"bad request"}"#));
+        assert!(!is_encryption_layer_failure(""));
+    }
+
+    /// 加密失败熔断：连续失败达阈值触发；加密成功复位；换 key 自动恢复；
+    /// 熔断态对新 key 不生效
+    #[test]
+    fn encryption_breaker_trips_resets_and_key_change() {
+        // 初始未熔断；1、2 次失败未达阈值
+        assert!(!encryption_breaker_open("k-test-1"));
+        assert!(!note_encryption_failure("k-test-1"));
+        assert!(!encryption_breaker_open("k-test-1"));
+        assert!(!note_encryption_failure("k-test-1"));
+        assert!(!encryption_breaker_open("k-test-1"));
+        // 第 3 次（ENC_FAILURE_LIMIT）触发熔断
+        assert!(note_encryption_failure("k-test-1"));
+        assert!(encryption_breaker_open("k-test-1"));
+        // 加密成功复位
+        note_encryption_success("k-test-1");
+        assert!(!encryption_breaker_open("k-test-1"));
+        // 再次累积到阈值后换 key：新 key 不继承熔断态（自动恢复加密尝试）
+        for _ in 0..ENC_FAILURE_LIMIT {
+            note_encryption_failure("k-test-1");
+        }
+        assert!(encryption_breaker_open("k-test-1"));
+        assert!(!encryption_breaker_open("k-test-2"));
+        note_encryption_failure("k-test-2");
+        assert!(!encryption_breaker_open("k-test-2"));
+        // 成功记录对未熔断 key 同样安全
+        note_encryption_success("k-test-2");
+        assert!(!encryption_breaker_open("k-test-2"));
     }
 
     #[test]

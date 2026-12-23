@@ -288,9 +288,10 @@ export interface TraeAgentKeyStatus {
   auto_key: string | null;
   auto_candidates: number;
   exe_found: boolean;
-  /** manual | env | auto | builtin */
+  /** manual | env | auto | plaintext（无任何 key 来源，走明文通道） */
   resolved_source: string;
   resolved_key_masked: string;
+  /** false = 无有效 key（明文模式） */
   resolved_valid: boolean;
   /** 手动录入值格式非法（64 位 hex 校验不过） */
   manual_invalid: boolean;

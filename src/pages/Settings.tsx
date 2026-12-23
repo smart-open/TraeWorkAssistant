@@ -174,12 +174,12 @@ export default function Settings() {
     process: '运行进程',
   };
 
-  // issue #277：BASE_KEY 来源中文标签
+  // issue #277：BASE_KEY 来源中文标签（plaintext = 无任何 key 来源，走明文通道）
   const KEY_SOURCE_LABEL: Record<string, string> = {
     manual: '手动录入',
     env: '环境变量',
     auto: '自动提取',
-    builtin: '内置兜底',
+    plaintext: '明文通道',
   };
 
   // issue #277：自动获取 BASE_KEY（定位本地 Trae 客户端 → harness.dll 扫描候选
@@ -199,13 +199,16 @@ export default function Settings() {
       if (r.probe_result) {
         if (r.probe_result.ok) {
           toast('success', `BASE_KEY 探针通过（当前生效：${KEY_SOURCE_LABEL[r.resolved_source] ?? r.resolved_source} ${r.resolved_key_masked}）`);
+        } else if (r.probe_result.message?.includes('无需探针')) {
+          // 明文模式（未配置 key）：探针不适用，非失败
+          toast('info', r.probe_result.message);
         } else {
           toast('error', `BASE_KEY 探针失败：${r.probe_result.message ?? '未知原因'}${r.auto_key && !r.manual_set && !r.env_set ? '（本地客户端扫描到候选但未通过验证，请勿盲信，可手动核验 harness.dll 中的 64 位 hex）' : ''}`);
         }
       } else if (!r.auto_key && !r.manual_set && !r.env_set) {
-        toast('info', r.guidance ?? '未找到 BASE_KEY：请手动录入 64 位 hex，或设置环境变量 TRAE_AGENT_BASE_KEY');
+        toast('info', r.guidance ?? '未配置 BASE_KEY（当前明文通道）：请手动录入 64 位 hex，或设置环境变量 TRAE_AGENT_BASE_KEY');
       } else if (!r.auto_key) {
-        toast('info', '本地客户端未提取到候选 key，沿用当前生效配置（手动/环境变量/内置）');
+        toast('info', '本地客户端未提取到候选 key，沿用当前生效配置（手动/环境变量）');
       }
     } catch (e) {
       toast('error', `自动获取失败：${String(e)}`);
@@ -313,19 +316,26 @@ export default function Settings() {
                 </button>
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                cloud_agent 通道加密密钥（64 位 hex，全局一份、所有账号共用）。优先级：此处手动录入 &gt; 环境变量 TRAE_AGENT_BASE_KEY &gt; 本地客户端自动提取；全部未配置时使用内置 key。
+                cloud_agent 通道加密密钥（64 位 hex，全局一份、所有账号共用）。优先级：此处手动录入 &gt; 环境变量 TRAE_AGENT_BASE_KEY &gt; 本地客户端自动提取（启动时自动提取并通过探针验证后也会回填此处）；全部未配置时走明文 JSON 通道，加密通道被上游拒绝时自动降级明文重发。
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                也可改用环境变量 <code className="text-[11px]">TRAE_AGENT_BASE_KEY</code> 配置（值为此处的 64 位 hex，作用相同：配置后走加密模式）。设置方式：系统「环境变量」面板新增该变量，或命令行 <code className="text-[11px]">setx TRAE_AGENT_BASE_KEY 你的64位hex</code>——注意 setx 只对新启动的进程生效，需重启本应用；优先级低于此处手动录入，两者都配置时以手动录入为准。适合多机批量部署 / 不想在配置文件留存 key 的场景。
               </p>
               {keyStatus && (
                 <p className="mt-1 text-xs">
                   {keyStatus.manual_invalid ? (
                     <span className="text-red-500">手动录入格式非法（需 64 位 hex），已回退下一级来源；</span>
                   ) : null}
-                  {keyStatus.resolved_valid && (
+                  {keyStatus.resolved_valid ? (
                     <span className="text-slate-400">
                       当前生效：{KEY_SOURCE_LABEL[keyStatus.resolved_source] ?? keyStatus.resolved_source}
                       {' '}
                       <code className="text-[11px]">{keyStatus.resolved_key_masked}</code>
-                      {keyStatus.resolved_source === 'builtin' && keyStatus.guidance ? '（上游换版后可能失效，建议「自动获取」或手动录入）' : ''}
+                      （加密模式，加密失败自动降级明文重发）
+                    </span>
+                  ) : (
+                    <span className="text-slate-400">
+                      当前走明文通道（未配置 key）；「自动获取」、手动录入或环境变量 TRAE_AGENT_BASE_KEY 均可切换加密模式
                     </span>
                   )}
                 </p>

@@ -598,8 +598,9 @@ pub(crate) fn registry_app_path_for(app: &str) -> Option<String> {
     registry_app_path(&app_profile(Some(app)))
 }
 
-/// app_locate 的内部版本（供 open_* 命令与 workbuddy 模块复用；无需 Option 包装）
-pub(crate) fn app_locate_inner(state: &State<AppState>, app: &str) -> AppLocate {
+/// app_locate 的内部版本（供 open_* 命令与 workbuddy 模块复用；无需 Option 包装）。
+/// 取 &AppState（Deref 强转兼容 &State<AppState> 调用点），启动期后台线程亦可直接构造
+pub(crate) fn app_locate_inner(state: &AppState, app: &str) -> AppLocate {
     let profile = app_profile(Some(app));
 
     if let Some(sk) = profile.settings_key {
@@ -822,17 +823,18 @@ pub struct TraeAgentKeyStatus {
     pub guidance: Option<String>,
 }
 
-/// 组装状态（status/probe 共用）：手动 > 环境变量 > 自动提取（harness.dll 扫描，
-/// 结果同步写入进程内缓存供传输层解析）> 内置兜底。与传输层
-/// trae_agent::resolve_base_key 同优先级，但此处直读 live settings（不受
-/// 手动键 kv 10s TTL 缓存影响，保存后立即可见）
+/// 组装状态（status/probe 共用）：手动 > 环境变量 > 自动提取（**探针验证后的
+/// 进程缓存**，与传输层 trae_agent::resolve_base_key 同源同优先级；harness.dll
+/// 扫描候选未经验证不进此级）。全部未配置 = 明文模式（2026-12-23 双模式裁决，
+/// 不再有内置 key 兜底）。status 快路径无网络、直读 live settings（不受手动键
+/// kv 10s TTL 缓存影响，保存后立即可见）
 ///
 /// 审查修复（2026-12-23）：缓存写入从 status 快路径移入 probe 成功路径——
 /// harness.dll 扫描候选可能不止一个且首个未必是 BASE_KEY（64 位 hex 形态
 /// 未必唯一），未经验证就写入进程内缓存会抢占传输层解析链的「自动提取」级，
-/// 打开环境配置页即可能让 Trae agent 池全量请求加密失败（此前内置兜底是
-/// 探针验证过的可用 key）。缓存生效改为「探针验证通过才写入」；probe 路径
-/// 探针通过（无论验证的是自动提取还是内置 key）写入的值均真实可用。
+/// 打开环境配置页即可能让 Trae agent 池全量请求加密失败。缓存生效改为
+/// 「探针验证通过才写入」；同理，本函数状态解析链的自动提取级只认探针
+/// 验证缓存（2026-12-23 二轮审查补：否则 UI 在启动提取未落定时谎报加密模式）
 fn trae_agent_key_status_impl(state: &State<AppState>) -> TraeAgentKeyStatus {
     use crate::api_server::trae_agent as ta;
     let settings = state.settings();
@@ -859,10 +861,12 @@ fn trae_agent_key_status_impl(state: &State<AppState>) -> TraeAgentKeyStatus {
         }
     }
 
-    // 与传输层同优先级的解析链（直读 live 值）
-    let mut resolved_source = "builtin";
+    // 与传输层同优先级、同取值源的解析链（手动/环境变量直读 live 值；自动提取
+    // 级只认探针验证缓存——扫描候选未经验证不得让 UI 谎报加密模式，
+    // 2026-12-23 二轮审查补）；全部未配置 = 明文模式（双模式裁决，无内置兜底）
+    let mut resolved_source = "plaintext";
     let mut resolved_valid = false;
-    let mut resolved_hex = ta::DEFAULT_BASE_KEY_HEX.to_string();
+    let mut resolved_hex = String::new();
     if let Some(m) = &manual {
         if let Some(k) = ta::parse_key_hex(m) {
             resolved_source = ta::KeySource::Manual.as_str();
@@ -880,22 +884,17 @@ fn trae_agent_key_status_impl(state: &State<AppState>) -> TraeAgentKeyStatus {
         }
     }
     if !resolved_valid {
-        if let Some(a) = &auto_key {
-            if let Some(k) = ta::parse_key_hex(a) {
+        if let Some(a) = ta::auto_key_cached() {
+            if let Some(k) = ta::parse_key_hex(&a) {
                 resolved_source = ta::KeySource::Auto.as_str();
                 resolved_valid = true;
                 resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
             }
         }
     }
-    if !resolved_valid {
-        // 内置兜底本身即合法 key
-        resolved_source = ta::KeySource::Builtin.as_str();
-        resolved_valid = true;
-    }
 
-    let guidance = if resolved_source == "builtin" && manual.is_none() && !env_set && auto_key.is_none()
-    {
+    // 明文模式（无任何 key 来源）给出指引；加密模式有明确来源则无需指引
+    let guidance = if resolved_source == "plaintext" {
         Some(ta::BASE_KEY_GUIDANCE.to_string())
     } else {
         None
@@ -944,14 +943,21 @@ pub fn trae_agent_base_key_probe(state: State<AppState>) -> TraeAgentKeyStatus {
         .auto_key
         .as_ref()
         .and_then(|s| ta::parse_key_hex(s));
-    let key = manual
-        .or(env_key)
-        .or(auto_key)
-        .unwrap_or_else(|| ta::parse_key_hex(ta::DEFAULT_BASE_KEY_HEX).expect("内置 key 合法"));
+    let Some(key) = manual.or(env_key).or(auto_key) else {
+        // 明文模式（无任何 key 来源）：加密探针无对象——明文形态不需要 key
+        st.probe_result = Some(ProbeOutcome {
+            ok: false,
+            message: Some(
+                "当前为明文通道（未配置 BASE_KEY），无需探针。配置 key 后可再探针验证加密通道".to_string(),
+            ),
+        });
+        return st;
+    };
 
-    // 池内首个可用账号（带 JWT + uid）作为探针身份；无账号直接给出可读错误
-    let store = crate::store::db(&state.data_dir);
-    let accounts = crate::store::docs::accounts_load(&store);
+    // 池内首个可用账号（带 JWT + uid）作为探针身份；无账号直接给出可读错误。
+    // 必须 vault::load_accounts（回填 vault 凭据）——库表经占位化后 jwt 恒空，
+    // 直读 accounts_load 会永远误报「池内暂无账号」
+    let accounts = crate::vault::load_accounts(&state);
     let probe_acct = accounts
         .accounts
         .iter()
@@ -968,14 +974,100 @@ pub fn trae_agent_base_key_probe(state: State<AppState>) -> TraeAgentKeyStatus {
     let device_id = crate::commands::accounts::derive_device(&uid).device_id;
     let machine_id = crate::api_server::pool::seeded_hex(64, &uid, "mach");
     let outcome: ProbeOutcome = ta::probe_key(&acct.jwt, &uid, &device_id, &machine_id, &key).into();
+    let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
     // 探针通过才把 key 写入进程内缓存（自动提取级）：验证失败的候选（如 harness.dll
-    // 扫出的错误 hex）绝不进传输层解析链；探针验证的 key 已确认真实可用（含内置兜底
-    // 场景——写入后行为不变）。失败则不写入，传输层继续沿用既有解析链结果
+    // 扫出的错误 hex）绝不进传输层解析链；探针验证的 key 已确认真实可用（写入后
+    // 行为不变）。失败则不写入，传输层继续沿用既有解析链结果
     if outcome.ok {
-        ta::set_auto_key(Some(
-            key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-        ));
+        ta::set_auto_key(Some(key_hex.clone()));
+        // 探针证明该 key 真实可用 → 同步复位传输层加密失败熔断，否则会出现
+        // 「探针通过但传输层仍熔断走明文」的矛盾态（2026-12-23 审查补）
+        ta::note_encryption_success(&key_hex);
+        // 探针验证的 key 是扫描候选且此前无任何生效来源时，status 组装发生在探针
+        // 之前（resolved 仍为 plaintext/空 masked）——不刷新会让前端 toast 显示
+        // 「探针通过（当前生效：明文通道）」的自相矛盾文案（2026-12-23 五轮审查补）
+        if !st.resolved_valid {
+            st.resolved_source = ta::KeySource::Auto.as_str().to_string();
+            st.resolved_valid = true;
+            st.resolved_key_masked = ta::key_masked(&key_hex);
+            st.guidance = None;
+        }
     }
     st.probe_result = Some(outcome);
     st
+}
+
+/// 启动期 BASE_KEY 自动提取（issue #277 双模式，main.rs setup 后台线程调用）：
+/// 手动/环境变量/进程缓存任一已配置 → 跳过不覆盖；否则定位本地 Trae 客户端 →
+/// harness.dll 扫描候选 → 逐个零积分探针（agent_version=v4 → 8000001）验证 →
+/// 首个通过者持久化写入环境配置字段（settings.trae_agent_base_key）并同步进程
+/// 内缓存（传输层立即生效）。探针需要池内账号 JWT（vault 回填）——**未经验证的
+/// 候选绝不写盘**（防止错误候选抢占加密通道，审查纪律同 UI「自动获取」）。
+/// 无客户端/无候选/无可用账号均返回 Ok(None) 不阻断启动；返回 Some(hex) = 已提取并持久化。
+pub fn trae_agent_startup_key_extract(state: &AppState) -> Result<Option<String>, String> {
+    use crate::api_server::trae_agent as ta;
+    // 任一显式 key 来源已存在（手动字段 / 环境变量 / 进程内缓存）→ 不覆盖
+    if ta::resolve_base_key(&state.data_dir).is_some() {
+        return Ok(None);
+    }
+    let loc = app_locate_inner(state, "trae");
+    let Some(exe) = loc.exe else {
+        return Ok(None);
+    };
+    let cands = ta::auto_extract(&exe)?;
+    // 探针身份：池内首个带 JWT 账号（vault::load_accounts 回填；启动时 vault 迁移已完成）
+    let accounts = crate::vault::load_accounts(state);
+    let probe_acct = accounts.accounts.iter().find(|a| {
+        !a.jwt.trim().is_empty() && a.user_id.as_deref().map(|u| !u.is_empty()).unwrap_or(false)
+    });
+    let Some(acct) = probe_acct else {
+        // 无法探针：宁走明文也不写未验证 key（加密失败兜底有代价，错误 key 每请求都白打一轮）
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            "BASE_KEY 启动提取：本地客户端扫描到候选但池内无可用账号 JWT，跳过持久化（走明文模式）",
+        );
+        return Ok(None);
+    };
+    let uid = acct.user_id.clone().unwrap_or_default();
+    let device_id = crate::commands::accounts::derive_device(&uid).device_id;
+    let machine_id = crate::api_server::pool::seeded_hex(64, &uid, "mach");
+    for c in cands {
+        let Some(key) = ta::parse_key_hex(&c) else {
+            continue;
+        };
+        if ta::probe_key(&acct.jwt, &uid, &device_id, &machine_id, &key).is_ok() {
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            // 持久化到环境配置字段（kv 原子读改写；值相同则不写盘）
+            let store = crate::store::db(&state.data_dir);
+            store.kv_update("app_settings", |current| {
+                let changed = current
+                    .get(ta::BASE_KEY_SETTINGS_FIELD)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim() != hex)
+                    .unwrap_or(true);
+                if changed {
+                    if let Some(obj) = current.as_object_mut() {
+                        obj.insert(ta::BASE_KEY_SETTINGS_FIELD.to_string(), serde_json::json!(hex));
+                    }
+                }
+                Ok::<_, String>(changed)
+            })?;
+            // 进程内立即生效（免等 10s 手动键 TTL）
+            ta::invalidate_manual_cache();
+            ta::set_auto_key(Some(hex.clone()));
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "BASE_KEY 启动提取：从本地 Trae 客户端（{exe}）扫描候选探针验证通过，已写入环境配置字段（{}），Agent 通道切换加密模式",
+                    ta::key_masked(&hex)
+                ),
+            );
+            return Ok(Some(hex));
+        }
+    }
+    crate::fs_utils::app_log(
+        &state.data_dir,
+        "BASE_KEY 启动提取：本地客户端候选探针全部未通过，跳过持久化（走明文模式）",
+    );
+    Ok(None)
 }

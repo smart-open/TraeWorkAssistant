@@ -189,7 +189,6 @@ def build_body(acct, prompt, function="solo_agent", model="kimi-k3.2-flash",
     return body, conversation_id
 
 def build_headers(acct):
-    ms = int(time.time() * 1000)
     trace = uuid.uuid4().hex
     jwt = acct["jwt"].strip()
     if jwt.startswith("Cloud-IDE-JWT "):
@@ -216,9 +215,10 @@ def build_headers(acct):
         "X-Custom-Trace-Id": trace,
         "X-Request-Id": "req_" + uuid.uuid4().hex,
         "X-Trae-Request-Id": str(uuid.uuid4()),
-        "X-Request-Pin": uuid.uuid4().hex[:16],
-        "X-Requested-At": str(int(time.time())),
-        "X-Requested-At-Ms": str(ms),
+        # pin/requested-at 头组（2026-12-23 复核）：服务端按 X-Request-Pin 存在性分流——
+        # 带 pin 头 → 请求体走 base64+AES-256-GCM 解密（明文会 400 base64 decode failed）；
+        # 不带 → 请求体按明文 JSON 解析（#277 贡献者路径）。明文探针必须删除这组头，
+        # 旧版此处固定带随机 pin 导致「明文不可行」误判
         "x-app-id": "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
         "x-app-version": "3.4.42",
         "x-app-version-code": "20261217",

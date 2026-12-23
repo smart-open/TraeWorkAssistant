@@ -4021,8 +4021,15 @@ fn read_limited_body(response: ureq::Response) -> String {
 /// 空完成取证（issue #57）：上游 HTTP 200 零内容时，把响应侧可追溯标识
 /// （logid / 网关请求 id / trace 类头）与我方发出的 trace/request-id 拼成一行
 /// 紧凑摘要，追加进空完成日志，为向上游申诉或自查提供凭据。
-/// 仅收录存在的头；值按字符截断到 96 防日志膨胀。
-fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &str) -> String {
+/// 仅收录存在的头；值按字符截断到 96 防日志膨胀。agent_mode 标注本次传输形态
+/// （encrypted(manual/env/auto) / plaintext / plaintext-fallback /
+/// plaintext-breaker）。
+fn upstream_header_digest(
+    r: &ureq::Response,
+    sent_trace: &str,
+    sent_req_id: &str,
+    agent_mode: &str,
+) -> String {
     const CANDIDATES: [&str; 7] = [
         "logid",
         "x-tt-logid",
@@ -4043,49 +4050,34 @@ fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &st
     }
     parts.push(format!("sent_trace={}", sent_trace));
     parts.push(format!("sent_req={}", sent_req_id));
+    parts.push(format!("agent_mode={}", agent_mode));
     parts.join("; ")
 }
 
-fn make_upstream_request(
+/// cloud_agent 上游请求公共头组（不含 pin/requested-at 头组——按传输形态追加）。
+/// 版本头对齐官方 Trae CN 3.4.42 / 20261217（issue #277；与 models_sync/
+/// trae_reconcile 旁路端点仍在用的 0.1.50 常量分离）
+#[allow(clippy::too_many_arguments)]
+fn agent_request_builder(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: &str,
+    trace_id: &str,
+    request_id: &str,
     jwt: &str,
     uid: &str,
     device_id: &str,
     machine_id: &str,
-    data_dir: &std::path::Path,
-    body: &[u8],
-) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
-    // cloud_agent 通道（issue #277）：body 为 payload 层产出的 agent-v3 明文 JSON，
-    // 传输层 AES-256-GCM 加密（明文形态上游 400 base64 decode failed，本仓探针证伪
-    // #277「明文可用」报告）。BASE_KEY 解析失败/格式非法时 resolve 内部已逐级降级
-    // 兜底内置常量，此处失败仅剩系统时钟异常等极端形态
-    let (key, _source, _key_hex) = super::trae_agent::resolve_base_key(data_dir);
-    let enc = match super::trae_agent::encrypt_body(&key, body) {
-        Ok(e) => e,
-        Err(e) => return Err((500, format!("agent-v3 请求体加密失败: {e}"), None)),
-    };
-    let url = format!("{}{}", AGENT_HOST, super::trae_agent::EP_AGENT_TASK);
-    let referer = format!("{}{}", REFERER_BASE, super::trae_agent::EP_AGENT_TASK);
-    let trace_id = format!(
-        "00-{}-{}-01",
-        uuid_like_id(),
-        uuid_like_id()
-    );
-    let request_id = format!("req_{}", uuid_like_id());
-
-    let resp = streaming_agent()
-        .post(&url)
+) -> ureq::Request {
+    agent
+        .post(url)
         .set("content-type", "application/json")
         .set("accept", "text/event-stream")
         .set("accept-encoding", "gzip, deflate, br, zstd")
         .set("user-agent", "TraeClient/TTNet")
         .set("x-ide-token", jwt)
         .set("x-uid", uid)
-        .set("x-request-pin", &enc.pin)
-        .set("x-requested-at", &enc.requested_at)
-        .set("x-requested-at-ms", &enc.requested_at_ms)
         .set("x-app-id", APP_ID)
-        // cloud_agent 版本头对齐官方 Trae CN 3.4.42 / 20261217（issue #277；
-        // 与 models_sync/trae_reconcile 旁路端点仍在用的 0.1.50 常量分离）
         .set("x-app-version", super::trae_agent::AGENT_V3_VERSION)
         .set("x-app-version-code", super::trae_agent::AGENT_V3_VERSION_CODE)
         .set("x-ide-version", super::trae_agent::AGENT_V3_VERSION)
@@ -4110,17 +4102,25 @@ fn make_upstream_request(
         .set("x-ss-dp", "787976")
         .set("x-custom-trace-id", &trace_id[..16])
         .set("x-flow-traceparent", &format!("04-{}-{}-01", &trace_id[3..35], uuid_like_id()))
-        .set("x-tt-trace-id", &trace_id)
-        .set("x-request-id", &request_id)
+        .set("x-tt-trace-id", trace_id)
+        .set("x-request-id", request_id)
         .set("x-trae-request-id", &uuid_like_id())
-        .set("referer", &referer)
-        .send_string(&enc.body_b64);
+        .set("referer", referer)
+}
 
-    match resp {
+/// 发送并归一化响应：Ok = (SSE reader, 空完成取证 digest)；Err = (状态码, 错误体, Retry-After)
+fn send_agent_request(
+    req: ureq::Request,
+    body: &[u8],
+    sent_trace: &str,
+    sent_req_id: &str,
+    agent_mode: &str,
+) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
+    match req.send_string(&String::from_utf8_lossy(body)) {
         Ok(r) => {
             // 空完成取证：必须在 into_reader 消费响应前捕获响应头（与下方
             // retry-after 同一约束）；摘要随 reader 一并返回
-            let digest = upstream_header_digest(&r, &trace_id[..16], &request_id);
+            let digest = upstream_header_digest(&r, sent_trace, sent_req_id, agent_mode);
             Ok((Box::new(r.into_reader()), digest))
         }
         Err(ureq::Error::Status(code, response)) => {
@@ -4145,6 +4145,137 @@ fn make_upstream_request(
                 format!("传输错误: {}", e)
             };
             Err((502, detail, None))
+        }
+    }
+}
+
+/// cloud_agent 上游请求（issue #277 双模式，2026-12-23）：
+/// - 加密模式（手动/环境变量/自动提取任一有 key）：body（payload 层产出的
+///   agent-v3 明文 JSON）经 AES-256-GCM 信封发送（带 pin/requested-at 头组）；
+/// - 明文模式（全部未配置）：同头组**去掉 pin/requested-at** 直发明文 JSON——
+///   上游按 `X-Request-Pin` 头存在性分流（带 pin=加密信封、不带=明文 JSON，
+///   两形态均实测 200 出字）；
+/// - 兜底：加密通道被上游加密层拒绝（crypto decrypt failed / base64 decode
+///   failed / Signature invalid）或加密内部失败（时钟异常等）→ 落日志并自动
+///   降级明文重发一次；
+/// - 熔断：同一 key 连续加密层失败达 ENC_FAILURE_LIMIT → 本进程直接走明文
+///   （agent_mode=plaintext-breaker），key 更换后自动恢复加密尝试；
+///   加密成功复位计数。非加密层错误（8000001/429/5xx）不降级不熔断，
+///   保持既有重试/冷却语义。
+fn make_upstream_request(
+    jwt: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    data_dir: &std::path::Path,
+    body: &[u8],
+) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
+    let url = format!("{}{}", AGENT_HOST, super::trae_agent::EP_AGENT_TASK);
+    let referer = format!("{}{}", REFERER_BASE, super::trae_agent::EP_AGENT_TASK);
+    let trace_id = format!(
+        "00-{}-{}-01",
+        uuid_like_id(),
+        uuid_like_id()
+    );
+    let request_id = format!("req_{}", uuid_like_id());
+    let agent = streaming_agent();
+
+    match super::trae_agent::resolve_transport_mode(data_dir) {
+        super::trae_agent::TransportMode::Encrypted(key, source, key_hex) => {
+            // 熔断打开（key 连续加密层失败达阈值）：直接走明文，免每请求
+            // 「加密失败→明文兜底」双倍尝试；key 更换后 hex 不一致自动恢复加密
+            if super::trae_agent::encryption_breaker_open(&key_hex) {
+                crate::fs_utils::app_log_once(data_dir, &format!(
+                    "agent-v3 加密通道连续失败已熔断（key 来源 {}），本进程直接走明文；更新 key 后自动恢复加密",
+                    source.as_str()
+                ));
+                let req = agent_request_builder(
+                    &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+                );
+                return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-breaker");
+            }
+            let enc = match super::trae_agent::encrypt_body(&key, body) {
+                Ok(e) => e,
+                // 加密内部失败（系统时钟异常等极端形态）：明文不依赖时间戳，
+                // 兜底走明文而非直接报错中断
+                Err(e) => {
+                    crate::fs_utils::app_log(
+                        data_dir,
+                        &format!("agent-v3 请求体加密失败（{e}），明文兜底重发"),
+                    );
+                    let req = agent_request_builder(
+                        &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
+                        machine_id,
+                    );
+                    return send_agent_request(
+                        req,
+                        body,
+                        &trace_id[..16],
+                        &request_id,
+                        "plaintext-fallback",
+                    );
+                }
+            };
+            let req = agent_request_builder(
+                &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+            )
+            .set("x-request-pin", &enc.pin)
+            .set("x-requested-at", &enc.requested_at)
+            .set("x-requested-at-ms", &enc.requested_at_ms);
+            match send_agent_request(
+                req,
+                enc.body_b64.as_bytes(),
+                &trace_id[..16],
+                &request_id,
+                &format!("encrypted({})", source.as_str()),
+            ) {
+                Ok(v) => {
+                    // 加密成功：复位连续失败计数（熔断仅针对持续性坏 key）
+                    super::trae_agent::note_encryption_success(&key_hex);
+                    Ok(v)
+                }
+                Err((code, err_body, retry_after)) => {
+                    if super::trae_agent::is_encryption_layer_failure(&err_body) {
+                        // 加密层拒绝（key 失效/上游换版）：明文兜底重发一次
+                        //（非加密层错误——8000001 模板缺失、429/5xx 等——不降级，
+                        // 保持既有重试/冷却语义）
+                        let tripped = super::trae_agent::note_encryption_failure(&key_hex);
+                        crate::fs_utils::app_log(
+                            data_dir,
+                            &format!(
+                                "agent-v3 加密通道被上游加密层拒绝（HTTP {code}，key 来源 {}），自动降级明文重发{}",
+                                source.as_str(),
+                                if tripped {
+                                    "；连续失败已达阈值，本进程后续请求直接走明文（更新 key 后自动恢复加密）"
+                                } else {
+                                    ""
+                                }
+                            ),
+                        );
+                        let req2 = agent_request_builder(
+                            &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id,
+                            machine_id,
+                        );
+                        send_agent_request(
+                            req2,
+                            body,
+                            &trace_id[..16],
+                            &request_id,
+                            "plaintext-fallback",
+                        )
+                    } else {
+                        Err((code, err_body, retry_after))
+                    }
+                }
+            }
+        }
+        super::trae_agent::TransportMode::Plaintext(reason) => {
+            // 明文模式（首启落一次日志，防逐请求刷屏）
+            crate::fs_utils::app_log_once(data_dir, &format!("agent-v3 明文模式：{reason}"));
+            let req = agent_request_builder(
+                &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
+            );
+            send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext")
         }
     }
 }

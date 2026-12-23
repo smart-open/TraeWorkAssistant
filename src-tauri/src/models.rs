@@ -187,7 +187,8 @@ pub struct Settings {
     #[serde(default)]
     pub trae_cn_path: Option<String>,
     /// Trae cloud_agent 通道 BASE_KEY 手动录入（issue #277，环境配置页）：
-    /// 解析优先级 手动 > 环境变量 TRAE_AGENT_BASE_KEY > 客户端自动提取 > 内置兜底
+    /// 解析优先级 手动 > 环境变量 TRAE_AGENT_BASE_KEY > 客户端自动提取（探针验证缓存）；
+    /// 全部未配置走明文 JSON 通道（双模式自适应，无内置 key 兜底）
     #[serde(default)]
     pub trae_agent_base_key: Option<String>,
     /// 豆包桌面版 exe 手动路径（环境配置页持久化；app_locate doubao 档案读取）

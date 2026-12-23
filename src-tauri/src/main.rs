@@ -752,6 +752,31 @@ fn main() {
             // → Stronghold vault，SQLite 行占位化（幂等，失败不阻断启动）
             vault::migrate_ns_on_startup(&state);
 
+            // issue #277 双模式：启动时从本地 Trae 客户端提取 Agent 通道 BASE_KEY，
+            // 探针验证通过后写入环境配置字段（settings.trae_agent_base_key）持久化。
+            // 后台线程执行（含网络探针，最坏十余秒不拖慢窗口）；失败不阻断启动。
+            // 注：函数内只消费 kv/vault/定位缓存（均按 data_dir 全局 keyed），此处
+            // 构造独立 AppState 不影响既有锁语义
+            {
+                let data_dir = state.data_dir.clone();
+                tauri::async_runtime::spawn_blocking(move || match AppState::new() {
+                    Ok(st) => {
+                        if let Err(e) = commands::env::trae_agent_startup_key_extract(&st) {
+                            fs_utils::app_log(
+                                &data_dir,
+                                &format!("BASE_KEY 启动提取失败: {e}"),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        fs_utils::app_log(
+                            &data_dir,
+                            &format!("BASE_KEY 启动提取：AppState 构造失败: {e}"),
+                        );
+                    }
+                });
+            }
+
             fs_utils::app_log(
                 &state.data_dir,
                 &format!(
