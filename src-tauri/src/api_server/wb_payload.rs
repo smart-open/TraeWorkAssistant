@@ -766,8 +766,125 @@ pub fn apply_tool_alias_forward(
     rules: &[(String, String)],
 ) -> Option<std::collections::HashMap<String, String>> {
     let mut v: Value = serde_json::from_slice(body).ok()?;
-    let reverse = apply_tool_alias_forward_value(&mut v, rules)?;
+    // 形态分派（issue #277 cloud_agent）：mcp_tool_list 非空 = agent-v3 请求体，
+    // 走 mcp 分支（tools/messages/tool_choice 字段不存在）；否则 OpenAI/llm
+    // 形态走原引擎
+    let has_mcp = v
+        .get("mcp_tool_list")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let reverse = if has_mcp {
+        apply_mcp_tool_alias_forward_value(&mut v, rules)?
+    } else {
+        apply_tool_alias_forward_value(&mut v, rules)?
+    };
     *body = serde_json::to_vec(&v).ok()?;
+    Some(reverse)
+}
+
+/// cloud_agent（agent-v3）工具别名正向改写分支（issue #277）：请求体无
+/// tools/messages/tool_choice，工具声明在 mcp_tool_list[].tools[]（name/full_label/
+/// label）+ available_tool_list（full_label 列表）+ mcp_tool_name（server→裸名）。
+/// 复用原引擎的别名解析/碰撞防御/冲突回滚语义：合成 OpenAI tools 临时视图跑
+/// apply_tool_alias_forward_value，再按展开顺序回传三个字段的改写名；
+/// 逆映射同时收录裸名与 full_label（响应侧 lite 直露形态回改 full_label、
+/// run_mcp 解包后回改裸名，两种形态都需命中）。
+pub fn apply_mcp_tool_alias_forward_value(
+    v: &mut Value,
+    rules: &[(String, String)],
+) -> Option<std::collections::HashMap<String, String>> {
+    let tools_flat: Vec<Value> = v
+        .get("mcp_tool_list")
+        .and_then(Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .filter_map(|g| g.get("tools").and_then(Value::as_array))
+                .flatten()
+                .filter(|t| t.get("name").and_then(Value::as_str).is_some())
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.get("name").cloned().unwrap_or(Value::Null),
+                            "description": t.get("description").cloned().unwrap_or(json!("")),
+                        },
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if tools_flat.is_empty() {
+        return None;
+    }
+    let mut tmp = json!({ "tools": tools_flat });
+    let mut reverse = apply_tool_alias_forward_value(&mut tmp, rules)?;
+    let renamed: Vec<String> = tmp
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| {
+                    t.pointer("/function/name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut cursor = 0usize;
+    if let Some(groups) = v.get_mut("mcp_tool_list").and_then(Value::as_array_mut) {
+        for g in groups.iter_mut() {
+            if let Some(tools) = g.get_mut("tools").and_then(Value::as_array_mut) {
+                for t in tools.iter_mut() {
+                    if t.get("name").and_then(Value::as_str).is_none() {
+                        continue;
+                    }
+                    if let Some(new_name) = renamed.get(cursor) {
+                        cursor += 1;
+                        let orig = t
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        t["name"] = Value::String(new_name.clone());
+                        t["label"] = Value::String(new_name.clone());
+                        t["full_label"] =
+                            Value::String(format!("mcp__local__{new_name}"));
+                        // 逆映射补 full_label 键（lite 直露形态回改）；裸名键由原
+                        // 引擎已收录（run_mcp 解包后裸名回改）
+                        reverse.insert(
+                            format!("mcp__local__{new_name}"),
+                            orig,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // available_tool_list / mcp_tool_name 与改写后的 mcp_tool_list 重建同步
+    let mut avail: Vec<Value> = Vec::new();
+    let mut by_server: serde_json::Map<String, Value> = serde_json::Map::new();
+    if let Some(groups) = v.get("mcp_tool_list").and_then(Value::as_array) {
+        for g in groups {
+            let server = g.get("server_name").and_then(Value::as_str).unwrap_or("local");
+            let mut names: Vec<Value> = Vec::new();
+            if let Some(tools) = g.get("tools").and_then(Value::as_array) {
+                for t in tools {
+                    if let Some(fl) = t.get("full_label").and_then(Value::as_str) {
+                        avail.push(Value::String(fl.to_string()));
+                    }
+                    if let Some(n) = t.get("name").and_then(Value::as_str) {
+                        names.push(Value::String(n.to_string()));
+                    }
+                }
+            }
+            by_server.insert(server.to_string(), Value::Array(names));
+        }
+    }
+    v["available_tool_list"] = Value::Array(avail);
+    v["mcp_tool_name"] = Value::Object(by_server);
     Some(reverse)
 }
 
@@ -4226,5 +4343,61 @@ mod tests {
         );
         assert_eq!(reverse.get("c1").map(String::as_str), Some("b1"));
         assert!(!reverse.iter().any(|(a, o)| a == o), "逆映射不得含恒等项");
+    }
+}
+
+#[cfg(test)]
+mod mcp_tool_alias_forward_tests {
+    use super::*;
+
+    /// issue #277：cloud_agent mcp_tool_list 别名分支——三个工具字段同步改写 +
+    /// 逆映射收录裸名与 full_label；无 mcp_tool_list 时回落 OpenAI 引擎（零行为变化）
+    #[test]
+    fn t01_mcp_alias_forward_rewrites_three_fields() {
+        let mut v = serde_json::json!({
+            "agent_type": "solo_agent",
+            "mcp_tool_list": [{
+                "server_name": "local",
+                "server_label": "local",
+                "tools": [
+                    {"name": "acp_cache", "full_label": "mcp__local__acp_cache", "label": "acp_cache", "description": "", "input_schema": "{}"},
+                    {"name": "plain_tool", "full_label": "mcp__local__plain_tool", "label": "plain_tool", "description": "", "input_schema": "{}"},
+                ],
+            }],
+            "available_tool_list": ["mcp__local__acp_cache", "mcp__local__plain_tool"],
+            "mcp_tool_name": {"local": ["acp_cache", "plain_tool"]},
+        });
+        let rules = vec![("acp_*".to_string(), "tool_".to_string())];
+        let reverse = apply_mcp_tool_alias_forward_value(&mut v, &rules).expect("命中必须返回逆映射");
+        let tools = &v["mcp_tool_list"][0]["tools"];
+        assert_eq!(tools[0]["name"], "tool_cache");
+        assert_eq!(tools[0]["full_label"], "mcp__local__tool_cache");
+        assert_eq!(tools[1]["name"], "plain_tool");
+        assert_eq!(v["available_tool_list"], serde_json::json!(["mcp__local__tool_cache", "mcp__local__plain_tool"]));
+        assert_eq!(v["mcp_tool_name"], serde_json::json!({"local": ["tool_cache", "plain_tool"]}));
+        // 逆映射：裸名与 full_label 双键
+        assert_eq!(reverse.get("tool_cache").map(String::as_str), Some("acp_cache"));
+        assert_eq!(reverse.get("mcp__local__tool_cache").map(String::as_str), Some("acp_cache"));
+    }
+
+    #[test]
+    fn t02_mcp_alias_zero_hit_and_openai_fallback() {
+        // 零命中 → None（响应侧直通）
+        let mut v = serde_json::json!({
+            "mcp_tool_list": [{"server_name": "local", "tools": [
+                {"name": "f", "full_label": "mcp__local__f", "label": "f", "description": "", "input_schema": "{}"}]}],
+            "available_tool_list": ["mcp__local__f"],
+            "mcp_tool_name": {"local": ["f"]},
+        });
+        assert!(apply_mcp_tool_alias_forward_value(&mut v, &[("x".to_string(), "y".to_string())]).is_none());
+        // 无 mcp_tool_list → 字节层包装回落 OpenAI 引擎
+        let mut body = serde_json::to_vec(&serde_json::json!({
+            "tools": [{"type": "function", "function": {"name": "acp_tool", "parameters": {}}}],
+        }))
+        .unwrap();
+        let reverse = apply_tool_alias_forward(&mut body, &[("acp_*".to_string(), "tool_".to_string())]).expect("OpenAI 分支命中");
+        let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(out["tools"][0]["function"]["name"], "tool_tool");
+        assert_eq!(reverse.get("tool_tool").map(String::as_str), Some("acp_tool"));
     }
 }

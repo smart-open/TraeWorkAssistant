@@ -15,6 +15,13 @@
 //! 响应：`{"total":<会话总数>,"user_usage_group_by_sessions":[{usage_time, credits_float,
 //! model_name, extra_info:{input_token,output_token,cache_read_token}, ...}]}`
 //!
+//! 双源分段（issue #296，2026-12-22 起）：旧接口漏计新客户端用量，该本地日（含）起改用
+//! 新接口 query_user_usage_primary/detail（完整口径，实测与 window 总量对账吻合）；
+//! 之前日期仍走旧接口（token/preview/mode 等明细仅旧接口提供）。切换日前历史缓存零迁移。
+//! v2 特性差异：cursor 分页（非 page_num）、page_size 上限 20、时间为毫秒、模型为 models[]、
+//! 无 token/preview/mode/cost_money 字段（前端已有空值兜底）；跨天会话按天查询返回当天
+//! 消耗，故 v2 按本地日逐日查询，正好匹配本模块 per-day 存储模型。
+//!
 //! 凭证红线：JWT 仅进请求头（复用 ide_query_post），不进日志/返回值。
 
 use chrono::TimeZone;
@@ -37,6 +44,11 @@ const PAGE_SIZE: u32 = 20;
 const USAGE_TYPE: i64 = 7;
 
 const USAGE_URL: &str = "https://api.trae.cn/trae/api/v1/pay/query_user_usage_group_by_session";
+/// 新客户端用量口径切换日（issue #296）：上游自 2026-12-22 起旧接口漏计新客户端用量，
+/// 该本地日（含）起改走 v2 新接口；此前日期仍走旧接口。上游数据属性，硬编码即可。
+const V2_SWITCH_DATE: &str = "2026-12-22";
+const V2_PRIMARY_URL: &str = "https://api.trae.cn/trae/api/v1/pay/query_user_usage_primary";
+const V2_DETAIL_URL: &str = "https://api.trae.cn/trae/api/v1/pay/query_user_usage_detail";
 /// 已过期/临期权益包查询（issue #82 T5.1：TraeTools GetExpiredEntsAsync 同接口）。
 /// 返回含已过期包——credit_packs 缓存只含「剩余>0 且未过期」的包，本接口补齐到期日历的已过期展示
 const EXPIRED_ENTS_URL: &str = "https://api.trae.cn/trae/api/v2/pay/expired_ents";
@@ -217,6 +229,8 @@ fn web_usage_post(
 
 /// 单账号拉取 [start_ts, end_ts] 区间并按本地日聚合。
 /// 大区间按 30 天分块（对齐官方控制台请求窗口；chunk 间边界无缝不重叠）。
+/// issue #296 双源分段：本地日 >= V2_SWITCH_DATE 走 v2 新接口（完整口径），
+/// 之前走旧接口（token/preview 等明细仅旧接口提供）；两段各自分块/分页。
 /// 失败返回 Err（调用方沿用缓存）。
 fn fetch_account_usage(
     jwt: &str,
@@ -233,14 +247,22 @@ fn fetch_account_usage(
 
     let mut agg: BTreeMap<String, UsageDayStat> = BTreeMap::new();
     let mut sessions: BTreeMap<String, Vec<UsageSessionRow>> = BTreeMap::new();
-    let mut chunk_end = end_ts;
-    loop {
-        let chunk_start = (chunk_end - CHUNK_DAYS * 86400 + 1).max(start_ts);
-        fetch_chunk(&agent, jwt, chunk_start, chunk_end, &mut agg, &mut sessions)?;
-        if chunk_start <= start_ts {
-            break;
+    let (legacy_win, v2_win) = split_windows(start_ts, end_ts);
+    // 旧段：30 天分块（窗口参数校验拒绝过大区间）
+    if let Some((s, e)) = legacy_win {
+        let mut chunk_end = e;
+        loop {
+            let chunk_start = (chunk_end - CHUNK_DAYS * 86400 + 1).max(s);
+            fetch_chunk(&agent, jwt, chunk_start, chunk_end, &mut agg, &mut sessions)?;
+            if chunk_start <= s {
+                break;
+            }
+            chunk_end = chunk_start - 1;
         }
-        chunk_end = chunk_start - 1;
+    }
+    // v2 段：按本地日逐日查询（跨天会话上游按天返回当天消耗），无需分块
+    if let Some((s, e)) = v2_win {
+        fetch_v2_chunk(&agent, jwt, s, e, &mut agg, &mut sessions)?;
     }
     Ok((agg, sessions))
 }
@@ -248,6 +270,266 @@ fn fetch_account_usage(
 /// 会话说明截断（200 字符，防异常长文本撑爆缓存与表格）
 fn truncate_preview(s: &str) -> String {
     s.chars().take(200).collect()
+}
+
+/// 本地日区间 [start_ts, end_ts] → 覆盖的自然日列表（升序 YYYY-MM-DD）。
+/// 边界日按本地日归属：start_ts 所在日即使只剩 1 秒也计入。
+fn each_local_date(start_ts: i64, end_ts: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = start_ts;
+    while cur <= end_ts {
+        let Some(date) = local_date_of(cur) else {
+            break;
+        };
+        out.push(date);
+        // 跳到下一天 00:00；解析失败（DST 跳变日等极端形态）诚实终止——
+        // 重复枚举同日会让聚合 += 双计，宁缺勿双
+        match local_midnight_ts(&{
+            let next = chrono::DateTime::from_timestamp(cur, 0)
+                .map(|dt| dt.with_timezone(&chrono::Local))
+                .map(|dt| (dt.date_naive() + chrono::Duration::days(1)).format("%Y-%m-%d").to_string());
+            next.unwrap_or_default()
+        }) {
+            Some(mid) => cur = mid,
+            None => break,
+        }
+    }
+    out
+}
+
+/// 双源分段（issue #296）：本地日 >= V2_SWITCH_DATE 走 v2 新接口，< 走旧接口。
+/// 返回 (旧段, 新段) 两个日窗口；任一段为空时 ts 窗口为 None。
+fn split_windows(
+    start_ts: i64,
+    end_ts: i64,
+) -> (
+    Option<(i64, i64)>,
+    Option<(i64, i64)>,
+) {
+    let switch_mid = local_midnight_ts(V2_SWITCH_DATE);
+    let Some(switch_mid) = switch_mid else {
+        // 切换日不可解析（理论不可达）：整体走旧接口——退化为现状漏计（可观测），
+        // 不把远超窗口的历史丢给 v2 单日查询接口、也不丢 token/preview 明细
+        return (Some((start_ts, end_ts)), None);
+    };
+    if end_ts < switch_mid {
+        return (Some((start_ts, end_ts)), None);
+    }
+    if start_ts >= switch_mid {
+        return (None, Some((start_ts, end_ts)));
+    }
+    (Some((start_ts, switch_mid - 1)), Some((switch_mid, end_ts)))
+}
+
+/// v2 会话积分提取：usage_amount；缺失/非数值为 0.0（不伪造积分）
+fn extract_v2_credits(s: &Value) -> f64 {
+    s.get("usage_amount")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+}
+
+/// v2 primary item 解析（cursor 分页单页内的一个聚合会话行）：
+/// 返回 (primary_aggregation_id, credits, models, last_occurred_at_ms)。
+/// 缺 primary_aggregation_id 的行丢弃；models 过滤空值，为空时调用方走「未知模型」占位。
+fn parse_v2_primary_item(s: &Value) -> Option<(String, f64, Vec<String>, i64)> {
+    let id = s
+        .get("primary_aggregation_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let credits = extract_v2_credits(s);
+    let models: Vec<String> = s
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    m.get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let ts_ms = s
+        .get("last_occurred_at")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    Some((id, credits, models, ts_ms))
+}
+
+/// v2 detail pricing_details 拆分（多模型会话）：按各模型 usage_amount 归一化拆 credits。
+/// 详情缺失/全零时回退 None（调用方记「多个模型」占位）。
+fn split_v2_by_pricing(credits: f64, detail: &Value) -> Option<Vec<(String, f64)>> {
+    let parts: Vec<(String, f64)> = detail
+        .get("pricing_details")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|p| {
+            let name = p
+                .get("user_selected_model_display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())?;
+            let amount = p.get("usage_amount").and_then(Value::as_f64)?;
+            Some((name.to_string(), amount))
+        })
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let sum: f64 = parts.iter().map(|(_, a)| *a).sum();
+    if sum <= 0.0 {
+        return None;
+    }
+    // 上游明细合计与 primary usage_amount 可能有微小浮点差，按比例归一化
+    let scale = credits / sum;
+    Some(
+        parts
+            .into_iter()
+            .map(|(name, amount)| (name, amount * scale))
+            .collect(),
+    )
+}
+
+/// v2 单日拉取（按本地日逐日查询；跨天会话上游按天返回当天消耗，匹配 per-day 存储）。
+/// 单模型 primary item 直接用 models[0] 命名；多模型逐 item 调 detail 拆分，
+/// detail 失败回退「多个模型」占位（credits 仍完整，只是模型维度粗化）。
+/// cursor 分页：has_more=false 或本页不满 page_size 终止，MAX_PAGES 哨兵防死循环。
+fn fetch_v2_chunk(
+    agent: &ureq::Agent,
+    jwt: &str,
+    start_ts: i64,
+    end_ts: i64,
+    agg: &mut BTreeMap<String, UsageDayStat>,
+    sessions: &mut BTreeMap<String, Vec<UsageSessionRow>>,
+) -> Result<(), String> {
+    for date in each_local_date(start_ts, end_ts) {
+        let Some(day_mid) = local_midnight_ts(&date) else {
+            continue;
+        };
+        let mut cursor: Option<String> = None;
+        let mut page: u32 = 1;
+        loop {
+            let mut body = json!({
+                "start_date": date,
+                "end_date": date,
+                "sort_order": "desc",
+                "page_size": PAGE_SIZE,
+            });
+            if let Some(c) = &cursor {
+                body["cursor"] = json!(c);
+            }
+            let resp = web_usage_post(agent, jwt, V2_PRIMARY_URL, body)?;
+            let items = resp
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for item in &items {
+                let Some((id, credits, models, ts_ms)) = parse_v2_primary_item(item) else {
+                    continue;
+                };
+                let model = if models.len() == 1 {
+                    models[0].clone()
+                } else if models.len() > 1 {
+                    // 多模型会话：调 detail 按 pricing_details 拆分；失败留痕并回退
+                    //「多个模型」占位（credits 仍完整，只是模型维度粗化；不传播错误——
+                    // 该日数据仍有效，下次增量起点已越过本日，粗化固化可接受）
+                    let detail_body = json!({
+                        "start_date": date,
+                        "end_date": date,
+                        "primary_aggregation_id": id,
+                        "primary_aggregation_type": 3,
+                        "source_product": 1,
+                        "page_size": PAGE_SIZE,
+                    });
+                    let placeholder = || format!("多个模型（{} 等）", models.join("、"));
+                    let split = match web_usage_post(agent, jwt, V2_DETAIL_URL, detail_body) {
+                        Ok(d) => match split_v2_by_pricing(credits, &d) {
+                            Some(parts) => Some(parts),
+                            None => {
+                                crate::fs_utils::app_log_default(&format!(
+                                    "[usage_history] v2 明细拆分回退占位（pricing_details 缺失/全零）: date={date} id={id}"
+                                ));
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            crate::fs_utils::app_log_default(&format!(
+                                "[usage_history] v2 明细拆分请求失败（回退「多个模型」占位）: date={date} id={id} err={e}"
+                            ));
+                            None
+                        }
+                    };
+                    if let Some(parts) = split {
+                        let e = agg.entry(date.clone()).or_default();
+                        e.date = date.clone();
+                        e.sessions += 1;
+                        for (name, amount) in parts {
+                            e.credits += amount;
+                            *e.models.entry(name).or_insert(0.0) += amount;
+                        }
+                        sessions.entry(date.clone()).or_default().push(UsageSessionRow {
+                            session_id: id.clone(),
+                            ts: if ts_ms > 0 { ts_ms / 1000 } else { day_mid },
+                            model: placeholder(),
+                            mode: String::new(),
+                            credits,
+                            cost_money: 0.0,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            preview: String::new(),
+                        });
+                        continue;
+                    }
+                    placeholder()
+                } else {
+                    // models 空（上游缺失）：不丢行，占位口径
+                    "未知模型".to_string()
+                };
+                let e = agg.entry(date.clone()).or_default();
+                e.date = date.clone();
+                e.credits += credits;
+                e.sessions += 1;
+                *e.models.entry(model.clone()).or_insert(0.0) += credits;
+                sessions.entry(date.clone()).or_default().push(UsageSessionRow {
+                    session_id: id,
+                    ts: if ts_ms > 0 { ts_ms / 1000 } else { day_mid },
+                    model,
+                    mode: String::new(),
+                    credits,
+                    cost_money: 0.0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    preview: String::new(),
+                });
+            }
+            // 终止条件（对齐 G9 纪律）：has_more 缺失（上游字段变化）不当作 false 哨兵
+            // 提前截断——按满页判断：不满页=服务端尾页终止；满页且 next_cursor 存在才
+            // 发起下一页（cursor 缺失如实截断）；MAX_PAGES 哨兵防死循环
+            let full_page = (items.len() as u32) >= PAGE_SIZE;
+            if !full_page || page >= MAX_PAGES {
+                break;
+            }
+            // cursor 缺失但有下一页：无法继续（如实截断，不伪造终止）
+            cursor = match resp.get("next_cursor").and_then(Value::as_str) {
+                Some(c) if !c.is_empty() => Some(c.to_string()),
+                _ => break,
+            };
+            page += 1;
+        }
+    }
+    Ok(())
 }
 
 /// 会话积分提取（T1.5 回归口径）：credits_float 优先，旧版字段 amount_float 兜底；
@@ -924,5 +1206,97 @@ mod tests {
         assert!(row.mode.is_empty());
         assert!(row.preview.is_empty());
         assert_eq!(row.cost_money, 0.0);
+    }
+
+    /// 回归（issue #296）：双源分段——切换日前全走旧接口、后全走 v2、跨界两段各拉各的
+    #[test]
+    fn split_windows_segments_by_switch_date() {
+        let switch_mid = local_midnight_ts(V2_SWITCH_DATE).expect("switch date must parse");
+        // 全在切换日前：只有旧段
+        let (legacy, v2) = split_windows(switch_mid - 86400, switch_mid - 60);
+        assert!(legacy.is_some());
+        assert!(v2.is_none());
+        // 全在切换日（含）后：只有 v2 段
+        let (legacy, v2) = split_windows(switch_mid, switch_mid + 86400);
+        assert!(legacy.is_none());
+        assert!(v2.is_some());
+        // 跨界：两段都有，旧段终点 = 切换日 00:00 前一秒，v2 段起点 = 切换日 00:00
+        let (legacy, v2) = split_windows(switch_mid - 86400, switch_mid + 86400);
+        let (ls, le) = legacy.expect("legacy segment");
+        let (vs, ve) = v2.expect("v2 segment");
+        assert_eq!(le, switch_mid - 1);
+        assert_eq!(vs, switch_mid);
+        assert!(ls < le && vs <= ve);
+    }
+
+    /// 回归（issue #296）：本地日区间枚举——逐日升序、边界日归属正确、单日区间单元素
+    #[test]
+    fn each_local_date_enumerates_every_day() {
+        let d1 = local_midnight_ts("2026-12-20").expect("parse");
+        let d3 = local_midnight_ts("2026-12-22").expect("parse");
+        let days = each_local_date(d1, d3 + 3600);
+        assert_eq!(days, vec!["2026-12-20", "2026-12-21", "2026-12-22"]);
+        // 同日区间：只出一个日期
+        assert_eq!(each_local_date(d1, d1 + 60), vec!["2026-12-20"]);
+    }
+
+    /// 回归（issue #296）：v2 primary item 解析——缺 id 丢弃、models 过滤空值、毫秒时间
+    #[test]
+    fn parse_v2_primary_item_maps_sparse_payload() {
+        let full = json!({
+            "primary_aggregation_id": "agg-1",
+            "usage_amount": 3.25,
+            "models": [{ "model": "grok-4" }, { "model": "" }, {}],
+            "last_occurred_at": 1_789_009_361_000i64
+        });
+        let (id, credits, models, ts_ms) = parse_v2_primary_item(&full).expect("full item");
+        assert_eq!(id, "agg-1");
+        assert!((credits - 3.25).abs() < 1e-9);
+        assert_eq!(models, vec!["grok-4".to_string()]);
+        assert_eq!(ts_ms, 1_789_009_361_000);
+        // 缺 primary_aggregation_id：丢弃该行（不产出无主行）
+        assert!(parse_v2_primary_item(&json!({ "usage_amount": 1.0 })).is_none());
+        // models 缺失：返回空列表（调用方走「未知模型」占位，不丢行）
+        let sparse = json!({ "primary_aggregation_id": "agg-2", "usage_amount": 0.5 });
+        let (_, credits, models, ts_ms) = parse_v2_primary_item(&sparse).expect("sparse item");
+        assert!((credits - 0.5).abs() < 1e-9);
+        assert!(models.is_empty());
+        assert_eq!(ts_ms, 0);
+    }
+
+    /// 回归（issue #296）：v2 credits 提取——usage_amount 缺失/非数值为 0（不伪造积分）
+    #[test]
+    fn v2_credits_defaults_on_missing_or_bad_type() {
+        assert!((extract_v2_credits(&json!({ "usage_amount": 1.5 })) - 1.5).abs() < 1e-9);
+        assert_eq!(extract_v2_credits(&json!({})), 0.0);
+        assert_eq!(extract_v2_credits(&json!({ "usage_amount": "3" })), 0.0);
+        assert_eq!(extract_v2_credits(&json!({ "usage_amount": null })), 0.0);
+    }
+
+    /// 回归（issue #296）：多模型会话 pricing_details 按比例归一化拆分；
+    /// 明细缺失/全零/无模型名回退 None（调用方记「多个模型」占位，credits 不丢）
+    #[test]
+    fn v2_pricing_split_normalizes_to_credits_total() {
+        let detail = json!({ "pricing_details": [
+            { "user_selected_model_display_name": "ModelA", "usage_amount": 3.0 },
+            { "user_selected_model_display_name": "ModelB", "usage_amount": 1.0 }
+        ]});
+        let parts = split_v2_by_pricing(2.0, &detail).expect("split");
+        assert_eq!(parts.len(), 2);
+        assert!((parts[0].1 - 1.5).abs() < 1e-9);
+        assert!((parts[1].1 - 0.5).abs() < 1e-9);
+        // 拆分合计守恒
+        let total: f64 = parts.iter().map(|(_, a)| *a).sum();
+        assert!((total - 2.0).abs() < 1e-9);
+        // 无 pricing_details / 空数组 / 全零：回退 None
+        assert!(split_v2_by_pricing(2.0, &json!({})).is_none());
+        assert!(split_v2_by_pricing(2.0, &json!({ "pricing_details": [] })).is_none());
+        let zero = json!({ "pricing_details": [
+            { "user_selected_model_display_name": "M", "usage_amount": 0.0 }
+        ]});
+        assert!(split_v2_by_pricing(2.0, &zero).is_none());
+        // 缺模型名：过滤后为空 → None
+        let noname = json!({ "pricing_details": [ { "usage_amount": 5.0 } ]});
+        assert!(split_v2_by_pricing(2.0, &noname).is_none());
     }
 }

@@ -20,6 +20,7 @@ pub mod retry;
 pub mod routes;
 pub mod server;
 pub mod sse;
+pub mod trae_agent;
 pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
@@ -41,9 +42,9 @@ pub use api_logger::{ApiLogRecentResult, ApiLogger};
 pub use pool::ApiPool;
 
 /// SOLO 上游常量
-/// llm_utils_chat 使用 trae-api-cn.mchost.guru（通用积分 product_id 208）
+/// cloud_agent（create_agent_task）端点与版本常量见 trae_agent 模块（issue #277）：
+/// 旧 llm_utils_chat 端点已随上游通道升级废弃（4011/429 端点级限制）
 pub const AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
-pub const EP_LLM_CHAT: &str = "/api/agent/v3/llm_utils_chat";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
 pub const IDE_VERSION: &str = "0.1.50";
 pub const IDE_VERSION_CODE: &str = "20260811";
@@ -907,10 +908,37 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
         || lower.contains("套餐不支持")
 }
 
+/// cloud_agent（create_agent_task，issue #277）请求级错误短语：加密层/模板层
+/// 拒绝与账号质量无关——错误 key（crypto decrypt failed / base64 decode failed）、
+/// agent_version 非法（8000001 no user input prompt template）、不支持的 agent
+/// （5100000）均不应冷却账号。代码取带引号的 JSON 键精确形态，防 18000001 等
+/// 其它码误匹配
+pub fn is_agent_v3_request_level_error(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let code_hit = |key: &str| -> bool {
+        for form in [format!("\"code\":{key}"), format!("\"code\": {key}")] {
+            if lower.contains(&form) {
+                return true;
+            }
+        }
+        false
+    };
+    (lower.contains("crypto") && lower.contains("decrypt"))
+        || lower.contains("base64 decode failed")
+        || lower.contains("no user input prompt template")
+        || lower.contains("unsupported agent")
+        || code_hit("8000001")
+        || code_hit("5100000")
+}
+
 /// 按 HTTP 状态码 + body 判定错误类别
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 4001：模型问题非账号问题，不冷却账号
     if is_model_config_mismatch(body) {
+        return ErrKind::None;
+    }
+    // cloud_agent 请求级错误（issue #277）：key/模板/agent 形态问题，不冷却账号
+    if is_agent_v3_request_level_error(body) {
         return ErrKind::None;
     }
     // 积分耗尽（issue #67）：短语命中 → 硬冷却，优先于状态码口径
@@ -974,6 +1002,15 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
         || msg_lower.contains("plan quota")
     {
         return ErrKind::PlanLimit;
+    }
+    // cloud_agent 请求级错误（issue #277）：8000001 prompt 渲染失败（agent_version
+    // 非法等）、5100000 不支持的 agent——均为请求构造问题非账号问题，不冷却不换号
+    if code == 8000001
+        || code == 5100000
+        || msg_lower.contains("no user input prompt template")
+        || msg_lower.contains("unsupported agent")
+    {
+        return ErrKind::None;
     }
     // 4001: 模型配置不存在（model config is empty）→ 不冷却账号，是模型问题非账号问题
     if code == 4001 || msg_lower.contains("model config is empty") {
@@ -1500,5 +1537,35 @@ mod transport_cut_kind_tests {
             .pseudo_ttft_fallback_secs
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(state.ttft_fallback_secs(), 0);
+    }
+}
+
+#[cfg(test)]
+mod agent_v3_request_level_tests {
+    use super::*;
+
+    /// issue #277：cloud_agent 请求级错误——key/模板/agent 形态问题不冷却账号
+    #[test]
+    fn t01_request_level_errors_none_kind() {
+        // 加密层拒绝（错误 key）：HTTP 400 形态
+        assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::None);
+        // 明文误投（base64 层拒绝）
+        assert_eq!(classify_error(400, "{\"error\":\"base64 decode failed\"}"), ErrKind::None);
+        // agent_version 非法（v4 → 8000001，SSE 流内 error 事件形态）
+        assert_eq!(
+            classify_solo_error(
+                8000001,
+                "no user input prompt template found for agent type: solo_agent",
+            ),
+            ErrKind::None
+        );
+        // 不支持的 agent（5100000）
+        assert_eq!(classify_solo_error(5100000, "unsupported agent type"), ErrKind::None);
+        // 数字边界：18000001 等其它码不得误匹配
+        assert!(is_agent_v3_request_level_error("\"code\":8000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":18000001"));
+        // 既有口径不回归：401 会话失效仍冷却
+        assert_eq!(classify_error(401, "unauthorized"), ErrKind::SessionDead);
+        assert_eq!(classify_solo_error(4054, "模型请求失败"), ErrKind::SoftRate);
     }
 }

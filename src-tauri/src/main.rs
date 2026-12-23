@@ -367,6 +367,8 @@ fn main() {
         .manage(commands::checkin::CheckinGuard(tokio::sync::Mutex::new(())))
         .invoke_handler(tauri::generate_handler![
             commands::env::app_locate,
+            commands::env::trae_agent_base_key_status,
+            commands::env::trae_agent_base_key_probe,
             commands::env::open_doubao_app,
             commands::env::open_trae_website,
             commands::env::env_check_trae_cn,

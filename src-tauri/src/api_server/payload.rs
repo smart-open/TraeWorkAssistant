@@ -37,27 +37,6 @@ fn model_config(model: &str) -> Option<(&'static str, &'static str)> {
     Some(pair)
 }
 
-/// 生成类似 UUID 的十六进制字符串
-fn gen_uuid_like() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let nanos = now.as_nanos();
-    let seed = (nanos as u64).wrapping_mul(0x517cc1b727220a95);
-    let mut buf = [0u8; 16];
-    buf[0..8].copy_from_slice(&seed.to_le_bytes());
-    buf[8..16].copy_from_slice(&(seed.wrapping_add(0x9e3779b97f4a7c15)).to_le_bytes());
-    let hex: String = buf.iter().map(|b| format!("{:02x}", b)).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
-}
-
 /// 文本指纹清洗（issue #57）：strip_cc + 模板映射（与 WB 管线同一套规则表）；
 /// seed 透传多候选改写选择（issue #122 方案 C1）
 fn sanitize_text(s: &str, templates: &[(String, String)], seed: u64) -> String {
@@ -140,22 +119,37 @@ pub fn sanitize_openai_body(
     obj
 }
 
-/// OpenAI 请求体 → llm_utils_chat 请求体改写
-/// llm_utils_chat 消耗通用积分(product_id 208)
-/// `models` 为同步落库的模型目录（查表定 function，热路径有缓存）
-/// `sanitize`：指纹清洗开关（沿用全局 wb_sanitize，issue #57——Trae 池此前
-/// 从不清洗，客户端 harness 身份句原样透传上游，进入风控名单即全量 11128）
-/// `templates`：热更新的指纹改写规则表（load_templates）
-/// `variant_seed`：多候选改写种子（issue #122 方案 C1，wb_payload::variant_seed
-/// 生成——会话键+请求时间戳绑定请求、attempt 随换号轮换递增）；`aggressive`：
-/// 激进清洗开关（issue #122 方案 C2，空完成换号重试/池级指纹拦截 TTL 内为
-/// true，追加短前缀规则兜未知身份句变体；sanitize 关闭时不生效）
+/// OpenAI 请求体 → cloud_agent（create_agent_task）明文请求体改写（issue #277）。
+///
+/// 旧 llm_utils_chat 端点已被上游端点级限制（4011/429，与账号健康度无关），
+/// Trae 池切换到官方 Trae CN 3.4.x 的 cloud_agent 通道：本函数产出**明文
+/// agent-v3 JSON**，加密（AES-256-GCM）在 make_upstream_request 传输层完成
+/// （trae_agent::encrypt_body）。签名不变——routes 5 个调用点零改动。
+///
+/// 字段映射（#277 2B-pencil 方案 + 本仓探针逐字段验证）：
+/// - 模型：`config_name` = 模型名；`model_name` = `config_name__dev`（Max Mode
+///   用 `__max`）；function 按模型目录查表 + 白名单（solo_agent/solo_work_lite/
+///   solo_agent_lite，其余兜底 solo_agent——chat_v3 不暴露 MCP 工具）；
+/// - 工具：OpenAI `tools[]` → `mcp_tool_list`（单 server 组 local）+
+///   `available_tool_list`（full_label 列表）+ `mcp_tool_name`（server→裸名）；
+///   `tool_choice` 仅本地过滤，不直传上游；
+/// - 消息：cloud_agent 不按 conversation_id 保留历史——system/历史/工具调用与
+///   结果扁平化为 `[System Instructions]` / `[Conversation History]` 文本，
+///   最后一条 user/tool 作为 `[Current User Request]` / `[Tool Result]`；
+///   单轮纯对话直接透传原文；图片块 v1 丢弃（user_input 仅 type:text）；
+/// - `conversation_id`：账号绑定（换号沿用会级联风控），按
+///   trae_agent::derive_conversation_id(uid, 首条 user 文本) 稳定派生——
+///   同账号同会话稳定（prompt cache 复用）、换号自动换 id（prepare 按账号重建）；
+/// - `agent_version` 必须精确 "v3"（v4/v5 → 8000001，负向探针实证）。
+///
+/// `sanitize`/`templates`/`variant_seed`/`aggressive` 语义与旧版一致（指纹清洗
+/// 作用于扁平化文本、工具参数与工具描述）。
 pub fn prepare_llm_chat_body(
     src: &[u8],
-    default_model: &str,
+    _default_model: &str,
     uid: &str,
     device_id: &str,
-    machine_id: &str,
+    _machine_id: &str,
     models: &[super::models_sync::ModelOption],
     sanitize: bool,
     templates: &[(String, String)],
@@ -173,243 +167,334 @@ pub fn prepare_llm_chat_body(
     } else {
         templates
     };
-    let mut obj: Value = match serde_json::from_slice(src) {
+    let obj: Value = match serde_json::from_slice(src) {
         Ok(v) => v,
         Err(_) => return src.to_vec(),
     };
-    let obj_mut = match obj.as_object_mut() {
+    let obj = match obj.as_object() {
         Some(m) => m,
         None => return src.to_vec(),
     };
 
-    // messages content string → [{type:text, text:...}]
-    if let Some(msgs) = obj_mut.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        for mi in msgs.iter_mut() {
-            if let Some(m) = mi.as_object_mut() {
-                let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("").to_string();
-
-                // assistant tool_calls: function → function_call
-                if role == "assistant" {
-                    if let Some(tcs) = m.get_mut("tool_calls").and_then(|t| t.as_array_mut()) {
-                        // 指纹清洗：function arguments 为 JSON 字符串，仅模板映射
-                        //（此时尚未改名 function → function_call，先清洗再改名）
-                        if sanitize {
-                            for tc in tcs.iter_mut() {
-                                if let Some(Value::String(args)) =
-                                    tc.pointer_mut("/function/arguments")
-                                {
-                                    *args = super::wb_payload::apply_template_map_seeded(
-                                        args, templates, variant_seed,
-                                    );
-                                }
-                            }
-                        }
-                        let kept: Vec<Value> = tcs
-                            .iter_mut()
-                            .filter_map(|tc| {
-                                let tcm = tc.as_object_mut()?;
-                                if let Some(fn_val) = tcm.remove("function") {
-                                    tcm.insert("function_call".into(), fn_val);
-                                }
-                                let has_name = tcm
-                                    .get("function_call")
-                                    .and_then(|fc| fc.get("name"))
-                                    .and_then(|n| n.as_str())
-                                    .map(|s| !s.trim().is_empty())
-                                    .unwrap_or(false);
-                                if has_name { Some(tc.clone()) } else { None }
-                            })
-                            .collect();
-                        if kept.is_empty() {
-                            m.remove("tool_calls");
-                        } else {
-                            *tcs = kept;
-                        }
-                    }
-                }
-
-                // content string → array
-                if let Some(content) = m.get("content") {
-                    if let Some(s) = content.as_str() {
-                        m.insert(
-                            "content".into(),
-                            json!([{ "type": "text", "text": s }]),
-                        );
-                    }
-                }
-                // 指纹清洗：文本块 strip_cc + 模板映射
-                if sanitize {
-                    if let Some(content) = m.get_mut("content") {
-                        sanitize_content(content, templates, variant_seed);
-                    }
-                }
-            }
+    // 工具映射：tool_choice 本地过滤 + OpenAI function 格式 → mcp_tool_list 三元组
+    // （工具描述指纹清洗：客户端 harness 常在工具描述注入身份痕迹，与旧链路同口径）
+    let tools: Vec<Value> = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|t| filter_tools_by_choice(t, obj.get("tool_choice")))
+        .unwrap_or_default();
+    let mut mcp_tools: Vec<Value> = Vec::new();
+    for t in &tools {
+        let name = t
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() {
+            continue;
         }
+        let desc = t
+            .pointer("/function/description")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let desc = if sanitize {
+            super::wb_payload::apply_template_map_seeded(desc, templates, variant_seed)
+        } else {
+            desc.to_string()
+        };
+        let schema = match t.pointer("/function/parameters") {
+            Some(p) if p.is_object() => serde_json::to_string(p).unwrap_or_default(),
+            Some(Value::String(s)) => s.clone(),
+            _ => "{}".to_string(),
+        };
+        mcp_tools.push(json!({
+            "name": name,
+            "full_label": format!("mcp__local__{name}"),
+            "label": name,
+            "description": desc,
+            "input_schema": schema,
+        }));
     }
+    let available_tool_list: Vec<&str> = mcp_tools
+        .iter()
+        .filter_map(|t| t.get("full_label").and_then(Value::as_str))
+        .collect();
+    let mcp_tool_name = json!({
+        "local": mcp_tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect::<Vec<_>>(),
+    });
+    let mcp_tool_list = if mcp_tools.is_empty() {
+        json!([])
+    } else {
+        json!([{
+            "server_name": "local",
+            "server_label": "local",
+            "description": "",
+            "tools": mcp_tools,
+        }])
+    };
 
-    // model → config_name + model_name (大小写不敏感，规范化为 Trae 客户端使用的标准名称)
-    let model = obj_mut
+    // 消息扁平化（cloud_agent 不保留历史；指纹清洗在扁平化内部逐文本生效）
+    let msgs: Vec<Value> = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prompt = flatten_messages(&msgs, sanitize, templates, variant_seed);
+    // conversation_id 稳定派生键：首条 user 文本（同会话跨轮稳定）
+    let first_user_text = msgs
+        .iter()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .map(|m| content_plain_text(m.get("content").unwrap_or(&Value::Null)))
+        .unwrap_or_default();
+
+    // 模型映射：config_name = 标准模型名（未收录原样透传）；
+    // model_name = config_name__dev（Max Mode 用 __max）
+    let model = obj
         .get("model")
-        .and_then(|m| m.as_str())
+        .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_model.to_string());
-    let (config_name, model_name): (std::borrow::Cow<str>, std::borrow::Cow<str>) =
-        match model_config(&model) {
-            Some((c, m)) => (c.into(), m.into()),
-            None => {
-                // 未收录模型（官方新上架等）原样透传：实证规律
-                // model_name = config_name__dev（solo_agent/solo_work_lite 位均成立，
-                // 仅 deepseek-v4.1-flash 例外且已有显式映射）
-                let c = model.trim();
-                (c.into(), format!("{c}__dev").into())
+        .unwrap_or_else(|| _default_model.to_string());
+    let config_name = model_config(&model)
+        .map(|(c, _)| c.to_string())
+        .unwrap_or_else(|| model.trim().to_string());
+    let max_mode = obj
+        .get("is_max_mode")
+        .map(|v| v.as_bool().unwrap_or(false) || v.as_i64() == Some(1))
+        .unwrap_or(false);
+    let model_name = format!(
+        "{config_name}{}",
+        if max_mode { "__max" } else { "__dev" }
+    );
+
+    // function：模型目录查表（官方新上架免改代码）+ cloud_agent 白名单
+    //（chat_v3 不暴露 MCP 工具，工具调用场景必须兜回 solo_agent）
+    let raw_function =
+        super::models_sync::function_for_model_in(models, &model.to_lowercase());
+    let function = if matches!(
+        raw_function.as_str(),
+        "solo_agent" | "solo_work_lite" | "solo_agent_lite"
+    ) {
+        raw_function
+    } else {
+        "solo_agent".to_string()
+    };
+
+    // user_input.id：24 位 hex（#277 探针形态）
+    let input_id = uuid::Uuid::new_v4().simple().to_string();
+    // variables.user_input 与 user_input.messages 同源（扁平化结果复用，防两处漂移）
+    let prompt_for_vars = prompt.clone();
+
+    // 深度思考档位透传（字段名与 agent-v3 同名，值 light/high/extra_high；
+    // inject_trae_outbound 在 prepare 之前注入——上游未知字段容忍性未逐档验证，
+    // 透传失败形态为请求级错误不冷却账号）
+    let mut body = json!({
+        "conversation_id": super::trae_agent::derive_conversation_id(uid, &first_user_text),
+        "session_id": uuid::Uuid::new_v4().to_string(),
+        "user_id": uid,
+        "agent_type": function,
+        "agent_id": function,
+        "agent_name": function,
+        "config_name": config_name,
+        "model_name": model_name,
+        "function": function,
+        "config_source": 1,
+        "agent_version": super::trae_agent::AGENT_PROTOCOL_VERSION,
+        "mode_type": 0,
+        "access_type": 1,
+        "device_id": device_id,
+        "ide_version": super::trae_agent::AGENT_V3_VERSION,
+        "user_input": {
+            "id": &input_id[..24],
+            "messages": [{ "type": "text", "text_content": prompt }],
+        },
+        "render_context": {
+            // variables 为字符串化 JSON（非对象）：服务端模板从 variables.user_input
+            // 取提示词——与 user_input.messages 同源（扁平化结果复用，防两处漂移）
+            "variables": json!({
+                "user_input": prompt_for_vars,
+                "date": chrono::Local::now().format("%Y-%m-%d").to_string(),
+                "workspace_path": "",
+            })
+            .to_string(),
+        },
+        "available_tool_list": available_tool_list,
+        "mcp_tool_list": mcp_tool_list,
+        "mcp_tool_name": mcp_tool_name,
+    });
+    if let Some(effort) = obj.get(super::routes::TRAE_EFFORT_FIELD) {
+        body["reasoning_effort_level"] = effort.clone();
+    }
+    serde_json::to_vec(&body).unwrap_or_else(|_| src.to_vec())
+}
+
+/// OpenAI content（字符串 / 文本块数组）→ 纯文本（仅取 text 块；图片块丢弃——
+/// cloud_agent v1 不透传图片，user_input.messages 仅验证过 type:text 形态）
+fn content_plain_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// OpenAI tool_calls 数组 → 扁平化文本行（工具名+参数文本化；
+/// 工具结果以 role:"tool" 消息文本回灌续写，#277 实测有效）
+fn render_tool_calls(tcs: &[Value]) -> String {
+    tcs.iter()
+        .filter_map(|tc| {
+            let name = tc.pointer("/function/name").and_then(Value::as_str)?;
+            let args = tc
+                .pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
+            Some(format!("Assistant 调用工具 {name}，参数：{args}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 消息扁平化（#277 2B-pencil 方案）：system → `[System Instructions]`；非末条
+/// 消息 → `[Conversation History]` 文本行；最后一条 user/tool →
+/// `[Current User Request]` / `[Tool Result]`；单轮纯对话（仅一条 user）直接
+/// 透传原文（模板注入语义与单轮探针完全一致）
+fn flatten_messages(
+    msgs: &[Value],
+    sanitize: bool,
+    templates: &[(String, String)],
+    seed: u64,
+) -> String {
+    let wash = |s: &str| -> String {
+        if sanitize {
+            sanitize_text(s, templates, seed)
+        } else {
+            s.to_string()
+        }
+    };
+    let last = msgs.len().checked_sub(1);
+    let mut sys: Vec<String> = Vec::new();
+    let mut hist: Vec<String> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for (i, m) in msgs.iter().enumerate() {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        let mut text = wash(&content_plain_text(m.get("content").unwrap_or(&Value::Null)));
+        // assistant 历史轮工具调用：文本化为工具名+参数行
+        if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+            let calls = render_tool_calls(tcs);
+            if !calls.is_empty() {
+                text = if text.trim().is_empty() {
+                    calls
+                } else {
+                    format!("{}\n{calls}", text.trim_end())
+                };
             }
-        };
-
-    // normalize tool_choice and tools (reuse existing logic)
-    normalize_tool_choice(obj_mut);
-    normalize_tools(obj_mut);
-
-    // 指纹清洗：工具描述仅模板映射（客户端 harness 常在工具描述注入身份痕迹）
-    if sanitize {
-        if let Some(tools) = obj_mut.get_mut("tools").and_then(|t| t.as_array_mut()) {
-            for tool in tools.iter_mut() {
-                if let Some(Value::String(desc)) =
-                    tool.pointer_mut("/function/description")
-                {
-                    *desc = super::wb_payload::apply_template_map_seeded(
-                        desc, templates, variant_seed,
-                    );
+        }
+        let is_last = Some(i) == last;
+        match role {
+            "system" => {
+                if !text.trim().is_empty() {
+                    sys.push(text);
+                }
+            }
+            "user" => {
+                if is_last {
+                    // 单轮纯对话：无 system/历史时透传原文（不经标签包装）
+                    if sys.is_empty() && hist.is_empty() && msgs.len() == 1 {
+                        return text;
+                    }
+                    current = Some(("[Current User Request]".into(), text));
+                } else if !text.trim().is_empty() {
+                    hist.push(format!("User: {}", text.trim()));
+                }
+            }
+            "tool" => {
+                // 工具结果：末条 = 回灌续写的当前请求（#277 实测有效）；
+                // 历史轮 = 文本行
+                let tool_call_id = m
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let rendered = format!("工具结果（call {tool_call_id}）：{}", text.trim());
+                if is_last {
+                    current = Some((
+                        "[Tool Result]".into(),
+                        format!("{rendered}\n请根据以上工具结果继续。"),
+                    ));
+                } else if !text.trim().is_empty() {
+                    hist.push(rendered);
+                }
+            }
+            // assistant / 未知角色
+            _ => {
+                if !text.trim().is_empty() {
+                    let rendered = format!("Assistant: {}", text.trim());
+                    if is_last {
+                        current = Some(("[Conversation History]".into(), rendered));
+                    } else {
+                        hist.push(rendered);
+                    }
                 }
             }
         }
     }
-
-    // 添加 llm_utils_chat 必需字段
-    obj_mut.insert("config_name".into(), json!(config_name));
-    obj_mut.insert("model_name".into(), json!(model_name));
-    obj_mut.insert("stream".into(), json!(true));
-    // 部分客户端内置模型仅在 solo_agent 下可用（实测），按模型分发 function：
-    // 同步落库的来源视图优先（官方新上架免改代码），表内无视图时回退硬编码
-    let function = super::models_sync::function_for_model_in(models, &model.to_lowercase());
-    obj_mut.insert("function".into(), json!(function));
-    // max_tokens：尊重客户端显式值（含 Anthropic max_tokens 透传，P2 修复），
-    // 缺省兜底 4096（上游必需字段）
-    let max_tokens = obj_mut
-        .get("max_tokens")
-        .or_else(|| obj_mut.get("max_completion_tokens"))
-        .cloned()
-        .filter(|v| v.as_u64().map_or(false, |n| n > 0))
-        .unwrap_or_else(|| json!(4096));
-    obj_mut.insert("max_tokens".into(), max_tokens);
-    obj_mut.insert("conversation_id".into(), json!(gen_uuid_like()));
-    obj_mut.insert("user_id".into(), json!(uid));
-    obj_mut.insert("session_id".into(), json!(gen_uuid_like()));
-    obj_mut.insert("device_id".into(), json!(device_id));
-    obj_mut.insert("machine_id".into(), json!(machine_id));
-    obj_mut.insert("project_id".into(), json!(gen_uuid_like()));
-    obj_mut.insert("workspace_id".into(), json!("e04cdd"));
-    // prompt_max_tokens：固定 168000（dev 通道实测值，issue #31）。
-    // 2026-09-26 真机实证矩阵（issue #38 复测链路）：
-    //   is_max_mode:true + prompt_max_tokens:168000 → 200 ✅
-    //   is_max_mode:true + 省略该字段              → 4001（上游必填）
-    //   is_max_mode:true + prompt_max_tokens:1M    → 4001（上游拒绝 1M 值）
-    // 1M 兑现已验证：`-max` 通路（注入 is_max_mode:true + 本字段 168000）实测
-    // 180051 prompt_tokens（>168000）HTTP 200——Max Mode 下该字段不钳制实际上下文，
-    // 1M 窗口由上游内部决策，网关侧固定 168000 即可
-    obj_mut.insert("prompt_max_tokens".into(), json!(168_000));
-    obj_mut.insert("mode".into(), json!("FunctionCall"));
-    obj_mut.insert("ide_version".into(), json!(super::IDE_VERSION));
-    obj_mut.insert("ide_version_code".into(), json!(super::IDE_VERSION_CODE));
-    obj_mut.insert("app_id".into(), json!(super::APP_ID));
-    obj_mut.insert("package_type".into(), json!("stable_cn"));
-
-    serde_json::to_vec(&obj).unwrap_or_else(|_| src.to_vec())
+    let mut parts: Vec<String> = Vec::new();
+    if !sys.is_empty() {
+        parts.push(format!("[System Instructions]\n{}", sys.join("\n\n")));
+    }
+    if !hist.is_empty() {
+        parts.push(format!("[Conversation History]\n{}", hist.join("\n\n")));
+    }
+    if let Some((label, text)) = current {
+        parts.push(format!("{label}\n{text}"));
+    }
+    parts.join("\n\n")
 }
 
-fn normalize_tool_choice(obj: &mut serde_json::Map<String, Value>) {
-    let suppress = |obj: &mut serde_json::Map<String, Value>| {
-        obj.remove("tools");
-        obj.remove("functions");
-    };
-    let tc = match obj.remove("tool_choice") {
-        Some(v) => v,
-        None => return,
-    };
-    match tc {
-        Value::String(s) => {
-            if s.trim().eq_ignore_ascii_case("none") {
-                suppress(obj);
-            } else {
-                obj.insert("tool_choice".into(), Value::String(s));
-            }
-        }
-        Value::Object(map) => {
-            let typ = map
+/// tool_choice 本地过滤（cloud_agent 无 tool_choice 字段，不直传上游）：
+/// "none" → 丢弃全部工具；{type:function,name} → 仅保留该工具；其余全保留
+fn filter_tools_by_choice(tools: &[Value], choice: Option<&Value>) -> Vec<Value> {
+    match choice {
+        Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("none") => Vec::new(),
+        Some(Value::Object(m)) => {
+            let typ = m
                 .get("type")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_lowercase())
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_lowercase())
                 .unwrap_or_default();
             match typ.as_str() {
-                "none" => suppress(obj),
-                "auto" | "required" => {
-                    obj.insert("tool_choice".into(), Value::String(typ));
-                }
+                "none" => Vec::new(),
                 "function" => {
-                    let name = map
+                    let want = m
                         .get("function")
                         .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .or_else(|| map.get("name").and_then(|n| n.as_str()))
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "auto".to_string());
-                    obj.insert("tool_choice".into(), Value::String(name));
+                        .and_then(Value::as_str)
+                        .or_else(|| m.get("name").and_then(Value::as_str))
+                        .map(str::trim);
+                    match want {
+                        Some(w) if !w.is_empty() => tools
+                            .iter()
+                            .filter(|t| {
+                                t.pointer("/function/name")
+                                    .and_then(Value::as_str)
+                                    .map(|n| n.trim().eq_ignore_ascii_case(w))
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect(),
+                        _ => tools.to_vec(),
+                    }
                 }
-                _ => {}
+                _ => tools.to_vec(),
             }
         }
-        _ => {}
-    }
-}
-
-fn normalize_tools(obj: &mut serde_json::Map<String, Value>) {
-    let raw = match obj.get_mut("tools") {
-        Some(v) => v,
-        None => return,
-    };
-    let list = match raw.as_array_mut() {
-        Some(a) => a,
-        None => return,
-    };
-    if list.is_empty() {
-        obj.remove("tools");
-        return;
-    }
-    let mut out = Vec::new();
-    for item in list.iter_mut() {
-        let t = match item.as_object_mut() {
-            Some(o) => o,
-            None => continue,
-        };
-        let fn_obj = match t.get_mut("function").and_then(|f| f.as_object_mut()) {
-            Some(o) => o,
-            None => continue,
-        };
-        // parameters object → JSON string
-        if let Some(params) = fn_obj.get("parameters") {
-            if params.is_object() {
-                if let Ok(s) = serde_json::to_string(params) {
-                    fn_obj.insert("parameters".into(), Value::String(s));
-                }
-            }
-        }
-        out.push(item.clone());
-    }
-    if out.is_empty() {
-        obj.remove("tools");
-    } else {
-        *raw = Value::Array(out);
+        _ => tools.to_vec(),
     }
 }
 
@@ -867,7 +952,7 @@ mod tests {
     /// function 查表优先（官方新上架免改代码的关键路径）+ 未收录模型
     /// 原样透传（config_name/model_name 按 __dev 实证规律兜底）
     #[test]
-    fn llm_chat_body_function_from_table_and_passthrough() {
+    fn agent_body_function_from_table_and_passthrough() {
         let models = vec![mo("brand-new-x", "solo_agent")];
         let src = json!({
             "model": "Brand-New-X",
@@ -883,12 +968,26 @@ mod tests {
         // 未收录于 model_config → 原样透传 + __dev 规律
         assert_eq!(out["config_name"], "Brand-New-X");
         assert_eq!(out["model_name"], "Brand-New-X__dev");
+        // 必填字段组（#277）：协议版本精确 v3、agent 三字段同值、config_source=1
+        assert_eq!(out["agent_version"], "v3");
+        assert_eq!(out["agent_type"], out["agent_id"]);
+        assert_eq!(out["agent_id"], out["agent_name"]);
+        assert_eq!(out["config_source"], 1);
+        assert_eq!(out["mode_type"], 0);
+        assert_eq!(out["access_type"], 1);
+        assert_eq!(out["user_input"]["messages"][0]["type"], "text");
+        assert_eq!(out["user_input"]["messages"][0]["text_content"], "hi");
+        // 单轮纯对话：variables.user_input 直接透传原文（无标签包装）
+        let vars: Value = serde_json::from_str(out["render_context"]["variables"].as_str().unwrap()).unwrap();
+        assert_eq!(vars["user_input"], "hi");
+        assert!(vars["date"].as_str().unwrap().contains('-'));
     }
 
-    /// 空表（存量数据未重新同步）→ 硬编码回退：
-    /// solo_agent 专属模型与默认 function 各按实证行为分发
+    /// 空表（存量数据未重新同步）→ 硬编码回退 + cloud_agent 白名单：
+    /// solo_agent 专属模型与默认 function 各按实证行为分发；
+    /// chat_v3（不暴露 MCP 工具）等表内非白名单视图兜回 solo_agent
     #[test]
-    fn llm_chat_body_function_falls_back_when_table_empty() {
+    fn agent_body_function_falls_back_when_table_empty() {
         let src = json!({
             "model": "kimi-k2.8-preview",
             "messages": [{"role": "user", "content": "hi"}]
@@ -912,12 +1011,24 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(out2["function"], super::super::FUNCTION);
+
+        // 表内视图 chat_v3 → 白名单兜回 solo_agent（工具调用场景必备）
+        let models = vec![mo("weird-model", "chat_v3")];
+        let src3 = json!({
+            "model": "weird-model",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out3: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src3).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &models, true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out3["function"], "solo_agent");
     }
 
-    /// prompt_max_tokens 恒为 168000（真机实证矩阵：省略 → 4001 必填；
-    /// 1M → 4001 拒绝；is_max_mode:true + 168000 → 200 唯一可行组合）
+    /// Max Mode：model_name 后缀 __dev → __max（#277：Max 用 __max）
     #[test]
-    fn llm_chat_body_prompt_max_tokens_max_mode() {
+    fn agent_body_max_mode_suffix() {
         let mk = |extra: Value| {
             let mut src = json!({
                 "model": "glm-5.3",
@@ -933,22 +1044,160 @@ mod tests {
             .unwrap();
             out
         };
-        // dev 请求：168000
         let dev = mk(Value::Null);
-        assert_eq!(dev["prompt_max_tokens"], 168_000);
-        // Max Mode（布尔 true / 数值 1）：字段保留到上游，prompt_max_tokens 不变
+        assert_eq!(dev["model_name"], "glm-5.3__dev");
+        // 布尔 true 与旧数值 1 两种形态均识别
         let max = mk(json!(true));
-        assert_eq!(max["prompt_max_tokens"], 168_000);
-        assert_eq!(max["is_max_mode"], true);
+        assert_eq!(max["model_name"], "glm-5.3__max");
         let legacy = mk(json!(1));
-        assert_eq!(legacy["prompt_max_tokens"], 168_000);
-        assert_eq!(legacy["is_max_mode"], 1);
+        assert_eq!(legacy["model_name"], "glm-5.3__max");
     }
 
-    /// 指纹清洗（issue #57）：文本块 strip_cc + 模板映射、tool_calls arguments
-    /// 与工具描述仅模板映射；sanitize=false 时原样透传
+    /// conversation_id 稳定派生：同账号同首条 user 文本跨调用稳定（prompt cache
+    /// 复用前提）；换号必换（账号绑定，#277 调研结论）
     #[test]
-    fn llm_chat_body_sanitize_washes_fingerprints() {
+    fn agent_body_conversation_id_stable_per_uid() {
+        let src = json!({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "hello there"}]
+        });
+        let body = serde_json::to_vec(&src).unwrap();
+        let conv = |uid: &str| -> String {
+            let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+                &body, "DeepSeek-V4-Flash", uid, "d", "m", &[], true, &[], 0, false,
+            ))
+            .unwrap();
+            out["conversation_id"].as_str().unwrap().to_string()
+        };
+        assert_eq!(conv("uid-1"), conv("uid-1"));
+        assert_ne!(conv("uid-1"), conv("uid-2"));
+        // 首条 user 文本变化 → 换会话
+        let src2 = json!({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "different"}]
+        });
+        let out2: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src2).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "uid-1", "d", "m", &[], true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_ne!(conv("uid-1"), out2["conversation_id"].as_str().unwrap());
+    }
+
+    /// 工具映射：OpenAI tools → mcp_tool_list（单 server 组）+ available_tool_list
+    /// （full_label）+ mcp_tool_name（server→裸名）；input_schema 必须为 JSON 字符串；
+    /// tool_choice none/function 本地过滤；无 tools → 空三元组
+    #[test]
+    fn agent_body_tool_groups_mapping() {
+        let mk = |choice: Value| -> Value {
+            let mut src = json!({
+                "model": "glm-5.3",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "description": "查天气", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}},
+                    {"type": "function", "function": {"name": "run_cmd", "description": "执行命令", "parameters": {}}},
+                ],
+            });
+            if !choice.is_null() {
+                src["tool_choice"] = choice;
+            }
+            serde_json::from_slice(&prepare_llm_chat_body(
+                serde_json::to_vec(&src).unwrap().as_slice(),
+                "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &[], 0, false,
+            ))
+            .unwrap()
+        };
+        // 全保留（缺省）
+        let all = mk(Value::Null);
+        let mcp = all["mcp_tool_list"].as_array().unwrap();
+        assert_eq!(mcp.len(), 1);
+        let group_tools = mcp[0]["tools"].as_array().unwrap();
+        assert_eq!(mcp[0]["server_name"], "local");
+        assert_eq!(group_tools.len(), 2);
+        assert_eq!(group_tools[0]["name"], "get_weather");
+        assert_eq!(group_tools[0]["full_label"], "mcp__local__get_weather");
+        assert_eq!(group_tools[0]["label"], "get_weather");
+        // input_schema 必须为 JSON 字符串（#277：对象形态上游 400 ideagent.McpInfo）
+        let schema: Value = serde_json::from_str(group_tools[0]["input_schema"].as_str().unwrap()).unwrap();
+        assert_eq!(schema["properties"]["city"]["type"], "string");
+        assert_eq!(
+            all["available_tool_list"],
+            json!(["mcp__local__get_weather", "mcp__local__run_cmd"])
+        );
+        assert_eq!(all["mcp_tool_name"], json!({"local": ["get_weather", "run_cmd"]}));
+        // tool_choice none → 工具全弃
+        let none = mk(json!("none"));
+        assert_eq!(none["mcp_tool_list"], json!([]));
+        assert_eq!(none["available_tool_list"], json!([]));
+        // tool_choice function 过滤 → 单工具
+        let one = mk(json!({"type": "function", "function": {"name": "run_cmd"}}));
+        assert_eq!(one["mcp_tool_list"][0]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(one["mcp_tool_name"], json!({"local": ["run_cmd"]}));
+        // 无 tools → 空三元组（与探针 body 一致）
+        let bare = json!({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&bare).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out["mcp_tool_list"], json!([]));
+        assert_eq!(out["available_tool_list"], json!([]));
+        assert_eq!(out["mcp_tool_name"], json!({"local": []}));
+    }
+
+    /// 消息扁平化：system → [System Instructions]；历史（含工具调用/结果）→
+    /// [Conversation History] 文本行；末条 tool → [Tool Result] 回灌续写；
+    /// 末条 user → [Current User Request]
+    #[test]
+    fn agent_body_flatten_multi_turn() {
+        let src = json!({
+            "model": "glm-5.3",
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": "北京天气"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"北京\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "晴 25 度"},
+            ],
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let prompt = out["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(prompt.contains("[System Instructions]\n你是助手"));
+        assert!(prompt.contains("[Conversation History]"));
+        assert!(prompt.contains("User: 北京天气"));
+        assert!(prompt.contains("Assistant 调用工具 get_weather"));
+        assert!(prompt.contains("工具结果（call c1）：晴 25 度"));
+        assert!(prompt.contains("[Tool Result]"));
+        assert!(prompt.contains("请根据以上工具结果继续。"));
+        // 末条 user 场景
+        let src2 = json!({
+            "model": "glm-5.3",
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": "继续"},
+            ],
+        });
+        let out2: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src2).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let prompt2 = out2["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(prompt2.contains("[Current User Request]\n继续"));
+        assert!(prompt2.contains("[System Instructions]"));
+    }
+
+    /// 指纹清洗（issue #57）：扁平化文本 strip_cc + 模板映射、工具描述仅模板映射；
+    /// sanitize=false 时原样透传
+    #[test]
+    fn agent_body_sanitize_washes_fingerprints() {
         let templates = vec![
             (
                 "You are Claude Code, Anthropic's official CLI for Claude.".to_string(),
@@ -965,8 +1214,7 @@ mod tests {
                 "messages": [
                     {"role": "system", "content": "You are Claude Code, Anthropic's official CLI for Claude."},
                     {"role": "user", "content": "see Main branch (you will usually use this with PRs)"},
-                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function",
-                        "function": {"name": "f", "arguments": "{\"q\":\"Main branch (you will usually use this with PRs)\"}"}}]},
+                    {"role": "assistant", "content": "Default branch (you will usually use this with PRs)"},
                 ],
                 "tools": [{"type": "function", "function": {"name": "f", "description": "Main branch (you will usually use this with PRs)", "parameters": {}}}],
             })
@@ -976,24 +1224,13 @@ mod tests {
             "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &templates, 0, false,
         ))
         .unwrap();
-        // 模板映射：身份句改写
+        let prompt = wash["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        // 模板映射：system 身份句改写（扁平化进 [System Instructions] 段）
+        assert!(prompt.contains("You are a coding assistant, a generic CLI tool."));
+        assert!(!prompt.contains("You are Claude Code"));
+        // 工具描述仅模板映射
         assert_eq!(
-            wash["messages"][0]["content"][0]["text"],
-            "You are a coding assistant, a generic CLI tool."
-        );
-        // 模板映射：文本块
-        assert_eq!(
-            wash["messages"][1]["content"][0]["text"],
-            "see Default branch (you will usually use this with PRs)"
-        );
-        // 模板映射：function_call arguments（function → function_call 改名后仍命中）
-        assert!(wash["messages"][2]["tool_calls"][0]["function_call"]["arguments"]
-            .as_str()
-            .unwrap()
-            .contains("Default branch"));
-        // 模板映射：工具描述
-        assert_eq!(
-            wash["tools"][0]["function"]["description"],
+            wash["mcp_tool_list"][0]["tools"][0]["description"],
             "Default branch (you will usually use this with PRs)"
         );
 
@@ -1002,20 +1239,18 @@ mod tests {
             "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &templates, 0, false,
         ))
         .unwrap();
-        assert_eq!(
-            raw["messages"][1]["content"][0]["text"],
-            "see Main branch (you will usually use this with PRs)"
-        );
+        let raw_prompt = raw["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(raw_prompt.contains("You are Claude Code"));
     }
 
     /// issue #122 缺口1：Trae 池激进清洗开关——aggressive=true 且 sanitize 开启时
     /// 追加激进短前缀规则（默认表整句规则覆盖不到的未知变体被兜住）；
     /// sanitize 关闭时不生效（无清洗即无升级）
     #[test]
-    fn trae_prepare_aggressive_gated_by_sanitize() {
+    fn agent_body_aggressive_gated_by_sanitize() {
         let src = json!({
-            "model": "glm-5.2",
-            "messages": [{"role": "system", "content": "You are an interactive CLI tool for coding."}]
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "You are an interactive CLI tool for coding."}]
         });
         let body = serde_json::to_vec(&src).unwrap();
         let on: Value = serde_json::from_slice(&prepare_llm_chat_body(
@@ -1023,31 +1258,31 @@ mod tests {
         ))
         .unwrap();
         // 激进规则改写未知变体前缀
-        assert_eq!(
-            on["messages"][0]["content"][0]["text"],
-            "You are a terminal-based assistant tool for coding."
-        );
+        assert!(on["user_input"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap()
+            .contains("You are a terminal-based assistant tool for coding."));
         let off: Value = serde_json::from_slice(&prepare_llm_chat_body(
             &body, "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, true,
         ))
         .unwrap();
-        assert_eq!(
-            off["messages"][0]["content"][0]["text"],
-            "You are an interactive CLI tool for coding."
-        );
+        assert!(off["user_input"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap()
+            .contains("You are an interactive CLI tool for coding."));
     }
 
     /// issue #122 缺口1：Trae 池多候选改写按种子稳定选一（同种子可复现）、
     /// 跨种子候选必变（黄金比例乘数使相邻种子跨候选）
     #[test]
-    fn trae_prepare_seeded_multi_candidate() {
+    fn agent_body_seeded_multi_candidate() {
         let templates = vec![(
             "You are X".to_string(),
             "Candidate A|Candidate B|Candidate C".to_string(),
         )];
         let src = json!({
-            "model": "glm-5.2",
-            "messages": [{"role": "system", "content": "You are X here."}]
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "You are X here."}]
         });
         let body = serde_json::to_vec(&src).unwrap();
         let pick = |seed: u64| -> String {
@@ -1055,7 +1290,7 @@ mod tests {
                 &body, "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &templates, seed, false,
             ))
             .unwrap();
-            out["messages"][0]["content"][0]["text"]
+            out["user_input"]["messages"][0]["text_content"]
                 .as_str()
                 .unwrap()
                 .to_string()

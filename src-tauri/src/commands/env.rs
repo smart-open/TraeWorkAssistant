@@ -775,3 +775,207 @@ fn process_exe_path(proc_names: &[&str]) -> Option<String> {
         Some(s)
     }
 }
+
+// ==================== Trae cloud_agent BASE_KEY（issue #277） ====================
+
+/// 探针结果（前端 TraeAgentKeyStatus.probe_result 形态）
+#[derive(Serialize)]
+pub struct ProbeOutcome {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl From<Result<(), String>> for ProbeOutcome {
+    fn from(r: Result<(), String>) -> Self {
+        match r {
+            Ok(()) => ProbeOutcome { ok: true, message: None },
+            Err(e) => ProbeOutcome { ok: false, message: Some(e) },
+        }
+    }
+}
+
+/// BASE_KEY 解析状态（环境配置页输入框 + 来源徽标 + 探针结果）
+#[derive(Serialize)]
+pub struct TraeAgentKeyStatus {
+    /// 环境配置页手动录入已配置（settings.trae_agent_base_key）
+    pub manual_set: bool,
+    /// 环境变量 TRAE_AGENT_BASE_KEY 已配置
+    pub env_set: bool,
+    /// 本地客户端自动提取结果（完整 key，供前端回填输入框；None = 未找到）
+    pub auto_key: Option<String>,
+    /// harness.dll 扫描候选数（诊断用）
+    pub auto_candidates: usize,
+    /// Trae 客户端 exe 是否定位成功
+    pub exe_found: bool,
+    /// 当前生效来源：manual | env | auto | builtin
+    pub resolved_source: String,
+    /// 当前生效 key（掩码展示）
+    pub resolved_key_masked: String,
+    /// 当前生效 key 是否为合法 64 位 hex（false = 全部路径失败，仅剩内置兜底）
+    pub resolved_valid: bool,
+    /// 手动录入值格式非法（提示用户修正）
+    pub manual_invalid: bool,
+    /// 探针结果：None = 未执行（status 快路径无网络）；Some(ok=true) / Some(ok=false, message)
+    pub probe_result: Option<ProbeOutcome>,
+    /// 全部解析路径失败时的指引文案
+    pub guidance: Option<String>,
+}
+
+/// 组装状态（status/probe 共用）：手动 > 环境变量 > 自动提取（harness.dll 扫描，
+/// 结果同步写入进程内缓存供传输层解析）> 内置兜底。与传输层
+/// trae_agent::resolve_base_key 同优先级，但此处直读 live settings（不受
+/// 手动键 kv 10s TTL 缓存影响，保存后立即可见）
+///
+/// 审查修复（2026-12-23）：缓存写入从 status 快路径移入 probe 成功路径——
+/// harness.dll 扫描候选可能不止一个且首个未必是 BASE_KEY（64 位 hex 形态
+/// 未必唯一），未经验证就写入进程内缓存会抢占传输层解析链的「自动提取」级，
+/// 打开环境配置页即可能让 Trae agent 池全量请求加密失败（此前内置兜底是
+/// 探针验证过的可用 key）。缓存生效改为「探针验证通过才写入」；probe 路径
+/// 探针通过（无论验证的是自动提取还是内置 key）写入的值均真实可用。
+fn trae_agent_key_status_impl(state: &State<AppState>) -> TraeAgentKeyStatus {
+    use crate::api_server::trae_agent as ta;
+    let settings = state.settings();
+    let manual = settings
+        .trae_agent_base_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let manual_invalid = manual
+        .as_ref()
+        .map(|s| ta::parse_key_hex(s).is_none())
+        .unwrap_or(false);
+    let env_key = std::env::var(ta::BASE_KEY_ENV).ok();
+    let env_set = env_key.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+
+    // 自动提取（快路径：定位 exe + 扫描 harness.dll，无网络）。候选仅作展示/
+    // 回填参考；进程内缓存由 probe 命令在探针验证通过后写入（见 impl 顶部注记）
+    let loc = app_locate_inner(state, "trae");
+    let mut auto_key: Option<String> = None;
+    let mut auto_candidates = 0usize;
+    if let Some(exe) = &loc.exe {
+        if let Ok(cands) = ta::auto_extract(exe) {
+            auto_candidates = cands.len();
+            auto_key = cands.into_iter().next();
+        }
+    }
+
+    // 与传输层同优先级的解析链（直读 live 值）
+    let mut resolved_source = "builtin";
+    let mut resolved_valid = false;
+    let mut resolved_hex = ta::DEFAULT_BASE_KEY_HEX.to_string();
+    if let Some(m) = &manual {
+        if let Some(k) = ta::parse_key_hex(m) {
+            resolved_source = ta::KeySource::Manual.as_str();
+            resolved_valid = true;
+            resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    if !resolved_valid {
+        if let Some(e) = &env_key {
+            if let Some(k) = ta::parse_key_hex(e) {
+                resolved_source = ta::KeySource::Env.as_str();
+                resolved_valid = true;
+                resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    if !resolved_valid {
+        if let Some(a) = &auto_key {
+            if let Some(k) = ta::parse_key_hex(a) {
+                resolved_source = ta::KeySource::Auto.as_str();
+                resolved_valid = true;
+                resolved_hex = k.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
+    if !resolved_valid {
+        // 内置兜底本身即合法 key
+        resolved_source = ta::KeySource::Builtin.as_str();
+        resolved_valid = true;
+    }
+
+    let guidance = if resolved_source == "builtin" && manual.is_none() && !env_set && auto_key.is_none()
+    {
+        Some(ta::BASE_KEY_GUIDANCE.to_string())
+    } else {
+        None
+    };
+
+    TraeAgentKeyStatus {
+        manual_set: manual.is_some(),
+        env_set,
+        auto_key,
+        auto_candidates,
+        exe_found: loc.exe.is_some(),
+        resolved_source: resolved_source.to_string(),
+        resolved_key_masked: ta::key_masked(&resolved_hex),
+        resolved_valid,
+        manual_invalid,
+        probe_result: None,
+        guidance,
+    }
+}
+
+/// BASE_KEY 解析状态查询（快路径，无网络）：UI 打开环境配置页时调用
+#[tauri::command(async)]
+pub fn trae_agent_base_key_status(state: State<AppState>) -> TraeAgentKeyStatus {
+    trae_agent_key_status_impl(&state)
+}
+
+/// BASE_KEY 真实性探针（有网络，零积分）：取池内首个带 JWT 的账号，以
+/// agent_version=v4 形态打 create_agent_task——key 正确必返回 8000001
+/// （post-crypto pre-LLM）；错误 key 在加密层即被拒。探针同时把当前生效
+/// key 缓存进传输层解析链（自动提取级）
+#[tauri::command(async)]
+pub fn trae_agent_base_key_probe(state: State<AppState>) -> TraeAgentKeyStatus {
+    use crate::api_server::trae_agent as ta;
+    let mut st = trae_agent_key_status_impl(&state);
+    // 当前生效 key（完整 hex）：与状态组装同链路取值
+    let settings = state.settings();
+    let manual = settings
+        .trae_agent_base_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| ta::parse_key_hex(&s));
+    let env_key = std::env::var(ta::BASE_KEY_ENV)
+        .ok()
+        .and_then(|s| ta::parse_key_hex(&s));
+    let auto_key = st
+        .auto_key
+        .as_ref()
+        .and_then(|s| ta::parse_key_hex(s));
+    let key = manual
+        .or(env_key)
+        .or(auto_key)
+        .unwrap_or_else(|| ta::parse_key_hex(ta::DEFAULT_BASE_KEY_HEX).expect("内置 key 合法"));
+
+    // 池内首个可用账号（带 JWT + uid）作为探针身份；无账号直接给出可读错误
+    let store = crate::store::db(&state.data_dir);
+    let accounts = crate::store::docs::accounts_load(&store);
+    let probe_acct = accounts
+        .accounts
+        .iter()
+        .find(|a| !a.jwt.trim().is_empty() && a.user_id.as_deref().map(|u| !u.is_empty()).unwrap_or(false))
+        .cloned();
+    let Some(acct) = probe_acct else {
+        st.probe_result = Some(ProbeOutcome {
+            ok: false,
+            message: Some("池内暂无 Trae 账号，无法探针（先导入账号）".to_string()),
+        });
+        return st;
+    };
+    let uid = acct.user_id.unwrap_or_default();
+    let device_id = crate::commands::accounts::derive_device(&uid).device_id;
+    let machine_id = crate::api_server::pool::seeded_hex(64, &uid, "mach");
+    let outcome: ProbeOutcome = ta::probe_key(&acct.jwt, &uid, &device_id, &machine_id, &key).into();
+    // 探针通过才把 key 写入进程内缓存（自动提取级）：验证失败的候选（如 harness.dll
+    // 扫出的错误 hex）绝不进传输层解析链；探针验证的 key 已确认真实可用（含内置兜底
+    // 场景——写入后行为不变）。失败则不写入，传输层继续沿用既有解析链结果
+    if outcome.ok {
+        ta::set_auto_key(Some(
+            key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        ));
+    }
+    st.probe_result = Some(outcome);
+    st
+}

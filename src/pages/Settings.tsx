@@ -5,7 +5,7 @@ import { Modal } from '../components/ui';
 import { useAppStore } from '../store';
 import { api } from '../lib/tauri';
 import { withMinDelay } from '../lib/delay';
-import type { Settings as SettingsType } from '../types';
+import type { Settings as SettingsType, TraeAgentKeyStatus } from '../types';
 
 /**
  * 环境配置页：应用安装路径、签到行为、定时任务与设备标识重置。
@@ -24,6 +24,9 @@ export default function Settings() {
   const [busyTask, setBusyTask] = useState(false);
   const [querying, setQuerying] = useState(false);
   const [detectingCn, setDetectingCn] = useState(false);
+  // issue #277：cloud_agent BASE_KEY 探针中状态 + 最近一次解析状态快照
+  const [probingKey, setProbingKey] = useState(false);
+  const [keyStatus, setKeyStatus] = useState<TraeAgentKeyStatus | null>(null);
 
   // 确认弹窗状态
   const [confirmUnregister, setConfirmUnregister] = useState(false);
@@ -39,6 +42,14 @@ export default function Settings() {
   useEffect(() => {
     void refreshSettings();
     void query();
+    // issue #277：环境配置页挂载时拉一次 BASE_KEY 解析状态（来源徽标展示）
+    void (async () => {
+      try {
+        setKeyStatus(await api.env.traeAgentKeyStatus());
+      } catch {
+        /* 状态徽标非关键路径，失败静默 */
+      }
+    })();
   }, [refreshSettings]);
 
   // settings 加载/变化时同步 form：仅初始化与「用户未编辑且与最新值有差异」两种情形
@@ -163,6 +174,46 @@ export default function Settings() {
     process: '运行进程',
   };
 
+  // issue #277：BASE_KEY 来源中文标签
+  const KEY_SOURCE_LABEL: Record<string, string> = {
+    manual: '手动录入',
+    env: '环境变量',
+    auto: '自动提取',
+    builtin: '内置兜底',
+  };
+
+  // issue #277：自动获取 BASE_KEY（定位本地 Trae 客户端 → harness.dll 扫描候选
+  // → 零积分探针验证），找到且输入框为空时自动回填；同时把探针结论 toast 给用户
+  const autoFetchBaseKey = async () => {
+    setProbingKey(true);
+    try {
+      const r = await withMinDelay(api.env.traeAgentKeyProbe());
+      setKeyStatus(r);
+      // 仅当探针通过、且探针验证的就是自动提取值（手动/环境变量均未配置）时才
+      // 自动回填——dll 扫描候选可能不止一个且首个未必正确，未经探针验证的候选
+      // 回填保存后会覆盖已验证来源（审查修复：原实现扫到即回填，不校验探针结论）
+      if (r.auto_key && r.probe_result?.ok && !r.manual_set && !r.env_set && !form?.trae_agent_base_key) {
+        update('trae_agent_base_key', r.auto_key);
+        toast('success', '已从本地 Trae 客户端提取 BASE_KEY（探针验证通过）并回填输入框（点击「保存」生效）');
+      }
+      if (r.probe_result) {
+        if (r.probe_result.ok) {
+          toast('success', `BASE_KEY 探针通过（当前生效：${KEY_SOURCE_LABEL[r.resolved_source] ?? r.resolved_source} ${r.resolved_key_masked}）`);
+        } else {
+          toast('error', `BASE_KEY 探针失败：${r.probe_result.message ?? '未知原因'}${r.auto_key && !r.manual_set && !r.env_set ? '（本地客户端扫描到候选但未通过验证，请勿盲信，可手动核验 harness.dll 中的 64 位 hex）' : ''}`);
+        }
+      } else if (!r.auto_key && !r.manual_set && !r.env_set) {
+        toast('info', r.guidance ?? '未找到 BASE_KEY：请手动录入 64 位 hex，或设置环境变量 TRAE_AGENT_BASE_KEY');
+      } else if (!r.auto_key) {
+        toast('info', '本地客户端未提取到候选 key，沿用当前生效配置（手动/环境变量/内置）');
+      }
+    } catch (e) {
+      toast('error', `自动获取失败：${String(e)}`);
+    } finally {
+      setProbingKey(false);
+    }
+  };
+
   const detectTraeCn = async () => {
     setDetectingCn(true);
     try {
@@ -246,6 +297,39 @@ export default function Settings() {
                 </button>
               </div>
               <p className="mt-1 text-xs text-slate-400">Trae 客户端（Trae CN）的 exe 路径。</p>
+            </div>
+            <div>
+              <label className="label">Agent 通道 BASE_KEY</label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={form.trae_agent_base_key ?? ''}
+                  onChange={(e) => update('trae_agent_base_key', e.target.value.trim() || null)}
+                  placeholder="64 位 hex（issue #277 cloud_agent 通道加密密钥）"
+                  className="input flex-1"
+                />
+                <button onClick={autoFetchBaseKey} disabled={probingKey} className="btn-outline shrink-0">
+                  <Search size={15} /> {probingKey ? '获取中…' : '自动获取'}
+                </button>
+              </div>
+              <p className="mt-1 text-xs text-slate-400">
+                cloud_agent 通道加密密钥（64 位 hex，全局一份、所有账号共用）。优先级：此处手动录入 &gt; 环境变量 TRAE_AGENT_BASE_KEY &gt; 本地客户端自动提取；全部未配置时使用内置 key。
+              </p>
+              {keyStatus && (
+                <p className="mt-1 text-xs">
+                  {keyStatus.manual_invalid ? (
+                    <span className="text-red-500">手动录入格式非法（需 64 位 hex），已回退下一级来源；</span>
+                  ) : null}
+                  {keyStatus.resolved_valid && (
+                    <span className="text-slate-400">
+                      当前生效：{KEY_SOURCE_LABEL[keyStatus.resolved_source] ?? keyStatus.resolved_source}
+                      {' '}
+                      <code className="text-[11px]">{keyStatus.resolved_key_masked}</code>
+                      {keyStatus.resolved_source === 'builtin' && keyStatus.guidance ? '（上游换版后可能失效，建议「自动获取」或手动录入）' : ''}
+                    </span>
+                  )}
+                </p>
+              )}
             </div>
           </div>
 

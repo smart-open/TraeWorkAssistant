@@ -43,6 +43,9 @@ impl SoloEvent {
 struct SseState {
     event: String,
     data: String,
+    /// cloud_agent tool_call 事件计数（#277）：每个 tool_call 事件携带完整
+    /// arguments（非分片流），转 OpenAI delta.tool_calls 需按事件序递增 index
+    tool_idx: u64,
 }
 
 impl SseState {
@@ -50,6 +53,7 @@ impl SseState {
         Self {
             event: String::new(),
             data: String::new(),
+            tool_idx: 0,
         }
     }
 
@@ -72,7 +76,7 @@ fn scan_line(st: &mut SseState, line: &str) -> Option<SoloEvent> {
             st.reset();
             return None;
         }
-        let ev = parse_solo_line(&st.event, &st.data);
+        let ev = parse_solo_line(&st.event, &st.data, &mut st.tool_idx);
         st.reset();
         return ev;
     }
@@ -84,7 +88,7 @@ fn scan_line(st: &mut SseState, line: &str) -> Option<SoloEvent> {
     None
 }
 
-fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
+fn parse_solo_line(event: &str, data: &str, tool_idx: &mut u64) -> Option<SoloEvent> {
     let mut ev = SoloEvent::new(event.trim());
     if data.is_empty() {
         return Some(ev);
@@ -144,6 +148,70 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("stop");
             ev.finish_reason = if fr == "max_tokens" { "length" } else { fr }.to_string();
+        }
+        // cloud_agent 工具调用（issue #277）：独立 tool_call 事件，携带完整
+        // toolcall_id/tool_name/arguments（JSON 字符串）。归一为 output 事件 +
+        // OpenAI tool_calls 数组形态 → 5 个既有消费点（流式转换/聚合/Anthropic/
+        // Text）零改动。两种形态（#277 2B-pencil 实测）：
+        // - solo_work_lite/solo_agent_lite 直露：tool_name = mcp__local__<name>
+        // - solo_agent 走 run_mcp 转发：tool_name = "run_mcp"，arguments 内层
+        //   {"args":{...},"server_name":"local","tool_name":"<name>"}
+        // 统一解包出裸工具名 + 参数后下发；solo_agent 自带内置工具（Agent/
+        // TaskStop/ToolSearch 等，#277 未解项）原样透传由客户端自识别
+        "tool_call" => {
+            let call_id = obj
+                .get("toolcall_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut name = obj
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut args = obj
+                .get("arguments")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            // run_mcp 解包（solo_agent 形态）：arguments 为 JSON 字符串，内层
+            // tool_name 为裸名、args 为参数对象或 JSON 字符串（两种形态都兼容）
+            if name == "run_mcp" {
+                if let Ok(inner) = serde_json::from_str::<Value>(&args) {
+                    if let Some(n) = inner.get("tool_name").and_then(|v| v.as_str()) {
+                        name = n.to_string();
+                    }
+                    match inner.get("args") {
+                        Some(Value::String(s)) => args = s.clone(),
+                        Some(a) if a.is_object() => {
+                            args = serde_json::to_string(a).unwrap_or_else(|_| "{}".into());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // mcp__local__ 前缀剥离：客户端只见自己的工具原名
+            if let Some(stripped) = name.strip_prefix("mcp__local__") {
+                name = stripped.to_string();
+            }
+            if !name.is_empty() {
+                let idx = *tool_idx;
+                *tool_idx += 1;
+                ev.event = "output".into();
+                ev.tool_calls = Some(json!([{
+                    "index": idx,
+                    "id": if call_id.is_empty() {
+                        json!(format!("call_{}", idx))
+                    } else {
+                        json!(call_id)
+                    },
+                    "type": "function",
+                    "function": { "name": name, "arguments": args },
+                }]));
+            } else {
+                // 无工具名的畸形事件：忽略（不产出空 delta 扰动 sent_any 语义）
+                return None;
+            }
         }
         "error" => {
             ev.error_code = obj.get("code").and_then(|v| v.as_i64());
@@ -3062,5 +3130,55 @@ mod tests {
         assert!(joined.contains("\"type\":\"tool_use\""), "{joined}");
         assert!(joined.contains("ask_user_question"), "{joined}");
         assert!(!joined.contains("\"ask_user\""), "别名不得残留: {joined}");
+    }
+}
+
+#[cfg(test)]
+mod agent_v3_tool_call_tests {
+    use super::*;
+
+    /// issue #277：cloud_agent tool_call 事件归一——lite 直露形态（mcp__local__
+    /// 剥离）与 solo_agent run_mcp 解包形态；index 按事件序递增；畸形事件忽略
+    #[test]
+    fn t01_tool_call_normalization() {
+        let mut idx = 0u64;
+        // lite 直露：tool_name = mcp__local__<name>
+        let ev = parse_solo_line(
+            "tool_call",
+            r#"{"toolcall_id":"call_x","tool_name":"mcp__local__get_weather","arguments":"{\"city\":\"Beijing\"}","require_local_execution":true}"#,
+            &mut idx,
+        )
+        .unwrap();
+        assert_eq!(ev.event, "output");
+        let tc = ev.tool_calls.unwrap();
+        assert_eq!(tc[0]["index"], 0);
+        assert_eq!(tc[0]["id"], "call_x");
+        assert_eq!(tc[0]["type"], "function");
+        assert_eq!(tc[0]["function"]["name"], "get_weather");
+        assert_eq!(tc[0]["function"]["arguments"], r#"{"city":"Beijing"}"#);
+        // solo_agent run_mcp 解包：内层 tool_name + args 对象
+        let ev2 = parse_solo_line(
+            "tool_call",
+            r#"{"toolcall_id":"call_y","tool_name":"run_mcp","arguments":"{\"args\":{\"city\":\"Beijing\"},\"server_name\":\"local\",\"tool_name\":\"get_weather\"}"}"#,
+            &mut idx,
+        )
+        .unwrap();
+        assert_eq!(ev2.event, "output");
+        let tc2 = ev2.tool_calls.unwrap();
+        assert_eq!(tc2[0]["index"], 1);
+        assert_eq!(tc2[0]["function"]["name"], "get_weather");
+        assert_eq!(tc2[0]["function"]["arguments"], r#"{"city":"Beijing"}"#);
+        // run_mcp args 为 JSON 字符串形态同样兼容
+        let ev3 = parse_solo_line(
+            "tool_call",
+            r#"{"toolcall_id":"call_z","tool_name":"run_mcp","arguments":"{\"args\":\"{\\\"q\\\":1}\",\"tool_name\":\"search\"}"}"#,
+            &mut idx,
+        )
+        .unwrap();
+        let tc3 = ev3.tool_calls.unwrap();
+        assert_eq!(tc3[0]["function"]["name"], "search");
+        assert_eq!(tc3[0]["function"]["arguments"], r#"{"q":1}"#);
+        // 畸形（无工具名）→ None（不产出空 delta）
+        assert!(parse_solo_line("tool_call", r#"{"toolcall_id":"c"}"#, &mut idx).is_none());
     }
 }

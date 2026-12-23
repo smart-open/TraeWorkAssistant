@@ -24,7 +24,7 @@ use super::wb_route;
 use super::wb_sticky::SessionKey;
 use super::{classify_error, classify_solo_error, streaming_agent, ApiSharedState, ErrKind,
             InflightGuard,
-            AGENT_HOST, APP_ID, EP_LLM_CHAT, IDE_VERSION, IDE_VERSION_CODE, REFERER_BASE};
+            AGENT_HOST, APP_ID, REFERER_BASE};
 
 // 审查修复（L3）：备案注释——Trae 池轮换上限有意收窄为 3，与 WB/Qoder 池的
 // 全池轮换（while 循环不限次）口径不同系有意为之，非遗漏：Trae 上游建连成本高
@@ -271,7 +271,7 @@ pub(crate) fn apply_effort_hint(body_vec: Vec<u8>, hint: Option<String>) -> Vec<
 /// 2026-09 客户端抓包仅实证档位值（light/high/extra_high，efforts::TRAE_EFFORTS_REF），
 /// 字段名以 T0.2 抓包为准，确认后仅需修改本常量。注入依赖上游「未知字段忽略」
 /// 惯例，且仅实证表内模型才产生 wire 值（表外不下发，不按名称猜测）
-const TRAE_EFFORT_FIELD: &str = "reasoning_effort_level";
+pub const TRAE_EFFORT_FIELD: &str = "reasoning_effort_level";
 
 /// Trae 池 effort 解析（issue #31 T3.2/T3.3）：显式请求 > 路由级提示（后缀剥离
 /// 所得）> 默认深度思考，三源合成为统一档位后转 Trae wire（efforts::trae_request_wire：
@@ -2458,13 +2458,11 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                 sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
             );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
-            }
+            // 工具别名正向改写（issue #150）：无条件执行（#277 cloud_agent 响应侧
+            // mcp__local__/裸名回改依赖逆映射，与 sanitize 门控解耦）；逆映射供响应侧
+            // 回改（wb_payload 内检测 mcp_tool_list 分支，零命中 None 直通）
+            let mut tool_alias: Option<std::collections::HashMap<String, String>> =
+                super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
             if sanitize {
@@ -2487,7 +2485,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                 // AtomicU64 0 哨兵 = 尚未读到首行（首字超时等失败路径不产出 ttfb）
                 let ttfb_start = std::time::Instant::now();
                 let ttfb_us = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
+                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &state.data_dir, &converted) {
                     Ok((reader, primary_hdr)) => {
                         // 首字超时 10s（T2.7/F-34）+ F-76③ 慢请求竞速对冲（Trae 池，
                         // wb_route/qoder_route 同构）：首字节超阈值且有其他健康账号时
@@ -3207,13 +3205,11 @@ async fn run_trae_aggregate_inner(
                 sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
             );
-            // 工具别名正向改写（issue #150）：sanitize 门控；逆映射供响应侧回改
-            //（覆盖 tools/tool_choice/历史 tool_calls 三个透传点，零命中 None 直通）
-            let mut tool_alias: Option<std::collections::HashMap<String, String>> = None;
-            if sanitize {
-                tool_alias =
-                    super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
-            }
+            // 工具别名正向改写（issue #150）：无条件执行（#277 cloud_agent 响应侧
+            // mcp__local__/裸名回改依赖逆映射，与 sanitize 门控解耦）；逆映射供响应侧
+            // 回改（wb_payload 内检测 mcp_tool_list 分支，零命中 None 直通）
+            let mut tool_alias: Option<std::collections::HashMap<String, String>> =
+                super::wb_payload::apply_tool_alias_forward(&mut converted, &tool_alias_rules);
             // 残指纹自检（issue #122 方案 C3）：改写后首条 system 仍命中已知特征词
             // → debug 日志（按请求去重），提示模板表需经 UI「指纹清洗」tab 热更新
             if sanitize {
@@ -3232,7 +3228,7 @@ async fn run_trae_aggregate_inner(
             // 重试计数，换号后随新账号归零；总轮换上限仍受 MAX_ROTATE 约束
             let mut same_attempt: u32 = 0;
             loop {
-                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
+                match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &state.data_dir, &converted) {
                     Ok((reader, primary_hdr)) => {
                         // issue #251：metadata session_id 嗅探旁路——字节原样透传，
                         // 聚合器无感；转换完成后取值供回查触发判据使用
@@ -3915,15 +3911,15 @@ fn race_trae_first_byte(
         );
         // 工具别名正向改写（issue #150）：与主请求同规则表——别名集跨主/对冲
         // 一致（表不依赖种子，见 wb_payload::merged_tool_alias_rules 注记），
-        // 任一侧胜出，响应侧逆映射（stream_chat 持有）均能正确回改
-        if sanitize {
-            let _ = super::wb_payload::apply_tool_alias_forward(&mut converted2, tool_alias_rules);
-        }
+        // 任一侧胜出，响应侧逆映射（stream_chat 持有）均能正确回改；
+        // 无条件执行（#277 cloud_agent 响应侧回改依赖逆映射，与 sanitize 解耦）
+        let _ = super::wb_payload::apply_tool_alias_forward(&mut converted2, tool_alias_rules);
         let (reader2, hdr2) = make_upstream_request(
             &picked2.jwt,
             &picked2.uid,
             &picked2.device_id,
             &picked2.machine_id,
+            &state2.data_dir,
             &converted2,
         )
         .ok()?;
@@ -4034,13 +4030,23 @@ fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &st
 
 fn make_upstream_request(
     jwt: &str,
-    _uid: &str,
+    uid: &str,
     device_id: &str,
     machine_id: &str,
+    data_dir: &std::path::Path,
     body: &[u8],
 ) -> Result<(Box<dyn Read + Send>, String), (u16, String, Option<u64>)> {
-    let url = format!("{}{}", AGENT_HOST, EP_LLM_CHAT);
-    let referer = format!("{}{}", REFERER_BASE, EP_LLM_CHAT);
+    // cloud_agent 通道（issue #277）：body 为 payload 层产出的 agent-v3 明文 JSON，
+    // 传输层 AES-256-GCM 加密（明文形态上游 400 base64 decode failed，本仓探针证伪
+    // #277「明文可用」报告）。BASE_KEY 解析失败/格式非法时 resolve 内部已逐级降级
+    // 兜底内置常量，此处失败仅剩系统时钟异常等极端形态
+    let (key, _source, _key_hex) = super::trae_agent::resolve_base_key(data_dir);
+    let enc = match super::trae_agent::encrypt_body(&key, body) {
+        Ok(e) => e,
+        Err(e) => return Err((500, format!("agent-v3 请求体加密失败: {e}"), None)),
+    };
+    let url = format!("{}{}", AGENT_HOST, super::trae_agent::EP_AGENT_TASK);
+    let referer = format!("{}{}", REFERER_BASE, super::trae_agent::EP_AGENT_TASK);
     let trace_id = format!(
         "00-{}-{}-01",
         uuid_like_id(),
@@ -4051,35 +4057,46 @@ fn make_upstream_request(
     let resp = streaming_agent()
         .post(&url)
         .set("content-type", "application/json")
-        .set("accept", "*/*")
+        .set("accept", "text/event-stream")
         .set("accept-encoding", "gzip, deflate, br, zstd")
         .set("user-agent", "TraeClient/TTNet")
         .set("x-ide-token", jwt)
+        .set("x-uid", uid)
+        .set("x-request-pin", &enc.pin)
+        .set("x-requested-at", &enc.requested_at)
+        .set("x-requested-at-ms", &enc.requested_at_ms)
         .set("x-app-id", APP_ID)
-        .set("x-app-version", "default")
-        .set("x-app-version-code", IDE_VERSION_CODE)
-        .set("x-ide-version", IDE_VERSION)
-        .set("x-ide-version-code", IDE_VERSION_CODE)
+        // cloud_agent 版本头对齐官方 Trae CN 3.4.42 / 20261217（issue #277；
+        // 与 models_sync/trae_reconcile 旁路端点仍在用的 0.1.50 常量分离）
+        .set("x-app-version", super::trae_agent::AGENT_V3_VERSION)
+        .set("x-app-version-code", super::trae_agent::AGENT_V3_VERSION_CODE)
+        .set("x-ide-version", super::trae_agent::AGENT_V3_VERSION)
+        .set("x-ide-version-code", super::trae_agent::AGENT_V3_VERSION_CODE)
         .set("x-ide-version-type", "stable")
+        .set("x-plugin-channel", "stable_cn")
         .set("x-device-type", "windows")
         .set("x-device-brand", "CREFG-XX")
         .set("x-device-cpu", "Intel")
         .set("x-device-id", device_id)
         .set("x-machine-id", machine_id)
         .set("x-os-version", "Windows 11 Home China")
+        .set("x-user-region", "CN")
+        .set("x-harness", "1")
+        .set("x-bridge-transport", "aha")
+        .set("x-agent-host-type", "0")
         .set("request-traffic-type", "prod")
         .set("package-type", "stable_cn")
         .set("x-lgw-req-sdk-type", "3")
         .set("x-lscbd-aid", "787976")
         .set("x-lscbd-platform", "windows")
         .set("x-ss-dp", "787976")
-        .set("app-version", IDE_VERSION)
         .set("x-custom-trace-id", &trace_id[..16])
         .set("x-flow-traceparent", &format!("04-{}-{}-01", &trace_id[3..35], uuid_like_id()))
         .set("x-tt-trace-id", &trace_id)
         .set("x-request-id", &request_id)
+        .set("x-trae-request-id", &uuid_like_id())
         .set("referer", &referer)
-        .send_bytes(body);
+        .send_string(&enc.body_b64);
 
     match resp {
         Ok(r) => {
