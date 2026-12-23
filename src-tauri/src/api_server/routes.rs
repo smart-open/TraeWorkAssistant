@@ -2451,12 +2451,14 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
             // 空完成后（empty_hits>0）、池级指纹拦截 TTL 内（issue #122 缺口2）
             // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
             let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
-            let mut converted = super::payload::prepare_llm_chat_body(
+            let image_ids = trae_image_ids_for_picked(&state, &body_vec, &picked);
+            let mut converted = super::payload::prepare_llm_chat_body_ex(
                 &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                 // 模型目录（config_cache 缓存，热路径）：function 查表优先
                 &super::models_sync::load_models(&state.data_dir),
                 sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
+                &image_ids,
             );
             // 工具别名正向改写（issue #150）：逆映射供响应侧回改；cloud_agent
             // 形态即使 rules 为空也返回 mcp__local__ 工具名逆映射，故无条件调用
@@ -2759,11 +2761,12 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 ));
                                 // aggressive=true（issue #122 缺口3）：11128 是显式
                                 // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
-                                converted = super::payload::prepare_llm_chat_body(
+                                converted = super::payload::prepare_llm_chat_body_ex(
                                     &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                                     &super::models_sync::load_models(&state.data_dir),
                                     true, &templates,
                                     seed, true,
+                                    &image_ids,
                                 );
                                 // 11128 强制清洗后别名改写同步重放（issue #150）：
                                 // rebuild 以原始 body_vec 为基，逆映射按新表重算
@@ -3197,12 +3200,14 @@ async fn run_trae_aggregate_inner(
             // 空完成后（empty_hits>0）、池级指纹拦截 TTL 内（issue #122 缺口2）
             // 或 11128 强制清洗置位（force_aggressive）时追加激进清洗（方案 C2）
             let seed = super::wb_payload::variant_seed(&seed_base, tried.len() as u64);
-            let mut converted = super::payload::prepare_llm_chat_body(
+            let image_ids = trae_image_ids_for_picked(&state, &body_vec, &picked);
+            let mut converted = super::payload::prepare_llm_chat_body_ex(
                 &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                 // 模型目录（config_cache 缓存，热路径）：function 查表优先
                 &super::models_sync::load_models(&state.data_dir),
                 sanitize, &templates,
                 seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
+                &image_ids,
             );
             // 工具别名正向改写（issue #150）：逆映射供响应侧回改；cloud_agent
             // 形态即使 rules 为空也返回 mcp__local__ 工具名逆映射，故无条件调用
@@ -3439,11 +3444,12 @@ async fn run_trae_aggregate_inner(
                                 ));
                                 // aggressive=true（issue #122 缺口3）：11128 是显式
                                 // 指纹确认，强制清洗即全力清洗（激进规则一并生效）
-                                converted = super::payload::prepare_llm_chat_body(
+                                converted = super::payload::prepare_llm_chat_body_ex(
                                     &body_vec, &state.default_model, &picked.uid, &picked.device_id, &picked.machine_id,
                                     &super::models_sync::load_models(&state.data_dir),
                                     true, &templates,
                                     seed, true,
+                                    &image_ids,
                                 );
                                 // 11128 强制清洗后别名改写同步重放（issue #150）：
                                 // rebuild 以原始 body_vec 为基，逆映射按新表重算
@@ -3865,8 +3871,12 @@ fn race_trae_first_byte(
         .trae_hedge_threshold_ms
         .load(std::sync::atomic::Ordering::Relaxed);
     // issue #138 P1：大 body 跳过首字对冲——对冲请求体需按账号整包重建
-    // （device/machine id 逐账号注入），大包下内存瞬时翻倍，得不偿失
-    if hedge_ms == 0 || body_vec.len() > HEDGE_SKIP_BODY_BYTES {
+    // （device/machine id 逐账号注入），大包下内存瞬时翻倍，得不偿失；
+    // 含图片请求同样跳过（image_id 归属主账号上传结果，跨账号重建需重新上传）
+    if hedge_ms == 0
+        || body_vec.len() > HEDGE_SKIP_BODY_BYTES
+        || super::trae_images::body_has_images(body_vec)
+    {
         let lines = super::wb_upstream::lines_with_first_byte_timeout(reader)?;
         return Ok(TraeRaceWin {
             lines,
@@ -4024,6 +4034,30 @@ fn upstream_header_digest(r: &ureq::Response, sent_trace: &str, sent_req_id: &st
     parts.push(format!("sent_trace={}", sent_trace));
     parts.push(format!("sent_req={}", sent_req_id));
     parts.join("; ")
+}
+
+/// 为指定 Trae 账号上传请求体中的图片（cloud_agent 多模态输入），返回
+/// image_key → image_id 映射；失败时记录告警并降级（图片保留 "[image]" 占位）
+fn trae_image_ids_for_picked(
+    state: &ApiSharedState,
+    body_vec: &[u8],
+    picked: &super::pool::PickedAccount,
+) -> std::collections::HashMap<String, String> {
+    let report = super::trae_images::upload_images_for_account(
+        body_vec,
+        &picked.jwt,
+        &picked.uid,
+        &picked.device_id,
+        &picked.machine_id,
+    );
+    if !report.errors.is_empty() {
+        state.logger.log_debug_line(format!(
+            "[WARN] Trae 图片上传失败 uid={}：{}",
+            picked.uid,
+            report.errors.join("; ")
+        ));
+    }
+    report.ids
 }
 
 fn make_upstream_request(

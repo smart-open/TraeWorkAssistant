@@ -140,8 +140,10 @@ pub fn sanitize_openai_body(
     obj
 }
 
-/// OpenAI content（字符串或 content parts 数组）→ 纯文本
-fn content_to_text(content: &Value) -> String {
+/// OpenAI content（字符串或 content parts 数组）→ 纯文本。
+/// `uploaded_image_keys`：已成功上传的图片哈希集合——这些图片由 `user_input.messages`
+/// 的 image 分片承载，文本中不再保留 `[image]` 占位；未上传成功的仍保留占位降级。
+fn content_to_text(content: &Value, uploaded_image_keys: &std::collections::HashSet<String>) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(parts) => {
@@ -160,8 +162,25 @@ fn content_to_text(content: &Value) -> String {
                     {
                         out.push(s.to_string());
                     }
-                } else if matches!(typ, "image_url" | "input_image") {
-                    out.push("[image]".to_string());
+                } else if matches!(typ, "image_url" | "input_image" | "image") {
+                    let url = p
+                        .get("image_url")
+                        .and_then(|v| {
+                            v.as_str().map(str::to_string).or_else(|| {
+                                v.get("url").and_then(Value::as_str).map(str::to_string)
+                            })
+                        })
+                        .or_else(|| p.get("url").and_then(Value::as_str).map(str::to_string));
+                    let uploaded = url
+                        .as_deref()
+                        .map(|u| {
+                            uploaded_image_keys
+                                .contains(&super::trae_images::image_key(u.trim()))
+                        })
+                        .unwrap_or(false);
+                    if !uploaded {
+                        out.push("[image]".to_string());
+                    }
                 }
             }
             out.join("\n")
@@ -221,6 +240,38 @@ pub fn prepare_llm_chat_body(
     templates: &[(String, String)],
     variant_seed: u64,
     aggressive: bool,
+) -> Vec<u8> {
+    prepare_llm_chat_body_ex(
+        src,
+        default_model,
+        uid,
+        device_id,
+        machine_id,
+        models,
+        sanitize,
+        templates,
+        variant_seed,
+        aggressive,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// 带图片资源映射的版本：`image_ids` 为图片 URL 哈希（trae_images::image_key）
+/// → 已上传到 Trae TOS 的 image_id，命中时在 `user_input.messages` 中追加
+/// `{"type":"image","image_id":...}` 多模态分片
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_llm_chat_body_ex(
+    src: &[u8],
+    default_model: &str,
+    uid: &str,
+    device_id: &str,
+    machine_id: &str,
+    models: &[super::models_sync::ModelOption],
+    sanitize: bool,
+    templates: &[(String, String)],
+    variant_seed: u64,
+    aggressive: bool,
+    image_ids: &std::collections::HashMap<String, String>,
 ) -> Vec<u8> {
     // 激进清洗（issue #122 方案 C2，与 prepare_wb_chat_body 同款）：生效表后
     // 追加激进短前缀规则（仅重试路径，分配代价可忽略）；sanitize 关闭时无清洗即无升级
@@ -404,6 +455,15 @@ pub fn prepare_llm_chat_body(
     let mut last_user_idx: Option<usize> = None;
     let mut call_id_to_name: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    // 请求体中的图片（按出现顺序去重），键为 trae_images::image_key
+    let mut body_image_keys: Vec<String> = Vec::new();
+    let mut body_image_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 已成功上传的图片哈希（文本扁平化时不再为它们保留 [image] 占位）
+    let uploaded_image_keys: std::collections::HashSet<String> = image_ids
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .map(|(k, _)| k.clone())
+        .collect();
     if let Some(msgs) = obj_mut.get("messages").and_then(Value::as_array) {
         // 先扫描 assistant tool_calls 建 call_id→upstream tool name 映射
         for m in msgs {
@@ -428,7 +488,14 @@ pub fn prepare_llm_chat_body(
         }
         for m in msgs {
             let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-            let text = wash(&content_to_text(m.get("content").unwrap_or(&Value::Null)));
+            let raw_content = m.get("content").unwrap_or(&Value::Null);
+            for url in super::trae_images::extract_image_urls(raw_content) {
+                let key = super::trae_images::image_key(&url);
+                if body_image_seen.insert(key.clone()) {
+                    body_image_keys.push(key);
+                }
+            }
+            let text = wash(&content_to_text(raw_content, &uploaded_image_keys));
             match role {
                 "system" | "developer" => {
                     if !text.trim().is_empty() {
@@ -567,11 +634,19 @@ pub fn prepare_llm_chat_body(
     out.insert("access_type".into(), json!(1));
     out.insert("device_id".into(), json!(device_id));
     out.insert("ide_version".into(), json!(super::IDE_VERSION));
+    let mut input_messages = vec![json!({"type": "text", "text_content": last_user_for_input})];
+    for key in &body_image_keys {
+        if let Some(image_id) = image_ids.get(key) {
+            if !image_id.trim().is_empty() {
+                input_messages.push(json!({"type": "image", "image_id": image_id.trim()}));
+            }
+        }
+    }
     out.insert(
         "user_input".into(),
         json!({
             "id": gen_uuid_like(),
-            "messages": [{"type": "text", "text_content": last_user_for_input}],
+            "messages": input_messages,
         }),
     );
     out.insert(
@@ -1334,5 +1409,60 @@ mod tests {
         });
         let out2 = sanitize_openai_body(&bare, &templates, 0, false);
         assert!(out2.get("tools").is_none());
+    }
+
+    /// cloud_agent 多模态输入：已上传图片以 {"type":"image","image_id":...} 追加到
+    /// user_input.messages，未上传成功的图片不产生分片（保留文本占位）
+    #[test]
+    fn cloud_agent_user_input_attaches_uploaded_image_ids() {
+        let img = "data:image/png;base64,AAA";
+        let body = json!({
+            "model": "glm-5.3",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "看这两张图"},
+                    {"type": "image_url", "image_url": {"url": img}},
+                    {"type": "input_image", "image_url": "https://example.com/b.png"}
+                ]
+            }]
+        });
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            crate::api_server::trae_images::image_key(img),
+            "img-1".to_string(),
+        );
+        let out = serde_json::from_slice::<Value>(&prepare_llm_chat_body_ex(
+            serde_json::to_vec(&body).unwrap().as_slice(),
+            "glm-5.3", "u-img", "d", "m", &[], false, &[], 0, false, &map,
+        ))
+        .unwrap();
+        let msgs = out["user_input"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "未上传成功的第二张图不产生 image 分片");
+        assert_eq!(msgs[0]["type"], "text");
+        let text = msgs[0]["text_content"].as_str().unwrap();
+        assert!(text.contains("看这两张图"));
+        assert_eq!(
+            text.matches("[image]").count(),
+            1,
+            "已上传成功的图片不再保留 [image] 占位，仅失败降级的保留: {text}"
+        );
+        assert_eq!(msgs[1], json!({"type": "image", "image_id": "img-1"}));
+
+        // 无图片映射时保持单文本分片（旧行为零变化）
+        let out_plain = serde_json::from_slice::<Value>(&prepare_llm_chat_body(
+            serde_json::to_vec(&json!({
+                "model": "glm-5.3",
+                "messages": [{"role": "user", "content": "纯文本"}]
+            }))
+            .unwrap()
+            .as_slice(),
+            "glm-5.3", "u-img", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(
+            out_plain["user_input"]["messages"].as_array().unwrap().len(),
+            1
+        );
     }
 }
