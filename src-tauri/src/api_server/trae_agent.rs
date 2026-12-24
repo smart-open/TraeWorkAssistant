@@ -447,7 +447,9 @@ pub fn resolve_transport_mode(data_dir: &std::path::Path) -> Option<TransportMod
                 // 明文决策死缓存修复（审查 2026-12-24 B）：明文缓存一旦写入便恒
                 // 明文直达，无视用户新配置的 key——UI 承诺「配置后自动切换加密」
                 // 不成立。此处查 resolve_base_key（手动/env/落盘槽/进程缓存四级，
-                // 经 A 单源化，不含内置常量兜底——无用户配置时不得借常量升加密），
+                // 经 A 单源化；注意 T1 口径修正：落盘槽/缓存级在启动探针验证过
+                // 内置常量后会以 KeySource::Builtin 参与——探针验证过的常量
+                // 视为已配置来源，并非「无配置借公开常量升加密」），
                 // 有可用 key 即清明文缓存并转入加密直达（key 经
                 // resolve_active_encryption_key 解析、跳过熔断态；加密层再拒绝会
                 // 触发瀑布换级 + 清缓存；加密成功由 send_encrypted 回写加密决策，

@@ -285,7 +285,14 @@ pub fn prepare_llm_chat_body_with_images(
         .filter(|(h, _)| image_ids.get(h).map_or(false, |id| !id.is_empty()))
         .map(|(h, _)| h.clone())
         .collect();
-    let prompt = flatten_messages(&msgs, &matched, sanitize, templates, variant_seed);
+    let prompt = flatten_messages(
+        &msgs,
+        &matched,
+        sanitize,
+        templates,
+        variant_seed,
+        !mcp_tools.is_empty(),
+    );
 
     // 模型映射：config_name = 标准模型名（未收录原样透传）；
     // model_name = model_config 第二元素（PR #302 移植：部分模型内部名与展示名
@@ -854,16 +861,30 @@ fn render_tool_calls(tcs: &[Value]) -> String {
         .join("\n")
 }
 
+/// 上游工具集约束（2026-12-24 审查修复）：cloud_agent 上游 harness 按请求声明的
+/// available_tool_list 校验工具名——模型若调用未声明名会被上游整轮拒绝
+///（code 10000 "Tool X does not exist in the current tool set"）。诱因有二：
+/// ①Claude 系模型对 Claude Code 内置工具名（子代理/团队协作类）有强训练先验；
+/// ②客户端系统提示与历史文本本就描述了它自己的工具（扁平化后模型可见）。
+/// 扁平化提示词注入正向约束收敛该面；措辞只作正向声明、**不点名任何未声明
+/// 工具名**（负向点名反而构成先验提示）。修复前的别名改写时序错位（flatten
+/// 先于 alias rewrite → 模型可见名 ≠ 声明集）是同一报错的放大因素，已于
+/// 2026-12-24 批次修复（alias 前移到 prepare 之前）。
+const TOOL_SET_CONSTRAINT: &str = "工具调用约束（最高优先级）：你只能调用本请求声明工具集中的工具（形如 mcp__local__<工具名> 的名字）。任何未出现在声明工具集中的工具名一律不得调用；若所需能力不在工具集中，直接用文本回答说明该能力不可用，不要发起任何工具调用。";
+
 /// 消息扁平化（#277 2B-pencil 方案）：system → `[System Instructions]`；非末条
 /// 消息 → `[Conversation History]` 文本行；最后一条 user/tool →
 /// `[Current User Request]` / `[Tool Result]`；单轮纯对话（仅一条 user）直接
-/// 透传原文（模板注入语义与单轮探针完全一致）
+/// 透传原文（模板注入语义与单轮探针完全一致）。`tools_declared` = 请求携带
+/// 非空工具集：为真时在 [System Instructions] 段末追加工具集约束（见
+/// TOOL_SET_CONSTRAINT；单轮透传分支前置约束行，不引入标签包装）
 fn flatten_messages(
     msgs: &[Value],
     matched: &std::collections::HashSet<String>,
     sanitize: bool,
     templates: &[(String, String)],
     seed: u64,
+    tools_declared: bool,
 ) -> String {
     let wash = |s: &str| -> String {
         if sanitize {
@@ -904,7 +925,11 @@ fn flatten_messages(
                 if is_last {
                     // 单轮纯对话：无 system/历史时透传原文（不经标签包装）
                     if sys.is_empty() && hist.is_empty() && msgs.len() == 1 {
-                        return text;
+                        return if tools_declared {
+                            format!("{TOOL_SET_CONSTRAINT}\n\n{text}")
+                        } else {
+                            text
+                        };
                     }
                     current = Some(("[Current User Request]".into(), text));
                 } else if !text.trim().is_empty() {
@@ -942,6 +967,9 @@ fn flatten_messages(
         }
     }
     let mut parts: Vec<String> = Vec::new();
+    if tools_declared {
+        sys.push(TOOL_SET_CONSTRAINT.to_string());
+    }
     if !sys.is_empty() {
         parts.push(format!("[System Instructions]\n{}", sys.join("\n\n")));
     }
@@ -2049,6 +2077,65 @@ mod tests {
         let prompt2 = out2["user_input"]["messages"][0]["text_content"].as_str().unwrap();
         assert!(prompt2.contains("[Current User Request]\n继续"));
         assert!(prompt2.contains("[System Instructions]"));
+    }
+
+    /// 工具集约束注入（2026-12-24 审查修复）：请求携带非空 tools 时扁平化提示词
+    /// 注入 TOOL_SET_CONSTRAINT（防上游模型调用未声明工具名 → harness 10000 整轮
+    /// 拒绝）；无 tools 不注入；单轮纯对话 + tools 时约束前置、原文仍透传不包装
+    #[test]
+    fn agent_body_tool_set_constraint_injected_only_when_tools_declared() {
+        let with_tools = json!({
+            "model": "glm-5.3",
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather", "description": "查天气", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": "北京天气"},
+            ],
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&with_tools).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let prompt = out["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(prompt.contains("工具调用约束（最高优先级）"));
+        assert!(prompt.contains("mcp__local__<工具名>"));
+        // 约束位于 [System Instructions] 段内（客户端 system 之后）
+        let sys_pos = prompt.find("[System Instructions]").unwrap();
+        assert!(prompt[sys_pos..].contains("工具调用约束"));
+
+        let no_tools = json!({
+            "model": "glm-5.3",
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": "北京天气"},
+            ],
+        });
+        let out2: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&no_tools).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let prompt2 = out2["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(!prompt2.contains("工具调用约束"));
+
+        // 单轮纯对话 + tools：约束前置、原文不进标签包装
+        let single = json!({
+            "model": "glm-5.3",
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather", "description": "查天气", "parameters": {"type": "object"}}}],
+            "messages": [{"role": "user", "content": "北京天气"}],
+        });
+        let out3: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&single).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let prompt3 = out3["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(prompt3.starts_with("工具调用约束（最高优先级）"));
+        assert!(prompt3.ends_with("北京天气"));
+        assert!(!prompt3.contains("[System Instructions]"));
     }
 
     /// 指纹清洗（issue #57）：扁平化文本 strip_cc + 模板映射、工具描述仅模板映射；

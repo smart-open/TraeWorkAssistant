@@ -191,9 +191,15 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
     // 当日签到 reward 合计（90 天滚动签到日志；reward 列缺省回退 message「+N」解析）
     let checkin_reward = buddy_ai_checkin_reward_today(&db, &today);
     let earned = if set_changed {
-        // 审查修复（2026-12-24 F）：对齐国内 credits.rs（earned = checkin_reward）——
-        // 集合变化时差分不可信，只记可确证的签到 reward，不再记 Null（口径漂移）
-        Value::from(checkin_reward)
+        // 审查修复（2026-12-24 F/R3）：对齐国内 credits.rs——集合变化时差分不可信，
+        // 只记可确证的签到 reward。R3 修正：reward==0 时保留 Null——前端
+        // hasSnapEarned 以 `earned != null` 判真后积分来源整体切快照口径，0 值
+        // 会劫持口径选择（与下方 None 分支「reward>0 才记值，否则 Null」口径一致）
+        if checkin_reward > 0.0 {
+            Value::from(checkin_reward)
+        } else {
+            Value::Null
+        }
     } else {
         let diff = prev_total.map(|prev| (total - prev).max(0.0));
         match diff {

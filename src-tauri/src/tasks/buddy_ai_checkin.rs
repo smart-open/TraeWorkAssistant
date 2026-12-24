@@ -490,8 +490,11 @@ fn checkin_claim(
         Ok(r) => {
             status = r.status();
             // 需求（2026-12-24）：响应不可解析时原体曾被整体丢弃（零痕迹），
-            // 先读原文再解析，失败详情经统一净化落 app.log
-            let raw = r.into_string().unwrap_or_default();
+            // 先读原文再解析，失败详情经统一净化落 app.log。R3：读取失败同样
+            // 带标记落日志（折叠空串仍零痕迹）
+            let raw = r
+                .into_string()
+                .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
             match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(parsed) => {
                     v = parsed;
@@ -505,7 +508,9 @@ fn checkin_claim(
         }
         Err(ureq::Error::Status(code, r)) => {
             status = code;
-            let raw = r.into_string().unwrap_or_default();
+            let raw = r
+                .into_string()
+                .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
             match serde_json::from_str::<serde_json::Value>(&raw) {
                 Ok(parsed) => {
                     v = parsed;

@@ -528,7 +528,9 @@ function ApiRecentRequests({ reloadTick }: { reloadTick: number }) {
 
   const load = useCallback(async (p: number, pf: string, rf: string, d?: number) => {
     // latestRef 在入口同步写入（与 daysRef 双轨模式一致），保证翻页在途时
-    // 顶部「刷新」重查的也是最新请求参数
+    // 顶部「刷新」重查的也是最新请求参数；请求失败且本请求仍为最新时回滚，
+    // 防刷新按 UI 未提交的页码重查（审查修复）
+    const prevLatest = latestRef.current;
     latestRef.current = { page: p, pool: pf, result: rf };
     const reqId = ++reqIdRef.current;
     setLoading(true);
@@ -547,7 +549,9 @@ function ApiRecentRequests({ reloadTick }: { reloadTick: number }) {
       setTruncated(r.truncated);
       setPage(p);
     } catch {
-      // 静默：查询失败保留上一页数据（日志面板非关键路径）
+      // 静默：查询失败保留上一页数据（日志面板非关键路径）；latestRef 回滚
+      // 到请求前值（被更新的请求接管时其入口写入应保留，故带 reqId 守卫）
+      if (reqIdRef.current === reqId) latestRef.current = prevLatest;
     } finally {
       if (reqIdRef.current === reqId) setLoading(false);
     }

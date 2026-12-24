@@ -845,7 +845,10 @@ pub fn refresh_fail_hint(detail: &str) -> &'static str {
 /// 的响应体，经 refresh_fail_detail / refresh_fail_hint 透传上游细节；
 /// 无可提取细节时回退 fallback（调用方组装，含 HTTP 状态码文案）。
 pub fn refresh_fail_msg(code: u16, resp: ureq::Response, fallback: &str) -> String {
-    let raw = resp.into_string().unwrap_or_default();
+    // R3：读取失败带标记（折叠空串会让日志落「空体」且丢 detail 回退路径）
+    let raw = resp
+        .into_string()
+        .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
     // 需求（2026-12-24）：refresh 非 2xx 响应详细信息落 app.log（CN/Intl 两条
     // 直连刷新链共用此收口；post_json_raw 链路已在 post_json_raw 内落）
     fs_utils::log_upstream_response_detail("wb_refresh", code, &raw);
@@ -1019,11 +1022,14 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
                 &state.data_dir,
                 &format!("wb: 账号 {acct_id} needs_relogin 落库失败，本次标记未生效，下轮重试自动重写（原因: {e}）"),
             );
+        } else {
+            // 审查修复（2026-12-24 W4）：成功文案受 save 结果约束——落库失败时
+            // 不再紧跟着自相矛盾地说「已标记需重新登录」
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("wb: 账号 {acct_id} 已标记需重新登录（{reason}）"),
+            );
         }
-        fs_utils::app_log(
-            &state.data_dir,
-            &format!("wb: 账号 {acct_id} 已标记需重新登录（{reason}）"),
-        );
         // issue #220 P3：状态跃迁主动告警（AccountState 事件；同账号同事件 24h
         // 冷却防重——刷新重试每轮都置位也不会刷屏）。经全局句柄弹桌面通知 + 渠道
         crate::notify::notify_account_state(

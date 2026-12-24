@@ -798,6 +798,24 @@ pub fn apply_mcp_tool_alias_forward_value(
         .get("mcp_tool_list")
         .and_then(Value::as_array)
         .map(|groups| {
+            // W5 观测修复（2026-12-24 审查）：非 local 组此前在展开与游标两侧
+            // 静默跳过——上游声明了该组工具时客户端改写能力凭空缺失且无迹可循。
+            // 此处按 once 语义落一行观测日志（含组名，同名消息进程内只落
+            // 一次，防逐请求刷屏）
+            let dropped: Vec<&str> = groups
+                .iter()
+                .filter_map(|g| {
+                    let sn = g.get("server_name").and_then(Value::as_str)?;
+                    (sn != "local").then_some(sn)
+                })
+                .collect();
+            if !dropped.is_empty() {
+                crate::fs_utils::app_log_default_once(&format!(
+                    "wb: mcp_tool_list 含非 local 服务组 {} 个（server_name: {}），别名改写与游标回写均跳过该组",
+                    dropped.len(),
+                    dropped.join(", ")
+                ));
+            }
             groups
                 .iter()
                 // 审查加固：仅支持 server_name=local 形态（仓内生产者恒为 local）；

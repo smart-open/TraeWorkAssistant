@@ -254,18 +254,27 @@ const APP_LOG_ONCE_MAX_SEEN: usize = 1024;
 /// docker 批审查修复）：供每请求热路径（config_cache 重载失败、org_index 读库
 /// 失败）使用——「不缓存失败结果」语义下持续故障会逐请求刷屏 + 文件 IO；仅
 /// 首条落盘，恢复后再次故障（进程重启或消息含变化变量）重新可见
-pub fn app_log_once(data_dir: &Path, msg: &str) {
+/// 去重判定共享实现（W5 修复抽出）：同一消息进程内只应落盘一次。
+/// 锁内只做集合判定/插入，调用方把文件 IO 放在返回之后（锁已释放）
+fn log_once_should_emit(msg: &str) -> bool {
     static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-    // 锁内只做集合判定/插入，文件 IO 移出锁外：MutexGuard 若以临时值活在 if
-    // 条件里，按 Rust 临时作用域规则会存活到整个 if 语句结束，锁会罩住落盘
-    let should_log = {
-        let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
-        guard.len() < APP_LOG_ONCE_MAX_SEEN && guard.insert(msg.to_string())
-    };
-    if should_log {
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    guard.len() < APP_LOG_ONCE_MAX_SEEN && guard.insert(msg.to_string())
+}
+
+pub fn app_log_once(data_dir: &Path, msg: &str) {
+    if log_once_should_emit(msg) {
         app_log(data_dir, msg);
+    }
+}
+
+/// app_log_once 的默认目录变体（W5 修复）：无 state.data_dir 的纯函数路径
+///（如网关 payload 改写观测）也可用 once 语义防逐请求刷屏
+pub fn app_log_default_once(msg: &str) {
+    if log_once_should_emit(msg) {
+        app_log_default(msg);
     }
 }
 
@@ -303,24 +312,51 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
                 }
             }
             let lc = run.to_ascii_lowercase();
+            // T2 修复（2026-12-24 审查）：`token=value` 查询串形态——`=` 是
+            // run 字符，`token=abcd…` 整体构成一个 run，既有分支对同 run 内
+            // 的值全部漏掩。键部（首个 `=` 之前）含 token/secret/password/
+            // passwd/bearer/api_key/apikey 字样或以 key 结尾时，掩去 `=` 之
+            // 后的值部（JWT 前缀判断在前不受影响）
+            let eq_masked = match run.find('=') {
+                Some(eq) => {
+                    let key = run[..eq].to_ascii_lowercase();
+                    let sensitive = key.contains("token")
+                        || key.contains("secret")
+                        || key.contains("password")
+                        || key.contains("passwd")
+                        || key.contains("bearer")
+                        || key.contains("api_key")
+                        || key.contains("apikey")
+                        || key.ends_with("key");
+                    if sensitive {
+                        Some(format!("{}<token>", &run[..=eq]))
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
             // JWT 头固定以字面 "eyJ"（{"alg 的 base64）开头——对原始 run 判断，
             // 不能用 to_ascii_lowercase 后的 lc（'J'→'j' 使前缀永不命中）
-            let masked = if run.starts_with("eyJ") && run.matches('.').count() >= 2 {
-                Some("<jwt>")
+            let masked: Option<String> = if run.starts_with("eyJ") && run.matches('.').count() >= 2
+            {
+                Some("<jwt>".to_string())
+            } else if let Some(m) = eq_masked {
+                Some(m)
             } else if run.len() >= 32 && run.chars().all(|c| c.is_ascii_hexdigit()) {
-                Some("<hex>")
+                Some("<hex>".to_string())
             } else if run.len() >= 64 {
                 // 长 opaque 串（base64 access token 等）；URL 查询参数被掩属
                 // 可接受代价（URL 路径含标点 `:/` 会拆成短 run 不受影响）
-                Some("<token>")
+                Some("<token>".to_string())
             } else if prev_token_key && run.len() >= 16 {
-                Some("<token>")
+                Some("<token>".to_string())
             } else {
                 None
             };
             prev_token_key =
                 masked.is_none() && (lc == "bearer" || lc.contains("token") || lc.ends_with("key"));
-            out.push_str(masked.unwrap_or(&run));
+            out.push_str(&masked.unwrap_or(run));
             last_ws = false;
         } else {
             iter.next();
@@ -346,7 +382,9 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
         .nth(UPSTREAM_BODY_LOG_MAX_CHARS)
         .map(|(i, _)| i)
         .unwrap_or(out.len());
-    format!("{}…(原始 {} 字符已截断)", &out[..cut], char_count)
+    // 截断长度取自净化后文本（char_count 按字符计），文案如实标注——
+    // 「原始」会误导排障对上游体积的判断
+    format!("{}…(净化后 {} 字符已截断)", &out[..cut], char_count)
 }
 
 /// 上游 API 异常响应详情落 logs/app.log（供各外部请求收口在非 2xx / 响应形态
@@ -487,6 +525,19 @@ mod tests {
         // token 键后跟随串（opaque，非 hex 非 JWT）掩码
         let s2 = sanitize_upstream_body_for_log("\"accessToken\":\"AbCdEf1234567890123456\"");
         assert!(s2.contains("<token>") && !s2.contains("AbCdEf1234567890123456"));
+        // T2 修复：`token=value` 查询串形态（`=` 是 run 字符，键值同 run）
+        let s3 = sanitize_upstream_body_for_log(
+            "https://x.example/callback?token=abcd1234abcd1234&x=1",
+        );
+        assert!(
+            s3.contains("token=<token>") && !s3.contains("abcd1234abcd1234"),
+            "查询串 token 值须掩码: {s3}"
+        );
+        let s4 = sanitize_upstream_body_for_log("api_key=0123456789abcdef&q=hello");
+        assert!(
+            s4.contains("api_key=<token>") && !s4.contains("0123456789abcdef"),
+            "api_key 查询串值须掩码: {s4}"
+        );
         // 普通 URL/域名/错误文本不受影响
         let keep = sanitize_upstream_body_for_log(
             "gateway.qoder.com.cn/algo/api/v2/model/list 403 Signature invalid",

@@ -31,7 +31,8 @@ def _arg_value(argv, flag):
     if flag not in argv:
         return None
     idx = argv.index(flag) + 1
-    if idx >= len(argv):
+    # 审查修复：取到的值是下一个开关（如 `--ver --plain`）视为缺值守卫退出
+    if idx >= len(argv) or argv[idx].startswith("--"):
         _usage_and_exit(flag)
     return argv[idx]
 
@@ -221,13 +222,23 @@ def read_sse(req, timeout=60, max_seconds=90):
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")
         print("HTTPError", e.code)
-        print(body[:600])
-        return events, {"http": e.code, "body": body[:600]}
+        print(scrub(body[:600]))
+        return events, {"http": e.code, "body": scrub(body[:600])}
 
 def mask(s):
     # stdout 掩码（审查修复：uid/device_id 属账号身份信息，只留前 4 后 4）
     s = str(s)
     return s if len(s) <= 8 else s[:4] + "..." + s[-4:]
+
+# 审查修复：上游错误信封可能回显 uid/device_id/jwt 原文——HTTPError 错误体
+# 输出前按身份串 scrub（main 载入账号后填充；主动打印路径已有 mask 覆盖）
+_IDENTITY_SCRUB = []
+
+def scrub(s):
+    for v in _IDENTITY_SCRUB:
+        if v:
+            s = str(s).replace(str(v), "<identity>")
+    return s
 
 def main():
     # 显式执行门禁（审查修复）：本脚本会向 Trae 上游发送真实网络请求（消耗账号
@@ -240,6 +251,7 @@ def main():
     plain = "--plain" in sys.argv
     ver = _arg_value(sys.argv, "--ver") or "v3"
     acct = load_account()
+    _IDENTITY_SCRUB.extend(v for v in (acct.get("uid"), acct.get("device_id"), acct.get("jwt")) if v)
     print("uid:", mask(acct["uid"]), "device_id:", mask(acct["device_id"]), "jwt_len:", len(acct["jwt"]))
     print("MODE:", "PLAINTEXT" if plain else "AES-256-GCM", "| agent_version:", ver)
     prompt = "请直接回复两个字符：pong"

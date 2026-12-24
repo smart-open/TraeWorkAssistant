@@ -973,10 +973,21 @@ fn trae_agent_key_status_impl(state: &AppState) -> TraeAgentKeyStatus {
         //（后者仅供参考，未探针验证不进解析链）。审查修复（2026-12-24 L）：
         // 回填值须过 parse_key_hex——脏值不进 UI 输入框（解析链层面本有校验，
         // 仅展示面收敛）
+        // 审查修复（2026-12-24 T3/T4）：回落分支同样过 parse_key_hex，且两支均
+        // 剔除内置公开常量——公开常量不得回填进 UI 手动输入框（探针验证过的
+        // builtin 态已由 resolved_source 单独表达）
         auto_key: auto_field
             .clone()
-            .filter(|s| ta::parse_key_hex(s).is_some())
-            .or(auto_key),
+            .filter(|s| {
+                ta::parse_key_hex(s).is_some()
+                    && !s.trim().eq_ignore_ascii_case(ta::DEFAULT_BASE_KEY_HEX)
+            })
+            .or_else(|| {
+                auto_key.filter(|s| {
+                    ta::parse_key_hex(s).is_some()
+                        && !s.trim().eq_ignore_ascii_case(ta::DEFAULT_BASE_KEY_HEX)
+                })
+            }),
         auto_candidates,
         exe_found: loc.exe.is_some(),
         resolved_source: resolved_source.to_string(),

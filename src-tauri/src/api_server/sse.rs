@@ -247,12 +247,16 @@ fn flush_pending_tool_calls(st: &mut SseState) -> Option<SoloEvent> {
         let merged = if p.used_raw && !p.raw.trim().is_empty() {
             match serde_json::from_str::<Value>(p.raw.trim()) {
                 Ok(Value::Object(m)) => {
-                    // C 修复：raw 累积后可整体解析为对象时，不得整段丢弃此前
-                    // 按对象形态合并累积的 p.args——与 args 再 merge_tool_arg_patch
-                    // 合并（raw 作为 patch 优先：标量冲突由 raw 覆盖；args 补充：
-                    // raw 未覆盖的字段保留）
-                    let mut merged_args = std::mem::take(&mut p.args);
-                    merge_tool_arg_patch(&mut merged_args, m);
+                    // C 修复 + 审查 Medium 修复（2026-12-24）：raw 累积后可整体
+                    // 解析为对象时，不得整段丢弃此前按对象形态合并累积的 p.args。
+                    // raw 为后到片段且已构成完整对象 ⇒ 以 raw 对象为准、args 仅
+                    // 补 raw 缺失键——此前经 merge_tool_arg_patch 合并，同键字符串
+                    // 走「拼接」语义，args 与 raw 同键冲突会产出 `parfull` 式
+                    // 损坏参数（回归测试 t13）
+                    let mut merged_args = m;
+                    for (k, v) in std::mem::take(&mut p.args) {
+                        merged_args.entry(k).or_insert(v);
+                    }
                     Value::Object(merged_args)
                 }
                 _ if !p.args.is_empty() => Value::Object(p.args),
@@ -358,8 +362,12 @@ fn process_line(st: &mut SseState, line: &str) {
                 return;
             }
             "error" => {
-                // 错误优先：丢弃未完成的 tool_call 分片，仅下发错误事件
+                // 错误优先：丢弃未完成的 tool_call 分片，仅下发错误事件。
+                // 审查修复（2026-12-24 Low）：错误同为终态边界——置位 done_seen，
+                // 其后同 id 迟到片段不再作为 cont 续传条目在 EOF drain 时产出
+                // 孤儿 tool_calls delta（error 路径无收尾帧无 [DONE]）
                 st.pending_tool_calls.clear();
+                st.done_seen = true;
             }
             _ => {}
         }
@@ -3940,5 +3948,40 @@ mod agent_v3_tool_call_tests {
             "对象形态累积的 args 不得被 raw 整段丢弃"
         );
         assert_eq!(args["query"], "half", "raw 续写片段完整解析后并入");
+    }
+
+    /// 审查 Medium 修复回归：raw 整体解析为对象且与 args 同键冲突时，以 raw
+    /// 对象为准、args 仅补缺失键——不得走字符串拼接产出损坏参数（旧实现
+    /// merge_tool_arg_patch 对同键字符串 push_str，产出 `parfull`）
+    #[test]
+    fn t13_raw_object_same_key_conflict_overrides_not_concatenates() {
+        let events = scan_all(concat!(
+            "event: tool_call\n",
+            "data: {\"toolcall_id\":\"call_n1\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"city\\\":\\\"Beijing\\\",\\\"query\\\":\\\"par\\\"}\"}\n",
+            "\n",
+            // 半截片段：非完整 JSON → 改走原文续写（used_raw 置位）
+            "event: tool_call\n",
+            "data: {\"toolcall_id\":\"call_n1\",\"tool_name\":\"Task\",\"arguments\":\"{\\\"query\\\":\\\"ful\"}\n",
+            "\n",
+            "event: tool_call\n",
+            "data: {\"toolcall_id\":\"call_n1\",\"tool_name\":\"Task\",\"arguments\":\"l\\\"}\"}\n",
+            "\n",
+            "event: turn_completion\n",
+            "data: {}\n",
+            "\n",
+        ));
+        let calls: Vec<&Value> = events
+            .iter()
+            .filter_map(|e| e.tool_calls.as_ref().and_then(Value::as_array))
+            .flatten()
+            .collect();
+        assert_eq!(calls.len(), 1, "同 id 分片合并为一条: {calls:?}");
+        let args: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap())
+            .expect("arguments 合法 JSON");
+        assert_eq!(args["city"], "Beijing", "args 独有键保留");
+        assert_eq!(
+            args["query"], "full",
+            "同键冲突由 raw 覆盖，不得拼接为 parfull"
+        );
     }
 }
