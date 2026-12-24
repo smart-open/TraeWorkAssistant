@@ -66,6 +66,9 @@ pub struct ResolvedKey {
     pub dedicated_account: String,
     /// 资源池绑定："" = 跟随全局调度 | "trae" | "buddy" | "buddy-ai" | "qoder"
     pub bind_pool: String,
+    /// 只调度所选池（默认 false = 优先走所选池，异常可回退）。
+    /// true 时选池候选序仅含绑定池：绑定池不可用即显式报错，不跨池回退
+    pub bind_pool_strict: bool,
     /// 共享分组 id 白名单（未展开；鉴权时经 org_index 展开并入 allowed_accounts）
     pub allowed_groups: Vec<String>,
     /// 共享标签 id 白名单（未展开；同上）
@@ -106,6 +109,7 @@ impl ResolvedKey {
             schedule_mode: e.schedule_mode().to_string(),
             dedicated_account: e.dedicated_account.clone(),
             bind_pool: e.bind_pool.clone(),
+            bind_pool_strict: e.bind_pool_strict,
             allowed_groups: e.allowed_groups.clone(),
             allowed_tags: e.allowed_tags.clone(),
             org_constrained: false,
@@ -305,6 +309,10 @@ pub struct ApiKeyEntry {
     /// 随绑定池切换账号体系
     #[serde(default)]
     pub bind_pool: String,
+    /// 只调度所选池（默认 false）：仅 bind_pool 非空时有意义；旧落盘 JSON
+    /// 无此字段反序列化为 false，存量 Key 维持「优先走所选池 + 回退」语义
+    #[serde(default)]
+    pub bind_pool_strict: bool,
     /// 按日请求统计（升序，保留最近 90 天）
     #[serde(default)]
     pub daily_stats: Vec<KeyDailyStat>,
@@ -922,6 +930,7 @@ mod tests {
             schedule_mode: String::new(),
             dedicated_account: String::new(),
             bind_pool: String::new(),
+            bind_pool_strict: false,
             daily_stats: vec![],
             allowed_groups: vec![],
             allowed_tags: vec![],
@@ -1062,6 +1071,17 @@ mod tests {
         let fut = r#"{"id":"k2","name":"n","key":"ck-y","enabled":true,"future_field":1}"#;
         let e2: ApiKeyEntry = serde_json::from_str(fut).unwrap();
         assert_eq!(e2.bind_pool, "");
+
+        // bind_pool_strict 缺字段（旧数据）：反序列化为 false = 优先走所选池 + 回退，
+        // 存量 Key 行为不变；显式 true 时快照携带（供 dispatch 读）
+        let e3: ApiKeyEntry = serde_json::from_str(old).unwrap();
+        assert!(!e3.bind_pool_strict);
+        let strict_json = r#"{"id":"k3","name":"n","key":"ck-z","enabled":true,
+                      "bind_pool":"trae","bind_pool_strict":true}"#;
+        let e4: ApiKeyEntry = serde_json::from_str(strict_json).unwrap();
+        assert!(e4.bind_pool_strict);
+        assert_eq!(ResolvedKey::from_entry(&e4).bind_pool_strict, true);
+        assert!(!ResolvedKey::from_entry(&e3).bind_pool_strict);
     }
 
     #[test]

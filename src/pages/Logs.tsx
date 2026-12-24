@@ -263,8 +263,15 @@ function ProxyLogsTab() {
   }, [fetchList]);
 
   const onSearch = () => {
-    setPage(0);
-    void fetchList();
+    // 审查修复（四轮 E-L2，2026-12-24）：page 非 0 时仅 setPage(0)，由 page 变化
+    // 重建 fetchList 触发 effect 取数——原实现 setPage(0) 后再用旧 page 闭包
+    // 直接调 fetchList，多发一次必被序号守卫丢弃的冗余请求；page 已为 0 时
+    // setPage 不触发 effect，需手动取数
+    if (page === 0) {
+      void fetchList();
+    } else {
+      setPage(0);
+    }
   };
 
   const showDetail = async (id: string) => {
@@ -326,7 +333,7 @@ function ProxyLogsTab() {
           placeholder="搜索关键字（URL/Header/Body）…"
           className="input !py-1.5 !text-xs flex-1"
         />
-        <button onClick={onSearch} className="btn-outline !py-1.5">
+        <button onClick={onSearch} disabled={loading} className="btn-outline !py-1.5">
           <Search size={14} /> 查询
         </button>
         <button onClick={() => { setKw(''); setStartDate(''); setEndDate(''); setPage(0); }} className="btn-ghost !py-1.5">
@@ -505,7 +512,8 @@ function statusChipCls(status: number): string {
   return 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300';
 }
 
-function ApiRecentRequests() {
+function ApiRecentRequests({ reloadTick }: { reloadTick: number }) {
+  // D-14：可选时间窗口由模块级 RECENT_DAYS 提供（天数按钮组切换）
   const [rows, setRows] = useState<ApiLogEntry[]>([]);
   const [total, setTotal] = useState(0);
   const [truncated, setTruncated] = useState(false);
@@ -517,11 +525,17 @@ function ApiRecentRequests() {
   const [days, setDays] = useState(3);
   const daysRef = useRef(3);
   const reqIdRef = useRef(0);
-  // 审查修复（M）：查询失败补 toast——与同页 SystemLogs/ProxyLogs/ApiLogs 三视图
-  // 口径对齐；原静默吞错会让「筛选高亮已切换但数据仍是旧池」无从察觉
-  const toast = useAppStore((s) => s.pushToast);
+  // issue #300：latestRef 双轨记录当前查询参数，避免 effect 闭包拿到旧值；
+  // 初始值 = 初始状态，在 load 入口同步写入（审查修复：不再渲染期赋值，
+  // 防翻页在途时顶部刷新经渲染读到旧页参数重查旧页）
+  const latestRef = useRef({ page: 1, pool: 'all', result: 'all' });
 
   const load = useCallback(async (p: number, pf: string, rf: string, d?: number) => {
+    // latestRef 在入口同步写入（与 daysRef 双轨模式一致），保证翻页在途时
+    // 顶部「刷新」重查的也是最新请求参数；请求失败且本请求仍为最新时回滚，
+    // 防刷新按 UI 未提交的页码重查（审查修复）
+    const prevLatest = latestRef.current;
+    latestRef.current = { page: p, pool: pf, result: rf };
     const reqId = ++reqIdRef.current;
     const curDays = d ?? daysRef.current;
     setLoading(true);
@@ -539,17 +553,24 @@ function ApiRecentRequests() {
       setTotal(r.total);
       setTruncated(r.truncated);
       setPage(p);
-    } catch (e) {
-      if (reqIdRef.current === reqId) toast('error', `查询最近请求失败：${String(e)}`);
+    } catch {
+      // 静默：查询失败保留上一页数据（日志面板非关键路径）；latestRef 回滚
+      // 到请求前值（被更新的请求接管时其入口写入应保留，故带 reqId 守卫）。
+      // mac 合并注：本分支曾为查询失败补 toast（审查 M），上游 issue #300 改为
+      // 保留旧数据 + latestRef 回滚，随上游口径
+      if (reqIdRef.current === reqId) latestRef.current = prevLatest;
     } finally {
       if (reqIdRef.current === reqId) setLoading(false);
     }
   }, []);
 
+  // issue #300：首挂载加载 + 顶部「刷新」递增 reloadTick 重查共用同一 effect，
+  // 按当前筛选/页码重新查询（latestRef 提供最新参数，无闭包旧值问题）
   useEffect(() => {
-    void load(1, pool, result);
+    const { page: p, pool: pf, result: rf } = latestRef.current;
+    void load(p, pf, rf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [reloadTick]);
 
   const totalPages = Math.max(1, Math.ceil(total / RECENT_PAGE_SIZE));
 
@@ -744,6 +765,8 @@ function ApiLogsTab() {
   const [filtered, setFiltered] = useState(false);
   // F-84：视图切换（结构化最近请求 / 原始整日文本）
   const [view, setView] = useState<'recent' | 'raw'>('recent');
+  // issue #300：顶部「刷新」递增 tick，触发「最近请求」子组件按当前筛选重查
+  const [reloadTick, setReloadTick] = useState(0);
 
   // 当前选中日期的 ref：loadDates 不再依赖 selected 状态，避免 selected 变化导致 effect 二次拉取
   const selectedRef = useRef('');
@@ -766,6 +789,51 @@ function ApiLogsTab() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // issue #300：顶部「刷新」= 刷新日期列表 + 按当前视图重载内容
+  const refreshAll = async () => {
+    setRefreshing(true);
+    try {
+      const d = await withMinDelay(api.apiServer.logsList());
+      setDates(d);
+      // 审查修复：前两个分支去掉 view 守卫直接 loadDetail——recent 视图下选中
+      // 日期被改写但 content 仍是旧日期，切到「原始日志」视图时内容与选中错位
+      //（recent 视图多一次请求可接受；loadDetail 内部仅重置原始日志视图的
+      // 搜索状态与 content，对 recent 子组件自身状态无副作用）
+      if (d.length > 0 && !selectedRef.current) {
+        selectedRef.current = d[0];
+        setSelected(d[0]);
+        void loadDetail(d[0]);
+      } else if (d.length > 0 && selectedRef.current && !d.includes(selectedRef.current)) {
+        // 当前选中日期已被清理/不存在 → 回退到最新一天
+        selectedRef.current = d[0];
+        setSelected(d[0]);
+        void loadDetail(d[0]);
+      } else if (d.length === 0 && selectedRef.current) {
+        // 日志全部清理 → 清空选中态与内容，避免残留旧数据；
+        // 审查修复（L2）：同步重置原始日志搜索态，防清空后切原始视图残留旧关键词
+        selectedRef.current = '';
+        setSelected('');
+        setContent(null);
+        setFiltered(false);
+        setKw('');
+        setStartTime('');
+        setEndTime('');
+      } else if (view === 'raw' && selectedRef.current) {
+        // 原始日志视图：重拉当前选中日期内容（含已过滤态则回到原始整日内容）
+        void loadDetail(selectedRef.current);
+      }
+    } catch (e) {
+      // F13：失败补 toast，与「确无日志」区分
+      toast('error', `读取日志日期列表失败：${String(e)}`);
+    } finally {
+      setRefreshing(false);
+    }
+    // 「最近请求」视图：递增 tick 让子组件按当前筛选/页码重查
+    if (view === 'recent') {
+      setReloadTick((t) => t + 1);
+    }
+  };
 
   const loadDetail = useCallback(async (date: string) => {
     setLoading(true);
@@ -914,7 +982,7 @@ function ApiLogsTab() {
             </button>
             <button
               className="btn-ghost flex items-center gap-1 text-xs"
-              onClick={() => void loadDates()}
+              onClick={() => void refreshAll()}
               disabled={refreshing}
             >
               <RefreshCw size={13} className={refreshing ? 'animate-spin' : ''} />
@@ -924,7 +992,7 @@ function ApiLogsTab() {
         </div>
 
         {view === 'recent' ? (
-          <ApiRecentRequests />
+          <ApiRecentRequests reloadTick={reloadTick} />
         ) : dates.length === 0 ? (
           <p className="py-12 text-center text-sm text-slate-400">暂无日志</p>
         ) : (

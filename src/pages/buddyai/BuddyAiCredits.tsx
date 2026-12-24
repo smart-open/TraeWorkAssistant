@@ -312,7 +312,7 @@ export default function BuddyAiCredits() {
   const localDateStr = (dt: Date) =>
     `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   const today = localDateStr(new Date());
-  // 打卡获得（P4 同口径：今日）
+  // 签到获得（P4 同口径：今日）
   const todayEarned = useMemo(
     () =>
       records
@@ -709,7 +709,7 @@ export default function BuddyAiCredits() {
           tone="green"
         />
         <StatCard label="积分包总数" value={pkgList.length} hint={`${new Set(pkgList.map((p) => p.acct)).size} 个账号持有积分包`} tone="brand" />
-        <StatCard label="今日新增积分" value={todayEarned > 0 ? todayEarned.toFixed(0) : '0'} hint="今日打卡入账合计（服务端按套餐 30/50 定档）" tone="green" />
+        <StatCard label="今日新增积分" value={todayEarned > 0 ? todayEarned.toFixed(0) : '0'} hint="今日签到入账合计（服务端按套餐 30/50 定档）" tone="green" />
         <StatCard label="今日消耗积分" value={todayCreditsSpent > 0 ? todayCreditsSpent.toFixed(2) : '0'} hint="今日网关用量记账积分合计" tone="amber" />
         <StatCard label="7 日内到期" value={expiringSoon} hint="积分包到期账号数" tone={expiringSoon > 0 ? 'amber' : 'slate'} />
       </div>
@@ -869,7 +869,7 @@ export default function BuddyAiCredits() {
               <div className="text-xs text-slate-500">区间总获得</div>
               <div className="text-xl font-bold tabular-nums text-emerald-500">{rangeEarned.toFixed(2)}</div>
               <div className="text-[11px] text-slate-400">
-                {creditsSource === 'local' ? '快照 earned（缺失日回退打卡口径）' : '积分快照 earned 口径'}
+                {creditsSource === 'local' ? '快照 earned（缺失日回退签到口径）' : '积分快照 earned 口径'}
               </div>
             </div>
             <div className="rounded-lg border-t-2 border-amber-500 bg-slate-50/60 p-3 dark:bg-zinc-900/60">
@@ -893,7 +893,7 @@ export default function BuddyAiCredits() {
           <p className="mb-3 text-[11px] text-slate-400">
             {creditsSource === 'official'
               ? '注：官网源仅覆盖近 31 天窗口（全账号聚合，跨账号合并）；区间超出部分按可得数据统计。'
-              : '注：打卡记录与网关用量仅保留近 90 天窗口，「近一年」区间按可得数据统计（起点自动钳到窗口内）。'}
+              : '注：签到记录与网关用量仅保留近 90 天窗口，「近一年」区间按可得数据统计（起点自动钳到窗口内）。'}
           </p>
         )}
 

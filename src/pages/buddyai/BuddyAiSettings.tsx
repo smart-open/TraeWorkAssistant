@@ -11,7 +11,7 @@ import type { AppLocate } from '../../types';
  *
  * 左：通用配置（应用环境——WorkBuddy AI / CodeBuddy AI 国际客户端路径，自动检测预填 +
  * 人工指定，随「保存配置」统一提交；探测走 workbuddy_ai / codebuddy_ai 独立档案）。
- * 右：任务配置（JWT Token 定时续期 / 每日自动打卡 / 积分数据同步，开关 + 每日时刻均可
+ * 右：任务配置（JWT Token 定时续期 / 每日自动签到 / 积分数据同步，开关 + 每日时刻均可
  * 在本页修改）。应用入口可见性统一收敛到「系统设置 → 应用显示」，本页不再重复；
  * 模型目录开关归「资源调度」页。
  */
@@ -38,11 +38,11 @@ function TaskRow({
   desc: string;
   form: TaskForm;
   onChange: (f: TaskForm) => void;
-  /** 显示「随机签到」勾选框（仅每日打卡卡）：开启后每天为每账号规划随机时刻 */
+  /** 显示「随机签到」勾选框（仅每日签到卡）：开启后每天为每账号规划随机时刻 */
   showRandom?: boolean;
   /** 时刻输入 aria-label（读屏语义；不传回落 `${title}时刻`） */
   timeAriaLabel?: string;
-  /** 开关关闭时的禁用提示语（打卡卡默认「签到已停用…」；续期行语义不同需覆写） */
+  /** 开关关闭时的禁用提示语（签到卡默认「签到已停用…」；续期行语义不同需覆写） */
   disabledHint?: string;
   /** 时刻清空回退值（必填：必须与任务真实默认时刻挂钩，防止静默落到不存在
    *  的「默认时刻」；审查修复——曾默认 '09:00' 与任何任务都不对应） */
@@ -320,7 +320,7 @@ export default function BuddyAiSettings() {
           </div>
         </div>
 
-        {/* 右：任务配置（JWT Token 定时续期 / 每日自动打卡 / 积分数据同步，开关+时刻可改） */}
+        {/* 右：任务配置（JWT Token 定时续期 / 每日自动签到 / 积分数据同步，开关+时刻可改） */}
         <div className="card p-4">
           <div className="mb-3 flex items-center gap-2">
             <ListChecks size={16} className="text-emerald-500" />
@@ -336,8 +336,8 @@ export default function BuddyAiSettings() {
               defaultHhmm="10:35"
             />
             <TaskRow
-              title="每日自动打卡"
-              desc="网页会话 + 沙箱跑一轮对话，服务端自动入账 30/50 积分（按套餐定档）；幂等跳过当日已完成账号；间隔等细项在「活跃打卡」页配置。"
+              title="每日自动签到"
+              desc="自动领取 Daily check-in 每日奖励（上游改版后领取即到账），探测失败时回落网页会话保活跃；幂等跳过当日已完成账号；间隔等细项在「每日签到」页配置。"
               form={checkinForm}
               onChange={setCheckinForm}
               showRandom

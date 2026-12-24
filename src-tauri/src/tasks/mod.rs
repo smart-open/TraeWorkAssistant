@@ -625,7 +625,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                         .unwrap_or(0);
                     if failed > 0 {
                         Err(format!(
-                            "buddy-ai 打卡：{ok} 成功 / {already} 已完成 / {failed} 失败"
+                            "buddy-ai 签到：{ok} 成功 / {already} 已完成 / {failed} 失败"
                         ))
                     } else {
                         Ok(done)
@@ -633,7 +633,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                     }
                     Err(_) => Ok(serde_json::json!({
                         "ok": true,
-                        "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过",
+                        "skipped": "已有 buddy-ai 签到任务在执行中，本轮跳过",
                         "skipped_busy": true
                     })),
                 },
@@ -781,13 +781,13 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
             }
         }
         // WorkBuddy 上游模型目录同步：wb_upstream_accounts 取一次共用（判空跳过 +
-        // impl 首账号）；无凭证账号静默跳过不计失败（对齐调度器同名分支）
+        // impl 逐号顺延）；无凭证账号静默跳过不计失败（对齐调度器同名分支）
         "wb-catalog-sync" => {
             let accounts = crate::commands::workbuddy::wb_upstream_accounts(state);
             if accounts.is_empty() {
                 Ok(serde_json::json!({ "ok": true, "skipped": "无可用 WB 账号凭证" }))
             } else {
-                crate::commands::api_server::wb_catalog_sync_impl(&state.data_dir, &accounts)
+                crate::commands::api_server::wb_catalog_sync_impl(state, &accounts)
                     .map(|n| serde_json::json!({ "ok": true, "models": n }))
             }
         }

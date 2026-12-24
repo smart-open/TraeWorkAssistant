@@ -20,6 +20,8 @@ pub mod retry;
 pub mod routes;
 pub mod server;
 pub mod sse;
+pub mod trae_agent;
+pub mod trae_images;
 pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
@@ -41,9 +43,9 @@ pub use api_logger::{ApiLogRecentResult, ApiLogger};
 pub use pool::ApiPool;
 
 /// SOLO 上游常量
-/// llm_utils_chat 使用 trae-api-cn.mchost.guru（通用积分 product_id 208）
+/// cloud_agent（create_agent_task）端点与版本常量见 trae_agent 模块（issue #277）：
+/// 旧 llm_utils_chat 端点已随上游通道升级废弃（4011/429 端点级限制）
 pub const AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
-pub const EP_LLM_CHAT: &str = "/api/agent/v3/llm_utils_chat";
 pub const APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
 pub const IDE_VERSION: &str = "0.1.50";
 pub const IDE_VERSION_CODE: &str = "20260811";
@@ -170,6 +172,12 @@ pub struct ApiSharedState {
     /// 入参 user_id，内部走 refresh_jwt_impl 全防护链路强制刷新并持久化。
     /// None（单测/降级构造）时 401 维持原「note_error + 换号」语义
     pub trae_jwt_refresh: Option<std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>>,
+    /// WB 网关 401 升级置位回调（issue #298 P2；网关层无 AppState 引用，由启动方注入，
+    /// 对齐 trae_jwt_refresh/codearts_identity 注入模式）：入参 (acct_id, reason)。
+    /// 同一账号连续 401 且同池交叉判定命中（判定细节见 wb_route::note_wb_chat_401）
+    /// 时调用——内部走 wb_common::mark_needs_relogin（落库 + 桌面/渠道告警），
+    /// 让看板徽标与网关取号剔除即时生效。None（单测/未注入）时只计数不置位
+    pub wb_mark_needs_relogin: Option<std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>>,
     /// Trae 池参与调度开关（api_pool.json.trae_enabled，默认开）：关闭后 Trae 目录
     /// 模型不路由 Trae 池（每个资源池管理自己的开关，与 wb_enabled/qoder_enabled 同族）
     pub trae_enabled: std::sync::atomic::AtomicBool,
@@ -299,6 +307,7 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
         fallback_log_last_ms: Mutex::new(std::collections::HashMap::new()),
         trae_jwt_refresh: None,
+        wb_mark_needs_relogin: None,
         trae_enabled: std::sync::atomic::AtomicBool::new(true),
         qoder_pool: pool::ApiPool::new(),
         qoder_enabled: std::sync::atomic::AtomicBool::new(true),
@@ -931,7 +940,49 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
         || lower.contains("套餐不支持")
 }
 
-/// 按 HTTP 状态码 + body 判定错误类别
+/// cloud_agent（create_agent_task，issue #277）请求级错误短语：加密层/模板层
+/// 拒绝与账号质量无关——错误 key（crypto decrypt failed / base64 decode failed）、
+/// agent_version 非法（8000001 no user input prompt template）、不支持的 agent
+/// （5100000）均不应冷却账号。代码取带引号的 JSON 键精确形态，且命中后检查
+/// 紧邻后继字符不是 0-9（审查修复 E）：contains 子串会把 80000010 等更长码
+/// 误判成 8000001，后继是数字说明命中的是更长码的一部分，跳过继续向后找
+pub fn is_agent_v3_request_level_error(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    let code_hit = |key: &str| -> bool {
+        // 审查修复（L，2026-12-24）：补字符串值形态 `"code":"8000001"`——上游
+        // 以字符串返回 code 时免冷却判定不应退化
+        for form in [
+            format!("\"code\":{key}"),
+            format!("\"code\": {key}"),
+            format!("\"code\":\"{key}\""),
+        ] {
+            let mut from = 0usize;
+            while let Some(rel) = lower[from..].find(&form) {
+                let after = from + rel + form.len();
+                match lower[after..].chars().next() {
+                    Some(c) if c.is_ascii_digit() => from = after,
+                    _ => return true,
+                }
+            }
+        }
+        false
+    };
+    // 五轮审查修复（A-L2）：crypto/decrypt 双子串启发式过宽——错误正文任意语境
+    // 同时含两词（如回显代码片段）会被误判请求级错误不冷却、坏账号持续调度。
+    // 收紧为 "decrypt failed" 短语（涵盖上游实际形态 crypto decrypt failed）
+    lower.contains("decrypt failed")
+        || lower.contains("base64 decode failed")
+        || lower.contains("no user input prompt template")
+        || lower.contains("unsupported agent")
+        || code_hit("8000001")
+        || code_hit("5100000")
+}
+
+/// 按 HTTP 状态码 + body 判定错误类别。
+/// 注意（审查修复 2026-12-24 C）：agent-v3 请求级错误判定**已移出本函数**——
+/// "unsupported agent" 等通用短语此前无差别作用于全部上游，wb 等其它池的账号
+/// 级错误命中短语会被误判 ErrKind::None 不冷却、坏账号持续调度。Trae
+/// cloud_agent 通道错误分类走 `classify_trae_error`（显式前置 agent-v3 检查）
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 4001：模型问题非账号问题，不冷却账号
     if is_model_config_mismatch(body) {
@@ -979,6 +1030,19 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     }
 }
 
+/// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
+/// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
+/// 再走通用 `classify_error`。原 agent_v3 检查内嵌在通用 classify_error 中，
+/// "unsupported agent" 等通用短语会让其它池（wb_route 等）的账号级错误被判
+/// ErrKind::None 不冷却、坏账号持续调度——现仅 Trae 池错误分类点调用本函数
+/// （routes.rs 流式/聚合两处 SwitchKey 分支）
+pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
+    if is_agent_v3_request_level_error(body) {
+        return ErrKind::None;
+    }
+    classify_error(status, body)
+}
+
 /// 按 SOLO 业务错误码 + message 判定错误类别（流内 error 事件）
 pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     let msg_lower = msg.to_lowercase();
@@ -998,6 +1062,15 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
         || msg_lower.contains("plan quota")
     {
         return ErrKind::PlanLimit;
+    }
+    // cloud_agent 请求级错误（issue #277）：8000001 prompt 渲染失败（agent_version
+    // 非法等）、5100000 不支持的 agent——均为请求构造问题非账号问题，不冷却不换号
+    if code == 8000001
+        || code == 5100000
+        || msg_lower.contains("no user input prompt template")
+        || msg_lower.contains("unsupported agent")
+    {
+        return ErrKind::None;
     }
     // 4001: 模型配置不存在（model config is empty）→ 不冷却账号，是模型问题非账号问题
     if code == 4001 || msg_lower.contains("model config is empty") {
@@ -1191,6 +1264,17 @@ pub fn streaming_agent() -> ureq::Agent {
         .build()
 }
 
+/// BASE_KEY 探针专用 agent（C 审查修复 M1，2026-12-24）：探针是单请求短交互，
+/// key 错误上游秒回 400——总超时 45s 硬上界 + 连接 10s，单候选最坏 45s，
+/// 17 候选瀑布最坏 ~13 分钟（原复用 streaming_agent 读 300s 且无总超时，
+/// 单候选最坏 ~340s、全瀑布最坏 ~96 分钟，UI 探针按钮长时间悬挂）
+pub fn probe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(45))
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .build()
+}
+
 /// 流式转发专用阻塞线程池（网关性能批次 D-1，线程隔离）：
 /// 每条流（含 F-76 对冲请求）独占一个阻塞线程直至流结束（读空闲上限 300s）。
 /// 若与鉴权中间件 / 短 IO 共用主 runtime 的 spawn_blocking 池（默认上限 512），
@@ -1285,6 +1369,7 @@ mod inflight_tests {
             buddy_ai_probe_ok: std::sync::atomic::AtomicI64::new(-1),
             fallback_log_last_ms: Mutex::new(std::collections::HashMap::new()),
             trae_jwt_refresh: None,
+            wb_mark_needs_relogin: None,
             trae_enabled: std::sync::atomic::AtomicBool::new(true),
             qoder_pool: pool::ApiPool::new(),
             qoder_enabled: std::sync::atomic::AtomicBool::new(true),
@@ -1550,5 +1635,59 @@ mod transport_cut_kind_tests {
             .pseudo_ttft_fallback_secs
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(state.ttft_fallback_secs(), 0);
+    }
+}
+
+#[cfg(test)]
+mod agent_v3_request_level_tests {
+    use super::*;
+
+    /// issue #277：cloud_agent 请求级错误——key/模板/agent 形态问题不冷却账号
+    #[test]
+    fn t01_request_level_errors_none_kind() {
+        // 加密层拒绝（错误 key）：HTTP 400 形态（Trae 池专用分类入口）
+        assert_eq!(classify_trae_error(400, "crypto decrypt failed"), ErrKind::None);
+        // 明文误投（base64 层拒绝）
+        assert_eq!(
+            classify_trae_error(400, "{\"error\":\"base64 decode failed\"}"),
+            ErrKind::None
+        );
+        // agent_version 非法（v4 → 8000001，SSE 流内 error 事件形态）
+        assert_eq!(
+            classify_solo_error(
+                8000001,
+                "no user input prompt template found for agent type: solo_agent",
+            ),
+            ErrKind::None
+        );
+        // 不支持的 agent（5100000）
+        assert_eq!(classify_solo_error(5100000, "unsupported agent type"), ErrKind::None);
+        // 数字边界：18000001 等其它码不得误匹配
+        assert!(is_agent_v3_request_level_error("\"code\":8000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":18000001"));
+        // 审查修复（E）回归：更长码不得被子串误匹配（后继数字字符判定）
+        assert!(!is_agent_v3_request_level_error("\"code\":80000010"));
+        assert!(!is_agent_v3_request_level_error("\"code\": 18000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":51000001"));
+        // 后继非数字（逗号/引号/结尾/空格形态）仍正常命中
+        assert!(is_agent_v3_request_level_error(
+            "{\"code\":8000001,\"message\":\"no user input\"}"
+        ));
+        assert!(is_agent_v3_request_level_error("\"code\":8000001"));
+        assert!(is_agent_v3_request_level_error("\"code\": 8000001"));
+        assert!(is_agent_v3_request_level_error("\"code\":5100000"));
+        // 审查修复（L，2026-12-24）：字符串值形态同样命中（后继数字判定不受影响）
+        assert!(is_agent_v3_request_level_error("\"code\":\"8000001\""));
+        assert!(!is_agent_v3_request_level_error("\"code\":\"18000001\""));
+        // 既有口径不回归：401 会话失效仍冷却
+        assert_eq!(classify_error(401, "unauthorized"), ErrKind::SessionDead);
+        assert_eq!(classify_solo_error(4054, "模型请求失败"), ErrKind::SoftRate);
+        // 审查修复（2026-12-24 C）回归：agent_v3 检查已移出通用 classify_error——
+        // 其它池（wb 等）错误体命中通用短语不得免冷却（400 兜底 Client），仅
+        // Trae 池专用入口 classify_trae_error 判 None
+        assert_eq!(classify_error(400, "unsupported agent"), ErrKind::Client);
+        assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::Client);
+        assert_eq!(classify_trae_error(400, "unsupported agent"), ErrKind::None);
+        assert_eq!(classify_trae_error(401, "unauthorized"), ErrKind::SessionDead);
     }
 }

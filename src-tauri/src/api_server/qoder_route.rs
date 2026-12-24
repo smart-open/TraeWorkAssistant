@@ -544,7 +544,13 @@ fn envelope_context_reject(entry: &Value, meta: Option<&ErrMeta>) -> Option<Stri
     let detail = if meta.raw.is_empty() {
         meta.message.clone()
     } else {
-        format!("{}: {}", meta.message, safe_slice(&meta.raw, 300))
+        // 二轮审查修复 M3（2026-12-24）：raw 为上游原文截断，经错误帧下发客户端
+        // 并落日志——与 resp_body 净化红线同口径（hint 信号检查仍用原文，不受影响）
+        format!(
+            "{}: {}",
+            meta.message,
+            safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&meta.raw), 300)
+        )
     };
     Some(format!("upstream {} error: {detail}{hint}", meta.status))
 }
@@ -1753,7 +1759,7 @@ pub(crate) fn run_qoder_stream(
                                 picked.uid,
                                 model,
                                 status,
-                                safe_slice(&resp_body, 200),
+                                safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 200),
                                 now_cn_timestamp()
                             ));
                             state.logger.log_request(
@@ -1768,7 +1774,7 @@ pub(crate) fn run_qoder_stream(
                             let msg = format!(
                                 "upstream {} error: {}{}",
                                 status,
-                                safe_slice(&resp_body, 300),
+                                safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300),
                                 qoder_upstream::context_override_hint(&entry, status, &resp_body),
                             );
                             // 终态记账对齐「每请求一行」口径（审查 F3）：Fatal 是请求
@@ -2467,7 +2473,7 @@ pub async fn qoder_aggregate_chat(
                                     picked.uid,
                                     model,
                                     status,
-                                    safe_slice(&resp_body, 200),
+                                    safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 200),
                                     now_cn_timestamp()
                                 ));
                                 // 三池统一：每请求一行终态记账（中间态不记，防虚高）——
@@ -2497,12 +2503,12 @@ pub async fn qoder_aggregate_chat(
                                     status, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64, &key_name,
                                     &state.qoder_pool.name_of(&picked.uid),
-                                    Some(&safe_slice(&resp_body, 300)),
+                                    Some(&safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300)),
                                 );
                                 return Err(format!(
                                     "upstream {} error: {}{}",
                                     status,
-                                    safe_slice(&resp_body, 300),
+                                    safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300),
                                     qoder_upstream::context_override_hint(&entry, status, &resp_body),
                                 ));
                             }

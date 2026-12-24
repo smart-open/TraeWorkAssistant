@@ -192,6 +192,14 @@ fn safe_lock<'a, T>(m: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 上游可控错误文本（SSE 错误帧 message / 上游错误体摘要 / 刷新错误内嵌的上游
+/// 回显）落 last_error、客户端错误帧与透传 Err 前的净化（二轮审查修复 M4，
+/// 2026-12-24）：与 resp_body 净化红线同口径；classify_wb_error/note_wb_error/
+/// is_transport_cut 等功能性消费点保持原文，不影响错误分类与冷却判定
+fn sanitize_err_text(msg: &str) -> String {
+    crate::fs_utils::sanitize_upstream_body_for_log(msg)
+}
+
 fn now_ts() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -658,6 +666,131 @@ fn detect_401_storm(state: &WbView, uid: &str, name: &str, body401: &str) {
         "账号状态告警",
         &body,
     );
+}
+
+// ==================== 连续 401 升级判定（issue #298 P2） ====================
+
+/// 连续 401 升级阈值：同一账号连续 N 次 401（边缘 HTML 与 JSON 形态都算）且
+/// 同池存在新近成功样本 → 判定该账号凭证已死，置位 needs_relogin。请求路径的
+/// SoftRate 重试语义不变（保守判定保留，防 WAF 全池拦截误杀），这里只加
+/// 「升级置位」第二道判定——配合同池交叉验证把误杀面压到近零
+const WB_401_STREAK_MARK_THRESHOLD: u32 = 3;
+/// 连续 401 计数窗口（秒）：窗口过期从头计（跨天的孤立 401 不累计）
+const WB_401_STREAK_WINDOW_SECS: i64 = 6 * 3600;
+/// 同池成功样本回看窗口（秒）：窗口内池内其他账号有 2xx → 上游可达、WAF 未
+/// 全池拦截，该账号连续 401 大概率是凭证死亡而非请求形态被拒（WAF 拒绝通常
+/// 作用于同出口的全部账号，全池 401 时无成功样本 → 不置位）
+const WB_401_PEER_OK_WINDOW_SECS: i64 = 3600;
+
+/// uid → (连续 401 计数, 最近一次 401 Unix 秒)
+static WB_401_STREAK: std::sync::OnceLock<Mutex<HashMap<String, (u32, i64)>>> =
+    std::sync::OnceLock::new();
+/// uid → 最近一次 2xx Unix 秒（成功样本表，含本账号；判定时排除本账号）
+static WB_OK_TS: std::sync::OnceLock<Mutex<HashMap<String, i64>>> =
+    std::sync::OnceLock::new();
+
+fn wb_401_streak_map() -> &'static Mutex<HashMap<String, (u32, i64)>> {
+    WB_401_STREAK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn wb_ok_ts_map() -> &'static Mutex<HashMap<String, i64>> {
+    WB_OK_TS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 家族键前缀（§4.2 分池隔离，对齐 sticky 存储命名空间约定）：buddy-ai（国际版）
+/// 与 CN 档共用三入口与静态表，但上游域名不同——国际档成功样本不能作为 CN 账号
+/// 交叉判定的可达性证据（反之亦然），探活表（wb_common::note_wb_401）与置位
+/// 回调（wb_accounts 表）也仅 CN 侧存在。buddy-ai 档键一律加 "g:" 前缀隔离
+fn streak_key(buddy_ai: bool, uid: &str) -> String {
+    if buddy_ai {
+        format!("g:{uid}")
+    } else {
+        uid.to_string()
+    }
+}
+
+/// 升级判定（纯函数便于单测）：计数达标 且 存在他人新近成功样本
+fn wb_401_streak_should_mark(streak: u32, has_fresh_peer_ok: bool) -> bool {
+    streak >= WB_401_STREAK_MARK_THRESHOLD && has_fresh_peer_ok
+}
+
+/// 同档成功样本过滤口径（纯函数便于单测）：只认本档键空间（CN 裸键 / Intl
+/// "g:" 前缀键）——国际档成功不能充当 CN 账号 401 升级的可达性证据（上游
+/// 域名不同，反向同理），否则混合池下交叉判定被跨档污染、误杀面复活。
+/// 注意 CN 侧不能写 starts_with("")（恒真），必须显式排除 "g:" 前缀
+fn wb_401_peer_ok_of_same_region(buddy_ai: bool, key: &str, u: &str, fresh: bool) -> bool {
+    let same_region = if buddy_ai { u.starts_with("g:") } else { !u.starts_with("g:") };
+    u != key && same_region && fresh
+}
+
+/// 2xx 成功样本：记成功时刻 + 清本账号连续 401 计数（自愈即复位）
+pub(crate) fn note_wb_chat_success(buddy_ai: bool, uid: &str) {
+    let key = streak_key(buddy_ai, uid);
+    {
+        let mut guard = safe_lock(wb_401_streak_map());
+        guard.remove(&key);
+    }
+    // 审查修复（2026-12-24）：CN 档 2xx 自愈（含网关 401 刷新+重试成功路径）必须
+    // 同步清除 wb_common::RECENT_WB_401 探活表（写入点 note_wb_chat_401 CN 侧
+    // note_wb_401）——残留会让 ensure_fresh/workbuddy_refresh_token 的「凭证可疑
+    // → 强制探活」快路径在最长 6h 窗口内绕过 fresh 惰性门。键空间一致：本处 uid
+    // 与 wb_common 侧 acct_id 同为 wb_accounts.id（note_wb_chat_401 → note_wb_401
+    // 同一 uid 直传）。intl 档本就不写 CN 探活表，保持现状不清理
+    if !buddy_ai {
+        crate::tasks::wb_common::clear_wb_401(uid);
+    }
+    let mut guard = safe_lock(wb_ok_ts_map());
+    guard.retain(|_, ts| now_ts() - *ts < WB_401_PEER_OK_WINDOW_SECS * 4);
+    guard.insert(key, now_ts());
+}
+
+/// chat 链路观测到该账号 401：连续计数 +1（窗口过期重计）；达阈值且同档池内有
+/// 新近成功样本 → 经注入回调置位 needs_relogin（回调未注入 = 单测/降级构造，
+/// 只计数不置位）。命中即清计数。CN 档同时记近期 401（P3 探活旁路共享基座）；
+/// buddy-ai 档无 wb_accounts 置位链与 CN 探活表，仅计本档 streak/成功样本
+/// 锁序注记（B 审查 L2，2026-12-24）：streak 锁内嵌套获取 ok_ts 锁为全仓唯一
+/// 嵌套点，全仓无反向嵌套（同键自锁亦无）；两锁均进程内 Mutex 短临界区
+fn note_wb_chat_401(state: &WbView, uid: &str, name: &str) {
+    let key = streak_key(state.buddy_ai, uid);
+    let (streak, has_peer) = {
+        let mut streaks = safe_lock(wb_401_streak_map());
+        let now = now_ts();
+        let e = streaks.entry(key.clone()).or_insert((0u32, now));
+        if now - e.1 > WB_401_STREAK_WINDOW_SECS {
+            *e = (1u32, now);
+        } else {
+            e.0 = e.0.saturating_add(1);
+            e.1 = now;
+        }
+        // 同档隔离：只认本档成功样本（见 wb_401_peer_ok_of_same_region 注释）
+        let has_peer = safe_lock(wb_ok_ts_map())
+            .iter()
+            .any(|(u, ts)| {
+                wb_401_peer_ok_of_same_region(state.buddy_ai, &key, u, now - *ts < WB_401_PEER_OK_WINDOW_SECS)
+            });
+        (e.0, has_peer)
+    };
+    if state.buddy_ai {
+        return; // 国际档：无 wb_accounts 置位链，不污染 CN 侧探活表与成功样本表
+    }
+    crate::tasks::wb_common::note_wb_401(uid);
+    if wb_401_streak_should_mark(streak, has_peer) {
+        // 二轮审查修正（2026-12-24）：命中即无条件消耗计数（回到原语义）——
+        // 回调 None 的降级构造若不消耗，阈值后每次 401 都触发一条判定日志
+        // 刷屏；消耗后每满 3 次 401 至多一条，有界。回写仅在回调注入时进行
+        safe_lock(wb_401_streak_map()).remove(&key);
+        let reason = format!(
+            "网关连续 {} 次 401 且同池其他账号请求正常（交叉判定凭证已失效），需重新登录",
+            streak
+        );
+        state.logger.log_sched_event(&format!(
+            "wb 401 升级判定命中: uid={uid} name={name}；{}",
+            reason
+        ));
+        if let Some(cb) = &state.wb_mark_needs_relogin {
+            cb(uid, &reason);
+        }
+    }
 }
 
 // ==================== 审核模板映射热更新（T2.1） ====================
@@ -2101,7 +2234,7 @@ pub(crate) fn run_wb_stream(
                                 }
                                 // 已清洗仍命中：指纹拦截与账号无关，换号必再命中
                                 //（issue #57 口径）——Fatal 终局，同上方 HTTP-Err Fatal
-                                let fatal_msg = format!("upstream 400 error: 11128 {}", msg);
+                                let fatal_msg = format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg));
                                 // 记账（审查修复）：仅未流出（sent_any=false，通用记账
                                 // 块跳过）时补账——已流出时通用块已落终态行，再补即
                                 // requests 重复虚高。归因统一 win_uid（对冲胜者可能与
@@ -2123,7 +2256,7 @@ pub(crate) fn run_wb_stream(
                                 // until）；其余类别维持既有账号级/模型级分账（issue #159）
                                 note_wb_error(state, win_uid, model, kind, Some(&msg), None);
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
+                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, sanitize_err_text(&msg)));
                             }
                             if !sent_any {
                                 // 流未开始：错误不下发，允许换号重试
@@ -2133,7 +2266,7 @@ pub(crate) fn run_wb_stream(
                             state.logger.log_request_ttfb(
                                 state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
                                 duration_ms, Some(ttfb_ms), &key_name,
-                                &state.route_pool().name_of(win_uid), Some(&msg),
+                                &state.route_pool().name_of(win_uid), Some(&sanitize_err_text(&msg)),
                             );
                             return; // 已有数据流出：就地收尾
                         }
@@ -2153,6 +2286,8 @@ pub(crate) fn run_wb_stream(
                             }
                             state.route_pool().note_success(win_uid);
                             // 成功：记账已由上方即时落账（终态单行）
+                            // issue #298 P2：清本账号连续 401 计数 + 记成功样本
+                            note_wb_chat_success(state.buddy_ai, win_uid);
                             clear_model_failure(state, model);
                             // issue #206：成功同时清该账号×模型冷却对
                             clear_account_model_cooldown(state, win_uid, model);
@@ -2254,7 +2389,7 @@ pub(crate) fn run_wb_stream(
                                     }
                                     Err(e) => {
                                         *safe_lock(&state.last_error) =
-                                            Some(format!("wb refresh uid={} err={}", picked.uid, e));
+                                            Some(format!("wb refresh uid={} err={}", picked.uid, sanitize_err_text(&e)));
                                         // 他方进程刷新中（≠真实刷新失败）：本轮直接换号，不走
                                         // classify_error→note_error，防瞬时忙态误置 disabled；
                                         // 对方刷新结果由下轮请求持锁双检/stale 对比复用
@@ -2289,6 +2424,8 @@ pub(crate) fn run_wb_stream(
                                 // issue #278 P2-5：刷新成功后窗口内再次 401 → 疑似上游
                                 // 会话吊销/风控，推告警（24h 冷却防重；未刷新过则 no-op）
                                 detect_401_storm(state, &picked.uid, &state.route_pool().name_of(&picked.uid), &resp_body);
+                                // issue #298 P2：连续 401 计数 + 同池交叉判定升级置位
+                                note_wb_chat_401(state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                             }
                             if kind != ErrKind::None {
                                 // issue #159：kind=None（4001 模型配置不匹配）不冷却，对齐流内路径；
@@ -2302,7 +2439,7 @@ pub(crate) fn run_wb_stream(
                                 "wb uid={} status={} body={}",
                                 picked.uid,
                                 status,
-                                safe_slice(&resp_body, 200)
+                                safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 200)
                             ));
                             state.logger.log_request(
                                 state.pool_label(), "POST", "/v2/chat/completions", model, true, status, &picked.uid,
@@ -2313,7 +2450,7 @@ pub(crate) fn run_wb_stream(
                             break; // 换号
                         }
                         RetryAction::Fatal => {
-                            let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+                            let msg = format!("upstream {} error: {}", status, safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300));
                             // 终态记账对齐 SwitchKey/耗尽收尾（审查 F3）：Fatal 是请求
                             // 终局，此前仅 log_request 导致用量统计页缺口
                             state.record_usage_bucket(state.usage_bucket(), model, &picked.uid, key_id, false, true,
@@ -2734,6 +2871,8 @@ pub(crate) fn run_wb_aggregate_inner(
                                 // F-76① TTFT 入账
                                 state.record_usage_bucket_ttfb(state.usage_bucket(), &model, win_uid, &key_id, true, stream, duration_ms, pt, ct, Some(ttfb_ms));
                                 state.route_pool().note_success(win_uid);
+                                // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
+                                note_wb_chat_success(state.buddy_ai, win_uid);
                                 clear_model_failure(&state, &model);
                                 // issue #206：成功同时清该账号×模型冷却对
                                 clear_account_model_cooldown(&state, win_uid, &model);
@@ -2809,7 +2948,7 @@ pub(crate) fn run_wb_aggregate_inner(
                                     );
                                     // 已清洗仍命中：指纹拦截与账号无关，换号必再命中
                                     //（issue #57 口径）——Fatal 终局，外层透传 400
-                                    let fatal_msg = format!("upstream 400 error: 11128 {}", msg);
+                                    let fatal_msg = format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg));
                                     // 归因统一 win_uid（对冲胜者可能与 picked 不一致，
                                     // 与下方日志及流式路径同口径，审查修复）
                                     state.record_usage_bucket(state.usage_bucket(), &model, win_uid, &key_id, false, stream, duration_ms, 0, 0);
@@ -2833,7 +2972,7 @@ pub(crate) fn run_wb_aggregate_inner(
                                     note_wb_error(&state, win_uid, &model, kind, Some(&msg), None);
                                 }
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
+                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, sanitize_err_text(&msg)));
                                 // 每请求终态单行（审查问题6）：换号是中间态不落账
                                 // （终局由后续成功行/耗尽 none 行统一落）
                                 state.logger.log_request_ttfb(
@@ -2941,7 +3080,7 @@ pub(crate) fn run_wb_aggregate_inner(
                                         }
                                         Err(e) => {
                                             *safe_lock(&state.last_error) =
-                                                Some(format!("wb refresh uid={} err={}", picked.uid, e));
+                                                Some(format!("wb refresh uid={} err={}", picked.uid, sanitize_err_text(&e)));
                                             // 他方进程刷新中：本轮换号且不走 note_error（防瞬时
                                             // 忙态误置 disabled），对方刷新结果由下轮请求复用
                                             if e == wb_upstream::ERR_PEER_REFRESHING {
@@ -2971,6 +3110,8 @@ pub(crate) fn run_wb_aggregate_inner(
                                     // issue #278 P2-5：刷新成功后窗口内再次 401 → 疑似上游
                                     // 会话吊销/风控（未刷新过则 no-op）
                                     detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid), &resp_body);
+                                    // issue #298 P2：连续 401 计数 + 同池交叉判定升级置位
+                                    note_wb_chat_401(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                                 }
                                 if kind != ErrKind::None {
                                     // issue #206：SoftRate 记账号×模型冷却对（口径同流式路径）
@@ -3000,12 +3141,12 @@ pub(crate) fn run_wb_aggregate_inner(
                                     state.pool_label(), "POST", "/v2/chat/completions", &model, stream, status, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64,
                                     &key_name, &state.route_pool().name_of(&picked.uid),
-                                    Some(&safe_slice(&resp_body, 300)),
+                                    Some(&safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300)),
                                 );
                                 let fatal_msg = format!(
                                     "upstream {} error: {}",
                                     status,
-                                    safe_slice(&resp_body, 300)
+                                    safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300)
                                 );
                                 // Sse sink Fatal 收尾（伪流式静默断流修复，口径同 11128
                                 // Fatal 分支）：发 proto 错误帧防客户端静默断流
@@ -3842,8 +3983,8 @@ pub async fn wb_tool_exec_chat(
                                     Some(&super::transport_cut_note(&msg)),
                                 );
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
-                                break Err(msg);
+                                    Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)));
+                                break Err(sanitize_err_text(&msg));
                             }
                             // 11128 流内形态（issue #123）：口径同下方 Err 分支——
                             // round 回退重跑当前轮（不消耗轮次，下一轮循环顶部
@@ -3878,12 +4019,12 @@ pub async fn wb_tool_exec_chat(
                                     );
                                 }
                                 *safe_lock(&state.last_error) = Some(format!(
-                                    "wb-toolexec uid={} code={} msg={}", picked.uid, code, msg
+                                    "wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)
                                 ));
                                 // issue #57：已清洗仍命中 = 渠道指纹拦截，换号必再命中
                                 // ——Fatal 终局（口径对齐流式/聚合），不再换号烧全池
-                                fatal_11128 = Some(format!("upstream 400 error: 11128 {}", msg));
-                                break Err(msg);
+                                fatal_11128 = Some(format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg)));
+                                break Err(sanitize_err_text(&msg));
                             }
                             let kind = classify_wb_error(code, &msg);
                             if kind != ErrKind::None {
@@ -3891,8 +4032,8 @@ pub async fn wb_tool_exec_chat(
                                 note_wb_error(&state, &picked.uid, &model, kind, Some(&msg), None);
                             }
                             *safe_lock(&state.last_error) =
-                                Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
-                            break Err(msg);
+                                Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)));
+                            break Err(sanitize_err_text(&msg));
                         }
                         let Some(completion) = completion else {
                             break Err("上游返回空响应".to_string());
@@ -4019,7 +4160,7 @@ pub async fn wb_tool_exec_chat(
                             // retry_plan 换号重试烧全池（审查修复 H1）
                             fatal_11128 = Some(format!(
                                 "upstream 400 error: 11128 {}",
-                                safe_slice(&resp_body, 300)
+                                safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300)
                             ));
                             break Err(fatal_11128.clone().unwrap_or_default());
                         }
@@ -4046,7 +4187,7 @@ pub async fn wb_tool_exec_chat(
                                         Err(e) => {
                                             *safe_lock(&state.last_error) = Some(format!(
                                                 "wb-toolexec refresh uid={} err={}",
-                                                picked.uid, e
+                                                picked.uid, sanitize_err_text(&e)
                                             ));
                                             // 他方进程刷新中：以 Err 收束本轮 outcome（跳过
                                             // classify_error→note_error 防误置 disabled），外层
@@ -4084,6 +4225,8 @@ pub async fn wb_tool_exec_chat(
                                     // issue #278 P2-5：刷新成功后窗口内再次 401 → 疑似上游
                                     // 会话吊销/风控（未刷新过则 no-op）
                                     detect_401_storm(&state, &picked.uid, &state.route_pool().name_of(&picked.uid), &resp_body);
+                                    // issue #298 P2：连续 401 计数 + 同池交叉判定升级置位
+                                    note_wb_chat_401(&state, &picked.uid, &state.route_pool().name_of(&picked.uid));
                                 }
                                 if kind != ErrKind::None {
                                     // issue #206：SoftRate 记账号×模型冷却对（口径同流式路径）
@@ -4091,10 +4234,10 @@ pub async fn wb_tool_exec_chat(
                                     note_wb_error(&state, &picked.uid, &model, kind,
                                         upstream.as_deref(), retry_after);
                                 }
-                                break Err(format!("upstream {} error: {}", status, safe_slice(&resp_body, 200)));
+                                break Err(format!("upstream {} error: {}", status, safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 200)));
                             }
                             RetryAction::Fatal => {
-                                break Err(format!("upstream {} error: {}", status, safe_slice(&resp_body, 300)));
+                                break Err(format!("upstream {} error: {}", status, safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&resp_body), 300)));
                             }
                         }
                     }
@@ -4104,6 +4247,8 @@ pub async fn wb_tool_exec_chat(
             match outcome {
                 Ok(c) => {
                     state.route_pool().note_success(&picked.uid);
+                    // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
+                    note_wb_chat_success(state.buddy_ai, &picked.uid);
                     clear_model_failure(&state, &model);
                     // issue #206：成功同时清该账号×模型冷却对
                     clear_account_model_cooldown(&state, &picked.uid, &model);
@@ -4582,6 +4727,124 @@ mod tests {
             classify_wb_http_error(401, r#"{"code":401,"message":"token expired"}"#),
             ErrKind::SessionDead
         ));
+    }
+
+    // ==================== 连续 401 升级判定（issue #298 P2） ====================
+
+    #[test]
+    fn wb_401_streak_mark_requires_threshold_and_peer_sample() {
+        // 未达阈值不置位（孤立 401 不杀号）
+        assert!(!wb_401_streak_should_mark(1, true));
+        assert!(!wb_401_streak_should_mark(2, true));
+        // 达阈值但同池无成功样本（全池 401 = WAF 拦截形态）不置位——
+        // 保留 SoftRate 保守语义，绝不把全池风控误判成全员凭证死亡
+        assert!(!wb_401_streak_should_mark(3, false));
+        assert!(!wb_401_streak_should_mark(10, false));
+        // 达阈值 + 同池有他人新近成功样本 → 置位（issue #298 报告者场景：
+        // 同池 2 账号 ok:true、1 账号连续 401）
+        assert!(wb_401_streak_should_mark(3, true));
+        assert!(wb_401_streak_should_mark(5, true));
+    }
+
+    #[test]
+    fn wb_401_streak_tracker_success_resets_and_records() {
+        let uid = "wb-test-streak-a";
+        let peer = "wb-test-streak-b";
+        // 预置：uid 已累计 2 次连续 401；peer 记一笔成功样本（供他人交叉判定）
+        note_wb_chat_success(false, peer);
+        safe_lock(wb_401_streak_map())
+            .insert(uid.to_string(), (2u32, now_ts()));
+        // 成功 = 复位本账号连续 401 计数 + 记入成功样本表
+        note_wb_chat_success(false, uid);
+        assert_eq!(
+            safe_lock(wb_401_streak_map()).get(uid).map(|e| e.0),
+            None,
+            "2xx 成功必须复位连续 401 计数（自愈即复位）"
+        );
+        // 二轮审查加固：同语句双锁同一静态 Mutex 依赖临时守卫存活期语义，拆为
+        // 两条独立取值防患（该模式在本工具链下实测不触发死锁，但属脆弱写法）
+        let has_peer = safe_lock(wb_ok_ts_map()).contains_key(peer);
+        let has_uid = safe_lock(wb_ok_ts_map()).contains_key(uid);
+        assert!(
+            has_peer && has_uid,
+            "成功样本表按账号记账（交叉判定数据源）"
+        );
+        // 清理共享静态表，防污染同进程其他用例
+        safe_lock(wb_401_streak_map()).remove(uid);
+        safe_lock(wb_ok_ts_map()).remove(uid);
+        safe_lock(wb_ok_ts_map()).remove(peer);
+    }
+
+    #[test]
+    fn wb_401_streak_buddy_ai_keys_isolated_from_cn() {
+        // issue #298 审查修复：国际档（buddy-ai）与 CN 档上游域名不同，国际档
+        // 成功样本不得充当 CN 账号交叉判定的可达性证据——"g:" 前缀分池隔离
+        let cn_uid = "wb-test-streak-cn";
+        let intl_uid = "wb-test-streak-intl";
+        // 国际档成功记账后，CN 键空间不可见
+        note_wb_chat_success(true, intl_uid);
+        assert!(
+            !safe_lock(wb_ok_ts_map()).contains_key(intl_uid),
+            "国际档成功样本必须落在 g: 前缀键下"
+        );
+        assert!(
+            safe_lock(wb_ok_ts_map()).contains_key(&format!("g:{intl_uid}")),
+            "国际档键带 g: 前缀"
+        );
+        // CN 档记账用裸键，与国际档互不可见
+        note_wb_chat_success(false, cn_uid);
+        assert!(safe_lock(wb_ok_ts_map()).contains_key(cn_uid));
+        // 清理共享静态表，防污染同进程其他用例
+        safe_lock(wb_ok_ts_map())
+            .remove(&format!("g:{intl_uid}"));
+        safe_lock(wb_ok_ts_map()).remove(cn_uid);
+    }
+
+    /// CN 档 2xx 自愈必须同步清除 wb_common::RECENT_WB_401 探活表（审查修复
+    /// 2026-12-24）：note_wb_chat_401 CN 侧写入 note_wb_401，网关 401 自愈成功
+    /// （刷新+重试 2xx）若只清 WB_401_STREAK 会残留探活标记最长 6h，绕过
+    /// ensure_fresh/workbuddy_refresh_token 的 fresh 快路径；intl 档不触碰 CN 表
+    #[test]
+    fn wb_401_chat_success_clears_recent_probe_marker() {
+        let uid = "wb-test-streak-clear";
+        crate::tasks::wb_common::clear_wb_401(uid);
+        crate::tasks::wb_common::note_wb_401(uid);
+        assert!(
+            crate::tasks::wb_common::recent_wb_401(uid),
+            "前置：note_wb_401 必须置位近期 401 探活标记"
+        );
+        note_wb_chat_success(false, uid);
+        assert!(
+            !crate::tasks::wb_common::recent_wb_401(uid),
+            "CN 档 2xx 自愈必须同步清除近期 401 探活标记"
+        );
+        // intl 档成功不触碰 CN 探活表（本就不写入，也不误清他人标记）
+        crate::tasks::wb_common::note_wb_401(uid);
+        note_wb_chat_success(true, uid);
+        assert!(
+            crate::tasks::wb_common::recent_wb_401(uid),
+            "intl 档 2xx 不得清除 CN 探活表标记"
+        );
+        crate::tasks::wb_common::clear_wb_401(uid);
+    }
+
+    /// 同档过滤口径纯函数回归（issue #298 审查修复②）：国际档（"g:" 前缀键）
+    /// 成功样本不得充当 CN（裸键）账号 401 升级判定的可达性证据，反向同理；
+    /// 本账号自身样本与过期样本同样不算他人证据
+    #[test]
+    fn wb_401_peer_ok_same_region_filter() {
+        // CN 视角（buddy_ai=false）：裸键算、g: 前缀键不算
+        assert!(wb_401_peer_ok_of_same_region(false, "wb-a", "wb-b", true));
+        assert!(!wb_401_peer_ok_of_same_region(false, "wb-a", "g:wb-b", true),
+            "国际档成功不得作为 CN 账号交叉判定证据");
+        // Intl 视角（buddy_ai=true）：g: 前缀键算、裸键不算
+        assert!(wb_401_peer_ok_of_same_region(true, "g:wb-a", "g:wb-b", true));
+        assert!(!wb_401_peer_ok_of_same_region(true, "g:wb-a", "wb-b", true),
+            "CN 成功不得作为国际档账号交叉判定证据");
+        // 本账号自身样本不算他人证据
+        assert!(!wb_401_peer_ok_of_same_region(false, "wb-a", "wb-a", true));
+        // 过期样本不算
+        assert!(!wb_401_peer_ok_of_same_region(false, "wb-a", "wb-b", false));
     }
 
     /// 6004 限额文案 → 精确恢复时刻（agent2api errors.rs 同源语义；

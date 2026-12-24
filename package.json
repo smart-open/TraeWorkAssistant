@@ -1,7 +1,7 @@
 {
   "name": "ai-work-assistant",
   "private": true,
-  "version": "3.9.14",
+  "version": "3.9.15",
   "type": "module",
   "scripts": {
     "dev": "vite",

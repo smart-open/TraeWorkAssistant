@@ -543,7 +543,7 @@ export default function BuddyAiApiService() {
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-zinc-400">
           <span>
-            buddy-ai 积分：打卡 / 套餐获取，各模型按目录积分倍率消耗（免费模型 x0.00 不扣分）；国际档请求由
+            buddy-ai 积分：签到 / 套餐获取，各模型按目录积分倍率消耗（免费模型 x0.00 不扣分）；国际档请求由
             buddy-ai 独立池服务，轮换消耗各账号积分（粘性会话 / 模型级冷却同现有实现）。
           </span>
           <span className="ml-auto">
@@ -707,15 +707,15 @@ export default function BuddyAiApiService() {
                       <button
                         className="btn-ghost px-1.5 py-0.5 text-[11px] text-slate-400"
                         onClick={() => {
-                        // 审查修复（L28）：调用前捕获快照，保存失败按 patch 回滚乐观高亮；
-                        // 序号门控防止慢败回滚覆盖其后已成功的乐观 set
-                        const prev = poolTagScope;
-                        const mySeq = ++scopeSeqRef.current;
-                        setPoolTagScope([]);
-                        void saveFlags({ ...flagsRef.current, buddyAiTagIds: [] }).then((ok) => {
-                          if (!ok && scopeSeqRef.current === mySeq) setPoolTagScope(prev);
-                        });
-                      }}
+                          // 审查修复（L28）：调用前捕获快照，保存失败按 patch 回滚乐观高亮；
+                          // 序号门控防止慢败回滚覆盖其后已成功的乐观 set
+                          const prev = poolTagScope;
+                          const mySeq = ++scopeSeqRef.current;
+                          setPoolTagScope([]);
+                          void saveFlags({ ...flagsRef.current, buddyAiTagIds: [] }).then((ok) => {
+                            if (!ok && scopeSeqRef.current === mySeq) setPoolTagScope(prev);
+                          });
+                        }}
                       >
                         清空
                       </button>

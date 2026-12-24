@@ -352,6 +352,8 @@ fn fetch_session_usage(
             .map_err(|e| match e {
                 ureq::Error::Status(code, r) => {
                     let body = r.into_string().unwrap_or_default();
+                    // 需求（2026-12-24）：旁路回查失败此前完全静默，详情落 app.log
+                    crate::fs_utils::log_upstream_response_detail("trae_reconcile", code, &body);
                     RecFail::Status(code, body_slice(&body, 160))
                 }
                 other => RecFail::Network(body_slice(&other.to_string(), 160)),
@@ -370,7 +372,12 @@ fn fetch_session_usage(
         .map_err(|e| RecFail::Parse(body_slice(&e.to_string(), 160)))?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|e| RecFail::Parse(body_slice(&format!("{e}: {text}"), 160)))?;
-    parse_billing(&v).ok_or(RecFail::Empty)
+    let parsed = parse_billing(&v);
+    // 需求（2026-12-24）：200 但账单结构不符预期 = 响应未正确处理，详情落 app.log
+    if parsed.is_none() {
+        crate::fs_utils::log_upstream_response_detail("trae_reconcile", 200, &text);
+    }
+    parsed.ok_or(RecFail::Empty)
 }
 
 // ==================== 差值对账（判据 3） ====================

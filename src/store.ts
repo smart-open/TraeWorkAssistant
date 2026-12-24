@@ -228,6 +228,10 @@ function defaultSettings(): Settings {
     retry: 1,
     notify: 'toast',
     trae_cn_path: null,
+    // issue #277：cloud_agent BASE_KEY 手动录入（null = 未录入，走环境变量/自动提取/内置兜底）
+    trae_agent_base_key: null,
+    // issue #277：启动自动提取并经探针验证通过后持久化的 BASE_KEY 槽（后端写入，前端不编辑）
+    trae_agent_base_key_auto: null,
     doubao_path: null,
     doubao_renew_url: 'https://www.doubao.com/info/v2/',
     doubao_quota_url: 'https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/',

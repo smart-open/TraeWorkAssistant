@@ -313,6 +313,12 @@ fn probe_exe_candidates() -> Vec<PathBuf> {
         programs.join("WorkBuddyAI").join("WorkBuddy AI.exe"),
         programs.join("CodeBuddy CN").join("CodeBuddy CN.exe"),
         programs.join("CodeBuddy").join("CodeBuddy.exe"),
+        // issue #290（2026-12-22 品牌改名 WorkBuddy Code）：新目录/exe 形态防御性
+        // 兜底（官方暂未改 exe/目录，改名落地后静态表直接命中，注册表回退同覆盖）
+        programs
+            .join("WorkBuddy Code CN")
+            .join("WorkBuddy Code CN.exe"),
+        programs.join("WorkBuddy Code").join("WorkBuddy Code.exe"),
     ];
     // 注册表回退依赖 windows-only crate（Cargo.toml cfg(windows) 依赖），须
     // 双层 cfg 局部绑定：macos 已被外层门控排除，此处理顺 Linux 等非 win 目标
@@ -338,8 +344,13 @@ const FAMILY_EXES: &[&str] = &[
     "workbuddy ai.exe",
     "codebuddy.exe",
     "codebuddy cn.exe",
+    // issue #290（2026-12-22 品牌改名 WorkBuddy Code）：改名落地后的新 exe 名
+    "workbuddy code.exe",
+    "workbuddy code cn.exe",
 ];
-/// 注册表 DisplayName 匹配的家族模式串（大小写不敏感 contains）
+/// 注册表 DisplayName 匹配的家族模式串（大小写不敏感 contains）。
+/// issue #290："WorkBuddy Code" 新品牌名由 "WorkBuddy" 片段自然覆盖（contains 语义），
+/// 无需单独追加
 #[cfg(windows)]
 const FAMILY_PATTERNS: &[&str] = &["WorkBuddy", "CodeBuddy"];
 

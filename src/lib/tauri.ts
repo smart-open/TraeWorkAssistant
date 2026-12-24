@@ -19,6 +19,7 @@ import type {
   ToolAliasMapView,
   FingerprintSample,
   AppLocate,
+  TraeAgentKeyStatus,
   CheckinDone,
   CheckinOpts,
   CheckinTrendPoint,
@@ -220,6 +221,10 @@ export const api = {
     // F-01：跨应用安装位置自动识别（trae | doubao | workbuddy | codebuddy；
     // qoder 系客户端定位在 env.rs 的 qoder 专用通道，不走 app_locate）
     locate: (targetApp?: string) => invoke<AppLocate>('app_locate', { targetApp }),
+    /** issue #277：Trae cloud_agent BASE_KEY 解析状态（快路径，无网络） */
+    traeAgentKeyStatus: () => invoke<TraeAgentKeyStatus>('trae_agent_base_key_status'),
+    /** issue #277：BASE_KEY 真实性探针（零积分，agent_version=v4 打 8000001） */
+    traeAgentKeyProbe: () => invoke<TraeAgentKeyStatus>('trae_agent_base_key_probe'),
     openSite: () => invoke('open_trae_website'),
     openApp: (proxyPort?: number) => invoke('open_trae_cn_app', { proxyPort }),
     /** Buddy 双应用：打开 WorkBuddy 桌面客户端（代理运行中传端口注入 --proxy-server 抓包） */

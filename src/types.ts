@@ -282,6 +282,29 @@ export interface AppLocate {
   source: string;
 }
 
+/** issue #277：Trae cloud_agent BASE_KEY 解析状态（环境配置页输入框） */
+export interface TraeAgentKeyStatus {
+  manual_set: boolean;
+  env_set: boolean;
+  /** 自动提取结果（完整 key，供回填输入框；null = 未找到） */
+  auto_key: string | null;
+  auto_candidates: number;
+  exe_found: boolean;
+  /** manual | env | auto | builtin | plaintext（无任何 key 来源，走明文通道） */
+  resolved_source: 'manual' | 'env' | 'auto' | 'builtin' | 'plaintext';
+  resolved_key_masked: string;
+  /** false = 无有效 key（明文模式） */
+  resolved_valid: boolean;
+  /** 手动录入值格式非法（64 位 hex 校验不过） */
+  manual_invalid: boolean;
+  /** 探针结果：null = 未执行；true = 8000001 零积分验证通过。
+   *  not_applicable 恒写布尔（后端保证）：true = 明文模式（未配置 key），探针不适用——
+   *  前端判定明文跳过以此为准，不再耦合「无需探针」文案 */
+  probe_result: { ok: boolean; message?: string; not_applicable: boolean } | null;
+  /** 全部解析路径失败时的指引文案 */
+  guidance: string | null;
+}
+
 
 export interface DiscoveredAccount {
   user_id: string;
@@ -401,6 +424,10 @@ export interface Settings {
   retry: number;
   notify: string;
   trae_cn_path: string | null;
+  /** Trae cloud_agent 通道 BASE_KEY 手动录入（issue #277；优先级 手动 > 环境变量 > 自动提取） */
+  trae_agent_base_key: string | null;
+  /** issue #277：启动自动提取并经探针验证通过后持久化的 BASE_KEY 槽（后端写入；优先级低于手动录入/环境变量） */
+  trae_agent_base_key_auto: string | null;
   doubao_path: string | null;
   /** 豆包会话续期保活端点（null = 用 doubao.com 首页滑动续期） */
   doubao_renew_url: string | null;
@@ -1157,6 +1184,8 @@ export interface ApiKeyEntry {
   dedicated_account: string;
   /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "buddy-ai" | "qoder" | "custom" */
   bind_pool: string;
+  /** 只调度所选池（默认 false = 优先走所选池，异常可回退）；仅 bind_pool 非空时有意义（后端恒写） */
+  bind_pool_strict: boolean;
   /** 共享分组 id 白名单（shg_ 前缀）；空 = 不通过该维度限制。运行时实时展开并入
    * 白名单，与 allowed_tags 同时勾选时取交集（D5） */
   allowed_groups?: string[];

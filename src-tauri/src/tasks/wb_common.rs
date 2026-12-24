@@ -194,6 +194,12 @@ pub fn token_store_upsert_secure(
         return crate::store::docs::wb_token_store_upsert(&crate::store::db(data_dir), id, &rec);
     }
     let mut entry = crate::vault::ns_get(data_dir, "wb", id).unwrap_or_else(|| serde_json::json!({}));
+    // 审查修复（四轮 C-M1，2026-12-24）：vault 旧条目损坏为非对象（String/Array/
+    // Number）时 IndexMut 赋值直接 panic（续期/导入/OAuth 落库路径全部可达）——
+    // 与 token_store_upsert_secure_in 变体的防御性归零重建对齐
+    if !entry.is_object() {
+        entry = serde_json::json!({});
+    }
     if !acc.is_empty() {
         entry["access_token"] = serde_json::json!(acc);
     }
@@ -556,14 +562,22 @@ pub fn post_json_raw(
             // 审查 P2：读取失败不再吞成空串（调用方诊断日志需区分「空响应」与「读取失败」）
             let raw = resp.into_string().unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
             let parsed = serde_json::from_str(&raw).ok();
+            // 需求（2026-12-24）：HTTP 200 但响应形态异常（JSON 不可解析且非空）落详情
+            if parsed.is_none() && !raw.trim().is_empty() {
+                fs_utils::log_upstream_response_detail(&format!("wb_task POST {url}"), 200, &raw);
+            }
             (200, parsed, raw)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let raw = resp.into_string().unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
             let parsed = serde_json::from_str(&raw).ok();
+            fs_utils::log_upstream_response_detail(&format!("wb_task POST {url}"), code, &raw);
             (code, parsed, raw)
         }
-        Err(e) => (0, None, e.to_string()),
+        Err(e) => {
+            fs_utils::log_upstream_response_detail(&format!("wb_task POST {url}"), 0, &e.to_string());
+            (0, None, e.to_string())
+        }
     }
 }
 
@@ -595,14 +609,22 @@ pub fn get_json(
             // 审查 P2：读取失败不再吞成空串（调用方诊断日志需区分「空响应」与「读取失败」）
             let raw = resp.into_string().unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
             let parsed = serde_json::from_str(&raw).ok();
+            // 需求（2026-12-24）：HTTP 200 但响应形态异常（JSON 不可解析且非空）落详情
+            if parsed.is_none() && !raw.trim().is_empty() {
+                fs_utils::log_upstream_response_detail(&format!("wb_task GET {url}"), 200, &raw);
+            }
             (200, parsed, raw)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let raw = resp.into_string().unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
             let parsed = serde_json::from_str(&raw).ok();
+            fs_utils::log_upstream_response_detail(&format!("wb_task GET {url}"), code, &raw);
             (code, parsed, raw)
         }
-        Err(e) => (0, None, e.to_string()),
+        Err(e) => {
+            fs_utils::log_upstream_response_detail(&format!("wb_task GET {url}"), 0, &e.to_string());
+            (0, None, e.to_string())
+        }
     }
 }
 
@@ -761,7 +783,8 @@ pub enum RefreshFail {
     NoRefreshToken,
     /// 网络不可达 / 传输层失败（不标记重登录，下次重试）
     Network,
-    /// HTTP 4xx：refresh token 已失效（应标记 needs_relogin）
+    /// HTTP 4xx 真凭证拒绝（401/403/400 invalid_grant 等）：refresh token 已失效
+    ///（应标记 needs_relogin）。429（限流）/408（超时）不在此列——瞬态，归 Network
     Auth,
     /// 200 但响应无 accessToken（响应结构异常，不标记重登录）
     BadResponse,
@@ -837,7 +860,13 @@ pub fn refresh_fail_hint(detail: &str) -> &'static str {
 /// 的响应体，经 refresh_fail_detail / refresh_fail_hint 透传上游细节；
 /// 无可提取细节时回退 fallback（调用方组装，含 HTTP 状态码文案）。
 pub fn refresh_fail_msg(code: u16, resp: ureq::Response, fallback: &str) -> String {
-    let raw = resp.into_string().unwrap_or_default();
+    // R3：读取失败带标记（折叠空串会让日志落「空体」且丢 detail 回退路径）
+    let raw = resp
+        .into_string()
+        .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+    // 需求（2026-12-24）：refresh 非 2xx 响应详细信息落 app.log（CN/Intl 两条
+    // 直连刷新链共用此收口；post_json_raw 链路已在 post_json_raw 内落）
+    fs_utils::log_upstream_response_detail("wb_refresh", code, &raw);
     let parsed = serde_json::from_str::<Value>(&raw).ok();
     match refresh_fail_detail(parsed.as_ref(), &raw) {
         Some(d) => format!("刷新失败（HTTP {code}）：{d}（{}）", refresh_fail_hint(&d)),
@@ -845,11 +874,9 @@ pub fn refresh_fail_msg(code: u16, resp: ureq::Response, fallback: &str) -> Stri
     }
 }
 
-/// 调 plugin refresh 端点（X-Refresh-Token 仅允许出现在此端点）。
-/// 成功返回新 Creds（expires 字段按 expiresIn/refreshExpiresIn 秒数回填）。
-pub fn refresh_token_once(agent: &ureq::Agent, creds: &Creds) -> Option<Creds> {
-    refresh_token_once_ex(agent, creds).0
-}
+// refresh_token_once（refresh_token_once_ex 的丢弃失败原因封装）已随 issue #298
+// P1-2 移除：ensure_fresh 改消费失败分类以置位 needs_relogin，全仓再无「只看成功
+// 与否」的调用点——保留该封装会诱导新调用点绕过失败分类（回到缺口 1 形态）
 
 /// expiresIn/refreshExpiresIn 秒数宽容解析（docker 审查第五/六轮收敛）：
 /// 数字或数字字符串；仅接受 0 < s < 10 年——负值/0 会算出过去时刻/立即过期的
@@ -867,8 +894,26 @@ pub fn expires_in_secs(v: &Value) -> Option<i64> {
     }
 }
 
+/// 非 200 HTTP 状态 → 刷新失败分类（抽纯函数便于单测；对齐 qoder_common::
+/// classify_refresh_status 口径）。429（限流）/408（请求超时）归 Network：二者源于
+/// 服务端压力/超时等暂态因素，重试可恢复——若归 Auth 会被 ensure_fresh / wb_credits
+/// 置位链升级为不可逆 needs_relogin，上游 refresh 端点限流时全池健康账号被误杀。
+/// 其余 4xx（401/403/400 invalid_grant 等真凭证拒绝）归 Auth；5xx 及其余状态为
+/// 服务端故障，归 Network。status=0（传输层）与 200 由调用方前置处理。
+fn classify_refresh_status(status: u16) -> RefreshFail {
+    if status == 429 || status == 408 {
+        RefreshFail::Network
+    } else if (400..500).contains(&status) {
+        RefreshFail::Auth
+    } else {
+        RefreshFail::Network
+    }
+}
+
 /// refresh_token_once 的带失败原因版本（审查 P1-4）。
-/// 第三元为 4xx 时的上游错误细节（issue #118，如 invalid_grant 及其描述；见 refresh_fail_detail）。
+/// 第三元为真凭证级 4xx（401/403 等）时的上游错误细节（issue #118，如 invalid_grant
+/// 及其描述；见 refresh_fail_detail）；429/408 归 Network 瞬态，detail 为 None
+///（调用方走「稍后自动重试」干净文案，不渲染「需重新登录」类措辞）。
 pub fn refresh_token_once_ex(
     agent: &ureq::Agent,
     creds: &Creds,
@@ -886,12 +931,16 @@ pub fn refresh_token_once_ex(
     if status == 0 {
         return (None, RefreshFail::Network, None);
     }
-    if (400..500).contains(&status) {
-        let detail = refresh_fail_detail(parsed.as_ref(), &raw);
-        return (None, RefreshFail::Auth, detail);
-    }
     if status != 200 {
-        return (None, RefreshFail::Network, None); // 5xx 等服务端故障：不标记重登录
+        // 审查修复（2026-12-24 A）：429/408 归 Network 瞬态不置位，其余 4xx 保持 Auth，
+        // 5xx 服务端故障归 Network——分类集中走 classify_refresh_status（对齐 qoder 口径）
+        let fail = classify_refresh_status(status);
+        let detail = if matches!(fail, RefreshFail::Auth) {
+            refresh_fail_detail(parsed.as_ref(), &raw)
+        } else {
+            None // 瞬态结论不携带上游细节，调用方文案不出现「需重新登录」类措辞
+        };
+        return (None, fail, detail);
     }
     let Some(body) = parsed else {
         return (None, RefreshFail::BadResponse, None);
@@ -933,6 +982,23 @@ fn tail_uid(s: &str) -> String {
     s.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
+/// 跨链统一置位主干（五轮审查修复 C-L1）：ensure_fresh / 签到链 / 积分取数链的
+/// Auth 类置位共用同一 reason 主干（链路归因移入「；上游:」detail 段）——
+/// mark_needs_relogin 去重按主干比较，主干分裂会让同一死号跨链重复落盘+刷日志
+pub const RELOGIN_REASON_AUTH: &str = "凭证刷新被上游拒绝（凭证级失效），需重新登录";
+pub const RELOGIN_REASON_NO_RT: &str = "观测到 401 且凭证无 refreshToken（不可自愈），需重新登录";
+
+/// reason 主干（「；上游: {detail}」之前的稳定部分；无该分隔符则原样）。
+/// mark_needs_relogin 去重比较用（2026-12-24 C）：上游 detail 会随响应抖动
+///（错误描述变化/截断等），整串相等判定恒 miss，每轮重复落盘+日志——
+/// 主干（触发源描述）相同即视为同一置位。落库仍存完整 reason，detail 信息不丢。
+fn relogin_reason_trunk(reason: &str) -> &str {
+    match reason.find("；上游:") {
+        Some(i) => &reason[..i],
+        None => reason,
+    }
+}
+
 /// 标记账号需重新登录（审查 P1-4：刷新凭证失效时回写账号池，
 /// 网关池同步（sync_from_wb disabled=needs_relogin）与调度跳过随之生效）
 pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
@@ -940,10 +1006,26 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
     // 读-改-写互斥：罩住 load→改→save 段，防命令/后台/调度线程旧副本整文档覆盖
     let _guard = state.wb_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut pool = crate::store::docs::wb_pool_load(&store);
+    // 审查修复（2026-12-24 B②）：mark 前读旧值去重——已为 true 且 reason 相同则
+    // 跳过落库与 app_log（刷新重试每轮都置位的重复 mark 不再空转写盘/刷日志）；
+    // notify_account_state 保持原逻辑（自带同账号同事件 24h 冷却防重，不因去重回归）
     let mut changed = false;
+    let mut already_marked = false;
     if let Some(arr) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
         for a in arr {
             if a.get("id").and_then(Value::as_str) == Some(acct_id) {
+                // 审查修复（2026-12-24 C）：去重按 reason 主干比较——上游 detail 抖动
+                // 时整串不等恒 miss，每轮重复落盘+日志；主干相同即去重命中。
+                // 落库仍存完整 reason（首次的 detail 保留，信息不丢）
+                let same = a.get("needs_relogin").and_then(Value::as_bool).unwrap_or(false)
+                    && a.get("relogin_reason")
+                        .and_then(Value::as_str)
+                        .map(|p| relogin_reason_trunk(p) == relogin_reason_trunk(reason))
+                        .unwrap_or(false);
+                if same {
+                    already_marked = true;
+                    continue;
+                }
                 a["needs_relogin"] = serde_json::json!(true);
                 a["relogin_reason"] = serde_json::json!(reason);
                 changed = true;
@@ -951,11 +1033,24 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
         }
     }
     if changed {
-        let _ = crate::store::docs::wb_pool_save(&store, &pool);
-        fs_utils::app_log(
-            &state.data_dir,
-            &format!("wb: 账号 {acct_id} 已标记需重新登录（{reason}）"),
-        );
+        // 审查修复（2026-12-24 B①）：写失败不再静默——落 app_log 留痕（含 uid 与
+        // 错误摘要）；原实现 `let _ = save` 吞错且日志恒说「已标记」，落库失败时
+        // 网关池同步/调度跳过全都不生效却无迹可循
+        if let Err(e) = crate::store::docs::wb_pool_save(&store, &pool) {
+            // 审查修复（2026-12-24 E）：原「标记仅内存生效」失实——pool 只改在本函数
+            // 局部副本，落库失败时内存同样未生效，下轮重试会重新置位再写
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("wb: 账号 {acct_id} needs_relogin 落库失败，本次标记未生效，下轮重试自动重写（原因: {e}）"),
+            );
+        } else {
+            // 审查修复（2026-12-24 W4）：成功文案受 save 结果约束——落库失败时
+            // 不再紧跟着自相矛盾地说「已标记需重新登录」
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!("wb: 账号 {acct_id} 已标记需重新登录（{reason}）"),
+            );
+        }
         // issue #220 P3：状态跃迁主动告警（AccountState 事件；同账号同事件 24h
         // 冷却防重——刷新重试每轮都置位也不会刷屏）。经全局句柄弹桌面通知 + 渠道
         crate::notify::notify_account_state(
@@ -966,7 +1061,55 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
             "WorkBuddy 账号需重新登录",
             &format!("账号 {acct_id}：{reason}。请重新扫码登录，签到与网关取号已跳过该账号"),
         );
+    } else if already_marked {
+        // 去重命中：跳过落库与 app_log；告警保持原逻辑继续走（24h 冷却防重）
+        crate::notify::notify_account_state(
+            crate::notify::global_app(),
+            &state.data_dir,
+            acct_id,
+            "needs_relogin",
+            "WorkBuddy 账号需重新登录",
+            &format!("账号 {acct_id}：{reason}。请重新扫码登录，签到与网关取号已跳过该账号"),
+        );
     }
+}
+
+// ── 近期 401 时间表（issue #298 P2/P3 共享基座）────────────────────────────
+
+/// 近期 401 观察窗口（秒）：网关 chat / 积分链路每见 401 记一笔；窗口内的账号
+/// 视为「凭证可疑」，绕过惰性续期门强制探活一次（刷新成功即自愈或判死）
+pub const WB_401_PROBE_WINDOW_SECS: i64 = 6 * 3600;
+
+static RECENT_WB_401: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, i64>>,
+> = std::sync::OnceLock::new();
+
+fn recent_401_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, i64>> {
+    RECENT_WB_401.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 网关/积分链路观测到该账号 401 时记一笔（时间戳；重复记录覆盖为最新）
+pub fn note_wb_401(acct_id: &str) {
+    let mut guard = recent_401_map().lock().unwrap_or_else(|e| e.into_inner());
+    let now = chrono::Utc::now().timestamp();
+    guard.retain(|_, ts| now - *ts < WB_401_PROBE_WINDOW_SECS * 4);
+    guard.insert(acct_id.to_string(), now);
+}
+
+/// 该账号窗口内是否出现过 401（凭证可疑 → 惰性门放行探活，issue #298 P3）
+pub fn recent_wb_401(acct_id: &str) -> bool {
+    let guard = recent_401_map().lock().unwrap_or_else(|e| e.into_inner());
+    let now = chrono::Utc::now().timestamp();
+    guard
+        .get(acct_id)
+        .map(|ts| now - *ts < WB_401_PROBE_WINDOW_SECS)
+        .unwrap_or(false)
+}
+
+/// 观测到该账号恢复可用（2xx / 刷新成功）时清除可疑标记
+pub fn clear_wb_401(acct_id: &str) {
+    let mut guard = recent_401_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(acct_id);
 }
 
 // ── 本地 quota 端口发现兜底（T5.8/F-21）────────────────────────────────────
@@ -1148,7 +1291,10 @@ pub fn ensure_fresh(
     if let Some(exp) = creds.expires_at_ms {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let remain_h = (exp - now_ms) as f64 / 3_600_000.0;
-        if remain_h > lazy_hours as f64 {
+        // issue #298 P3 探活旁路：近期（WB_401_PROBE_WINDOW_SECS 内）观测到 401 的
+        // 账号不受惰性门限制——AT 剩余有效期再充足也可能是已被上游吊销的旧 token，
+        // 必须真发一次刷新（成功=自愈并清标记；失败=凭证级则置位 needs_relogin）
+        if remain_h > lazy_hours as f64 && !recent_wb_401(acct_id) {
             return (creds, false, "fresh");
         }
         if remain_h < 0.0 && creds.refresh_token.is_empty() {
@@ -1173,16 +1319,54 @@ pub fn ensure_fresh(
     if let Some(exp) = creds.expires_at_ms {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let remain_h = (exp - now_ms) as f64 / 3_600_000.0;
-        if remain_h > lazy_hours as f64 {
+        if remain_h > lazy_hours as f64 && !recent_wb_401(acct_id) {
             return (creds, false, "fresh");
         }
         if remain_h < 0.0 && creds.refresh_token.is_empty() {
             return (creds, false, "expired_needs_relogin");
         }
     }
-    if let Some(new) = refresh_token_once(agent, &creds) {
-        let _ = save_token_store(state, acct_id, &new);
+    // issue #298 P1-2：改带失败原因版本——凭证级刷新失败在此直接置位 needs_relogin。
+    // 此前失败一律折叠为 "refresh_failed" 只落返回值，WB 全线唯一置位链在签到链
+    //（wb_checkin），签到关闭的部署（纯服务端网关）账号被吊销后 needs_relogin
+    // 永远为 false、界面无任何标识（issue #298 缺口 1）。
+    // 置位口径（审查修正 B）：Auth = refresh 端点 4xx 明确拒绝（真实凭证证据）；
+    // NoRefreshToken 仅在近期有 401 观测（recent_wb_401）时置位——对齐签到链
+    //「已 401 + 无 RT」口径。lazy 到期/探活旁路把「AT 未过期且无 RT」的账号送进
+    // 刷新段时并无 401 证据，若置位会把还有 ≤24h 生命且仅缺 RT 副本的健康账号
+    // 永久误杀（AT 仍可用）；只返回 refresh_failed 保留重试。瞬态失败
+    //（Network/BadResponse/Busy）一律不误标
+    let (new, fail, detail) = refresh_token_once_ex(agent, &creds);
+    if let Some(new) = new {
+        clear_wb_401(acct_id);
+        // 审查修复（M，2026-12-24）：落库失败显式留痕（对齐换源自愈分支口径）——
+        // RT 一次性轮换，旧 RT 已作废，落库失败时新凭证仅本轮内存有效，重启后
+        // store 仍是旧凭证，下轮刷新必 Auth 死且无日志解释。返回值维持 refreshed
+        //（调用方只消费 new，fail 无结构化消费者），可观测性由 app_log 承担
+        if let Err(e) = save_token_store(state, acct_id, &new) {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "wb: 账号 {acct_id} 刷新成功但落库失败（{e}）——新凭证仅本轮内存有效，重启后需重新登录",
+                ),
+            );
+        }
         return (new, true, "refreshed");
+    }
+    if matches!(fail, RefreshFail::Auth)
+        || (matches!(fail, RefreshFail::NoRefreshToken) && recent_wb_401(acct_id))
+    {
+        let mut reason = if matches!(fail, RefreshFail::Auth) {
+            // 审查修复（L）：中性文案——本函数调用面含签到链与 run_renew_only，
+            // 「兜底续期」措辞会把签到期触发误导向续期链归因；五轮 C-L1 改跨链常量
+            RELOGIN_REASON_AUTH.to_string()
+        } else {
+            RELOGIN_REASON_NO_RT.to_string()
+        };
+        if let Some(d) = detail.as_deref() {
+            reason.push_str(&format!("；上游: {d}（{}）", refresh_fail_hint(d)));
+        }
+        mark_needs_relogin(state, acct_id, &reason);
     }
     (creds, false, "refresh_failed")
 }
@@ -1349,9 +1533,25 @@ pub fn refresh_token_once_locked(
         }
     }
     if let Some(n) = &new {
-        let _ = save_token_store(state, acct_id, n);
+        // 审查修复（四轮 C-M2，2026-12-24）：主路径落库失败显式留痕（对齐
+        // ensure_fresh M 修复与换源分支口径）——RT 一次性轮换，旧 RT 已作废，
+        // 落库失败时 store 留旧凭证，下轮刷新必 Auth 死且无日志解释。返回值
+        // 维持现状（不新增 RefreshFail 变体，裁决注释见换源分支）
+        if let Err(e) = save_token_store(state, acct_id, n) {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "wb: 账号 {acct_id} 刷新成功但落库失败（{e}）——新凭证仅本轮内存有效，重启后需重新登录",
+                ),
+            );
+        }
     }
-    (new, Some(fail), detail)
+    // 审查修复（四轮 C-L1，2026-12-24）：成功路径 fail 判别值归零——
+    // refresh_token_once_ex 成功返回携带 NoRefreshToken 判别值属潜伏陷阱
+    //（先看 fail 的新调用点会把成功误判为永久 Auth 死）；三个消费方均先读
+    // new 再看 fail，此处归零不改变任何现网行为
+    let fail_out = if new.is_some() { None } else { Some(fail) };
+    (new, fail_out, detail)
 }
 
 #[cfg(test)]
@@ -1376,6 +1576,22 @@ mod tests {
             crate::api_server::wb_upstream::WB_CHAT_HOST_CN, expected,
             "wb_upstream::WB_CHAT_HOST_CN 必须与 CN_CHAT_HOST_AUTHORITY 同源对齐"
         );
+    }
+
+    // ==================== 近期 401 时间表（issue #298 P3） ====================
+
+    #[test]
+    fn recent_401_tracker_roundtrip_and_isolation() {
+        let a = "wb-test-401-a";
+        let b = "wb-test-401-b";
+        clear_wb_401(a);
+        clear_wb_401(b);
+        assert!(!recent_wb_401(a), "未记账时不可疑");
+        note_wb_401(a);
+        assert!(recent_wb_401(a), "记账后窗口内视为凭证可疑（惰性门放行探活）");
+        assert!(!recent_wb_401(b), "按账号隔离，不串扰其他账号");
+        clear_wb_401(a);
+        assert!(!recent_wb_401(a), "恢复可用（2xx/刷新成功）后清除标记");
     }
 
     // ==================== 客户端指纹伪装（issue #48） ====================
@@ -1537,5 +1753,90 @@ mod tests {
         assert!(!is_revoked_detail("token expired, please revoke again"));
         // 空串
         assert!(!is_revoked_detail(""));
+    }
+
+    // ==================== 2026-12-24 审查修复 A/C ====================
+
+    #[test]
+    fn classify_refresh_status_429_408_transient_not_auth() {
+        // A：429（限流）/408（超时）归 Network 瞬态——若归 Auth 会被 ensure_fresh /
+        // wb_credits 置位链升级为不可逆 needs_relogin，上游限流时全池健康账号被误杀
+        assert_eq!(classify_refresh_status(429), RefreshFail::Network);
+        assert_eq!(classify_refresh_status(408), RefreshFail::Network);
+        // 真凭证拒绝（401/403/400 invalid_grant 等）保持 Auth 不回归
+        assert_eq!(classify_refresh_status(401), RefreshFail::Auth);
+        assert_eq!(classify_refresh_status(403), RefreshFail::Auth);
+        assert_eq!(classify_refresh_status(400), RefreshFail::Auth);
+        assert_eq!(classify_refresh_status(404), RefreshFail::Auth);
+        // 5xx 与其余非 200 状态：服务端故障，瞬态
+        assert_eq!(classify_refresh_status(500), RefreshFail::Network);
+        assert_eq!(classify_refresh_status(503), RefreshFail::Network);
+    }
+
+    #[test]
+    fn relogin_reason_trunk_splits_at_upstream_marker() {
+        assert_eq!(
+            relogin_reason_trunk("兜底续期刷新被上游拒绝（凭证级失效），需重新登录；上游: detail-x（提示）"),
+            "兜底续期刷新被上游拒绝（凭证级失效），需重新登录"
+        );
+        // 无分隔符：原样
+        assert_eq!(relogin_reason_trunk("签到重试后仍 401"), "签到重试后仍 401");
+        // detail 内再含同分隔符：取第一处之前
+        assert_eq!(relogin_reason_trunk("主干；上游: a；上游: b"), "主干");
+        assert_eq!(relogin_reason_trunk(""), "");
+    }
+
+    fn temp_state(tag: &str) -> AppState {
+        let dir = std::env::temp_dir().join(format!("aiwork_wbcommon_{tag}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("data"));
+        AppState {
+            data_dir: dir,
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+
+    #[test]
+    fn mark_needs_relogin_dedups_on_reason_trunk_detail_jitter() {
+        let st = temp_state("relogin_dedup");
+        let store = crate::store::db(&st.data_dir);
+        let _ = crate::store::docs::wb_pool_save(
+            &store,
+            &serde_json::json!({"accounts": [{"id": "acct-dedup-1", "needs_relogin": false}]}),
+        );
+        let reason1 = "兜底续期刷新被上游拒绝（凭证级失效），需重新登录；上游: detail-A（提示A）";
+        mark_needs_relogin(&st, "acct-dedup-1", reason1);
+        let pool = crate::store::docs::wb_pool_load(&store);
+        assert_eq!(pool["accounts"][0]["needs_relogin"], serde_json::json!(true));
+        assert_eq!(
+            pool["accounts"][0]["relogin_reason"],
+            serde_json::json!(reason1),
+            "首次置位落库完整 reason（detail 信息不丢）"
+        );
+        // detail 抖动（主干相同）：去重命中，不再重复落库——首次完整 reason 保留
+        let reason2 = "兜底续期刷新被上游拒绝（凭证级失效），需重新登录；上游: detail-B（提示B）";
+        mark_needs_relogin(&st, "acct-dedup-1", reason2);
+        let pool = crate::store::docs::wb_pool_load(&store);
+        assert_eq!(
+            pool["accounts"][0]["relogin_reason"],
+            serde_json::json!(reason1),
+            "主干相同的抖动 detail 不得覆盖首次完整 reason"
+        );
+        // 主干变化：正常重置（新主干 + 新 detail 落库）
+        let reason3 = "签到重试后仍 401；上游: detail-C（提示C）";
+        mark_needs_relogin(&st, "acct-dedup-1", reason3);
+        let pool = crate::store::docs::wb_pool_load(&store);
+        assert_eq!(
+            pool["accounts"][0]["relogin_reason"],
+            serde_json::json!(reason3),
+            "reason 主干变化应正常重置"
+        );
+        assert_eq!(pool["accounts"][0]["needs_relogin"], serde_json::json!(true));
+        let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 }
