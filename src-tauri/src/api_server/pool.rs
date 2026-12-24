@@ -1495,12 +1495,26 @@ impl ApiPool {
         let mut entries = safe_lock(&self.entries);
         let now = now_ts();
         let tried = HashSet::new();
-        let idle: Vec<&PoolEntry> = entries
-            .values()
-            .filter(|e| e.uid != sticky_uid && selectable(e, &tried, now, reserve, skip_credit_filters))
-            .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
-            .filter(|e| inflight_of(e, &inflight) < limit)
-            .collect();
+        let idle: Vec<&PoolEntry> = {
+            let cooldowns = safe_lock(&self.account_model_cooldowns);
+            entries
+                .values()
+                .filter(|e| {
+                    e.uid != sticky_uid
+                        && selectable_for_model(
+                            e,
+                            model,
+                            &tried,
+                            now,
+                            reserve,
+                            skip_credit_filters,
+                            Some(&cooldowns),
+                        )
+                })
+                .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
+                .filter(|e| inflight_of(e, &inflight) < limit)
+                .collect()
+        };
         let strategy = *safe_lock(&self.strategy);
         let rand_seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
