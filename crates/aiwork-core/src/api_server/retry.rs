@@ -72,6 +72,19 @@ pub fn is_retry_later_error(body: &str) -> bool {
         || (body.contains("模型请求失败") && body.contains("请稍后重试"))
 }
 
+/// Trae 403 access_rejected [U002]（issue #277 讨论，docker_main 1.7.7 用户报告）：
+/// HTTP 403 + JSON `{"code":4011,"message":"access_rejected [U002]"}`——上游
+/// 端点/通道策略级拒绝，与账号质量无关（同批账号直连 create_agent_task 正常，
+/// 积分/签到均健康）。与账号级风控（11140，换号有意义）相反：换号无意义——
+/// 整池逐号轮烧只会把全部账号打进熔断。正确处置 = Fatal 快速失败 + 不冷却
+///（classify_trae_error 侧同判 ErrKind::None）。短语按上游 message 原文匹配，
+/// 大小写不敏感。**仅限 Trae 池路径调用**（与 2026-12-24 C 审查修复同纪律：
+/// 池专属短语不进共享判定路径——本函数不做进 retry_plan，由 routes.rs 两处
+/// Trae 调用点在 retry_plan 之前前置判别）
+pub fn is_access_rejected_error(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("access_rejected")
+}
+
 /// `"code": <code>` 宽松匹配：容忍键/冒号/值之间的序列化空白差异
 /// （Go encoding/json 紧凑无空格，但报文可能经中间层重序列化）；
 /// 值须带数字边界（`111280`/`111289` 不误撞），键名引号边界天然排除
@@ -390,5 +403,33 @@ mod tests {
         assert!(!is_account_restricted_error(
             r#"{"code":11128,"msg":"request illegal"}"#
         ));
+    }
+
+    /// Trae 403 access_rejected [U002]（issue #277 讨论）：判别函数单测。
+    /// 重试决策改判 Fatal 在 routes.rs 两处 Trae 调用点前置（池专属短语不进
+    /// 共享 retry_plan），此处只验判别函数本身
+    #[test]
+    fn access_rejected_error_detection() {
+        // issue #277 用户报告的原始报文形态（HTTP 403 + JSON body）
+        assert!(is_access_rejected_error(
+            r#"{"code":4011,"message":"access_rejected [U002]"}"#
+        ));
+        // 大小写不敏感
+        assert!(is_access_rejected_error("Access_Rejected [U002]"));
+        // 其余报文不误撞（4001 参数错 / 空 body / 普通 403 文案）
+        assert!(!is_access_rejected_error(
+            r#"{"code":4001,"message":"We're sorry, the param is invalid."}"#
+        ));
+        assert!(!is_access_rejected_error(""));
+        assert!(!is_access_rejected_error("forbidden"));
+
+        // 共享 retry_plan 口径回归锚定（审查 2026-12-24 三轮）：U002 报文不改判进
+        // 共享 retry_plan——wb/qoder/codearts 调用方对其仍走既有 403 → SwitchKey；
+        // Trae 池的 Fatal 改判在 routes.rs 调用点前置，若未来有人把短语挪进本
+        // 共享函数，此断言即失败防回归
+        assert_eq!(
+            retry_plan(403, r#"{"code":4011,"message":"access_rejected [U002]"}"#, 0, None),
+            RetryAction::SwitchKey
+        );
     }
 }

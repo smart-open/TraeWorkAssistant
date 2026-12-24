@@ -14,7 +14,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::custom_route;
 use super::dispatch::{self, DispatchError, TargetPool};
 use super::efforts;
-use super::retry::{retry_plan, RetryAction};
+use super::retry::{is_access_rejected_error, retry_plan, RetryAction};
 use super::sse;
 use super::unified_catalog;
 use super::usage::{extract_tokens, KeyId};
@@ -3069,8 +3069,26 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 );
                             }
                         }
-                        // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）
-                        match retry_plan(status, &resp_body, same_attempt, retry_after) {
+                        // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）；
+                        // issue #277 U002 前置判别：403 + access_rejected 属上游端点
+                        // 策略级拒绝（与账号质量无关）——Fatal 快速失败复用下方 Fatal
+                        // 分支（不冷却、透传），不进共享 retry_plan（池专属短语不进
+                        // 共享判定路径，2026-12-24 C 同款纪律）；其余 403 换号口径不变
+                        let action = if status == 403 && is_access_rejected_error(&resp_body) {
+                            // 审查修复（2026-12-24 二轮 M2）：改判 Fatal 后 SwitchKey
+                            // 分支的 last_error 记录不再触达，诊断入口（/status）需在
+                            // 此补写——报告者正是靠该字段发现该形态
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&resp_body, 200)
+                            ));
+                            RetryAction::Fatal
+                        } else {
+                            retry_plan(status, &resp_body, same_attempt, retry_after)
+                        };
+                        match action {
                             RetryAction::RetrySame { delay_ms } => {
                                 // 同账号重试：不 note_error 不冷却
                                 same_attempt += 1;
@@ -3765,8 +3783,26 @@ async fn run_trae_aggregate_inner(
                                 );
                             }
                         }
-                        // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）
-                        match retry_plan(status, &resp_body, same_attempt, retry_after) {
+                        // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）；
+                        // issue #277 U002 前置判别：403 + access_rejected 属上游端点
+                        // 策略级拒绝（与账号质量无关）——Fatal 快速失败复用下方 Fatal
+                        // 分支（不冷却、透传），不进共享 retry_plan（池专属短语不进
+                        // 共享判定路径，2026-12-24 C 同款纪律）；其余 403 换号口径不变
+                        let action = if status == 403 && is_access_rejected_error(&resp_body) {
+                            // 审查修复（2026-12-24 二轮 M2）：改判 Fatal 后 SwitchKey
+                            // 分支的 last_error 记录不再触达，诊断入口（/status）需在
+                            // 此补写——报告者正是靠该字段发现该形态
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&resp_body, 200)
+                            ));
+                            RetryAction::Fatal
+                        } else {
+                            retry_plan(status, &resp_body, same_attempt, retry_after)
+                        };
+                        match action {
                             RetryAction::RetrySame { delay_ms } => {
                                 // 同账号重试：不 note_error 不冷却
                                 same_attempt += 1;

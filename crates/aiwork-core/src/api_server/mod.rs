@@ -998,12 +998,21 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
 
 /// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
 /// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
+/// 与 403 access_rejected [U002]（端点策略级拒绝，与账号质量无关，不冷却），
 /// 再走通用 `classify_error`。原 agent_v3 检查内嵌在通用 classify_error 中，
 /// "unsupported agent" 等通用短语会让其它池（wb_route 等）的账号级错误被判
 /// ErrKind::None 不冷却、坏账号持续调度——现仅 Trae 池错误分类点调用本函数
-/// （routes.rs 流式/聚合两处 SwitchKey 分支）
+/// （routes.rs 流式/聚合两处 SwitchKey 分支；access_rejected 同理仅进本入口，
+/// 通用 classify_error 的 403 兜底口径不变）
 pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
     if is_agent_v3_request_level_error(body) {
+        return ErrKind::None;
+    }
+    // issue #277 U002 形态：403 + access_rejected 属端点策略级拒绝，换号/冷却
+    // 均无意义；routes.rs 调用点在 retry_plan 前置同判 Fatal 快速失败，此处按
+    // status==403 门控兜底防误冷却——401/5xx 携带该短语仍走原口径
+    //（SessionDead/Server 等冷却语义不丢失，审查修复 2026-12-24 二轮 M1）
+    if status == 403 && retry::is_access_rejected_error(body) {
         return ErrKind::None;
     }
     classify_error(status, body)
@@ -1675,5 +1684,20 @@ mod agent_v3_request_level_tests {
         assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::Client);
         assert_eq!(classify_trae_error(400, "unsupported agent"), ErrKind::None);
         assert_eq!(classify_trae_error(401, "unauthorized"), ErrKind::SessionDead);
+        // issue #277 U002 形态：403 + access_rejected 属端点策略级拒绝 → None
+        // 不冷却（routes.rs 调用点在 retry_plan 前置同判 Fatal 快速失败）；
+        // 通用 classify_error 的 403 兜底 Client 口径不变
+        assert_eq!(
+            classify_trae_error(403, r#"{"code":4011,"message":"access_rejected [U002]"}"#),
+            ErrKind::None
+        );
+        // 审查修复（2026-12-24 二轮 M1）回归：门控判定——非 403 携带该短语不触发
+        // None，SessionDead/冷却语义不丢失
+        assert_eq!(
+            classify_trae_error(401, r#"{"code":4011,"message":"access_rejected [U002]"}"#),
+            ErrKind::SessionDead
+        );
+        assert_eq!(classify_error(403, "access_rejected"), ErrKind::Client);
+        assert_eq!(classify_trae_error(403, "forbidden"), ErrKind::Client);
     }
 }
