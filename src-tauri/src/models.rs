@@ -1249,6 +1249,23 @@ impl Default for ApiPoolFile {
     }
 }
 
+/// 账号×模型冷却视图（429/模型限流，给 /status 与前端徽章）
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ModelCooldownView {
+    pub model: String,
+    /// 解冻时刻（Unix 秒）
+    pub until: i64,
+    /// 与 ErrKind 同口径（SoftRate 等）
+    #[serde(default)]
+    pub kind: String,
+    /// 剩余秒数（服务端计算，避免前端时钟漂移）
+    #[serde(default)]
+    pub remaining_s: i64,
+    /// 写入时刻（排查“何时被限”）
+    #[serde(default)]
+    pub set_at: i64,
+}
+
 /// 池中单个账号的运行时状态（给 /status 和前端使用）
 #[derive(Serialize, Clone)]
 pub struct PoolStatus {
@@ -1278,6 +1295,10 @@ pub struct PoolStatus {
     /// refresh_token 是否已判定失效（F-78 批次 3：前端展示「Token 失效」徽标）
     #[serde(default)]
     pub refresh_invalid: bool,
+    /// 429 账号×模型冷却（未过期）。与 /status 顶层 `model_cooldowns`
+    /// （整池表）区分：这里只影响该账号的该模型。
+    #[serde(default)]
+    pub account_model_cooldowns: Vec<ModelCooldownView>,
 }
 
 /// API 服务整体状态（给前端用）

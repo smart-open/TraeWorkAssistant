@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Sha256, Digest};
 
-use crate::models::{CooldownEntry, DeviceMap, PoolStatus};
+use crate::models::{CooldownEntry, DeviceMap, ModelCooldownView, PoolStatus};
 
 use super::ErrKind;
 
@@ -301,6 +301,30 @@ impl PoolEntry {
     }
 }
 
+/// 账号×模型冷却条目（429/模型限流专用）。
+/// 与整池 `model_cooldowns` 严格分离：后者由 Server/NotFound/Client 写入，
+/// 本表只由 429（ErrKind::SoftRate）写入，禁止把单账号限额窗口写进整池表
+/// （issue #159 根因）。
+#[derive(Clone, Debug)]
+pub struct ModelCooldown {
+    /// 解冻时刻（Unix 秒）
+    pub until: i64,
+    /// 与 ErrKind::as_str 同口径，便于 UI/日志选文案
+    pub kind: String,
+    /// 写入时刻（Unix 秒，排查“何时被限”）
+    pub set_at: i64,
+}
+
+impl ModelCooldown {
+    fn remaining(&self, now: i64) -> Option<i64> {
+        if self.until > now {
+            Some(self.until - now)
+        } else {
+            None
+        }
+    }
+}
+
 /// 账号池：内存索引 + 冷却/禁用状态机
 pub struct ApiPool {
     entries: Mutex<HashMap<String, PoolEntry>>,
@@ -325,6 +349,13 @@ pub struct ApiPool {
     /// 公平轮转运行态（PR #187）：仅 FairRotation 策略读写；
     /// 其余策略不触碰（零开销）
     fair: Mutex<FairState>,
+    /// 账号×模型冷却（429/模型限流）：uid → model → 条目。
+    /// 放池级而非 `PoolEntry`：`sync_from_wb` 每次热重载都会用 `until: 0`
+    /// 重建条目、`sync_from_qoder` 直接 clear，放条目里会被热重载冲掉。
+    /// 内存 + 独立表 `account_model_cooldowns` 双写；启动/热重载恢复。
+    account_model_cooldowns: Mutex<HashMap<String, HashMap<String, ModelCooldown>>>,
+    /// 上次“过期行物理清理”的 Unix 秒（0 = 未清理）；429 落库时最多每 5 分钟扫一次
+    last_model_cleanup: std::sync::atomic::AtomicI64,
     /// 预估逼近保留阈值时的主动余额刷新钩子（do_start 按池注册对应刷新 impl，
     /// 体内自行异步执行）；None = 未注册（测试/未启动），maybe_trigger 不触发
     credit_refresh_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
@@ -348,6 +379,8 @@ impl ApiPool {
             reserve_credits: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             log_ctx: Mutex::new(None),
             fair: Mutex::new(FairState::default()),
+            account_model_cooldowns: Mutex::new(HashMap::new()),
+            last_model_cleanup: std::sync::atomic::AtomicI64::new(0),
             credit_refresh_hook: Mutex::new(None),
             last_credit_refresh_at: std::sync::atomic::AtomicI64::new(0),
         }
@@ -814,6 +847,11 @@ impl ApiPool {
             let mut inflight = safe_lock(&self.inflight);
             inflight.retain(|uid, _| entries.contains_key(uid));
         }
+        // 账号×模型冷却只回收过期条目：取消勾选 / 分组过滤 / 停池都不删除
+        // 有效冷却（重新启用后仍在窗口内的限流应继续生效）。空集 purge 语义
+        // 即「只清过期」，先释放 entries 锁再扫库，避免持池锁做 IO。
+        drop(entries);
+        self.purge_model_cooldowns(&HashSet::new());
     }
 
     /// 池运行期三键拨新（issue #67 运行期回写 + issue #102 Qoder / issue #109
@@ -935,6 +973,11 @@ impl ApiPool {
             let mut inflight = safe_lock(&self.inflight);
             inflight.retain(|uid, _| entries.contains_key(uid));
         }
+        // 账号×模型冷却只回收过期条目：取消勾选 / 分组过滤 / 停池都不删除
+        // 有效冷却（重新启用后仍在窗口内的限流应继续生效）。空集 purge 语义
+        // 即「只清过期」，先释放 entries 锁再扫库，避免持池锁做 IO。
+        drop(entries);
+        self.purge_model_cooldowns(&HashSet::new());
     }
 
     /// 从 Qoder 账号同步池（p3-3）：Qoder 专用池实例（`ApiSharedState.qoder_pool`），
@@ -989,6 +1032,11 @@ impl ApiPool {
             let mut inflight = safe_lock(&self.inflight);
             inflight.retain(|uid, _| entries.contains_key(uid));
         }
+        // 账号×模型冷却只回收过期条目：取消勾选 / 分组过滤 / 停池都不删除
+        // 有效冷却（重新启用后仍在窗口内的限流应继续生效）。空集 purge 语义
+        // 即「只清过期」，先释放 entries 锁再扫库，避免持池锁做 IO。
+        drop(entries);
+        self.purge_model_cooldowns(&HashSet::new());
     }
 
     /// 从 CodeArts 账号同步池（阶段2）：专用池实例，全量重建语义同 sync_from_wb。
@@ -1062,25 +1110,50 @@ impl ApiPool {
     /// `skip_credit_filters`：跳过积分维度过滤（issue #111 免费模型豁免，
     /// 仅 Qoder 免费模型取号路径传 true），见 [`selectable`]
     pub fn pick_by_uid(&self, uid: &str, skip_credit_filters: bool) -> Option<PickedAccount> {
+        self.pick_by_uid_for_model(uid, skip_credit_filters, None)
+    }
+
+    /// 同 [pick_by_uid]，附加模型维度过滤：`model = Some(m)` 时该账号的 m
+    /// 处于 429 账号×模型冷却中则返回 None（粘性/专一随之失效并回落）。
+    pub fn pick_by_uid_for_model(
+        &self,
+        uid: &str,
+        skip_credit_filters: bool,
+        model: Option<&str>,
+    ) -> Option<PickedAccount> {
         // 注意：本方法在 sticky0 探测路径被高频调用（仅校验不服务），不得在此
         // 记预估/last_used——实际服务点由 pick_excluding_constrained_ev_matching
         // （dedicated 分支 + 主路径直写）与 pick_sticky_yield（三分支）记账，
         // 避免探测/二次取号双计数
         let entries = safe_lock(&self.entries);
+        let cooldowns = safe_lock(&self.account_model_cooldowns);
         let now = now_ts();
         let tried = HashSet::new();
         let reserve = self.reserve_credits();
-        entries.get(uid).filter(|e| selectable(e, &tried, now, reserve, skip_credit_filters)).map(|e| PickedAccount {
-            uid: e.uid.clone(),
-            jwt: e.jwt.clone(),
-            device_id: e.device_id.clone(),
-            machine_id: e.machine_id.clone(),
-            domain: e.domain.clone(),
-            enterprise_id: e.enterprise_id.clone(),
-            global_region: e.global_region,
-            // 专一/粘性锁定：忽略 busy 过滤（语义即「锁定即用」），无条件绑定
-            over_limit: true,
-        })
+        entries
+            .get(uid)
+            .filter(|e| {
+                selectable_for_model(
+                    e,
+                    model,
+                    &tried,
+                    now,
+                    reserve,
+                    skip_credit_filters,
+                    Some(&cooldowns),
+                )
+            })
+            .map(|e| PickedAccount {
+                uid: e.uid.clone(),
+                jwt: e.jwt.clone(),
+                device_id: e.device_id.clone(),
+                machine_id: e.machine_id.clone(),
+                domain: e.domain.clone(),
+                enterprise_id: e.enterprise_id.clone(),
+                global_region: e.global_region,
+                // 专一/粘性锁定：忽略 busy 过滤（语义即「锁定即用」），无条件绑定
+                over_limit: true,
+            })
     }
 
     /// 带 Key 约束取号（F-35 子 Key 体系，批次3）：
@@ -1111,15 +1184,21 @@ impl ApiPool {
         dedicated: Option<&str>,
         skip_credit_filters: bool,
     ) -> Option<(PickedAccount, Option<String>)> {
-        // issue #206：委托谓词版本，恒真谓词 = 既有行为零变化
-        self.pick_excluding_constrained_ev_matching(
-            tried, allowed, dedicated, skip_credit_filters, &|_| true,
+        // 无模型上下文（健康检查/目录抓取等诊断路径）沿用账号级口径。
+        self.pick_excluding_constrained_core(
+            tried,
+            allowed,
+            dedicated,
+            skip_credit_filters,
+            None,
+            None,
         )
     }
 
     /// 同 [pick_excluding_constrained_ev]，附加账号×模型冷却谓词过滤（issue #206）：
     /// `model_filter(uid)` 返回 false = 该账号对此模型不可用（(uid, model) 冷却中，
     /// 上游 429 为模型维度限流）。谓词在池锁内调用，须只读外部状态、不得回调池方法
+    #[allow(dead_code)]
     pub fn pick_excluding_constrained_ev_matching(
         &self,
         tried: &HashSet<String>,
@@ -1128,11 +1207,53 @@ impl ApiPool {
         skip_credit_filters: bool,
         model_filter: &dyn Fn(&str) -> bool,
     ) -> Option<(PickedAccount, Option<String>)> {
+        self.pick_excluding_constrained_core(
+            tried,
+            allowed,
+            dedicated,
+            skip_credit_filters,
+            None,
+            Some(model_filter),
+        )
+    }
+
+    /// 同 [pick_excluding_constrained_ev]，附加模型维度过滤：`model = Some(m)`
+    /// 时跳过该账号上 m 处于 429 冷却的候选（账号级状态仍按原规则判定）。
+    pub fn pick_excluding_constrained_for_model(
+        &self,
+        tried: &HashSet<String>,
+        allowed: Option<&HashSet<String>>,
+        dedicated: Option<&str>,
+        skip_credit_filters: bool,
+        model: Option<&str>,
+    ) -> Option<(PickedAccount, Option<String>)> {
+        self.pick_excluding_constrained_core(
+            tried,
+            allowed,
+            dedicated,
+            skip_credit_filters,
+            model,
+            None,
+        )
+    }
+
+    /// [pick_excluding_constrained_ev] 的统一实现。模型维度冷却有两条来源：
+    /// 池内 `account_model_cooldowns`（`model`，本地持久化冷却）与外部谓词
+    /// （`model_filter`，兼容既有路由级调用，issue #206）；两者可同时生效。
+    fn pick_excluding_constrained_core(
+        &self,
+        tried: &HashSet<String>,
+        allowed: Option<&HashSet<String>>,
+        dedicated: Option<&str>,
+        skip_credit_filters: bool,
+        model: Option<&str>,
+        model_filter: Option<&dyn Fn(&str) -> bool>,
+    ) -> Option<(PickedAccount, Option<String>)> {
         // 专一模式：绑定账号 healthy 且未试错过 → 直接锁定（专一绑定不让位）；
         // 绑定账号同样过模型过滤——冷却中则视为不可用，由调用方走无健康收尾
         if let Some(uid) = dedicated {
-            if !tried.contains(uid) && model_filter(uid) {
-                if let Some(p) = self.pick_by_uid(uid, skip_credit_filters) {
+            if !tried.contains(uid) && model_filter.map_or(true, |f| f(uid)) {
+                if let Some(p) = self.pick_by_uid_for_model(uid, skip_credit_filters, model) {
                     self.touch_last_used(uid);
                     return Some((p, None));
                 }
@@ -1142,12 +1263,25 @@ impl ApiPool {
         let strategy = *safe_lock(&self.strategy);
         let now = now_ts();
         let reserve = self.reserve_credits();
-        let all_cands: Vec<&PoolEntry> = entries
-            .values()
-            .filter(|e| selectable(e, tried, now, reserve, skip_credit_filters))
-            .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
-            .filter(|e| model_filter(&e.uid))
-            .collect();
+        let all_cands: Vec<&PoolEntry> = {
+            let cooldowns = safe_lock(&self.account_model_cooldowns);
+            entries
+                .values()
+                .filter(|e| {
+                    selectable_for_model(
+                        e,
+                        model,
+                        tried,
+                        now,
+                        reserve,
+                        skip_credit_filters,
+                        Some(&cooldowns),
+                    )
+                })
+                .filter(|e| allowed.map_or(true, |a| a.contains(&e.uid)))
+                .filter(|e| model_filter.map_or(true, |f| f(&e.uid)))
+                .collect()
+        };
 
         // F-77 busy 过滤 + 全 busy 降级
         let inflight = self.inflight_snapshot();
@@ -1276,7 +1410,20 @@ impl ApiPool {
         skip_credit_filters: bool,
         explicit: bool,
     ) -> Option<(PickedAccount, Option<String>)> {
-        let sticky = self.pick_by_uid(sticky_uid, skip_credit_filters)?;
+        self.pick_sticky_yield_for_model(sticky_uid, allowed, skip_credit_filters, None, explicit)
+    }
+
+    /// 同 [pick_sticky_yield]，附加模型维度过滤：粘性账号在 m 上处于 429
+    /// 冷却时不命中（回落到普通选号），其他模型不受影响。
+    pub fn pick_sticky_yield_for_model(
+        &self,
+        sticky_uid: &str,
+        allowed: Option<&HashSet<String>>,
+        skip_credit_filters: bool,
+        model: Option<&str>,
+        explicit: bool,
+    ) -> Option<(PickedAccount, Option<String>)> {
+        let sticky = self.pick_by_uid_for_model(sticky_uid, skip_credit_filters, model)?;
         let limit = self.concurrency_limit();
         let inflight = self.inflight_snapshot();
         let sticky_inflight = inflight.get(sticky_uid).copied().unwrap_or(0);
@@ -1305,13 +1452,25 @@ impl ApiPool {
         let reserve = self.reserve_credits();
         let (has_other, has_idle) = {
             let entries = safe_lock(&self.entries);
+            let cooldowns = safe_lock(&self.account_model_cooldowns);
             let now = now_ts();
             let tried = HashSet::new();
             // has_other：fold 只遍历已通过 selectable/allowed 过滤的条目，
             // 能进到闭包即说明存在其他健康候选
             entries
                 .values()
-                .filter(|e| e.uid != sticky_uid && selectable(e, &tried, now, reserve, skip_credit_filters))
+                .filter(|e| {
+                    e.uid != sticky_uid
+                        && selectable_for_model(
+                            e,
+                            model,
+                            &tried,
+                            now,
+                            reserve,
+                            skip_credit_filters,
+                            Some(&cooldowns),
+                        )
+                })
                 .filter(|e| allowed.is_none_or(|a| a.contains(&e.uid)))
                 .fold((false, false), |(_any, idle), e| {
                     (true, idle || inflight_of(e, &inflight) < limit)
@@ -1743,6 +1902,347 @@ impl ApiPool {
         }
     }
 
+    /// 记录一次账号×模型冷却（429/模型限流专用）。
+    ///
+    /// 与 [`Self::note_error_until`] 的区别：
+    /// - 只写 `(uid, model)`，不写 `PoolEntry.until`，因此同账号其他模型仍可选；
+    /// - 不计入账号级 `failures`（模型维度信号不污染账号评分，口径同 PaidRestricted）；
+    /// - 不启用/禁用账号，不碰 `hard_until` / `cb_trips`。
+    ///
+    /// `unfreeze`：上游文案解析出的解冻时刻；None 时按 `kind` 的默认时长
+    /// （SoftRate=60s）。有效区间钳制到 `[now+1s, now+7d]`。
+    pub fn note_model_error(&self, uid: &str, model: &str, kind: ErrKind, unfreeze: Option<i64>) {
+        let now = now_ts();
+        let until = match unfreeze {
+            Some(u) => u.clamp(now + 1, now + 7 * 24 * 3600),
+            None => now + kind.cooldown_duration().as_secs().max(1) as i64,
+        };
+        // 只对已存在账号生效（与 note_error 口径一致），顺带取展示名
+        let name = {
+            let entries = safe_lock(&self.entries);
+            let Some(e) = entries.get(uid) else { return };
+            e.name.clone()
+        };
+        let ctx = safe_lock(&self.log_ctx).clone();
+        // 内存与持久化在同一把表锁内完成，且落库用「最终窗口」（max 后的 until）：
+        // ① 顺序/并发重复记账时，库里不会留下比内存更短的窗口（重启后窗口被缩短
+        //    → 账号在额度未恢复时被重新选中，再次 429）；
+        // ② 与 clear_model_error 互斥，杜绝「成功清内存并删库 → 晚到的 429 再落库」
+        //    导致旧冷却在重启后复活。
+        // 单行 UPSERT 是毫秒级本地写，持锁代价远低于窗口失真的排查成本。
+        let mut persist_err = None;
+        let final_until = {
+            let mut map = safe_lock(&self.account_model_cooldowns);
+            let inner = map.entry(uid.to_string()).or_default();
+            // 写入时顺带回收本账号已过期条目
+            inner.retain(|_, cd| cd.until > now);
+            // 同一账号×模型可能被并发/后续请求重复记账：只延后不缩短。
+            // 例：先解析到日额度 13:14:38，后一次只有通用 Retry-After 60s——
+            // 若直接覆盖，账号会在额度未恢复时被重新选中并再次 429。
+            let till = inner
+                .get(model)
+                .map(|cd| cd.until)
+                .unwrap_or(0)
+                .max(until);
+            inner.insert(
+                model.to_string(),
+                ModelCooldown {
+                    until: till,
+                    kind: kind.as_str().to_string(),
+                    set_at: now,
+                },
+            );
+            // 落库必须用上面 max 后的 till（不是本次计算值）：否则「先长后短」的
+            // 顺序调用即可让库行短于内存窗口，重启后冷却提前失效。
+            if let Some((dir, label)) = &ctx {
+                let row = crate::store::docs::ModelCooldownRow {
+                    pool: label.clone(),
+                    uid: uid.to_string(),
+                    model: model.to_string(),
+                    until: till,
+                    kind: kind.as_str().to_string(),
+                    set_at: now,
+                };
+                if let Err(e) =
+                    crate::store::docs::account_model_cooldown_upsert(&crate::store::db(dir), &row)
+                {
+                    persist_err = Some(format!(
+                        "account model cooldown persist failed: pool={label} uid={uid} model={model} err={e}"
+                    ));
+                }
+            }
+            till
+        };
+        let Some((dir, label)) = ctx else { return };
+        if let Some(msg) = persist_err {
+            // 写失败只记日志，不影响内存态调度——重启后才会有一次重撞。
+            crate::fs_utils::app_log(&dir, &msg);
+        }
+        {
+            let until = final_until;
+            // 物理清理已解冻行：最多每 5 分钟扫一次，避免 429 风暴下反复全表扫。
+            let last = self
+                .last_model_cleanup
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(last) >= 300
+                && self
+                    .last_model_cleanup
+                    .compare_exchange(
+                        last,
+                        now,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                let _ = crate::store::docs::account_model_cooldowns_delete_expired(
+                    &crate::store::db(&dir),
+                    now,
+                );
+            }
+            crate::fs_utils::app_log(
+                &dir,
+                &format!(
+                    "account model cooldown: pool={label} acct={name} uid={uid} model={model} kind={} secs={} until={} ({})",
+                    kind.as_str(),
+                    until - now,
+                    fmt_local_ts(until),
+                    if unfreeze.is_some() { "上游解冻时刻" } else { "固定时长" }
+                ),
+            );
+        }
+    }
+
+    /// 清除账号×模型冷却（成功请求提前恢复用）；同时删持久化行。
+    pub fn clear_model_error(&self, uid: &str, model: &str) {
+        let ctx = safe_lock(&self.log_ctx).clone();
+        let removed = {
+            let mut map = safe_lock(&self.account_model_cooldowns);
+            let removed = map
+                .get_mut(uid)
+                .and_then(|inner| inner.remove(model))
+                .is_some();
+            if map.get(uid).map_or(false, |inner| inner.is_empty()) {
+                map.remove(uid);
+            }
+            // 即使内存无条目也删一次：防“内存已清、库行残留”导致重启后复活。
+            // 与 note_model_error 同锁：删库与 UPSERT 严格互斥，晚到的 429 不会
+            // 在删库之后落下旧行（否则重启后已成功的模型冷却复活）。
+            if let Some((dir, label)) = &ctx {
+                let _ = crate::store::docs::account_model_cooldown_delete(
+                    &crate::store::db(dir),
+                    label,
+                    uid,
+                    model,
+                );
+            }
+            removed
+        };
+        if !removed {
+            return;
+        }
+        if let Some((dir, label)) = ctx {
+            crate::fs_utils::app_log(
+                &dir,
+                &format!(
+                    "account model cooldown cleared: pool={label} uid={uid} model={model} reason=success"
+                ),
+            );
+        }
+    }
+
+    /// 清除指定账号的全部账号×模型冷却（账号级禁用/凭证失效等场景调用）：
+    /// 内存与持久化行一并删除，避免账号已不可用时残留的 `(uid, model)` 行
+    /// 继续污染账号页展示。
+    pub fn clear_model_errors_for(&self, uid: &str) {
+        let ctx = safe_lock(&self.log_ctx).clone();
+        let removed: Vec<String> = {
+            let mut map = safe_lock(&self.account_model_cooldowns);
+            map.remove(uid)
+                .map(|inner| inner.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        if removed.is_empty() {
+            return;
+        }
+        if let Some((dir, label)) = ctx {
+            let store = crate::store::db(&dir);
+            for model in &removed {
+                let _ = crate::store::docs::account_model_cooldown_delete(
+                    &store, &label, uid, model,
+                );
+            }
+            crate::fs_utils::app_log(
+                &dir,
+                &format!(
+                    "account model cooldown cleared: pool={label} uid={uid} models={} reason=account_unavailable",
+                    removed.join(",")
+                ),
+            );
+        }
+    }
+
+    /// 启动/热重载恢复：只接收本池标签、未过期且账号仍在池内的行；
+    /// 与内存已有值取 max（热重载不缩短窗口）。
+    pub fn restore_model_cooldowns(&self, pool: &str, rows: &[crate::store::docs::ModelCooldownRow]) {
+        let now = now_ts();
+        let entries = safe_lock(&self.entries);
+        let mut map = safe_lock(&self.account_model_cooldowns);
+        for row in rows {
+            if row.pool != pool || row.until <= now || !entries.contains_key(&row.uid) {
+                continue;
+            }
+            let inner = map.entry(row.uid.clone()).or_default();
+            inner.retain(|_, cd| cd.until > now);
+            let until = inner
+                .get(&row.model)
+                .map(|cd| cd.until)
+                .unwrap_or(0)
+                .max(row.until);
+            inner.insert(
+                row.model.clone(),
+                ModelCooldown {
+                    until,
+                    kind: row.kind.clone(),
+                    set_at: row.set_at,
+                },
+            );
+        }
+    }
+
+    /// 账号在指定模型上的剩余冷却秒数；None = 未冷却/已过期。
+    /// 选号热路径用 [`selectable_for_model`] 的批量判定，本方法供单测/诊断。
+    #[allow(dead_code)]
+    pub fn model_cooldown_remaining(&self, uid: &str, model: &str) -> Option<i64> {
+        let map = safe_lock(&self.account_model_cooldowns);
+        map.get(uid)
+            .and_then(|inner| inner.get(model))
+            .and_then(|cd| cd.remaining(now_ts()))
+    }
+
+    /// 指定模型在池内的最大剩余冷却秒数（给 DispatchError::ModelCooling 用）；
+    /// 只统计仍在池内的账号，避免已移除账号的残留条目拖长提示。
+    /// 调度侧用 [_in] 版本感知 Key 白名单；本方法保留给单测/外部诊断。
+    #[allow(dead_code)]
+    pub fn model_cooldown_remaining_max(&self, model: &str) -> Option<i64> {
+        self.model_cooldown_remaining_max_in(model, None)
+    }
+
+    /// 同 [model_cooldown_remaining_max]，附加 Key 白名单作用域：
+    /// 空候选归因时只应统计“该 Key 实际可用”的账号，避免把白名单外账号的
+    /// 冷却秒数报给客户端。
+    pub fn model_cooldown_remaining_max_in(
+        &self,
+        model: &str,
+        allowed: Option<&HashSet<String>>,
+    ) -> Option<i64> {
+        let now = now_ts();
+        let reserve = self.reserve_credits();
+        let tried = HashSet::new();
+        // 锁顺序：entries → account_model_cooldowns（与 note_model_error 一致）
+        let entries = safe_lock(&self.entries);
+        let map = safe_lock(&self.account_model_cooldowns);
+        entries
+            .iter()
+            // 只统计“如果没有模型冷却就会可选”的账号：禁用/积分耗尽/白名单外
+            // 不应把剩余秒数报给客户端（真实原因是 NoHealthy，不是 429）。
+            .filter(|(_, e)| {
+                allowed.map_or(true, |a| a.contains(&e.uid))
+                    && selectable(e, &tried, now, reserve, false)
+            })
+            .filter_map(|(uid, _)| map.get(uid)?.get(model)?.remaining(now))
+            .max()
+    }
+
+    /// 池内是否存在“该模型可用”的账号：账号级可选 + 该模型未冷却 + Key 白名单。
+    /// 调度预检专用；统计/展示仍用 [`Self::selectable_stats_in`] 的账号级口径。
+    pub fn has_selectable_for_model(
+        &self,
+        model: &str,
+        allowed: Option<&HashSet<String>>,
+        skip_credit_filters: bool,
+    ) -> bool {
+        let entries = safe_lock(&self.entries);
+        let cooldowns = safe_lock(&self.account_model_cooldowns);
+        let now = now_ts();
+        let tried = HashSet::new();
+        let reserve = self.reserve_credits();
+        entries.values().any(|e| {
+            allowed.map_or(true, |a| a.contains(&e.uid))
+                && selectable_for_model(
+                    e,
+                    Some(model),
+                    &tried,
+                    now,
+                    reserve,
+                    skip_credit_filters,
+                    Some(&cooldowns),
+                )
+        })
+    }
+
+    /// 账号当前未过期的模型冷却快照（status/UI 用）
+    pub fn model_cooldowns_of(&self, uid: &str) -> Vec<(String, ModelCooldown)> {
+        let now = now_ts();
+        let map = safe_lock(&self.account_model_cooldowns);
+        let mut out: Vec<(String, ModelCooldown)> = map
+            .get(uid)
+            .map(|inner| {
+                inner
+                    .iter()
+                    .filter(|(_, cd)| cd.until > now)
+                    .map(|(m, cd)| (m.clone(), cd.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by(|a, b| a.1.until.cmp(&b.1.until));
+        out
+    }
+
+    /// 热重载后清理已不在池内的账号条目 + 已过期条目，并同步删除持久化行。
+    ///
+    /// **空集保护**：`valid_uids` 为空表示上游账号集尚未装配或本次读取失败，
+    /// 不能把「不在有效集」当成「账号已移除」——429 窗口可达日额度耗尽（约 14h），
+    /// 误清会让重启后的账号立刻重撞限流。空集时只做过期回收，不删「非池内」行。
+    pub fn purge_model_cooldowns(&self, valid_uids: &HashSet<String>) {
+        let now = now_ts();
+        let purge_missing = !valid_uids.is_empty();
+        let mut removed: Vec<(String, String)> = Vec::new();
+        {
+            let mut map = safe_lock(&self.account_model_cooldowns);
+            let mut stale_uids: Vec<String> = Vec::new();
+            for (uid, inner) in map.iter_mut() {
+                inner.retain(|model, cd| {
+                    if cd.until <= now {
+                        removed.push((uid.clone(), model.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if purge_missing && !valid_uids.contains(uid) {
+                    for model in inner.keys() {
+                        removed.push((uid.clone(), model.clone()));
+                    }
+                    stale_uids.push(uid.clone());
+                }
+            }
+            for uid in stale_uids {
+                map.remove(&uid);
+            }
+            map.retain(|_, inner| !inner.is_empty());
+        }
+        let ctx = safe_lock(&self.log_ctx).clone();
+        if let Some((dir, label)) = ctx {
+            let store = crate::store::db(&dir);
+            for (uid, model) in removed {
+                let _ = crate::store::docs::account_model_cooldown_delete(
+                    &store, &label, &uid, &model,
+                );
+            }
+        }
+    }
+
     /// 手动清除运行期禁用（issue #278 P1-3「重新启用」后端入口）。
     /// 仅对「仅运行期禁用」条目生效（sync_disabled=false 且 disabled=true，
     /// 即网关 note_error 置位的内存态）；DB 同步侧禁用（sync_disabled=true，
@@ -1783,14 +2283,28 @@ impl ApiPool {
             .map(|e| e.sync_disabled)
     }
 
-    /// 清除所有账号的内存冷却状态（不影响 disabled/SessionDead）
+    /// 清除所有账号的内存冷却状态（不影响 disabled/SessionDead）。
+    /// 仅单测使用（断言返回的受影响账号数）；生产路径一律走
+    /// [`Self::clear_cooldowns_detailed`]——UI 需要三类条目数汇总
+    #[cfg(test)]
     pub fn clear_cooldowns(&self) -> usize {
+        self.clear_cooldowns_detailed().0
+    }
+
+    /// 清除冷却并返回 `(受影响账号数, 账号级条目数, 模型级条目数)`。
+    ///
+    /// 账号数用于「清除影响面」判断（账号级 ∪ 模型级去重）；两个条目数供 UI
+    /// 汇总「清除了 N 条记录」——模型级条目在内存与持久化表各存一份，调用方对
+    /// 两份取 max，避免同一逻辑条目被计两次。
+    pub fn clear_cooldowns_detailed(&self) -> (usize, usize, usize) {
         let mut entries = safe_lock(&self.entries);
         let now = now_ts();
-        let count = entries
+        let mut cooled: HashSet<String> = entries
             .values()
             .filter(|e| (e.until > 0 && now < e.until) || (e.hard_until > 0 && now < e.hard_until))
-            .count();
+            .map(|e| e.uid.clone())
+            .collect();
+        let account_entries = cooled.len();
         for e in entries.values_mut() {
             e.until = 0;
             e.hard_until = 0;
@@ -1803,7 +2317,20 @@ impl ApiPool {
                 e.reason.clear();
             }
         }
-        count
+        // 模型级冷却同样清除：否则用户点“清除冷却”后仍会被长窗口挡住。
+        let mut model_entries = 0usize;
+        {
+            let mut map = safe_lock(&self.account_model_cooldowns);
+            for (uid, inner) in map.iter() {
+                let live = inner.values().filter(|cd| cd.until > now).count();
+                if live > 0 {
+                    cooled.insert(uid.clone());
+                    model_entries += live;
+                }
+            }
+            map.clear();
+        }
+        (cooled.len(), account_entries, model_entries)
     }
 
     /// 返回池状态列表
@@ -1833,6 +2360,17 @@ impl ApiPool {
                 state: e.state_str(now).to_string(),
                 inflight: inflight.get(&e.uid).copied().unwrap_or(0),
                 refresh_invalid: e.refresh_invalid,
+                account_model_cooldowns: self
+                    .model_cooldowns_of(&e.uid)
+                    .into_iter()
+                    .map(|(model, cd)| ModelCooldownView {
+                        model,
+                        until: cd.until,
+                        kind: cd.kind,
+                        remaining_s: (cd.until - now).max(0),
+                        set_at: cd.set_at,
+                    })
+                    .collect(),
             })
             .collect();
         out.sort_by(|a, b| a.uid.cmp(&b.uid));
@@ -1871,6 +2409,7 @@ impl ApiPool {
     /// 白名单内是否存在「对该模型可用」的账号（issue #206）：
     /// 在 has_selectable_in 基础上附加账号×模型冷却谓词——上游 429 为模型维度
     /// 限流，账号级 until 已不再钉死，pool_health 须按 (uid, model) 判定
+    #[allow(dead_code)]
     pub fn has_selectable_matching(
         &self,
         allowed: Option<&HashSet<String>>,
@@ -2213,6 +2752,32 @@ fn selectable(
         }
     }
     true
+}
+
+/// 候选过滤（账号级 + 可选模型级）：
+/// 先走 [`selectable`] 的账号级口径，再判该账号在 `model` 上是否处于
+/// 429/模型限流冷却。`model = None` 时与 [`selectable`] 完全等价
+/// （健康检查、目录抓取、统计等无模型上下文的路径）。
+/// 硬约束：模型级冷却只在这里生效，不参与 `pool_health` 的账号级统计；
+/// 否则会复演 issue #159 的“整池无可用账号 → 503”。
+fn selectable_for_model(
+    e: &PoolEntry,
+    model: Option<&str>,
+    tried: &HashSet<String>,
+    now: i64,
+    reserve: f64,
+    skip_credit_filters: bool,
+    cooldowns: Option<&HashMap<String, HashMap<String, ModelCooldown>>>,
+) -> bool {
+    if !selectable(e, tried, now, reserve, skip_credit_filters) {
+        return false;
+    }
+    let (Some(model), Some(map)) = (model, cooldowns) else {
+        return true;
+    };
+    map.get(&e.uid)
+        .and_then(|inner| inner.get(model))
+        .map_or(true, |cd| cd.until <= now)
 }
 
 /// 账号在途数（F-77，快照查表；无记录 = 0）
@@ -4756,5 +5321,194 @@ mod tests {
         // has_selectable_matching 同口径：排除全部 → false；排除部分 → true
         assert!(!pool.has_selectable_matching(None, false, &|_| false));
         assert!(pool.has_selectable_matching(None, false, &|uid| uid != "u1"));
+    }
+
+    #[test]
+    fn model_cooldown_only_blocks_same_account_same_model() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        let until = now_ts() + 3600;
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(until));
+
+        // A×M 不可选；A×N、B×M 仍可选
+        assert!(pool.pick_by_uid_for_model("uid_a", false, Some("m")).is_none());
+        assert!(pool.pick_by_uid_for_model("uid_a", false, Some("n")).is_some());
+        assert!(pool.pick_by_uid_for_model("uid_b", false, Some("m")).is_some());
+        assert!(pool.model_cooldown_remaining("uid_a", "m").is_some());
+        assert!(pool.model_cooldown_remaining("uid_a", "n").is_none());
+
+        // 关键：不写账号 until、不计 failures（模型信号不污染账号评分）
+        let entries = safe_lock(&pool.entries);
+        let e = entries.get("uid_a").unwrap();
+        assert_eq!(e.until, 0, "429 不应写账号级 until");
+        assert_eq!(e.failures, 0, "模型级 429 不应计账号 failures");
+        assert!(!e.disabled);
+    }
+
+    #[test]
+    fn model_cooldown_preserves_account_level_disable() {
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now_ts() + 3600));
+        // 同模型其他账号可用的前提不成立：账号被禁用时任何模型都不可选
+        pool.note_error("uid_a", ErrKind::Forbidden);
+        assert!(pool.pick_by_uid_for_model("uid_a", false, Some("n")).is_none());
+        assert!(pool.pick_by_uid_for_model("uid_a", false, None).is_none());
+    }
+
+    #[test]
+    fn model_cooldown_aggregation_keeps_account_level_health() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        let until = now_ts() + 3600;
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(until));
+        pool.note_model_error("uid_b", "m", ErrKind::SoftRate, Some(until + 60));
+
+        // 账号级仍有 2 个可选（不能因模型冷却被判 no_healthy → #159 反向回归）
+        assert!(pool.has_selectable_in(None, false));
+        // 但本池对该模型已无可用账号 → 调度应走 ModelCooldown/回退
+        assert!(!pool.has_selectable_for_model("m", None, false));
+        assert!(pool.has_selectable_for_model("n", None, false));
+        // rem 取最大（uid_b 的 3660s；容忍测试执行耗时）
+        let rem = pool.model_cooldown_remaining_max("m").expect("应有冷却");
+        assert!(rem > 3600, "应取最大剩余秒，实际 {rem}");
+    }
+
+    #[test]
+    fn model_cooldown_clear_and_purge() {
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now_ts() + 3600));
+        pool.note_model_error("uid_a", "n", ErrKind::SoftRate, Some(now_ts() + 3600));
+
+        // 成功清一个模型，不影响另一个
+        pool.clear_model_error("uid_a", "m");
+        assert!(pool.model_cooldown_remaining("uid_a", "m").is_none());
+        assert!(pool.model_cooldown_remaining("uid_a", "n").is_some());
+
+        // 清除全部冷却同时清模型表；返回受影响账号数（uid_a 一个账号）
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now_ts() + 3600));
+        assert_eq!(pool.clear_cooldowns(), 1);
+        assert!(pool.model_cooldown_remaining("uid_a", "m").is_none());
+        assert!(pool.model_cooldown_remaining("uid_a", "n").is_none());
+
+        // 热重载 purge：保留仍在池内的 uid
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now_ts() + 3600));
+        let mut valid = HashSet::new();
+        valid.insert("uid_a".to_string());
+        pool.purge_model_cooldowns(&valid);
+        assert!(pool.model_cooldown_remaining("uid_a", "m").is_some());
+        // 空集保护：账号集尚未装配/读取失败时只回收过期行，
+        // 不得把可达约 14h 的持久化冷却当成「账号已移除」整体清空
+        pool.purge_model_cooldowns(&HashSet::new());
+        assert!(
+            pool.model_cooldown_remaining("uid_a", "m").is_some(),
+            "空集不得清空有效冷却"
+        );
+        // 非空且不含该 uid（账号确已移除）→ 才删除
+        let mut other = HashSet::new();
+        other.insert("uid_b".to_string());
+        pool.purge_model_cooldowns(&other);
+        assert!(pool.model_cooldown_remaining("uid_a", "m").is_none());
+    }
+
+    /// 回归：取消勾选（不在启用池）不删除有效冷却——重新勾选后仍应继续生效
+    #[test]
+    fn model_cooldown_survives_pool_sync_after_account_disabled() {
+        let pool = build_pool(&[("uid_a", 10.0, 0), ("uid_b", 10.0, 0)]);
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now_ts() + 3600));
+        // 重新同步时只启用 uid_b（模拟 uid_a 被取消勾选，账号仍在账号库）
+        let accounts = vec![acct("uid_a", "uid_a"), acct("uid_b", "uid_b")];
+        let enabled = vec!["uid_b".to_string()];
+        let mut credits = HashMap::new();
+        credits.insert("uid_a".to_string(), 10.0);
+        credits.insert("uid_b".to_string(), 10.0);
+        let expires = HashMap::new();
+        pool.sync_from_accounts(
+            &accounts,
+            &enabled,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &credits,
+            Some(now_ts()),
+            &expires,
+            &HashMap::new(),
+        );
+        assert!(
+            pool.model_cooldown_remaining("uid_a", "m").is_some(),
+            "取消勾选不得删除账号×模型冷却"
+        );
+    }
+
+    #[test]
+    fn model_cooldown_expiry_is_ignored() {
+        let now = now_ts();
+        let cd = ModelCooldown {
+            until: now - 1,
+            kind: "SoftRate".into(),
+            set_at: now - 10,
+        };
+        assert!(cd.remaining(now).is_none());
+        let cd = ModelCooldown {
+            until: now + 5,
+            kind: "SoftRate".into(),
+            set_at: now,
+        };
+        assert_eq!(cd.remaining(now), Some(5));
+    }
+
+    #[test]
+    fn model_cooldown_persists_and_restores() {
+        let dir = std::env::temp_dir().join(format!("twa_model_cd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        pool.set_log_ctx(&dir, "buddy");
+        let until = now_ts() + 3600;
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(until));
+
+        let store = crate::store::db(&dir);
+        let rows = crate::store::docs::account_model_cooldowns_load(&store);
+        assert_eq!(rows.len(), 1, "429 应落独立表");
+        assert_eq!(rows[0].pool, "buddy");
+        assert_eq!(rows[0].uid, "uid_a");
+        assert_eq!(rows[0].model, "m");
+
+        // 新池恢复（模拟重启）
+        let pool2 = build_pool(&[("uid_a", 10.0, 0)]);
+        pool2.restore_model_cooldowns("buddy", &rows);
+        assert!(pool2.model_cooldown_remaining("uid_a", "m").is_some());
+
+        // 成功清除 -> 内存与库行同时删除
+        pool.clear_model_error("uid_a", "m");
+        assert!(pool.model_cooldown_remaining("uid_a", "m").is_none());
+        assert!(
+            crate::store::docs::account_model_cooldowns_load(&crate::store::db(&dir)).is_empty(),
+            "成功恢复后应删除持久化行"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_cooldown_never_shortened_by_later_error() {
+        // 先解析到日额度（1h），后一次只有通用 60s —— 内存与持久化都不得缩短，
+        // 否则账号会在额度未恢复时被重新选中并再次 429。
+        let dir = std::env::temp_dir().join(format!("twa_model_cd_short_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        pool.set_log_ctx(&dir, "buddy");
+        let now = now_ts();
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now + 3600));
+        pool.note_model_error("uid_a", "m", ErrKind::SoftRate, Some(now + 60));
+        let rem = pool.model_cooldown_remaining("uid_a", "m").expect("应有冷却");
+        assert!(rem > 3000, "窗口不得被缩短，实际 {rem}");
+        // 落库必须与内存同口径：若写入本次的 60s，重启后冷却会提前失效
+        let rows = crate::store::docs::account_model_cooldowns_load(&crate::store::db(&dir));
+        assert_eq!(rows.len(), 1, "同一 (uid, model) 只应有一行");
+        assert!(
+            rows[0].until >= now + 3000,
+            "库行不得短于内存窗口，实际 until-now={}",
+            rows[0].until - now
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

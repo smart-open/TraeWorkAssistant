@@ -19,6 +19,7 @@ pub const ROW_TABLES: &[&str] = &[
     "account_tags",
     "remaining_credits",
     "account_cooldowns",
+    "account_model_cooldowns",
     "pay_status",
     "api_keys",
     "custom_models",
@@ -56,6 +57,13 @@ const DDL: &[&str] = &[
         updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
     )",
     "CREATE TABLE IF NOT EXISTS account_cooldowns (
+        pk         TEXT PRIMARY KEY,
+        data       TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    )",
+    // 429 账号×模型冷却（独立表，不扩 account_cooldowns）：
+    // pk = "{pool}\u{1f}{uid}\u{1f}{model}"，data = {pool,uid,model,until,kind,set_at}
+    "CREATE TABLE IF NOT EXISTS account_model_cooldowns (
         pk         TEXT PRIMARY KEY,
         data       TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))

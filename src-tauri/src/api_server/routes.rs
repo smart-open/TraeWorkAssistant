@@ -1163,6 +1163,7 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             "err_count": p.err_count,
             "state": p.state,
             "inflight": p.inflight,
+            "account_model_cooldowns": p.account_model_cooldowns,
         })
     }).collect();
 
@@ -1175,6 +1176,7 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             "cooling": p.cooling, "cooldown_until": p.cooldown_until,
             "cooldown_reason": p.cooldown_reason, "disabled": p.disabled,
             "err_count": p.err_count, "state": p.state, "inflight": p.inflight,
+            "account_model_cooldowns": p.account_model_cooldowns,
         })
     }).collect();
     // F-77：per-account 并发列表（活跃账号 [{uid, name, inflight}]）——
@@ -1200,6 +1202,7 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             "cooling": p.cooling, "cooldown_until": p.cooldown_until,
             "cooldown_reason": p.cooldown_reason, "disabled": p.disabled,
             "err_count": p.err_count, "state": p.state, "inflight": p.inflight,
+            "account_model_cooldowns": p.account_model_cooldowns,
         })
     }).collect();
     let buddy_ai_model_cooldowns: Vec<Value> = {
@@ -2329,6 +2332,25 @@ fn trae_model_supports_images(
     find(model).or_else(|| strip_bracket_1m(model).and_then(find))
 }
 
+/// Trae 错误记账入口：429（SoftRate）与 1005（PlanLimit）归「账号×模型」维度，
+/// 写入池内持久化 `account_model_cooldowns`（只挡该账号该模型，不连坐整号）；
+/// 其余（积分耗尽/凭证失效/禁用/5xx 等）维持账号级 `note_error`。
+/// PlanLimit 归模型维度的依据：同一批免费账号在同一秒全部命中 1005
+/// （`kimi-k3.1-pro`），而同分钟换其他模型全部 200——限制属于「账号×模型」。
+fn note_trae_error(
+    state: &ApiSharedState,
+    uid: &str,
+    model: &str,
+    kind: ErrKind,
+    unfreeze: Option<i64>,
+) {
+    if matches!(kind, ErrKind::SoftRate | ErrKind::PlanLimit) {
+        state.pool.note_model_error(uid, model, kind, unfreeze);
+    } else {
+        state.pool.note_error(uid, kind);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard, fallback: Vec<super::dispatch::PoolCandidate>) -> Response {
     // 审查修复（C）：Trae/cloud_agent 不支持图片的模型不再无条件上传图片——
@@ -2426,7 +2448,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                     }
                     state
                         .pool
-                        .pick_by_uid(&b.uid, false)
+                        .pick_by_uid_for_model(&b.uid, false, Some(&model))
                         .map(|_| (b.uid, b.explicit))
                 })
         } else {
@@ -2438,7 +2460,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
+                .pick_sticky_yield_for_model(u, trae_allowed.as_ref(), false, Some(&model), *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2525,7 +2547,14 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                 Some(p) => p,
                 None => match state
                     .pool
-                    .pick_excluding_constrained(&tried, trae_allowed.as_ref(), trae_dedicated.as_deref())
+                    .pick_excluding_constrained_for_model(
+                        &tried,
+                        trae_allowed.as_ref(),
+                        trae_dedicated.as_deref(),
+                        false,
+                        Some(&model),
+                    )
+                    .map(|(p, _)| p)
                 {
                     Some(p) => p,
                     None => break,
@@ -2609,6 +2638,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             // 对冲重建沿用主请求的激进口径与种子（issue #122 C1/C2；
                             // 11128 强制清洗后 force_aggressive 贯穿，主/对冲同强度）
                             seed, empty_hits > 0 || super::wb_payload::fp_block_recent("trae") || force_aggressive,
+                            &model,
                         ) {
                             Ok(w) => w,
                             Err(()) => {
@@ -2802,7 +2832,8 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             }
                             let kind = classify_solo_error(code, &msg);
                             if kind != ErrKind::None {
-                                state.pool.note_error(&win_uid, kind);
+                                let unfreeze = super::wb_route::parse_account_unfreeze_at(&msg);
+                                note_trae_error(&state, &win_uid, &model, kind, unfreeze);
                                 *safe_lock(&state.last_error) =
                                     Some(format!("uid={} code={} msg={}", win_uid, code, msg));
                                 // issue #67：硬冷却/禁用类错误解绑该账号粘性
@@ -2839,6 +2870,8 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             }
                         } else {
                             state.pool.note_success(&win_uid);
+                            // 429 账号×模型冷却：成功即清（只清该账号该模型）
+                            state.pool.clear_model_error(&win_uid, &model);
                             // 绑定会话→账号粘性（仅 clean success；save 1s 节流；
                             // 对冲接管时绑定生效账号，会话后续粘住实际服务者）
                             if sticky_usable {
@@ -2972,10 +3005,13 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 // agent-v3 请求级错误判定（key/模板/agent 形态问题
                                 // 不冷却），再走通用 classify_error
                                 let kind = classify_trae_error(status, &resp_body);
-                                // issue #178：429 带上游 Retry-After（秒）时以其为账号解冻时刻；
+                                // issue #178：账号级解冻时刻——上游文案解析优先，
+                                // 429 未解析出时以 Retry-After（秒）为基准
                                 // ErrKind::None 属请求级错误，不落池（对齐 solo 路径守卫）
                                 if kind != ErrKind::None {
-                                    state.pool.note_error_retry_after(&picked.uid, kind, retry_after);
+                                    let unfreeze = super::wb_route::parse_account_unfreeze_at(&resp_body)
+                                        .or_else(|| super::wb_route::retry_after_unfreeze(retry_after));
+                                    note_trae_error(&state, &picked.uid, &model, kind, unfreeze);
                                 }
                                 // issue #67：硬冷却/禁用类错误解绑该账号粘性
                                 if kind.unbinds_sticky() {
@@ -3027,6 +3063,25 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         // 所有账号不可用（空完成/传输掐断主导 → 明示对应归因，否则维持原文案）
         let duration_ms = start_ts.elapsed().as_millis() as u64;
         let (healthy_total, _) = state.pool.selectable_stats_in(None, false);
+        // 429 账号×模型冷却兜底（对齐 wb_route 的同款判定）：账号级仍有可选、但全被
+        // 该模型冷却挡掉时，返回 429 + 正确剩余秒，而不是误导性的 503
+        // no_healthy_account（积分耗尽/禁用时 healthy_total == 0，自然跳过）。
+        // 429 是终局：请求行与用量行在此落，下方 503 收尾与跨池移交不再执行。
+        if healthy_total > 0 {
+            if let Some(rem) = state
+                .pool
+                .model_cooldown_remaining_max_in(&model, trae_allowed.as_ref())
+            {
+                let msg = format!("model {model} cooling down, retry after {rem}s");
+                state.record_usage(false, &model, "none", &key_id, false, true, duration_ms, 0, 0);
+                state.logger.log_request(
+                    "trae", "POST", proto.log_path(), &model, stream,
+                    429, "none", duration_ms, &key_name, "", Some(&msg),
+                );
+                send_stream_error(&tx, proto, 429, &msg);
+                return;
+            }
+        }
         let (hard_credit_cnt, _) = state.pool.hard_credit_stats();
         let (exhaust_msg, exhaust_tag) =
             exhaust_message_with_transport_cut(
@@ -3258,7 +3313,7 @@ async fn run_trae_aggregate_inner(
                     }
                     state
                         .pool
-                        .pick_by_uid(&b.uid, false)
+                        .pick_by_uid_for_model(&b.uid, false, Some(&model))
                         .map(|_| (b.uid, b.explicit))
                 })
         } else {
@@ -3269,7 +3324,7 @@ async fn run_trae_aggregate_inner(
         let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
+                .pick_sticky_yield_for_model(u, trae_allowed.as_ref(), false, Some(&model), *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -3333,7 +3388,14 @@ async fn run_trae_aggregate_inner(
                 Some(p) => p,
                 None => match state
                     .pool
-                    .pick_excluding_constrained(&tried, trae_allowed.as_ref(), trae_dedicated.as_deref())
+                    .pick_excluding_constrained_for_model(
+                        &tried,
+                        trae_allowed.as_ref(),
+                        trae_dedicated.as_deref(),
+                        false,
+                        Some(&model),
+                    )
+                    .map(|(p, _)| p)
                 {
                     Some(p) => p,
                     None => break,
@@ -3469,6 +3531,8 @@ async fn run_trae_aggregate_inner(
                                     duration_ms, pt, ct,
                                 );
                                 state.pool.note_success(&picked.uid);
+                                // 429 账号×模型冷却：成功即清（只清该账号该模型）
+                                state.pool.clear_model_error(&picked.uid, &model);
                                 // 绑定会话→账号粘性（仅 clean success；save 1s 节流）
                                 if sticky_usable {
                                     state.trae_sticky.bind(&sticky_key, &picked.uid, &sticky_conv, now_ts() as i64);
@@ -3532,7 +3596,8 @@ async fn run_trae_aggregate_inner(
                                 // 请求级错误（ErrKind::None）不计账号错误——与流式路径
                                 // 守卫一致；误计会在连续 3 次后熔断健康账号
                                 if kind != ErrKind::None {
-                                    state.pool.note_error(&picked.uid, kind);
+                                    let unfreeze = super::wb_route::parse_account_unfreeze_at(&msg);
+                                    note_trae_error(&state, &picked.uid, &model, kind, unfreeze);
                                     // issue #67：硬冷却/禁用类错误解绑该账号粘性
                                     if kind.unbinds_sticky() {
                                         state.trae_sticky.unbind_uid(&picked.uid);
@@ -3694,10 +3759,13 @@ async fn run_trae_aggregate_inner(
                                 // agent-v3 请求级错误判定（key/模板/agent 形态问题
                                 // 不冷却），再走通用 classify_error
                                 let kind = classify_trae_error(status, &resp_body);
-                                // issue #178：429 带上游 Retry-After（秒）时以其为账号解冻时刻；
+                                // issue #178：账号级解冻时刻——上游文案解析优先，
+                                // 429 未解析出时以 Retry-After（秒）为基准
                                 // ErrKind::None 属请求级错误，不落池（对齐 solo 路径守卫）
                                 if kind != ErrKind::None {
-                                    state.pool.note_error_retry_after(&picked.uid, kind, retry_after);
+                                    let unfreeze = super::wb_route::parse_account_unfreeze_at(&resp_body)
+                                        .or_else(|| super::wb_route::retry_after_unfreeze(retry_after));
+                                    note_trae_error(&state, &picked.uid, &model, kind, unfreeze);
                                 }
                                 // issue #67：硬冷却/禁用类错误解绑该账号粘性
                                 if kind.unbinds_sticky() {
@@ -3752,6 +3820,22 @@ async fn run_trae_aggregate_inner(
         let duration_ms = start_ts.elapsed().as_millis() as u64;
         // 轮换耗尽收尾：空完成/传输掐断主导 → 明示对应归因，否则维持原文案
         let (healthy_total, _) = state.pool.selectable_stats_in(None, false);
+        // 429 账号×模型冷却兜底（对齐流式路径与 wb_route）：避免把「该模型全冷却」
+        // 误报成 503 no_healthy_account。429 为终局，记账在此落、下方 503 不再执行。
+        if healthy_total > 0 {
+            if let Some(rem) = state
+                .pool
+                .model_cooldown_remaining_max_in(&model, trae_allowed.as_ref())
+            {
+                let msg = format!("model {model} cooling down, retry after {rem}s");
+                state.record_usage(false, &model, "none", &key_id, false, stream, duration_ms, 0, 0);
+                state.logger.log_request(
+                    "trae", "POST", proto.log_path(), &model, stream,
+                    429, "none", duration_ms, &key_name, "", Some(&msg),
+                );
+                return Err(AggregateFail::Upstream(429, msg));
+            }
+        }
         let (hard_credit_cnt, _) = state.pool.hard_credit_stats();
         let (exhaust_msg, exhaust_tag) =
             exhaust_message_with_transport_cut(
@@ -4043,6 +4127,7 @@ fn race_trae_first_byte(
     templates: &[(String, String)],
     seed: u64,
     aggressive: bool,
+    model: &str,
 ) -> Result<TraeRaceWin, ()> {
     let hedge_ms = state
         .trae_hedge_threshold_ms
@@ -4066,14 +4151,19 @@ fn race_trae_first_byte(
     let tried2 = tried.clone();
     let allowed2 = allowed.cloned();
     let dedicated2 = dedicated.map(str::to_string);
+    let model2 = model.to_string();
     let body = body_vec.to_vec();
     let templates2 = templates.to_vec();
     // 对冲侧种子：黄金比例翻搅（候选与主请求不同，issue #122 方案 C1）
     let hedge_seed = seed ^ 0x9E37_79B9_7F4A_7C15;
     let spawn_backup = move || -> Option<(Box<dyn Read + Send>, TraeHedgeLease)> {
-        let (picked2, ev) = state2
-            .pool
-            .pick_excluding_constrained_ev(&tried2, allowed2.as_ref(), dedicated2.as_deref(), false)?;
+        let (picked2, ev) = state2.pool.pick_excluding_constrained_for_model(
+            &tried2,
+            allowed2.as_ref(),
+            dedicated2.as_deref(),
+            false,
+            Some(&model2),
+        )?;
         // F-77⑤ 可观测：对冲取号同样记录 busy 让位/降级事件
         if let Some(ev) = ev {
             state2.logger.log_sched_event(&ev);
@@ -5177,8 +5267,6 @@ mod tests {
             wb_sticky: super::super::wb_sticky::StickyStore::default(),
             model_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
             buddy_ai_model_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
-            wb_account_model_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
-            buddy_ai_account_model_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
             default_model: "deepseek-v4-flash".into(),
             data_dir: dir.clone(),
             total_requests: std::sync::atomic::AtomicU64::new(0),
@@ -5569,5 +5657,64 @@ mod tests {
         assert_eq!(fmt_size_human(32 << 20), "32MB");
         assert_eq!(fmt_size_human((32 << 20) + 512), "32768KiB");
         assert_eq!(fmt_size_human(256 << 10), "256KiB");
+    }
+
+    /// PlanLimit 归模型维度：只挡该账号的该模型，同账号其他模型与账号级 healthy
+    /// 状态不受影响——此前整号 12h 冷却会让免费账号同时全灭、随后 503 no healthy
+    #[test]
+    fn note_trae_error_plan_limit_only_cools_model() {
+        let f = wl_fixture("planlimit_model");
+        let uid = "uid-planlimit";
+        let acct = crate::models::RawAccount {
+            name: "橡皮-kimi".into(),
+            user_id: Some(uid.into()),
+            jwt: String::new(),
+            refresh_token: None,
+            dc_id: None,
+            added_at: None,
+            updated_at: None,
+            refresh_token_expires_at: None,
+            refresh_token_fails: 0,
+            refresh_token_invalid: false,
+            auth_saved_at: None,
+        };
+        let credits = std::collections::HashMap::from([(uid.to_string(), 100.0_f64)]);
+        f.state.pool.sync_from_accounts(
+            &[acct],
+            &[uid.to_string()],
+            &[],
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &credits,
+            Some(1_700_000_000),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+
+        note_trae_error(&f.state, uid, "kimi-k3.1-pro", ErrKind::PlanLimit, None);
+
+        // 该模型进入账号×模型冷却（PlanLimit 固定 12h）
+        let rem = f
+            .state
+            .pool
+            .model_cooldown_remaining(uid, "kimi-k3.1-pro")
+            .expect("kimi-k3.1-pro 应进入模型级冷却");
+        assert!(
+            (43_199..=43_200).contains(&rem),
+            "PlanLimit 应为 12h，实际 {rem}s"
+        );
+        // 同账号其他模型不受影响
+        assert!(
+            f.state
+                .pool
+                .model_cooldown_remaining(uid, "deepseek-v4.1-flash")
+                .is_none(),
+            "同账号其他模型不应被连坐"
+        );
+        // 账号级未冷却、未禁用（否则其他模型也取不到号）
+        let st = f.state.pool.status_list();
+        assert_eq!(st.len(), 1);
+        assert!(!st[0].cooling, "PlanLimit 不应再冷却整号");
+        assert!(!st[0].disabled, "PlanLimit 不应禁用账号");
     }
 }
