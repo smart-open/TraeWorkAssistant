@@ -552,7 +552,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                         .unwrap_or(0);
                     if failed > 0 {
                         Err(format!(
-                            "buddy-ai 打卡：{ok} 成功 / {already} 已完成 / {failed} 失败"
+                            "buddy-ai 签到：{ok} 成功 / {already} 已完成 / {failed} 失败"
                         ))
                     } else {
                         Ok(done)
@@ -560,7 +560,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
                 }
                 Err(_) => Ok(serde_json::json!({
                     "ok": true,
-                    "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过",
+                    "skipped": "已有 buddy-ai 签到任务在执行中，本轮跳过",
                     "skipped_busy": true
                 })),
                 },

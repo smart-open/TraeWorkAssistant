@@ -133,11 +133,19 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
         .iter()
         .filter_map(|a| a.get("balance").and_then(Value::as_f64))
         .sum();
-    // 审查修复（H4）：earned 改「较上一快照余额差分」（max(差分, 0)）——对齐国内
-    // credits.rs append_credits_snapshot 口径；buddy-ai 无签到 reward 日志（打卡为
-    // 每日活跃，不产生积分入账记录），差分是唯一可得口径。沿用国内 2026-10-06
-    // 账号集合可比性守卫：与上一快照集合不一致（增/删账号）时新账号余额会被误记
-    // 为「当日获得」，此时 earned 记 Null（前端趋势留空，不画 0）
+    // 审查修复（H4）：earned 改「较上一快照余额差分」（max(差分, 0)）+ 当日签到
+    // reward 合计双源取大。审查注记（2026-12-24）：本口径与国内 credits.rs
+    // append_credits_snapshot 形似但非严格对齐，属有意取舍，残余缺口如实记录：
+    // ① 集合变化（set_changed）当日 earned 记 Null——当日真实 reward 一并丢弃
+    //   （国内侧或仍可记）；
+    // ② 首日无历史快照时仅 checkin_reward > 0 才记 reward，否则 Null（与国内
+    //   首日分支条件不同）；
+    // ③ 「先消耗后到账」形态当日差分被钳 0，只能靠 success 行 reward 兜底，但
+    //   credit_delayed 且余额未增长时 success 行无 reward 键 → 当日 earned 可能
+    //   漏记（靠余额差分跨日追认）；到账确认轮回填属后续项。
+    // 沿用国内 2026-10-06 账号集合可比性守卫：与上一快照集合不一致（增/删账号）
+    // 时新账号余额会被误记为「当日获得」，此时 earned 记 Null（前端趋势留空，
+    // 不画 0）
     let hist = crate::store::docs::buddy_ai_credits_history_load(&db);
     let prev_snapshot = hist
         .get("snapshots")
@@ -153,7 +161,7 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
     // 集合指纹（排序去重账号 id + 余额是否已观测标记；空明细 → None，视为不可判，
     // 维持差分行为）。审查复审修复：仅比对 id 感知不到既有账号余额 None→Some 的
     // 首次观测——该账号全部余额会被误记为当日 earned（虚增），纳入指纹后此类
-    // 首观测视为集合变化，当日 earned 记 Null 等待下一快照
+    // 首观测视为集合变化，当日 earned 只记签到 reward（防误增收益）
     fn fingerprint(accs: &[Value]) -> Option<Vec<String>> {
         let mut ids: Vec<String> = accs
             .iter()
@@ -182,13 +190,30 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
         (Some(p), Some(c)) => p != c,
         _ => false,
     };
+    // 当日签到 reward 合计（90 天滚动签到日志；reward 列缺省回退 message「+N」解析）
+    let checkin_reward = buddy_ai_checkin_reward_today(&db, &today);
     let earned = if set_changed {
-        Value::Null
+        // 审查修复（2026-12-24 F/R3）：对齐国内 credits.rs——集合变化时差分不可信，
+        // 只记可确证的签到 reward。R3 修正：reward==0 时保留 Null——前端
+        // hasSnapEarned 以 `earned != null` 判真后积分来源整体切快照口径，0 值
+        // 会劫持口径选择（与下方 None 分支「reward>0 才记值，否则 Null」口径一致）
+        if checkin_reward > 0.0 {
+            Value::from(checkin_reward)
+        } else {
+            Value::Null
+        }
     } else {
-        prev_total
-            .map(|prev| (total - prev).max(0.0))
-            .map(Value::from)
-            .unwrap_or(Value::Null)
+        let diff = prev_total.map(|prev| (total - prev).max(0.0));
+        match diff {
+            // 双源取大：余额差分兜不住「先消耗后到账」的当日（差分被钳 0），reward 补上
+            //（但 credit_delayed 且余额未增长时 success 行无 reward 键，该形态可能漏记，
+            // 见上方审查注记③）
+            Some(d) => Value::from(d.max(checkin_reward)),
+            // 首日无历史差分 → 退化为仅签到 reward（与国内 credits.rs 首日分支
+            // 条件不同：此处要求 reward > 0 才记值，否则 Null）
+            None if checkin_reward > 0.0 => Value::from(checkin_reward),
+            None => Value::Null,
+        }
     };
     let snap = json!({
         "date": today,
@@ -201,6 +226,36 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
         fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 积分快照落库失败: {e}"));
     }
     let _ = crate::store::docs::buddy_ai_credits_history_prune(&db);
+}
+
+/// 当日签到 reward 合计（纯聚合，便于单测口径；对齐国内 credits.rs checkin_reward_today）：
+/// 优先 reward 列，缺省回退 message「+N」解析。issue #275 改版后新链路 success 行
+/// 通常写 reward（领取回执 credit 或已观测的余额增量），但 credit_delayed（延迟
+/// 到账）且余额未增长时 success 行确无 reward 键——本函数漏计该形态（靠快照余额
+/// 差分跨日追认），本函数是快照 earned 双源口径的一源
+fn buddy_ai_checkin_reward_today(store: &std::sync::Arc<crate::store::Store>, today: &str) -> f64 {
+    let results: Value = crate::store::docs::buddy_ai_checkin_results_load(store);
+    results
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("date").and_then(Value::as_str) == Some(today))
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("success"))
+        .filter_map(|r| {
+            r.get("reward")
+                .and_then(Value::as_f64)
+                .or_else(|| parse_reward_plus(r.get("message").and_then(Value::as_str).unwrap_or("")))
+        })
+        .sum()
+}
+
+/// 从签到 message 提取「+N」奖励数额（对齐国内 credits.rs parse_reward_plus：不硬编码数额）
+fn parse_reward_plus(msg: &str) -> Option<f64> {
+    let idx = msg.find('+')?;
+    let rest = &msg[idx + 1..];
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    num.parse::<f64>().ok().filter(|v| *v > 0.0)
 }
 
 /// token store 读取（vault 回填，仅内存不落明文）
@@ -868,7 +923,7 @@ pub(crate) fn try_acquire_buddy_ai_round() -> Result<BuddyAiRoundGuard, String> 
     BUDDY_AI_ROUND_BUSY
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map(|_| BuddyAiRoundGuard)
-        .map_err(|_| "已有 buddy-ai 打卡任务在执行中".to_string())
+        .map_err(|_| "已有 buddy-ai 签到任务在执行中".to_string())
 }
 
 /// buddy-ai 打卡进度事件回调（Web 化替代 AppHandle::emit）：(事件名, 载荷)。
@@ -876,14 +931,14 @@ pub(crate) fn try_acquire_buddy_ai_round() -> Result<BuddyAiRoundGuard, String> 
 ///（NDJSON 契约对齐 wb-checkin-progress，前端逐行 JSON.parse；exit 结束事件同款）。
 pub type BuddyAiCheckinEmitter = std::sync::Arc<dyn Fn(&str, Value) + Send + Sync>;
 
-/// buddy-ai 每日活跃打卡启动（手动触发，UI 进度经 buddy-ai-checkin-progress NDJSON 推送；
+/// buddy-ai 每日签到启动（手动触发，UI 进度经 buddy-ai-checkin-progress NDJSON 推送；
 /// Web 化：事件回调由 server 桥到 SSE）
 pub fn buddy_ai_checkin_start(state: &AppState, emit: BuddyAiCheckinEmitter) -> Result<(), String> {
     // 轮次互斥：CAS 抢占（运行中重复点击显式拒绝）；守卫移动进执行线程，
     // 生命周期覆盖整轮（临时守卫若不 move 会在语句末 Drop 白抢一次锁）
     let _round = try_acquire_buddy_ai_round()?;
     // 审查修复（P1）：把受管 AppState 克隆进执行线程——原 AppState::new() 造出的
-    // buddy_ai_pool_lock 与 UI 命令的不同实例，打卡整轮的池回写（积分快照）与
+    // buddy_ai_pool_lock 与 UI 命令的不同实例，签到整轮的池回写（积分快照）与
     // 导入/移除/积分同步的池读-改-写互斥失效，并发时互相整文档覆盖丢更新
     let st = state.clone();
     std::thread::spawn(move || {
@@ -897,11 +952,11 @@ pub fn buddy_ai_checkin_start(state: &AppState, emit: BuddyAiCheckinEmitter) -> 
             );
             events.push(ev.clone());
         });
-        // 汇总落日志（含单账号明细，排查打卡失败形态）
+        // 汇总落日志（含单账号明细，排查签到失败形态）
         fs_utils::app_log(
             &st.data_dir,
             &format!(
-                "buddy-ai: 活跃打卡整轮完成——ok={} already={} failed={} {}",
+                "buddy-ai: 每日签到整轮完成——ok={} already={} failed={} {}",
                 done.get("ok").and_then(Value::as_i64).unwrap_or(0),
                 done.get("already").and_then(Value::as_i64).unwrap_or(0),
                 done.get("failed").and_then(Value::as_i64).unwrap_or(0),
@@ -1104,7 +1159,7 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(state: &AppState, target_id: 
             crate::fs_utils::app_log(
                 &st.data_dir,
                 &format!(
-                    "buddy-ai: OAuth 重登后打卡补跑——ok={} already={} failed={}{}",
+                    "buddy-ai: OAuth 重登后签到补跑——ok={} already={} failed={}{}",
                     done.get("ok").and_then(Value::as_i64).unwrap_or(0),
                     done.get("already").and_then(Value::as_i64).unwrap_or(0),
                     done.get("failed").and_then(Value::as_i64).unwrap_or(0),
@@ -1131,8 +1186,8 @@ pub(crate) fn spawn_oauth_checkin_catchup_buddy_ai(state: &AppState, target_id: 
                 if cfg.on_task_failed {
                     crate::notify::send(
                         &st,
-                        "Buddy 国际版打卡",
-                        &format!("{} 个账号打卡失败：{}", failed, names.join("、")),
+                        "Buddy 国际版签到",
+                        &format!("{} 个账号签到失败：{}", failed, names.join("、")),
                         "task_failed",
                     );
                 }
@@ -2280,5 +2335,44 @@ mod tests {
         assert_eq!(intl_domain_or(Some(String::new())), INTL_DOMAIN);
         assert_eq!(intl_domain_or(Some("copilot.tencent.com".into())), INTL_DOMAIN);
         assert_eq!(intl_domain_or(Some("www.workbuddy.ai".into())), "www.workbuddy.ai");
+    }
+
+    /// 快照 earned 双源口径：当日签到 reward 聚合（reward 列优先、message「+N」回退、
+    /// 非 success 行不计）——先消耗后到账（差分被钳 0）时 reward 兜住当日真实入账
+    #[test]
+    fn buddy_ai_checkin_reward_today_aggregates() {
+        let st = tmp_state("reward_today");
+        let db = crate::store::db(&st.data_dir);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let results = json!({
+            "results": [
+                // 今日：reward 列有值 → 直接取
+                { "date": today, "status": "success", "message": "每日签到领取成功，积分 +25", "reward": 25.0 },
+                // 今日：reward 缺省 → 回退 message「+25」解析
+                { "date": today, "status": "success", "message": "签到完成，积分 +25（785 → 810）" },
+                // 今日 fail / 昨日 success：均不计
+                { "date": today, "status": "fail", "message": "每日签到领取失败", "reward": 99.0 },
+                { "date": yesterday, "status": "success", "message": "旧日", "reward": 30.0 },
+            ]
+        });
+        crate::store::docs::buddy_ai_checkin_results_save(&db, &results).unwrap();
+        assert_eq!(buddy_ai_checkin_reward_today(&db, &today), 50.0);
+        assert_eq!(buddy_ai_checkin_reward_today(&db, &yesterday), 30.0);
+        assert_eq!(buddy_ai_checkin_reward_today(&db, "2026-01-01"), 0.0);
+    }
+
+    /// parse_reward_plus：首个「+」后的数字（正数才取），与国内 credits.rs 同口径
+    #[test]
+    fn parse_reward_plus_extracts() {
+        assert_eq!(parse_reward_plus("每日签到领取成功，积分 +25"), Some(25.0));
+        assert_eq!(parse_reward_plus("积分 +25：785 → 810"), Some(25.0));
+        assert_eq!(parse_reward_plus("积分 +12.5 入账"), Some(12.5));
+        assert_eq!(parse_reward_plus("无加号"), None);
+        assert_eq!(parse_reward_plus("加号后非数字 +abc"), None);
+        assert_eq!(parse_reward_plus("零值 +0"), None);
+        assert_eq!(parse_reward_plus("负数 -3"), None);
     }
 }

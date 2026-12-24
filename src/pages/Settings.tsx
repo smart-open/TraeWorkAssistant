@@ -213,6 +213,29 @@ export default function Settings() {
                 </span>
               </div>
             </div>
+
+            {/* issue #277：cloud_agent 通道 BASE_KEY 手动录入（docker 版无本地客户端
+                自动提取/探针，仅手动录入 + 环境变量两种来源） */}
+            <div>
+              <label className="label">Agent 通道 BASE_KEY</label>
+              <input
+                type="text"
+                value={form.trae_agent_base_key ?? ''}
+                onChange={(e) => update('trae_agent_base_key', e.target.value.trim() || null)}
+                placeholder="64 位 hex（cloud_agent 通道加密密钥）"
+                className="input"
+              />
+              {/* L 审查修复：录入即时格式校验（不阻断保存，后端仍兜底回退） */}
+              {form.trae_agent_base_key && !/^[0-9a-fA-F]{64}$/.test(form.trae_agent_base_key) && (
+                <p className="mt-1 text-xs text-red-500">格式非法：需 64 位 hex（当前值将被后端回退忽略）</p>
+              )}
+              <p className="mt-1 text-xs text-slate-400">
+                cloud_agent 通道加密密钥（64 位 hex，全局一份、所有账号共用）。优先级：此处手动录入 &gt; 环境变量 TRAE_AGENT_BASE_KEY &gt; 自动提取落盘槽（后端写入，前端不编辑）&gt; 后端内置参考 key 兜底。一般无需手动录入：内置兜底已使加密通道通常可用；仅当上游换版导致加密被拒（日志可见自动降级明文）时，才需录入从新版客户端提取的 key，或设置环境变量 TRAE_AGENT_BASE_KEY。加密被上游拒绝时自动降级明文重发。
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                也可改用环境变量 <code className="text-[11px]">TRAE_AGENT_BASE_KEY</code> 配置（值为此处的 64 位 hex，作用相同：配置后走加密模式）。适合多机批量部署 / 不想在配置文件留存 key 的场景。
+              </p>
+            </div>
           </div>
         </section>
 

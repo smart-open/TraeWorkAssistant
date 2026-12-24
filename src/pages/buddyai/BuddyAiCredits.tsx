@@ -42,7 +42,7 @@ interface CreditSnap {
  * BuddyAI · 积分看板页（六页子导航对齐国内 Buddy）。
  *
  * 数据源：buddy_ai_accounts_list 池快照三键（credits_balance / credits_expire_at /
- * credits_fetched_at，由每日打卡前置快照与积分同步回写）；「刷新数据」触发
+ * credits_fetched_at，由每日签到前置快照与积分同步回写）；「刷新数据」触发
  * buddy_ai_credits_fetch 全池 get-user-resource 实时取数。
  * Intl 上游无积分包明细接口，按 TotalDosage 总额展示（对齐 §4.5 积分同步口径）。
  */
@@ -292,7 +292,7 @@ export default function BuddyAiCredits() {
   const localDateStr = (dt: Date) =>
     `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
   const today = localDateStr(new Date());
-  // 打卡获得（P4 同口径：今日）
+  // 签到获得（P4 同口径：今日）
   const todayEarned = useMemo(
     () =>
       records
@@ -377,7 +377,7 @@ export default function BuddyAiCredits() {
   }, [usage, today]);
 
   // ── 积分统计区间（对齐国内 CreditsTab：今日/近7天/近30天/本月/近一年）──
-  // 数据窗口：打卡记录与网关用量后端均 clamp 90 天。近一年档的起点钳到 90 天
+  // 数据窗口：签到记录与网关用量后端均 clamp 90 天。近一年档的起点钳到 90 天
   // 窗口（审查 P2：不钳会生成 365 个数据点、前 275 天恒 0，视觉误导为「半年
   // 没消耗」；钳后区间统计/趋势均只覆盖可得数据，卡片下方有窗口声明）
   const [range, setRange] = useState<'today' | '7d' | '30d' | 'month' | 'year'>('30d');
@@ -392,7 +392,7 @@ export default function BuddyAiCredits() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [range, today]);
 
-  // 按日序列：获得 = 打卡入账（success 计奖）；消耗 = 网关记账 credits
+  // 按日序列：获得 = 签到入账（success 计奖）；消耗 = 网关记账 credits
   const dailyEarned = useMemo(() => {
     const m = new Map<string, number>();
     for (const r of records) {
@@ -410,7 +410,7 @@ export default function BuddyAiCredits() {
   }, [usage]);
 
   // ── 本地源序列（对齐国内 Buddy：快照 earned 获得 + 逐账号余额差分消耗）──
-  // 账号筛选生效时快照行 accounts 同步收窄（earned 无账号维度，过滤态回退打卡口径）
+  // 账号筛选生效时快照行 accounts 同步收窄（earned 无账号维度，过滤态回退签到口径）
   const filteredHistory = useMemo(() => {
     if (acctFilter.length === 0 && groupFilter.length === 0) return history;
     const ids = new Set(listF.map((a) => a.id));
@@ -418,7 +418,7 @@ export default function BuddyAiCredits() {
   }, [history, acctFilter, groupFilter, listF]);
   const hasSnapEarned = useMemo(() => filteredHistory.some((s) => s.earned != null), [filteredHistory]);
   const localEarned = useMemo(() => {
-    // 无筛选且快照含 earned → 快照口径；否则回退打卡 reward 按当前筛选账号过滤
+    // 无筛选且快照含 earned → 快照口径；否则回退签到 reward 按当前筛选账号过滤
     if (hasSnapEarned && acctFilter.length === 0 && groupFilter.length === 0) {
       const m = new Map<string, number>();
       for (const s of filteredHistory) {
@@ -634,7 +634,7 @@ export default function BuddyAiCredits() {
           tone="green"
         />
         <StatCard label="积分包总数" value={pkgList.length} hint={`${new Set(pkgList.map((p) => p.acct)).size} 个账号持有积分包`} tone="brand" />
-        <StatCard label="今日新增积分" value={todayEarned > 0 ? todayEarned.toFixed(0) : '0'} hint="今日打卡入账合计（服务端按套餐 30/50 定档）" tone="green" />
+        <StatCard label="今日新增积分" value={todayEarned > 0 ? todayEarned.toFixed(0) : '0'} hint="今日签到入账合计（服务端按套餐 30/50 定档）" tone="green" />
         <StatCard label="今日消耗积分" value={todayCreditsSpent > 0 ? todayCreditsSpent.toFixed(2) : '0'} hint="今日网关用量记账积分合计" tone="amber" />
         <StatCard label="7 日内到期" value={expiringSoon} hint="积分包到期账号数" tone={expiringSoon > 0 ? 'amber' : 'slate'} />
       </div>
@@ -794,7 +794,7 @@ export default function BuddyAiCredits() {
               <div className="text-xs text-slate-500">区间总获得</div>
               <div className="text-xl font-bold tabular-nums text-emerald-500">{rangeEarned.toFixed(2)}</div>
               <div className="text-[11px] text-slate-400">
-                {creditsSource === 'local' ? '快照 earned（缺失日回退打卡口径）' : '积分快照 earned 口径'}
+                {creditsSource === 'local' ? '快照 earned（缺失日回退签到口径）' : '积分快照 earned 口径'}
               </div>
             </div>
             <div className="rounded-lg border-t-2 border-amber-500 bg-slate-50/60 p-3 dark:bg-zinc-900/60">
@@ -818,7 +818,7 @@ export default function BuddyAiCredits() {
           <p className="mb-3 text-[11px] text-slate-400">
             {creditsSource === 'official'
               ? '注：官网源仅覆盖近 31 天窗口（全账号聚合，跨账号合并）；区间超出部分按可得数据统计。'
-              : '注：打卡记录与网关用量仅保留近 90 天窗口，「近一年」区间按可得数据统计（起点自动钳到窗口内）。'}
+              : '注：签到记录与网关用量仅保留近 90 天窗口，「近一年」区间按可得数据统计（起点自动钳到窗口内）。'}
           </p>
         )}
 

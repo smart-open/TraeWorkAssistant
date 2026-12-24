@@ -753,6 +753,8 @@ fn fetch_round(
 /// 全 401 刷新一次仅重试失败分支 → 旧接口回退。
 /// 主域名整体网络不可达时切备用域名重试一轮（§2.2 域名双探测，仅一次、不循环）。
 /// 返回 (packages, balance, source, new_creds, diag)——diag 仅异常形态非空（issue #179）。
+/// source ∈ cloud/legacy/local_quota/fetch_failed/auth_dead（issue #298 P1-1：
+/// auth_dead = 凭证级刷新被拒，调用方据此细分失败文案）。
 fn fetch_credits_once(
     state: &AppState,
     agent: &ureq::Agent,
@@ -784,16 +786,44 @@ fn fetch_credits_once(
         diag = r.4;
     }
     let mut new_creds = None;
+    let mut auth_dead = false;
     if saw_auth && pkgs.is_empty() && balance.is_none() {
+        // issue #298 P1-1：观测到 401 即记账（P3 探活旁路共享基座）——积分链的
+        // 401 自愈刷新不受惰性续期门限制，是签到关闭部署里唯一每日必跑的探活链
+        wb_common::note_wb_401(aid);
         // H-1：加锁刷新 + 二次检查（他人已刷新落库直接复用）+ 内部落库
         //（原 refresh_token_once + 调用方 save，两步分离存在并发覆盖丢 token 面）
-        if let (Some(nc), _, _) = wb_common::refresh_token_once_locked(state, agent, aid, creds) {
+        // issue #298 P1-1：消费此前被丢弃的失败原因——refresh_token_once_locked
+        // 走 issue #271 双源兜底重试后仍凭证级拒绝（Auth/NoRefreshToken）即真死，
+        // 置信度最高（零误杀面），直接置位 needs_relogin
+        let (nc, fail, _detail) = wb_common::refresh_token_once_locked(state, agent, aid, creds);
+        if let Some(nc) = nc {
             let headers2 = wb_common::build_auth_headers(&nc, true);
-            let (p2, b2, _saw2, _nd2, d2) = fetch_round(agent, &headers2, (&summary_url, &paid_url, &free_url));
+            let (p2, b2, saw2, _nd2, d2) = fetch_round(agent, &headers2, (&summary_url, &paid_url, &free_url));
             pkgs = p2;
             balance = b2;
             diag = d2;
             new_creds = Some(nc);
+            // 审查修复（2026-12-24 D）：新凭证二次抓取仍见 401 时不清探活标记——
+            // 凭证仍可疑，保留窗口内强制探活（原实现无条件清除，丢掉 _saw2 证据）
+            if !saw2 {
+                wb_common::clear_wb_401(aid);
+            } else {
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("wb: 账号 {aid} 刷新成功但新凭证取数仍 401（保留近期 401 探活标记）"),
+                );
+            }
+        } else if matches!(
+            fail,
+            Some(wb_common::RefreshFail::Auth) | Some(wb_common::RefreshFail::NoRefreshToken)
+        ) {
+            wb_common::mark_needs_relogin(
+                state,
+                aid,
+                "积分取数刷新凭证被上游拒绝（凭证级失效），需重新登录",
+            );
+            auth_dead = true;
         }
     }
     if !pkgs.is_empty() || balance.is_some() {
@@ -828,7 +858,15 @@ fn fetch_credits_once(
             })),
         );
     }
-    (vec![], None, "fetch_failed", new_creds, None)
+    // issue #298 P1-1：source 细分——凭证级刷新被拒（auth_dead）与普通接口/网络失败
+    // 分开（fetch_account 按此选 message，前端 ExpiryTab 徽标透传原始值）
+    (
+        vec![],
+        None,
+        if auth_dead { "auth_dead" } else { "fetch_failed" },
+        new_creds,
+        None,
+    )
 }
 
 /// 体验版（免费额度）是「按月下发」的：每月 1 日发放，次月 1 日 00:00（UTC+8）失效。
@@ -925,9 +963,15 @@ fn fetch_account(state: &AppState, agent: &ureq::Agent, acct: &Value) -> Value {
     let (pkgs, balance, source, new_creds, diag) = fetch_credits_once(state, agent, &aid, &creds);
     // new_creds 已由 refresh_token_once_locked 内部落库（H-1），此处无须再 save
     if pkgs.is_empty() && balance.is_none() {
+        // issue #298 P1-1：失败文案按错误类型细分——凭证级刷新被拒不叫「接口/网络」
+        let message = if source == "auth_dead" {
+            "凭证可能已失效（刷新被上游拒绝），请重新登录"
+        } else {
+            "积分查询失败（接口/网络）"
+        };
         return json!({
             "user_id": aid, "name": name, "ok": false,
-            "message": "积分查询失败（接口/网络）", "balance": Value::Null,
+            "message": message, "balance": Value::Null,
             "packages": [], "source": source,
         });
     }

@@ -50,7 +50,6 @@ export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
   'buddy-ai': 'buddyai-overview',
 };
 
-
 export interface AccountView {
   user_id: string;
   name: string;
@@ -208,6 +207,10 @@ export interface Settings {
   retry: number;
   notify: string;
   trae_cn_path: string | null;
+  /** Trae cloud_agent 通道 BASE_KEY 手动录入（issue #277；优先级 手动 > 环境变量 > 落盘槽） */
+  trae_agent_base_key: string | null;
+  /** issue #277：探针验证通过后持久化的 BASE_KEY 槽（后端写入；优先级低于手动录入/环境变量） */
+  trae_agent_base_key_auto: string | null;
   doubao_path: string | null;
   /** 豆包会话续期保活端点（null = 用 doubao.com 首页滑动续期） */
   doubao_renew_url: string | null;
@@ -285,13 +288,13 @@ export interface Settings {
    * 系统设置-应用显示面板勾选后生效
    */
   codearts_visible: boolean;
-  /** buddy-ai 每日活跃打卡调度开关（默认关，国际档显式开启制） */
+  /** buddy-ai 每日签到调度开关（默认关，国际档显式开启制） */
   buddy_ai_checkin_enabled: boolean;
-  /** buddy-ai 打卡调度时刻 HH:MM（默认 09:20） */
+  /** buddy-ai 签到调度时刻 HH:MM（默认 09:20） */
   buddy_ai_checkin_hhmm: string;
-  /** buddy-ai 每日打卡随机时刻开关（默认关 = 固定时刻调度） */
+  /** buddy-ai 每日签到随机时刻开关（默认关 = 固定时刻调度） */
   buddy_ai_checkin_random: boolean;
-  /** buddy-ai 打卡多账号间隔秒（默认 3，0 = 关闭） */
+  /** buddy-ai 签到多账号间隔秒（默认 3，0 = 关闭） */
   buddy_ai_checkin_gap_secs: number | null;
   /** buddy-ai 凭证兜底续期调度开关（默认开，lazy 48h——AT 到期前 48h 内才真正刷新） */
   buddy_ai_renew_enabled: boolean;
@@ -929,6 +932,8 @@ export interface ApiKeyEntry {
   dedicated_account: string;
   /** 资源池绑定（issue #25）："" = 跟随全局调度 | "trae" | "buddy" | "qoder" */
   bind_pool: string;
+  /** 只调度所选池（默认 false = 优先走所选池，异常可回退）；仅 bind_pool 非空时有意义（后端恒写） */
+  bind_pool_strict: boolean;
   /** 共享分组 id 白名单（shg_ 前缀）；空 = 不通过该维度限制。运行时实时展开并入
    * 白名单，与 allowed_tags 同时勾选时取交集（D5） */
   allowed_groups?: string[];
@@ -985,7 +990,7 @@ export interface BuddyAiAccountView {
   auth_saved_at: number | null;
   needs_relogin: boolean;
   relogin_reason: string;
-  /** 启停（P3）：true = 已停用——不参与打卡花名册与网关取号 */
+  /** 启停（P3）：true = 已停用——不参与签到花名册与网关取号 */
   disabled: boolean;
   /** 积分包明细（P9：get-user-resource Accounts[] 分包解析；null = 未取数） */
   credits_packages: Array<{

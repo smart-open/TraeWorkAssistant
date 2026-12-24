@@ -537,8 +537,11 @@ pub fn workbuddy_refresh_token(
 
     // 惰性续期门（force=false 时生效）：判定抽为纯函数 lazy_renew_skippable。
     // expires_at 缺失时放行（无法判定就续一次，顺带拿到准确的 expiresIn）。
+    // issue #298 P3 探活旁路：近期（6h 内）观测到 401 的账号不受惰性门限制——
+    // AT 剩余有效期再充足也可能是已被上游吊销的旧 token，强制真发一次刷新探活
     if !force.unwrap_or(false)
         && lazy_renew_skippable(acct.access_token_expires_at, chrono::Utc::now().timestamp())
+        && !crate::tasks::wb_common::recent_wb_401(&acct.id)
     {
         let remaining = acct.access_token_expires_at.unwrap_or_default() - chrono::Utc::now().timestamp();
         return Err(format!(
@@ -683,6 +686,8 @@ pub fn workbuddy_refresh_token(
         }
     }
     fs_utils::app_log(&state.data_dir, &format!("WorkBuddy 凭证续期成功: {}", acct.id));
+    // issue #298 P3：续期成功 = 凭证可用性重新建立，清除近期 401 可疑标记
+    crate::tasks::wb_common::clear_wb_401(&acct.id);
     Ok("凭证已续期".into())
 }
 
@@ -947,8 +952,9 @@ pub fn workbuddy_accounts_import(state: &AppState, payload: serde_json::Value) -
 /// 请求上游时必须用后者；用池键会被 APISIX 判 invalid_token（目录接口 401）。
 /// 缺 uid 的旧条目返回 None，调用侧退回原值。
 pub(crate) fn wb_upstream_uid_of(data_dir: &std::path::Path, pool_key: &str) -> Option<String> {
-    // 直读 wb_accounts 表（不经 AppState）：调用方 cmd / 调度器两条路径都只有
-    // data_dir/state，避免为此把 AppState 穿透进 wb_catalog_sync_impl
+    // 直读 wb_accounts 表（不经 AppState）：调用方（手动命令/调度器/CLI）在进入
+    // wb_catalog_sync_impl 前已各自持有 AppState，impl 内逐账号反查走 data_dir
+    // 直读即可，无需再穿透 state（池数据以库为准，循环中途的删除/变更自然生效）
     let pool: WbPool =
         serde_json::from_value(crate::store::docs::wb_pool_load(&crate::store::db(data_dir)))
             .unwrap_or_default();

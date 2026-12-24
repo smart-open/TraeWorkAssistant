@@ -3,7 +3,7 @@ import { Modal } from '../../components/ui';
 
 /**
  * BuddyAI 使用帮助弹框（对齐国内 BuddyHelpModal 形态；内容为国际版口径——
- * 打卡为每日活跃打卡 ACP 链、无切换/快照/CLI 桥体系）。
+ * 签到为每日签到（Daily check-in 领取 + 回落活跃链）、无切换/快照/CLI 桥体系）。
  */
 export function BuddyAiHelpModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   return (
@@ -56,14 +56,15 @@ export function BuddyAiHelpModal({ open, onClose }: { open: boolean; onClose: ()
 
         <section className="rounded-lg border border-slate-200 p-3 dark:border-zinc-700">
           <h3 className="mb-1 flex items-center gap-1.5 font-semibold">
-            <CalendarCheck2 size={15} className="text-amber-500" /> 每日活跃打卡
+            <CalendarCheck2 size={15} className="text-amber-500" /> 每日签到
           </h3>
           <p className="text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
-            国际版为「每日活跃打卡」：网页会话 + 沙箱跑完一轮指定模型的 agent
-            对话，服务端在会话完成后自动入账 30/50 积分（按套餐定档，客户端不选档）。支持每日定时与手动触发，成功才落幂等戳——失败不占位，下轮巡检自动重试。
+            每日签到：自动领取 Daily check-in 每日奖励（领取即到账，按套餐 30/50
+            定档）；探测失败或活动未开放时回落「网页会话 + 沙箱跑完一轮指定模型的 agent
+            对话」保活跃。支持每日定时与手动触发，成功才落幂等戳——失败不占位，下轮巡检自动重试。
           </p>
           <p className="mt-1 text-xs font-medium text-amber-600 dark:text-amber-400">
-            ⚠ 免费模型钉 deepseek-v4.1-flash 且打卡链路必发 set_model——请勿改动，改用计费模型会扣积分。
+            ⚠ 免费模型钉 deepseek-v4.1-flash 且签到回落链路必发 set_model——请勿改动，改用计费模型会扣积分。
           </p>
         </section>
 
@@ -92,7 +93,7 @@ export function BuddyAiHelpModal({ open, onClose }: { open: boolean; onClose: ()
             <RefreshCw size={15} className="text-amber-500" /> 启停与批量操作
           </h3>
           <p className="text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
-            账号是否参与打卡花名册与网关取号由「资源调度」页账号池勾选控制（停用不影响凭证存储）；勾选多行可「批量移除」（逐项容错，失败项可重试）；「导出账号」默认脱敏，附带凭证副本需强确认——导出文件等同密码。
+            账号是否参与签到花名册与网关取号由「资源调度」页账号池勾选控制（停用不影响凭证存储）；勾选多行可「批量移除」（逐项容错，失败项可重试）；「导出账号」默认脱敏，附带凭证副本需强确认——导出文件等同密码。
           </p>
         </section>
 

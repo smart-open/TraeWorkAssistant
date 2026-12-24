@@ -759,6 +759,9 @@ fn process_account(state: &AppState, agent: &ureq::Agent, acct: &Value, opts: &C
         match new {
             Some(new) => {
                 sync_pool_expiry(state, &aid, &new);
+                // 审查修复（2026-12-24 B）：刷新成功即凭证自愈，清除近期 401 探活标记
+                //（键空间 = wb_accounts.id，与 note_wb_401 / 其他 clear_wb_401 清写点一致）
+                wb_common::clear_wb_401(&aid);
                 headers = wb_common::build_auth_headers(&new, false);
                 let r = checkin_do(agent, &headers, &urls);
                 kind = r.0;
@@ -1004,6 +1007,10 @@ where
         let (new, fail_reason, fail_detail) = wb_common::refresh_token_once_locked(state, agent, acct_id, creds);
         if let Some(new) = new {
             sync_pool_expiry(state, acct_id, &new);
+            // 审查修复（2026-12-24 B）：成长链刷新成功同样清除近期 401 探活标记
+            //（键空间 = wb_accounts.id；重试语义不变——若新凭证重试仍 401，
+            // 下方按需 mark_needs_relogin，不受标记清除影响）
+            wb_common::clear_wb_401(acct_id);
             let h2 = wb_common::build_auth_headers(&new, false);
             let (kind2, msg2) = f(&h2);
             // 二次失败处理（审查 P1-4）：刷新成功但新凭证仍 401 → 凭证实际已失效，
@@ -1566,6 +1573,16 @@ pub fn run_renew_only(state: &AppState, lazy_hours: i64) -> Value {
         let (creds, refreshed, note) = wb_common::ensure_fresh(state, &agent, acct, lazy_hours);
         if refreshed {
             sync_pool_expiry(state, &aid, &creds);
+        }
+        // issue #298 P1-2：凭证已过期且无 refreshToken = 永久不可自愈态（ensure_fresh
+        // 内无法判断「过期」与本次调用 lazy 语义解耦，由调用方置位）——对齐签到链
+        // NoRefreshToken 口径，落 needs_relogin 让看板徽标与网关取号剔除同步生效
+        if note == "expired_needs_relogin" {
+            wb_common::mark_needs_relogin(
+                state,
+                &aid,
+                "凭证已过期且无 refreshToken（不可自愈），需重新登录",
+            );
         }
         let mut item = json!({"user_id": aid, "refreshed": refreshed, "note": note});
         if creds.access_token.is_empty() && note != "vault_down" {

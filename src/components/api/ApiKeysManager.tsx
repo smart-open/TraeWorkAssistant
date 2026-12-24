@@ -95,12 +95,15 @@ export default function ApiKeysManager({
   const [listOrgPreviewTick, setListOrgPreviewTick] = useState(0);
   // issue #25 资源池绑定："" = 跟随全局调度 | "trae" | "buddy" | "buddy-ai" | "qoder"
   const [editBindPool, setEditBindPool] = useState('');
+  // 只调度所选池（默认 false = 优先走所选池，异常可回退）；仅绑定池时有意义
+  const [editBindStrict, setEditBindStrict] = useState(false);
   // issue #30：打开弹框时的原始白名单/专一值（未归一）。保存时若用户未改动勾选
   // （归一化后等价），写回原值——旧裸 uid 数据保持旧语义，避免「仅打开保存一次」
   // 就把 trae 侧从「不限」静默升级为「排除」（混合白名单零条目池 = 排除）
   const editOrigRef = useRef<{ allowed: string[]; dedicated: string }>({ allowed: [], dedicated: '' });
   // 新增 Key 时的资源池选择（issue #25）
   const [newBindPool, setNewBindPool] = useState('');
+  const [newBindStrict, setNewBindStrict] = useState(false);
   const [deleteForKey, setDeleteForKey] = useState<ApiKeyEntry | null>(null);
   // 子 Key 配置候选（五池上游账号；打开弹框时刷新）：
   // poolStatus = Trae 池（invoke pool_status），buddyPoolStatus = Buddy/WB 池，
@@ -191,9 +194,17 @@ export default function ApiKeysManager({
       toast('error', 'Key 值与现有条目重复');
       return;
     }
-    // 新增 Key 的资源池选择：选中池所属应用被隐藏时回落全局（新增不选隐藏池）
+    // 新增 Key 的资源池选择：选中池所属应用被隐藏时回落全局（新增不选隐藏池），
+    // 回落全局时 strict 一并强制 false（只调度所选池仅绑定池时有意义）
     const effNewBindPool =
       newBindPool === '' || isPoolVisible(settings, newBindPool) ? newBindPool : '';
+    // 审查修复：回落全局时同步清空选中池——UI 复选框勾选态与实际提交值联动，
+    // 避免静默回落全局后复选框仍显示勾选
+    if (effNewBindPool !== newBindPool) {
+      setNewBindPool('');
+      setNewBindStrict(false);
+    }
+    const effNewBindStrict = effNewBindPool !== '' && newBindStrict;
     const entry: ApiKeyEntry = {
       id: randomUuid(),
       name,
@@ -207,6 +218,7 @@ export default function ApiKeysManager({
       schedule_mode: 'expire_first',
       dedicated_account: '',
       bind_pool: effNewBindPool,
+      bind_pool_strict: effNewBindStrict,
       allowed_groups: [],
       allowed_tags: [],
       daily_stats: [],
@@ -217,6 +229,7 @@ export default function ApiKeysManager({
       setNewKeyName('');
       setNewKeyLimit(0);
       setNewBindPool('');
+      setNewBindStrict(false);
       generateKeyValue();
     }
   };
@@ -249,6 +262,7 @@ export default function ApiKeysManager({
     setEditMode(k.schedule_mode || 'expire_first');
     setEditDedicated(norm(k.dedicated_account || ''));
     setEditBindPool(k.bind_pool || '');
+    setEditBindStrict(!!k.bind_pool_strict);
     setEditGroups(new Set(k.allowed_groups ?? []));
     setEditTags(new Set(k.allowed_tags ?? []));
     // 共享分组/标签候选（全局一份；含各池成员计数）：审查 F3，失败时给出提示，不再静默吞掉
@@ -322,6 +336,7 @@ export default function ApiKeysManager({
             dedicated_account:
               editMode === 'dedicated' ? (dedicatedChanged ? editDedicated : editOrigRef.current.dedicated) : '',
             bind_pool: editBindPool,
+            bind_pool_strict: editBindPool !== '' && editBindStrict,
             allowed_groups: [...editGroups],
             allowed_tags: [...editTags],
           }
@@ -581,6 +596,8 @@ export default function ApiKeysManager({
   const switchBindPool = (p: string) => {
     if (p === editBindPool) return;
     setEditBindPool(p);
+    // 切回全局时 strict 失去意义，自动置 false（开关在全局态不可勾选）
+    if (p === '') setEditBindStrict(false);
     // 切换池清空已勾选账号与专一账号（uid 体系不同）
     setEditAllowed(new Set());
     setEditDedicated('');
@@ -624,7 +641,7 @@ export default function ApiKeysManager({
           <RefreshCw size={13} />
           重新生成
         </button>
-        <div className="w-32 shrink-0">
+        <div className="w-24 shrink-0">
           <label
             className="mb-1 block text-xs text-slate-500 dark:text-zinc-400"
             title="每日请求次数上限，0 = 不限"
@@ -641,18 +658,33 @@ export default function ApiKeysManager({
           />
         </div>
         <div className="shrink-0">
-          <label className="mb-1 block whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
-            资源池<span className="ml-1 font-normal text-slate-400">（优先走所选池）</span>
-          </label>
+          <div className="mb-1 flex items-center gap-1.5 whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
+            资源池
+            <label
+              className="flex items-center gap-1.5"
+              title={newBindPool === '' ? '全局调度无池绑定，此开关不可用' : '勾选后仅调度所选池，绑定池不可用即报错不回退'}
+            >
+              <input
+                type="checkbox"
+                className="accent-indigo-500"
+                checked={newBindPool !== '' && newBindStrict}
+                disabled={newBindPool === ''}
+                onChange={(e) => setNewBindStrict(e.target.checked)}
+              />
+              <span className={newBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
+                只调度所选池（默认优先走所选池）
+              </span>
+            </label>
+          </div>
           <div className="flex gap-1">
             {[
-              { key: '', label: '全局', title: '不绑定，按系统策略选池' },
-              { key: 'trae', label: 'Trae', title: '优先走 Trae，异常可回退' },
-              { key: 'buddy', label: 'Buddy', title: '优先走 Buddy，异常可回退' },
-              { key: 'buddy-ai', label: 'BuddyAI', title: '优先走 BuddyAI 国际池，异常可回退' },
-              { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退' },
-              { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退' },
-              { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退' },
+              { key: '', label: '全局', title: '不绑定，按系统策略选池', strictTitle: '' },
+              { key: 'trae', label: 'Trae', title: '优先走 Trae，异常可回退', strictTitle: '仅调度 Trae 池，不可回退' },
+              { key: 'buddy', label: 'Buddy', title: '优先走 Buddy，异常可回退', strictTitle: '仅调度 Buddy 池，不可回退' },
+              { key: 'buddy-ai', label: 'BuddyAI', title: '优先走 BuddyAI 国际池，异常可回退', strictTitle: '仅调度 BuddyAI 国际池，不可回退' },
+              { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退', strictTitle: '仅调度 Qoder 池，不可回退' },
+              { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退', strictTitle: '仅调度 CodeArts 池，不可回退' },
+              { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退', strictTitle: '仅调度自定义上游组，不可回退' },
               // 应用显隐联动：新增 Key 不提供隐藏应用的池选项
             ].filter((p) => p.key === '' || isPoolVisible(settings, p.key)).map((p) => (
               <button
@@ -662,8 +694,16 @@ export default function ApiKeysManager({
                     ? 'border-indigo-400 bg-indigo-50 text-indigo-600 dark:border-indigo-500 dark:bg-indigo-500/10 dark:text-indigo-300'
                     : 'border-slate-200 text-slate-500 hover:border-slate-300 dark:border-zinc-700 dark:text-zinc-400'
                 }`}
-                onClick={() => setNewBindPool(p.key)}
-                title={p.title}
+                onClick={() => {
+                  setNewBindPool(p.key);
+                  // 审查修复：切回「全局」时同步复位 strict 勾选（与编辑弹框
+                  // switchBindPool 切全局显式复位的策略一致），避免「全局→池」
+                  // 往返后勾选静默复活
+                  if (p.key === '') setNewBindStrict(false);
+                }}
+                // 审查修复：title 反映「只调度所选池」开关语义——勾选 strict 时按
+                // 仅调度所选池口径展示，未勾选时保持优先回退口径
+                title={newBindStrict && p.strictTitle ? p.strictTitle : p.title}
               >
                 {p.label}
               </button>
@@ -796,6 +836,10 @@ export default function ApiKeysManager({
                         >
                           <Badge tone="amber">模型已全停用</Badge>
                         </span>
+                      )}
+                      {/* 只调度所选池徽标：绑定池 + strict，提示该 Key 不跨池回退 */}
+                      {k.bind_pool !== '' && k.bind_pool_strict && (
+                        <Badge tone="red" className="ml-1" title="只调度所选池：绑定池不可用即报错，不跨池回退">仅此池</Badge>
                       )}
                       {/* §5.3 保存后校验提示：绑定 Qoder 池但上游未启用 → 警告徽标 */}
                       {k.bind_pool === 'qoder' && qoderEnabled === false && (
@@ -945,6 +989,22 @@ export default function ApiKeysManager({
                 </button>
               ))}
             </div>
+            {/* 只调度所选池（默认优先走所选池）：仅绑定池时可勾选，跟随全局调度禁用 */}
+            <label
+              className="mt-2 flex items-center gap-1.5 text-xs"
+              title={editBindPool === '' ? '跟随全局调度，无池绑定，此开关不可用' : '勾选后仅调度所选池，绑定池不可用即报错不回退'}
+            >
+              <input
+                type="checkbox"
+                className="accent-indigo-500"
+                checked={editBindPool !== '' && editBindStrict}
+                disabled={editBindPool === ''}
+                onChange={(e) => setEditBindStrict(e.target.checked)}
+              />
+              <span className={editBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
+                只调度所选池（默认优先走所选池）
+              </span>
+            </label>
             {/* §5.3：绑定 Qoder 池但上游未启用 → 弹框内即时提示 */}
             {editBindPool === 'qoder' && qoderEnabled === false && (
               <p className="mt-1.5 text-xs text-amber-500">

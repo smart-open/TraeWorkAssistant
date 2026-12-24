@@ -10,7 +10,7 @@ import { useAppStore } from '../../store';
  *
  * Docker 适配（移植自 main）：桌面客户端路径配置（workbuddy_ai / codebuddy_ai 自动
  * 检测与人工指定，api.env.locate）为桌面专属，整块裁剪——Docker 部署无本机客户端。
- * 保留任务配置（JWT Token 定时续期 / 每日自动打卡 / 积分数据同步，开关 + 每日时刻
+ * 保留任务配置（JWT Token 定时续期 / 每日自动签到 / 积分数据同步，开关 + 每日时刻
  * 均可在本页修改）。应用入口可见性统一收敛到「系统设置 → 应用显示」，本页不再重复；
  * 模型目录开关归「资源调度」页。
  */
@@ -36,11 +36,11 @@ function TaskRow({
   desc: string;
   form: TaskForm;
   onChange: (f: TaskForm) => void;
-  /** 显示「随机签到」勾选框（仅每日打卡卡）：开启后每天为每账号规划随机时刻 */
+  /** 显示「随机签到」勾选框（仅每日签到卡）：开启后每天为每账号规划随机时刻 */
   showRandom?: boolean;
   /** 时刻输入 aria-label（读屏语义；不传回落 `${title}时刻`） */
   timeAriaLabel?: string;
-  /** 开关关闭时的禁用提示语（打卡卡默认「签到已停用…」；续期行语义不同需覆写） */
+  /** 开关关闭时的禁用提示语（签到卡默认「签到已停用…」；续期行语义不同需覆写） */
   disabledHint?: string;
 }) {
   return (
@@ -97,6 +97,8 @@ export default function BuddyAiSettings() {
   const pushToast = useAppStore((s) => s.pushToast);
   const settings = useAppStore((s) => s.settings);
   const refreshSettings = useAppStore((s) => s.refreshSettings);
+  // 审查修复（B2）：走 store.saveSettings 复用 settingsLoaded 守卫（同 BuddyAiCheckin）
+  const saveSettings = useAppStore((s) => s.saveSettings);
 
   // 任务表单（开关 + 时刻；存 app Settings，随「保存配置」统一提交）
   const [renewForm, setRenewForm] = useState<TaskForm>({ enabled: true, hhmm: '10:35' });
@@ -136,7 +138,7 @@ export default function BuddyAiSettings() {
     const nextForm = { ...creditsForm, hours, days };
     setCreditsForm(nextForm);
     try {
-      await api.misc.settingsSet({
+      await saveSettings({
         buddy_ai_renew_enabled: renewForm.enabled,
         buddy_ai_renew_hhmm: renewForm.hhmm || '10:35',
         buddy_ai_checkin_enabled: checkinForm.enabled,
@@ -161,7 +163,7 @@ export default function BuddyAiSettings() {
     <div className="animate-fade-in">
       <PageHeader
         title="BuddyAI · 环境配置"
-        desc="BuddyAI 定时任务配置（打卡 / 续期 / 积分同步 / 目录同步）"
+        desc="BuddyAI 定时任务配置（签到 / 续期 / 积分同步 / 目录同步）"
         actions={
           <button className="btn-outline" onClick={() => void save()} disabled={saving || !settings}>
             {saving ? <Spinner /> : <Save size={15} />} 保存配置
@@ -185,8 +187,8 @@ export default function BuddyAiSettings() {
               disabledHint="续期任务已停用，启用后可编辑"
             />
             <TaskRow
-              title="每日自动打卡"
-              desc="网页会话 + 沙箱跑一轮对话，服务端自动入账 30/50 积分（按套餐定档）；幂等跳过当日已完成账号；间隔等细项在「活跃打卡」页配置。"
+              title="每日自动签到"
+              desc="自动领取 Daily check-in 每日奖励（上游改版后领取即到账），探测失败时回落网页会话保活跃；幂等跳过当日已完成账号；间隔等细项在「每日签到」页配置。"
               form={checkinForm}
               onChange={setCheckinForm}
               showRandom

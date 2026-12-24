@@ -498,7 +498,7 @@ export default function BuddyAiApiService() {
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-zinc-400">
           <span>
-            buddy-ai 积分：打卡 / 套餐获取，各模型按目录积分倍率消耗（免费模型 x0.00 不扣分）；国际档请求由
+            buddy-ai 积分：签到 / 套餐获取，各模型按目录积分倍率消耗（免费模型 x0.00 不扣分）；国际档请求由
             buddy-ai 独立池服务，轮换消耗各账号积分（粘性会话 / 模型级冷却同现有实现）。
           </span>
           <span className="ml-auto">

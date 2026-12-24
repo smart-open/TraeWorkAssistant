@@ -592,6 +592,15 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
                 as std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>)
         },
         fallback_log_at: Mutex::new(std::collections::HashMap::new()),
+        // issue #298 P2：WB 网关 401 升级置位回调——同账号连续 401 且同池交叉判定
+        // 命中时落库 needs_relogin（AppState 可直接克隆进闭包，无需 AppHandle 中转）
+        wb_mark_needs_relogin: {
+            let st = state.clone();
+            Some(std::sync::Arc::new(move |acct_id: &str, reason: &str| {
+                crate::tasks::wb_common::mark_needs_relogin(&st, acct_id, reason);
+            })
+                as std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>)
+        },
     });
 
     // per-pool 三参数热应用（F-76②/F-77 拆分版）：账号并发上限 / 池粘性 TTL /

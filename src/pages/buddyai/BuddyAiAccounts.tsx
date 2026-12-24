@@ -32,7 +32,7 @@ import type { BuddyAiAccountView, GroupView, TagView, WbCheckinRecord, WbOauthDo
  *
  * 列对齐：账号（昵称+uid）/ 分组（共享分组下拉）/ 备注 / 积分 / TOKEN 到期 /
  * 凭证状态 / 操作（切换·保存·续期·编辑·删除）+ 批量勾选移除。
- * 国际不适用项（不展示）：每日目标 / 休假锁单 / 签到策略（intl 打卡为 ACP 链，
+ * 国际不适用项（不展示）：每日目标 / 休假锁单 / 签到策略（intl 签到为 ACP 链，
  * 无 UI 签到通道与签到点概念）。
  *
  * §3.4 隔离清单：本页所有命令走 buddy_ai_* 独立池；OAuth 事件前缀 buddy-ai-oauth-*。
@@ -95,7 +95,7 @@ export default function BuddyAiAccounts() {
   const [tagEditTarget, setTagEditTarget] = useState<BuddyAiAccountView | null>(null);
   // 积分包明细弹窗（对齐国内「积分包」列内弹窗；数据源 credits_packages 池快照）
   const [pkgTarget, setPkgTarget] = useState<BuddyAiAccountView | null>(null);
-  // 今日打卡状态（打卡状态列；对齐国内「今日已打」徽标列）
+  // 今日签到状态（签到状态列；对齐国内「今日已签」徽标列）
   const [todayStatus, setTodayStatus] = useState<Map<string, WbCheckinRecord>>(new Map());
   // 分组过滤 chips + 客户端分页（对齐国内 BuddyAccounts：chips 单选筛选，表尾 grid-cols-2 分页）
   const [chipFilter, setChipFilter] = useState('');
@@ -121,7 +121,7 @@ export default function BuddyAiAccounts() {
       ]);
       setAccounts(accs);
       setGroups(gs);
-      // 打卡状态列（对齐国内「今日已打」）：records.user_id = 池账号 id
+      // 签到状态列（对齐国内「今日已签」）：records.user_id = 池账号 id
       const today = new Date();
       const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
       const m = new Map<string, WbCheckinRecord>();
@@ -693,10 +693,10 @@ export default function BuddyAiAccounts() {
                     {(() => {
                       const rec = todayStatus.get(a.id);
                       if (rec?.status === 'success')
-                        return <Badge tone="green" title={rec.message}>已打{rec.reward != null ? ` +${rec.reward}` : ''}</Badge>;
-                      if (rec?.status === 'already') return <Badge tone="blue" title={rec.message}>已打（本轮已打）</Badge>;
-                      if (rec?.status === 'fail') return <Badge tone="red" title={rec.message}>打卡失败</Badge>;
-                      return <Badge tone="slate">未打</Badge>;
+                        return <Badge tone="green" title={rec.message}>已签{rec.reward != null ? ` +${rec.reward}` : ''}</Badge>;
+                      if (rec?.status === 'already') return <Badge tone="blue" title={rec.message}>已签（本轮已签）</Badge>;
+                      if (rec?.status === 'fail') return <Badge tone="red" title={rec.message}>签到失败</Badge>;
+                      return <Badge tone="slate">未签</Badge>;
                     })()}
                   </td>
                   <td className="px-4 py-3">
@@ -824,7 +824,7 @@ export default function BuddyAiAccounts() {
             </div>
             <div>
               <label className="label">备注</label>
-              <input className="input" value={editNote} onChange={(e) => setEditNote(e.target.value)} placeholder="如：主力打卡号" />
+              <input className="input" value={editNote} onChange={(e) => setEditNote(e.target.value)} placeholder="如：主力签到号" />
             </div>
             <div className="flex justify-end gap-2 pt-1">
               <button className="btn-secondary" disabled={editBusy} onClick={() => setEditTarget(null)}>

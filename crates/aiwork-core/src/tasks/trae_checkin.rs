@@ -110,6 +110,8 @@ fn http_post(
         }
         Err(ureq::Error::Status(code, resp)) => {
             let raw = resp.into_string().unwrap_or_default();
+            // 需求（2026-12-24）：非正确处理返回的响应详细信息落 app.log
+            crate::fs_utils::log_upstream_response_detail(&format!("trae_checkin POST {url}"), code, &raw);
             let parsed = serde_json::from_str(&raw).ok();
             (code as i32, parsed, raw)
         }

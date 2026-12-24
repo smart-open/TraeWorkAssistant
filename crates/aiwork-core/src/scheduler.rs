@@ -22,7 +22,7 @@
 //!
 //! ## Buddy 国际版任务（移植 main f5f2cd3..61cc245）
 //!
-//! - `buddy-ai-checkin`（09:20，默认关）：每日活跃打卡轮次（settings.buddy_ai_checkin_enabled）；
+//! - `buddy-ai-checkin`（09:20，默认关）：每日签到轮次（settings.buddy_ai_checkin_enabled）；
 //! - `buddy-ai-renew`（10:35，默认开）：凭证兜底续期（lazy 48h）；
 //! - `buddy-ai-credits-sync`（23:45，默认 daily）：积分数据同步，五模式 settings 驱动
 //!   （off/hourly/every_hours/every_days/daily，新增 SchedPlan::EveryDays 档；docker
@@ -105,9 +105,11 @@ const TASKS: &[SchedTask] = &[
     // 负责压缩历史行体积
     SchedTask { key: "qoder-sessions-compact", name: "Qoder 会话流水定时合并", hhmm: "04:30" },
     // ── Buddy 国际版四任务（移植 main f5f2cd3..61cc245）────────────────────────
-    // Buddy 国际版每日活跃打卡：网页会话 + 沙箱 ACP 六步链跑完一轮 → 服务端自动
-    // 入账积分（无 claim 端点）；开关独立（buddy_ai_checkin_enabled，默认关）
-    SchedTask { key: "buddy-ai-checkin", name: "Buddy 国际版每日活跃打卡", hhmm: "09:20" },
+    // Buddy 国际版每日签到（04d56f1b 用户口径改名）：主路径「活动探测 →
+    // Daily check-in 领取」秒级完成，探测失败/活动未开放时回落网页会话 + 沙箱
+    // ACP 六步链跑完一轮 → 服务端自动入账积分（无 claim 端点）；开关独立
+    //（buddy_ai_checkin_enabled，默认关）
+    SchedTask { key: "buddy-ai-checkin", name: "Buddy 国际版每日签到", hhmm: "09:20" },
     // Buddy 国际版凭证兜底续期（对齐国内 wb-renew）：lazy 48h——AT 到期前 48h 内
     // 才真正刷新；开关独立（buddy_ai_renew_enabled，默认开）
     SchedTask { key: "buddy-ai-renew", name: "Buddy 国际版凭证兜底续期", hhmm: "10:35" },
@@ -437,7 +439,7 @@ fn tick(st: &AppState) {
         };
         match outcome {
             Ok(v) => {
-                let summary = summarize(&v, t.key);
+                let summary = summarize(&v);
                 // skipped_busy（移植 main 审查修复：qoder-checkin 轮次锁被 UI 路径持有的
                 // 幂等跳过）与 skipped_empty_pool（移植 main 审查 #15：buddy-ai 空池空轮）
                 // 均不 mark_run——跳过≠完成，mark_run 会固化「当日已跑」关闭当日重试链，
@@ -450,7 +452,7 @@ fn tick(st: &AppState) {
                 // 落日志——有意取舍（定调）：这类任务无奖励属性、空池空转无收益，
                 // mark_run 关闭当日重复触发可防空转；当日新增账号次日生效可接受
                 //（需即刻巡检可手动触发）。奖励型签到任务豁免（漏跑=丢收益）：
-                // buddy-ai 每日活跃打卡、trae/wb/qoder 每日签到空池改打
+                // buddy-ai 每日签到、trae/wb/qoder 每日签到空池改打
                 // skipped_empty_pool，当日导入账号后下一 tick 正常补打。新增空池
                 // 任务若同属「漏跑=丢收益」语义，须同款豁免
                 if v.get("skipped_busy").is_some() {
@@ -515,6 +517,19 @@ fn tick(st: &AppState) {
                 }
             }
             Err(summary) => {
+                // 四审修复（2026-12-24，M1，镜像 main）：当日首败去重——在 mark_fail
+                // 覆盖前读旧值：上次失败不在今天 → 今天首次失败。只有当日首败才推送
+                // 渠道通知，30 分钟冷却后的重试失败只落日志，避免全天故障时单任务
+                // 刷 ~30 条通知（Server酱免费档每日仅 5 条）。顶部快照 state 对本
+                // key 而言是 mark_fail 前的最新值（同 key 每 tick 至多执行一次）
+                let first_fail_today = match last_fail_ts(&state, t.key) {
+                    None => true,
+                    Some(ts) => {
+                        let prev_date = chrono::DateTime::from_timestamp_millis(ts)
+                            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string());
+                        prev_date.as_deref() != Some(today.as_str())
+                    }
+                };
                 mark_fail(st, t.key, &summary);
                 // 退避窗口按实际分钟数展示（连续失败 30→60→120 分钟封顶；
                 // 随机签到模式固定 30 分钟不指数化，见 fail_cooldown_ms）；
@@ -529,7 +544,7 @@ fn tick(st: &AppState) {
                     ),
                 );
                 // T11：任务失败推送（全部任务；通知内部再按总开关静默）——send_bg 防 HTTP 阻塞 tick
-                if notify_cfg.on_task_failed {
+                if first_fail_today && notify_cfg.on_task_failed {
                     crate::notify::send_bg(st, format!("{}失败", t.name), summary.clone(), "task_failed");
                 }
             }
@@ -1236,35 +1251,14 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
         }
         // WorkBuddy token 兜底续期：与 `--task-run wb-renew` 同款（lazy 24h）
         "wb-renew" => Ok(crate::tasks::wb_checkin::run_renew_only(st, 24)),
-        // Buddy 国际版每日活跃打卡（移植 main）：抢轮次锁与 UI 路径互斥。
+        // Buddy 国际版每日签到（移植 main）：抢轮次锁与 UI 路径互斥。
         // T7/BL-5 定调（移植 main）：buddy-ai 凭证失效可经网关 401 自愈/续期轮换
         // 新值，无永久剔除——retryable = failed 全量，返 Err 交 30 分钟冷却重试。
         // 审查修复（第二轮，永久失败门限）：连续 N 次全轮失败时当日暂停自动重试与
         // 失败通知——失效凭证（封禁/会话失效/refresh 永久拒绝）触发的整轮失败本
         // 不可自愈，全天 30min 冷却 + 每日首败通知是纯噪声；达门限后改返 Ok + 跳过
-        // 直至次日或用户手动重试（手动 UI 打卡会清零）。跨日重置
+        // 直至次日或用户手动重试（手动 UI 签到会清零）。跨日重置
         "buddy-ai-checkin" => {
-            const FAIL_STREAK_CAP: i64 = 3;
-            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let fail_v: serde_json::Value = crate::store::db(&st.data_dir).kv_get("buddy_ai_checkin_fail_streak");
-            let streak = if fail_v.get("date").and_then(Value::as_str) == Some(today.as_str()) {
-                fail_v.get("streak").and_then(Value::as_i64).unwrap_or(0)
-            } else {
-                0
-            };
-            if streak >= FAIL_STREAK_CAP {
-                fs_utils::app_log(
-                    &st.data_dir,
-                    &format!(
-                        "buddy-ai: 连续 {streak} 次打卡失败，今日暂停自动重试（多为凭证失效，请到 BuddyAI 账号页重新授权或续期；手动打卡一次可清零）"
-                    ),
-                );
-                return Ok(json!({
-                    "ok": true,
-                    "skipped": format!("连续 {streak} 次打卡失败，今日暂停自动重试"),
-                    "skipped_fail_streak": true,
-                }));
-            }
             // 随机签到模式（tasks/random_checkin.rs）：按「已到期 && 今日未终态」过滤
             // 账号（先于轮次锁，无到期账号不占锁、不空转）
             let mut uids_filter: Option<Vec<String>> = None;
@@ -1307,8 +1301,34 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
             let Ok(_round) = crate::commands::workbuddy::try_acquire_buddy_ai_round() else {
                 // skipped_busy：抢不到轮次锁（UI 路径在跑）= 幂等跳过而非失败（对齐
                 // wb-checkin/qoder-checkin）——返 Err 会触发当日首败误报通知
-                return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 打卡任务在执行中，本轮跳过", "skipped_busy": true }));
+                return Ok(json!({ "ok": true, "skipped": "已有 buddy-ai 签到任务在执行中，本轮跳过", "skipped_busy": true }));
             };
+            // 审查修复（第6项，对齐 main）：连败门禁置于轮次锁之后——UI 轮正持锁时
+            // 先走 skipped_busy（不 mark_run，当日保留重试机会，UI 轮成功可清零连击）；
+            // 门禁命中返 skipped_fail_streak（不设 skipped_busy）→ 走 tick 通用 mark_run
+            // 分支记「今日已处理」终止当日重试链——与 skipped_busy「不 mark_run」意图
+            // 相反：此处正是要关闭当日重试（连击值在独立 kv，不受 mark_run 覆盖影响）
+            const FAIL_STREAK_CAP: i64 = 3;
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let fail_v: serde_json::Value = crate::store::db(&st.data_dir).kv_get("buddy_ai_checkin_fail_streak");
+            let streak = if fail_v.get("date").and_then(Value::as_str) == Some(today.as_str()) {
+                fail_v.get("streak").and_then(Value::as_i64).unwrap_or(0)
+            } else {
+                0
+            };
+            if streak >= FAIL_STREAK_CAP {
+                fs_utils::app_log(
+                    &st.data_dir,
+                    &format!(
+                        "buddy-ai: 连续 {streak} 次签到失败，今日暂停自动重试，次日自动恢复（多为凭证失效，请到 BuddyAI 账号页重新授权或续期）"
+                    ),
+                );
+                return Ok(json!({
+                    "ok": true,
+                    "skipped": format!("连续 {streak} 次签到失败，今日暂停自动重试"),
+                    "skipped_fail_streak": true,
+                }));
+            }
             let mut events: Vec<Value> = Vec::new();
             let mut done = crate::tasks::buddy_ai_checkin::run_checkin_round(st, uids_filter, &mut |ev| {
                 events.push(ev.clone())
@@ -1336,11 +1356,11 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                 );
             }
             if failed > 0 {
-                // 失败明细落 app_log（对齐 main 蓝本「定时打卡失败明细」格式）
+                // 失败明细落 app_log（对齐 main 蓝本「定时签到失败明细」格式）
                 fs_utils::app_log(
                     &st.data_dir,
                     &format!(
-                        "buddy-ai: 定时打卡失败明细——{}",
+                        "buddy-ai: 定时签到失败明细——{}",
                         events
                             .iter()
                             .filter(|e| e.get("status").and_then(Value::as_str) == Some("fail"))
@@ -1356,7 +1376,7 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                     ),
                 );
                 return Err(format!(
-                    "buddy-ai 打卡：{ok} 成功 / {already} 已完成 / {failed} 失败（稍后自动重试，streak={new_streak}）"
+                    "buddy-ai 签到：{ok} 成功 / {already} 已完成 / {failed} 失败（稍后自动重试，streak={new_streak}）"
                 ));
             }
             Ok(done)
@@ -1382,12 +1402,14 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
                 "usage": usage,
             }))
         }
-        // WorkBuddy 上游模型目录同步：取首个含凭证 WB 账号；无凭证账号静默跳过不计失败
+        // WorkBuddy 上游模型目录同步：wb_upstream_accounts 取一次共用（判空跳过 +
+        // impl 首账号→逐号顺延，对齐 main 蓝本）；无凭证账号静默跳过不计失败
         "wb-catalog-sync" => {
-            if crate::api_server::runtime::wb_upstream_accounts(st).is_empty() {
+            let accounts = crate::api_server::runtime::wb_upstream_accounts(st);
+            if accounts.is_empty() {
                 Ok(json!({ "ok": true, "skipped": "无可用 WB 账号凭证" }))
             } else {
-                crate::commands::api_server::wb_catalog_sync_impl(st)
+                crate::commands::api_server::wb_catalog_sync_impl(st, &accounts)
                     .map(|n| json!({ "ok": true, "models": n }))
             }
         }
@@ -1834,18 +1856,17 @@ fn write_entry(st: &AppState, key: &str, entry: Value) {
 }
 
 /// 结果 JSON → 单行摘要（含 summary 字段直接取用；签到轮次取 ok/already/failed
-/// 计数，buddy-ai 打卡用「已完成」措辞，其余截断展示；task_key 供轮次措辞分型）
-fn summarize(v: &Value, task_key: &str) -> String {
+/// 计数、各平台统一用「已签」措辞，其余截断展示）
+fn summarize(v: &Value) -> String {
     if let Some(s) = v.get("summary").and_then(Value::as_str) {
         return s.to_string();
     }
     if v.is_object() {
         let get = |k: &str| v.get(k).and_then(Value::as_i64);
         if let (Some(o), Some(a), Some(f)) = (get("ok"), get("already"), get("failed")) {
-            let already_word = if task_key == "buddy-ai-checkin" { "已完成" } else { "已签" };
             // 审查修复：skip（体验版未满足资格，issue #223）单列展示——否则
             // skip-only 轮次推送「成功 0，已签 0，失败 0」全 0 数字误导
-            let mut s = format!("成功 {o}，{already_word} {a}，失败 {f}");
+            let mut s = format!("成功 {o}，已签 {a}，失败 {f}");
             // 跳过合计（未满足资格 + 无签到任务，均为确定性跳过非失败，2774d48 口径）
             let sk = get("skipped_ineligible").unwrap_or(0) + get("skipped_empty_campaigns").unwrap_or(0);
             if sk > 0 {
@@ -2578,5 +2599,63 @@ mod sched_backoff_tests {
             assert!(v.get("skipped").and_then(Value::as_str).is_some(), "{key} 空池须带跳过原因");
             assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
         }
+    }
+
+    /// buddy-ai 连败门禁回归（四审 L1 补测）：当日 streak ≥3（FAIL_STREAK_CAP）
+    /// 时 run_task 在轮次锁后、签到轮前直接返 skipped_fail_streak（Ok 收场，
+    /// tick 走 mark_run 关日终止重试链）；streak=2（阈值下一格）门禁不触发，
+    /// 落到空池豁免 skipped_empty_pool——守住「门禁先于签到轮」与边界格
+    #[test]
+    fn buddy_ai_fail_streak_gate_skips_round() {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        // 阈值下一格（streak=2）：门禁不触发，空池豁免先行
+        let st = temp_state("buddy_gate_2");
+        let _ = crate::store::db(&st.data_dir).kv_set(
+            "buddy_ai_checkin_fail_streak",
+            &json!({ "streak": 2, "date": today }),
+        );
+        let v = run_task("buddy-ai-checkin", &st).expect("streak=2 应为 Ok");
+        assert_eq!(
+            v.get("skipped_fail_streak").and_then(Value::as_bool),
+            None,
+            "streak=2 不得触发门禁"
+        );
+        assert_eq!(
+            v.get("skipped_empty_pool").and_then(Value::as_bool),
+            Some(true),
+            "streak=2 且空池应走空池豁免（证明门禁未提前拦截）"
+        );
+        // 达阈值（streak=3）：门禁命中，当日暂停
+        let st = temp_state("buddy_gate_3");
+        let _ = crate::store::db(&st.data_dir).kv_set(
+            "buddy_ai_checkin_fail_streak",
+            &json!({ "streak": 3, "date": today }),
+        );
+        let v = run_task("buddy-ai-checkin", &st).expect("streak=3 应为 Ok 跳过");
+        assert_eq!(
+            v.get("skipped_fail_streak").and_then(Value::as_bool),
+            Some(true),
+            "streak=3 须打 skipped_fail_streak（tick 据 mark_run 关日）"
+        );
+        assert!(
+            v.get("skipped")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .contains("暂停"),
+            "跳过原因须说明当日暂停"
+        );
+        assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+        // 跨日重置：同一 kv 文档 date 写成昨日 → streak 归 0，门禁不再触发
+        let st = temp_state("buddy_gate_cross");
+        let _ = crate::store::db(&st.data_dir).kv_set(
+            "buddy_ai_checkin_fail_streak",
+            &json!({ "streak": 9, "date": "2026-01-01" }),
+        );
+        let v = run_task("buddy-ai-checkin", &st).expect("跨日 stale streak 应失效");
+        assert_eq!(
+            v.get("skipped_fail_streak").and_then(Value::as_bool),
+            None,
+            "date≠今日的 streak 不得触发门禁（次日自动恢复）"
+        );
     }
 }

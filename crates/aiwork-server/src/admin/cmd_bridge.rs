@@ -818,7 +818,7 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             workbuddy::buddy_ai_refresh_token(state, user_id).and_then(to_json)
         }
         "buddy_ai_checkin_start" => {
-            // 打卡轮次互斥 + 工作线程模式，立即返回；进度经 "buddy-ai-checkin-progress" NDJSON 广播
+            // 签到轮次互斥 + 工作线程模式，立即返回；进度经 "buddy-ai-checkin-progress" NDJSON 广播
             let events = admin.events.clone();
             let emit: workbuddy::BuddyAiCheckinEmitter =
                 Arc::new(move |name: &str, payload: serde_json::Value| {

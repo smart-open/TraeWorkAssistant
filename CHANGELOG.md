@@ -6,6 +6,30 @@
 
 ---
 
+## [1.7.8] · 2026-12-24 · 语义移植 main 96a8ffc5 => 208d0f59（Trae cloud_agent 通道 + 只调度所选池 + WB 401 治理 + BuddyAI 签到改名）
+
+> 跳过桌面/OS 专属项：NSIS 安装模板、switcher/profile 指纹表、Trae 客户端 harness.dll 扫描自动提取 BASE_KEY 与零积分探针（docker 版仅保留手动录入 + 环境变量来源）、桌面壳接线。
+
+### 新功能
+- **Trae cloud_agent 通道（#277 + PR #302/#303）**：新增 Trae `create_agent_task` 端点，明文/加密双模式自适应（加密被拒自动降级明文重发、坏 key 自愈）；BASE_KEY 瀑布解析（手动 > 环境变量 `TRAE_AGENT_BASE_KEY` > 落盘槽 > 进程缓存）；含 tool_call 分片合并、conversation_id 锚点、传输决策缓存、图片输入、mcp_tool 别名转发与 agent-v3 兼容。
+- **API Key 只调度所选池**：绑定池的 Key 可勾选 strict——候选序截断到绑定池、禁跨池回退、NoHealthy 归因绑定池；新增/编辑弹框支持勾选（全局态禁用、切池自动复位），列表行新增「仅此池」徽标。
+- **usage_history v2 双源分段（#296）**：v2 切换日期后按双数据源分段查询聚合，cursor 分页 + `primary_aggregation_id` 去重。
+- **上游异常响应详情日志**：新增响应体脱敏净化（掩码/单行化/截断）+ 统一落明细入口，WB chat/目录/对账、签到 claim、qoder/trae 异常响应可溯源。
+
+### 修复与加强
+- **WB 目录同步逐号顺延（#297）**：fetch 注入化 + 401/403 交叉置信回写 `needs_relogin`，跨档隔离。
+- **WB 401 治理（#298）**：401 探活表惰性门旁路；刷新失败分类（瞬态 vs 凭证拒绝）+ `auth_dead` 细分；网关连续 401 升级判定自动置位需重登；#299 content 归一化。
+- **BuddyAI 积分漏记修复**：积分快照 earned 改双源取大（余额差分与当日签到 reward 孰高），先消耗后到账不再漏记。
+- **「打卡」文案统一为「签到」**：调度任务名、通知、BuddyAI 页面/菜单/日历/帮助全链路，机制与数据不变。
+- **API 日志刷新链（#300）**：顶部「刷新」改全量刷新（选中日期被清理回退最新一天、全部清理清空搜索态），「最近请求」按当前筛选/页码重查。
+- **移植后全面审查（三路并行，1 Medium + 3 Low 全修）**：buddy-ai 连败门禁重排至轮次锁之后（对齐 main 第6项审查修复——UI 轮持锁时先 skipped_busy 保留当日重试机会，不再提前关日）；wb-catalog-sync 改 wb_upstream_accounts 单次取数共用（判空 + impl 同源，消除两次取数竞窗）；BASE_KEY_GUIDANCE 指引文案改 docker 口径（无本机客户端自动获取措辞）；bind_pool 注释补全 buddy-ai/codearts/custom 列。
+- **移植后全面审查·第二轮（安全/深审/回归四路，M×5 + Low×3 全修）**：图片通道 prescan 门控（纯文本请求跳过整包 JSON 解析与账号上传，热路径零开销）；Trae 单图下载补截止超时（慢滴服务端分块读，放弃该图降级占位）；usage_history v2 翻页耗尽/游标缺失置截断标志落日志、聚合去重预跳过节省明细预算、无缓存占位账号补可读 error；响应日志脱敏谓词补 authorization/session/cookie/sid_guard/ttwid/accesskey 前缀与 sk- 裸串；refresh_fail_detail 全路径过净化；key_masked 改字符切片防多字节 panic；调度 tick 失败通知当日首败去重（全天故障不再刷爆 Server酱 5 条/日额度）；连败门禁文案改「次日自动恢复」+ 补门禁回归单测（阈值两侧 + 跨日重置）；trae_agent 模块注释补 docker 现状标注；前端 BASE_KEY 说明补内置兜底指引、BuddyAI 两页设置保存改走 store.saveSettings（复用 settingsLoaded 守卫）、日限额输入框加宽。
+
+### 验证
+- `cargo test -p aiwork-core`（1361 通过 / 0 失败）/ `cargo check` 零警告 / `npx tsc --noEmit` 零错误 / `vitest` 95 用例全过。
+
+---
+
 ## [1.7.7] · 2026-12-22 · 语义移植 main 14b13249 => 96a8ffc5（思考链透传完善 + 安静 EOF 截断 + 模型冷却归因可观测 + WB 签到显式 permanent + 前端守卫补齐）
 
 > 跳过桌面/OS 专属项：Tauri 2.12.7 升级与 tao teardown 退出兜底（714f6487，桌面壳专属）。升版 3.9.14 不适用（本分支版本自管）。

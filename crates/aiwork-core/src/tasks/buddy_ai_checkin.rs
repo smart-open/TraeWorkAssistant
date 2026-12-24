@@ -484,16 +484,37 @@ fn checkin_claim(
     match resp {
         Ok(r) => {
             status = r.status();
-            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
-                v = parsed;
-                parsed_ok = true;
+            // 需求（2026-12-24）：响应不可解析时原体曾被整体丢弃（零痕迹），
+            // 先读原文再解析，失败详情经统一净化落 app.log。R3：读取失败同样
+            // 带标记落日志（折叠空串仍零痕迹）
+            let raw = r
+                .into_string()
+                .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(parsed) => {
+                    v = parsed;
+                    parsed_ok = true;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    crate::fs_utils::log_upstream_response_detail("buddy_ai_checkin", status, &raw);
+                }
+                Err(_) => {}
             }
         }
         Err(ureq::Error::Status(code, r)) => {
             status = code;
-            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
-                v = parsed;
-                parsed_ok = true;
+            let raw = r
+                .into_string()
+                .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(parsed) => {
+                    v = parsed;
+                    parsed_ok = true;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    crate::fs_utils::log_upstream_response_detail("buddy_ai_checkin", code, &raw);
+                }
+                Err(_) => {}
             }
         }
         Err(_) => {}
@@ -606,7 +627,7 @@ fn credits_writeback(
         info.expire_secs,
         Some(packages),
     ) {
-        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡积分回写失败 {acct_id}: {err}"));
+        crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 签到积分回写失败 {acct_id}: {err}"));
     }
     // 审查 #4：打卡到账同步拨进运行期网关 buddy_ai_pool（qoder/wb 先例）——
     // 键位口径：buddy-ai 网关装配以账号 id 充当条目 uid（审查 H2 复核）；
@@ -1182,7 +1203,7 @@ fn process_account(
                 if first_poll_err.is_none() {
                     crate::fs_utils::app_log(
                         &state.data_dir,
-                        &format!("buddy-ai: 打卡轮询异常（conv={conv_id}）：{e}"),
+                        &format!("buddy-ai: 签到轮询异常（conv={conv_id}）：{e}"),
                     );
                     first_poll_err = Some(e.clone());
                 }
@@ -1252,22 +1273,26 @@ fn process_account(
     // 池快照回写（after 口径；before/after 不可用时跳过不阻塞成功语义）
     credits_writeback(state, agent, base, token, uid, acct_id, shared, after.clone());
     let msg = match (claim_ok, gain) {
-        (true, Some(g)) => format!("活跃打卡完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
+        (true, Some(g)) => format!("签到完成，{}（积分 +{g:.0}：{:.0} → {:.0}）",
             claim_msg,
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
-        (true, None) => format!("活跃打卡完成，{claim_msg}"),
+        (true, None) => format!("签到完成，{claim_msg}"),
         // claim_ok=false 但 gain=Some：领取回执缺失但余额确实涨了（延迟到账已落地），
         // 按成功落戳，文案如实标注回执缺失
         (false, Some(g)) => format!(
-            "活跃打卡完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
+            "签到完成，积分 +{g:.0}（{:.0} → {:.0}）；签到回执未取得（{claim_msg}），按余额增长确认到账",
             before.as_ref().map(|b| b.total).unwrap_or(0.0),
             after.as_ref().map(|a| a.total).unwrap_or(0.0)),
         // claim_ok=false && gain=Some 才到达 success；此分支不可达，防御性保留
-        (false, None) => format!("活跃打卡完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
+        (false, None) => format!("签到完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
     };
     let mut ev = result_ev(acct_id, nickname, "success", &msg);
-    // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）
+    // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）。
+    // 审查注记（2026-12-24 H，与 buddy_ai.rs 快照口径注释同步）：credit_delayed
+    // （延迟到账）且余额未增长时 claim_credit/gain 均为 None → success 行不含
+    // reward 键（非恒写）——快照 earned 双源口径需容忍缺键，该形态靠余额差分
+    // 跨日追认
     if let Some(g) = claim_credit.or(gain) {
         ev["reward"] = json!(g);
     }
@@ -1411,13 +1436,13 @@ pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut
         let reason = lock_fail.as_ref().map(|f| f.describe()).unwrap_or_default();
         crate::fs_utils::app_log(
             &state.data_dir,
-            &format!("[buddy-ai] 打卡未执行（{reason}），本轮幂等跳过"),
+            &format!("[buddy-ai] 签到未执行（{reason}），本轮幂等跳过"),
         );
         let done = json!({
             "type": "done", "ok": 0, "already": 0, "failed": 0,
             // 归因如实（审查修复）：机制性失败（锁创建/等待系统错误）≠ 他方占用，
-            // 恒写「其他进程正在执行打卡」会误导（UI 手动打卡展示此文案）
-            "skipped": format!("打卡未执行（{reason}），本轮幂等跳过"),
+            // 恒写「其他进程正在执行签到」会误导（UI 手动签到展示此文案）
+            "skipped": format!("签到未执行（{reason}），本轮幂等跳过"),
             "skipped_busy": true,
         });
         emit(&done);
@@ -1588,7 +1613,7 @@ pub fn run_checkin_round(state: &AppState, uids: Option<Vec<String>>, emit: &mut
         }
         root["results"] = Value::Array(merged);
         if let Err(err) = crate::store::docs::buddy_ai_checkin_results_save(&db, &root) {
-            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 打卡结果落库失败: {err}"));
+            crate::fs_utils::app_log(&state.data_dir, &format!("buddy-ai: 签到结果落库失败: {err}"));
         }
     }
 

@@ -244,6 +244,10 @@ function defaultSettings(): Settings {
     retry: 1,
     notify: 'toast',
     trae_cn_path: null,
+    // issue #277：cloud_agent BASE_KEY 手动录入（null = 未录入，走环境变量/落盘槽/内置兜底）
+    trae_agent_base_key: null,
+    // issue #277：探针验证通过后持久化的 BASE_KEY 槽（后端写入，前端不编辑）
+    trae_agent_base_key_auto: null,
     doubao_path: null,
     doubao_renew_url: 'https://www.doubao.com/info/v2/',
     doubao_quota_url: 'https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/',
@@ -270,7 +274,7 @@ function defaultSettings(): Settings {
   // 侧边栏应用显示顺序：空 = 内置默认顺序（APP_TABS 声明序），拖拽排序后写入
   app_order: [],
   buddy_ai_visible: false,
-  // buddy-ai 每日活跃打卡（阶段 3b）：调度开关默认关（显式开启制）、时刻 09:20、间隔 3s
+  // buddy-ai 每日签到（阶段 3b）：调度开关默认关（显式开启制）、时刻 09:20、间隔 3s
   buddy_ai_checkin_enabled: false,
   buddy_ai_checkin_hhmm: '09:20',
   buddy_ai_checkin_random: false,
@@ -324,7 +328,7 @@ function normalizeAppDisplay(settings: Settings): void {
   settings.buddy_ai_visible = settings.buddy_ai_visible === true;
   // CodeArts 显示开关缺省归一为 false（默认不展示，与 buddy-ai 同口径）
   settings.codearts_visible = settings.codearts_visible === true;
-  // buddy-ai 打卡配置归一（开关默认关；时刻零值回填 09:20，与后端 state.rs 同口径）
+  // buddy-ai 签到配置归一（开关默认关；时刻零值回填 09:20，与后端 state.rs 同口径）
   settings.buddy_ai_checkin_enabled = settings.buddy_ai_checkin_enabled === true;
   if (!settings.buddy_ai_checkin_hhmm?.trim()) settings.buddy_ai_checkin_hhmm = '09:20';
   settings.buddy_ai_checkin_gap_secs =

@@ -1256,6 +1256,8 @@ pub fn make_qoder_request(
             let body_text = resp
                 .into_string()
                 .unwrap_or_else(|e| format!("<响应体读取失败: {e}>"));
+            // 需求（2026-12-24）：非正确处理返回的响应详细信息落 app.log
+            crate::fs_utils::log_upstream_response_detail("qoder_chat", code, &body_text);
             Err((code, body_text, retry_after))
         }
         Err(e) => {
