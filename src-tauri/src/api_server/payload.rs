@@ -339,8 +339,17 @@ pub fn prepare_llm_chat_body_with_images(
     // variables.user_input 与 user_input.messages 同源（扁平化结果复用，防两处漂移）
     let prompt_for_vars = prompt.clone();
     // image 分片（PR #302 移植）：按请求内出现顺序追加在文本分片之后；
-    // image_id 为账号维度资源（选定账号后由 trae_images 上传，换号重传）
-    let mut input_messages: Vec<Value> = vec![json!({ "type": "text", "text_content": prompt })];
+    // image_id 为账号维度资源（选定账号后由 trae_images 上传，换号重传）。
+    // 审查修复：纯图片请求（全部图片上传成功且扁平化文本为空）不产空
+    // text_content 分片——上游对空 content 恒 4001（issue #299 实证）。
+    // 待验证（E 审查项）：纯图片形态（messages 仅剩 image 分片、
+    // variables.user_input=""）的上游接受度未实证——既有探针只覆盖
+    // 「空 text_content 恒 4001」的反例；若上游要求 user_input.messages
+    // 至少含一个 text 分片，需在此处补最小占位文本分片
+    let mut input_messages: Vec<Value> = Vec::new();
+    if !prompt.is_empty() {
+        input_messages.push(json!({ "type": "text", "text_content": prompt }));
+    }
     for (hash, _) in &image_refs {
         if let Some(id) = image_ids.get(hash) {
             if !id.is_empty() {
@@ -461,6 +470,13 @@ fn sanitize_dedupe_mcp_tool_names(
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(groups) = v.get_mut("mcp_tool_list").and_then(Value::as_array_mut) {
         for g in groups.iter_mut() {
+            // 审查加固：仅支持 server_name=local 形态（仓内两个生产者恒为 local）。
+            // 非 local 组跳过改写——full_label 硬改 mcp__local__ 前缀会与按真实
+            // server_name 重建的 mcp_tool_name 键不一致，且响应侧剥前缀口径仅 local
+            let server = g.get("server_name").and_then(Value::as_str).unwrap_or("local");
+            if server != "local" {
+                continue;
+            }
             let Some(tools) = g.get_mut("tools").and_then(Value::as_array_mut) else {
                 continue;
             };
@@ -940,6 +956,8 @@ fn flatten_messages(
 
 /// tool_choice 本地过滤（cloud_agent 无 tool_choice 字段，不直传上游）：
 /// "none" → 丢弃全部工具；{type:function,name} → 仅保留该工具；其余全保留
+/// （legacy 工具名字符串形态非 none 有意全保留：与旧 normalize_tool_choice
+/// 透传行为等价——上游无 tool_choice 字段时等价于未约束，不按名过滤）
 fn filter_tools_by_choice(tools: &[Value], choice: Option<&Value>) -> Vec<Value> {
     match choice {
         Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("none") => Vec::new(),
@@ -1028,7 +1046,8 @@ fn openai_content(text_parts: Vec<String>, image_parts: &[Value]) -> Value {
 /// Anthropic Messages 请求体 → OpenAI 内部格式（随后复用 OpenAI → llm_utils_chat 链路）
 /// 支持：system（字符串/blocks）、text blocks、tool_use/tool_result、tools、tool_choice、
 /// image blocks（base64/url → OpenAI image_url，issue #154）
-/// 其余不支持类型仍跳过；max_tokens 由 prepare_llm_chat_body 统一设 4096
+/// 其余不支持类型仍跳过；cloud_agent 协议无 max_tokens 字段，客户端值在
+/// 本转换层丢弃（历史注释「统一设 4096」对应的兜底写入已随 PR #302 移植删除）
 pub fn anthropic_to_openai(src: &[u8]) -> Vec<u8> {
     let v: Value = match serde_json::from_slice(src) {
         Ok(v) => v,
@@ -1553,6 +1572,39 @@ mod tests {
         let vars: Value =
             serde_json::from_str(out2["render_context"]["variables"].as_str().unwrap()).unwrap();
         assert!(vars["user_input"].as_str().unwrap().contains("[image]"));
+    }
+
+    /// 审查修复：纯图片请求（无文本、图片全部上传成功）不产空 text_content
+    /// 分片——上游对空 content 恒 4001（issue #299 实证），空文本分片会让
+    /// 主场景（只发一张图）在图片上传成功后反而整请求失败。
+    /// 待验证（E 审查项）：此测试锁定的「messages 仅剩 image 分片、
+    /// variables.user_input=""」纯图片形态，上游接受度未实证（既有探针
+    /// 只覆盖空 text_content 反例）；若上游要求至少一个文本分片，需在
+    /// prepare_llm_chat_body_with_images 的 input_messages 构建点补最小占位
+    #[test]
+    fn agent_body_pure_image_request_has_no_empty_text_fragment() {
+        let url = "https://example.com/dog.png";
+        let hash = super::super::trae_images::url_hash(url);
+        let src = json!({
+            "model": "qwen3.8-flash",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": url}}
+            ]}]
+        });
+        let body = serde_json::to_vec(&src).unwrap();
+        let mut ids = std::collections::HashMap::new();
+        ids.insert(hash, "res_456".to_string());
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body_with_images(
+            body.as_slice(), "DeepSeek-V4-Flash", "u", "d", "m", &[], &ids, true, &[], 0, false,
+        ))
+        .unwrap();
+        let msgs = out["user_input"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "仅剩 image 分片: {out}");
+        assert_eq!(msgs[0]["type"], "image");
+        assert_eq!(msgs[0]["image_id"], "res_456");
+        assert!(msgs.iter().all(|m| {
+            m.get("text_content").and_then(Value::as_str).map_or(true, |s| !s.is_empty())
+        }), "不得出现空 text_content 分片: {out}");
     }
 
     /// 审查修复（行为回归）：缺 type 但带 text 的畸形块不静默丢弃（旧实现

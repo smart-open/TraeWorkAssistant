@@ -2,6 +2,7 @@
 
 > 项目级别速查手册。给后续会话（人或 AI）秒接上下文用。任何会改契约的提交请同步更新本文档。
 > 注：品牌已由 Trae Work Assistant 迁移为 **AI Work 助手（ai-work-assistant）**，本机仓库目录暂为 `trae-work-assistant`，后续可整体重命名。
+> 注：CodeBuddy 官方已改名 **WorkBuddy Code**（内部 TargetApp 标识 `CodeBuddy` 不变，issue #290 适配）。
 
 ## 1. 一句话
 
@@ -101,6 +102,7 @@ ai-work-assistant/
 |---|---|---|
 | 环境 | `env_check_trae_cn()` → `EnvStatus` | Trae（Trae CN）环境检测：`installed/running/version/path`；async 命令（注册表全量搜索较慢，避免 UI 卡顿）。**提速修订（2026-10-07）**：版本号改 `pe_version` 直读 PE 版本资源（原 powershell 子进程 1.2s+/次 → 1.9ms，按 mtime 缓存命中 0.14ms），运行态改 `switcher::proc::any_running` 进程表枚举 + 2s TTL（原 tasklist 261ms/次 → 18ms），`app_locate` 注册表/进程兜底两级加 3s TTL——同一轮界面切换里概览页与顶栏重复探测不再重复掏子进程。**双应用合并（2026-10-14）**：原 Trae Work `env_check` / `open_trae_app` 已随合并退役，由本命令与 `open_trae_cn_app` 承接 |
 | 环境 | `open_trae_website()` / `open_trae_cn_app()` | 打开 Trae 官网 / 启动 Trae（代理注入时优雅关闭进程最长 5s，async） |
+| 环境 | `trae_agent_base_key_status()` / `trae_agent_base_key_probe()` → `TraeAgentKeyStatus` | Trae cloud_agent 通道 BASE_KEY（issue #277）状态查询 / 真实性探针。status 快路径无网络：`manual_set` / `env_set` / `auto_key` / `auto_candidates` / `exe_found` / `resolved_source`（manual\|env\|auto\|builtin\|plaintext）/ `resolved_key_masked` / `resolved_valid` / `manual_invalid` / `probe_result` / `guidance`——已置位 `encryption_required` 且无已配置 key 时报 `builtin`（内置参考 key 兜底）对齐传输层口径。probe 有网络零积分：以 agent_version=v4 形态打 create_agent_task（key 正确必返 8000001 post-crypto pre-LLM）；探针验证通过才写入传输层解析链进程缓存（未验证的 harness.dll 扫描候选不进解析链） |
 | 证书 | `cert_status` / `cert_install` | 安装走 UAC `certutil -addstore -f Root` |
 | 代理 | `proxy_start(port)` / `proxy_stop()` / `proxy_status()` | ProxyStatus：`running/port/captured/started_at` |
 | 账号 | `accounts_list` → `AccountView[]` | 聚合 JWT / 分组 / 设备 / 积分 / 今日 |
@@ -165,6 +167,7 @@ ai-work-assistant/
 | 日志 | `logs_query({ opts: { log_type, date, keyword, limit } })` → `LogLine[]` | `split_time` 会 strip BOM 前缀 |
 | 日志 | `logs_clear(log_type)` → `u32` | 按类型删除日志文件（all/proxy/checkin/switch，T6，幂等） |
 | 设置 | `settings_get()` / `settings_set(patch: Settings)` | Settings 全部 snake_case |
+| 设置 | `settings.trae_agent_base_key` / `settings.trae_agent_base_key_auto` | Trae cloud_agent 通道 BASE_KEY（issue #277）：手动录入槽 / 启动自动提取落盘槽（探针验证通过后持久化，与手动槽分离——不占用手动字段防徽标谎报与环境变量遮蔽）。四级解析优先级：**手动 > 环境变量 `TRAE_AGENT_BASE_KEY` > auto 槽 > 进程缓存**（探针验证缓存）；全部未配置 = 明文默认态，上游要求加密时传输层以内置参考 key 兜底（连续 3 次加密层失败自动熔断走明文，换 key 自动恢复） |
 | 设置 | `autostart_status()` / `autostart_set(enabled)` | 开机自启查询 / 开关（T11，即时生效）；配套 `settings.silent_checkin` 启动静默签到 |
 | 计划 | `task_register(time)` / `task_status()` / `task_unregister()` | `schtasks` 注册每日签到 |
 | 更新 | `update_check()` / `update_download(...)` → `UpdateDownloaded` / `update_run_installer({file_path, asset_name})` | 两步确认制：下载（确认一）→ 安装（确认二）。安装器参数 `/P /UPDATE /R`：被动进度条 + 跳过卸载直接覆盖 + 完成后自动重启应用；`run_installer` 校验路径必须位于临时更新目录 |
@@ -239,7 +242,7 @@ ai-work-assistant/
 - **会话粘性（wb_sticky.rs，三池同构分命名空间）**：显式 `conversation_id` 绑定（TTL 滚动续期，`wb_sticky_ttl_secs` 可配默认 1800s）+ 无 id 时指纹模式（前 3 消息 SHA256 前 6 位 + 60s 窗）；绑定含上游 conversation_id（双段分配），Mutex 内 re-check 防 TOCTOU；持久化 sticky_bindings 表，键命名空间隔离：WB=空串 / Qoder=`"q:"` / Trae=`"t:"`（`owns_key` 判定 + `save_ns` 范围替换防互删），三池互不串绑；TTL 均可配（Trae 经 `trae_sticky_ttl_secs`、Qoder 经 `qoder_sticky_ttl_secs`，evict_expired 按 store 生效值清理）。
 - **工程化（T2.7/F-34）**：模型级冷却 10→20→40s 渐进退避（优先级高于 Key 级，成功清除）；SSE keep-alive 15s 注释行（SOLO 与 WB 流式均已接入）；首字超时 10s 故障转移（转发线程 + recv_timeout，Agent 300s 读超时兜底 detach）；客户端断连后继续消费上游保 usage 完整（wb_sse 忽略 send 失败直至 EOF）。
 - **运维接口（T2.3/F-32）**：`/healthz`（无健康账号 503）；`/v1/models` 合并 WB 目录（owned_by=workbuddy）；`/status`、`/health` 增加 `wb` 段（池画像/模型冷却/粘性会话数/上游健康探针 `probe_ok`+`probe_ts_ms`：-1 未探测/0 不可达/1 在线，§2.2 频控 5min+0-60s 抖动）；请求日志含 TTFB（WB 与 SOLO 流式均覆盖，SOLO 经 `log_request_ttfb` 结构化字段）。
-- **ck_ 子 Key 体系（F-35，批次3）**：对外子 Key（`ck_` 前缀，前端 crypto 随机源生成；旧 `sk-` 兼容）与上游真实凭证分离。`api_keys.json` 条目扩展：`allowed_accounts`（上游 uid 白名单，空=不限）、`schedule_mode`（`expire_first` 临期优先默认 / `dedicated` 专一固定 `dedicated_account`）、`daily_stats`（按日请求统计 cap 90 天）。鉴权中间件把 `ResolvedKey` 快照注入 extensions；wb_route 流式/非流式取号统一走 `pick_excluding_constrained`（专一锁定 > 白名单过滤 > 池策略），粘性绑定不白名单内时忽略粘性。
+- **ck_ 子 Key 体系（F-35，批次3）**：对外子 Key（`ck_` 前缀，前端 crypto 随机源生成；旧 `sk-` 兼容）与上游真实凭证分离。`api_keys.json` 条目扩展：`allowed_accounts`（上游 uid 白名单，空=不限）、`schedule_mode`（`expire_first` 临期优先默认 / `dedicated` 专一固定 `dedicated_account`）、`daily_stats`（按日请求统计 cap 90 天）、`bind_pool_strict`（默认 false；true = **只调度所选池**——调度候选序仅绑定池、跳过尾补，绑定池不健康即 `NoHealthy` 显式报错不跨池回退；请求级显式点名池 forced_pool 优先于该约束；旧数据缺字段反序列化为 false 保持原回退行为）。鉴权中间件把 `ResolvedKey` 快照注入 extensions；wb_route 流式/非流式取号统一走 `pick_excluding_constrained`（专一锁定 > 白名单过滤 > 池策略），粘性绑定不白名单内时忽略粘性。
 
 ### 5.3 多池调度与统一模型目录（v3.3.x；2026-10-22 custom 上游组改造）
 

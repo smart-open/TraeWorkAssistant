@@ -753,7 +753,8 @@ fn main() {
             vault::migrate_ns_on_startup(&state);
 
             // issue #277 双模式：启动时从本地 Trae 客户端提取 Agent 通道 BASE_KEY，
-            // 探针验证通过后写入环境配置字段（settings.trae_agent_base_key）持久化。
+            // 探针验证通过后写入自动提取槽（settings.trae_agent_base_key_auto）持久化；
+            // 解析优先级 手动 > 环境变量 > 自动槽 > 进程缓存，UI「手动录入」徽标只看手动字段。
             // 后台线程执行（含网络探针，最坏十余秒不拖慢窗口）；失败不阻断启动。
             // 注：函数内只消费 kv/vault/定位缓存（均按 data_dir 全局 keyed），此处
             // 构造独立 AppState 不影响既有锁语义

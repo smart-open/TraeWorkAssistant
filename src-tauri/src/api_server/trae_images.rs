@@ -29,6 +29,9 @@ const GET_UPLOAD_URL_PATH: &str = "/api/ide/v1/get_resource_upload_url";
 const COMMIT_UPLOAD_PATH: &str = "/api/ide/v1/commit_resource_upload_result";
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const CACHE_TTL_SECS: u64 = 3600;
+/// 缓存条目数上限（审查加固：TTL 之外的无界防线——每条 ~200B，1h 窗口内
+/// 大量唯一图片 URL 的内存上界控制在 ~2MB；超限整表清空代价仅为重传）
+const MAX_IMAGE_CACHE_ENTRIES: usize = 10_000;
 
 struct CacheEntry {
     image_id: String,
@@ -54,6 +57,9 @@ fn cache_get(uid: &str, hash: &str) -> Option<String> {
 fn cache_put(uid: &str, hash: &str, image_id: &str) {
     let mut g = image_cache().lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|_, v| v.expires > Instant::now());
+    if g.len() >= MAX_IMAGE_CACHE_ENTRIES {
+        g.clear();
+    }
     g.insert(
         (uid.to_string(), hash.to_string()),
         CacheEntry {
@@ -113,6 +119,17 @@ pub fn image_refs_from_messages(msgs: &[Value]) -> Vec<(String, String)> {
     out
 }
 
+/// 请求体字节级图片预扫（审查修复 2026-12-24 D，无图热路径门控）：O(n) 扫描
+/// "image" 子串，零分配零 JSON 解析——MB 级 body 的无图请求不再为图片门控整包
+/// serde 解析。三种图片块 type（image_url/input_image/image）与字段名均含
+/// "image" 子串，预扫不命中即必无图片块；误报（prompt 文本恰好含 "image" 一词）
+/// 落入完整解析 body_has_images 不影响正确性。调用侧须以
+/// `body_may_contain_images(&b) && body_has_images(&b)` 组合消费
+pub fn body_may_contain_images(b: &[u8]) -> bool {
+    const NEEDLE: &[u8; 5] = b"image";
+    b.len() >= NEEDLE.len() && b.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
 /// 请求体是否含图片块（对冲入口用：含图请求跳过首字对冲——image_id 归属主账号，
 /// 对冲副号重建请求体会出现资源归属错乱）。调用方应置于大 body 短路之后，
 /// 避免热路径无谓 JSON 解析。
@@ -156,7 +173,7 @@ fn load_image_bytes(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, String),
         if !meta.to_lowercase().contains(";base64") {
             return Err("data URL 不是 base64 编码".into());
         }
-        let mime = meta.split(';').next().unwrap_or("").trim();
+        // 声明 mime 不再读取（2026-12-24 M 加固：一律魔数嗅探，声明仅作参考丢弃）
         let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(cleaned)
@@ -164,11 +181,14 @@ fn load_image_bytes(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, String),
         if bytes.len() > MAX_IMAGE_BYTES {
             return Err("图片超过 20MB 上限".into());
         }
-        let mime = if mime.is_empty() || mime == "application/octet-stream" {
-            sniff_mime(&bytes).to_string()
-        } else {
-            mime.to_string()
-        };
+        // 审查加固（2026-12-24 M）：声明 mime 仅作参考一律丢弃，按魔数嗅探——
+        // image/svg+xml 可携带脚本、伪造 image/png 的任意字节不得直达上游资源
+        // 存储；嗅探结果非 image/* 光栅类型（png/jpeg/gif/webp 之外）fail-closed
+        // 拒收不上传
+        let mime = sniff_mime(&bytes).to_string();
+        if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+            return Err(format!("不支持的图片类型（嗅探 {mime}，仅 PNG/JPEG/GIF/WebP）"));
+        }
         return Ok((bytes, mime));
     }
     if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -179,14 +199,8 @@ fn load_image_bytes(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, String),
     // 链路本地/localhost，fail-closed）；重定向由 image_agent redirects(0) 关闭
     super::wb_toolexec::url_allowed(url)?;
     let resp = agent.get(url).call().map_err(|e| format!("下载图片失败: {e}"))?;
-    let ctype = resp
-        .header("content-type")
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    // 声明 content-type 不再读取（2026-12-24 M 加固：一律魔数嗅探，声明仅作
+    // 参考丢弃，伪造 image/* 头不构成绕过）
     let mut buf: Vec<u8> = Vec::new();
     resp.into_reader()
         .take((MAX_IMAGE_BYTES + 1) as u64)
@@ -198,7 +212,13 @@ fn load_image_bytes(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, String),
     if buf.is_empty() {
         return Err("图片内容为空".into());
     }
-    let mime = if ctype.starts_with("image/") { ctype } else { sniff_mime(&buf).to_string() };
+    // 审查加固（2026-12-24 M）：声明 content-type 仅作参考一律丢弃，按魔数嗅探
+    // （同 data URL 分支口径）——伪造 image/png 的任意字节不得直达上游资源存储；
+    // 非 image/* 光栅类型 fail-closed 拒收不上传
+    let mime = sniff_mime(&buf).to_string();
+    if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+        return Err(format!("不支持的图片类型（嗅探 {mime}，仅 PNG/JPEG/GIF/WebP）"));
+    }
     Ok((buf, mime))
 }
 
@@ -360,6 +380,13 @@ fn image_dims(bytes: &[u8]) -> (u32, u32) {
             }
             let marker = bytes[i + 1];
             if marker == 0xD8 || marker == 0xD9 {
+                i += 2;
+                continue;
+            }
+            // 审查修复（2026-12-24 L）：无长度段标记不计长度直接跳过——0x01 TEM、
+            // 0xD0-0xD7 RSTn 后继字节不是段长度，按 seg_len 误读会把游标错位到
+            // 随机位置，可能提前 break 返回 (0,0)
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
                 i += 2;
                 continue;
             }
@@ -610,5 +637,93 @@ mod tests {
                 "url={url} 应被 SSRF 校验拦截，实际错误: {err}"
             );
         }
+    }
+
+    /// 审查加固（2026-12-24 M）：声明 mime 一律魔数嗅探（声明仅作参考丢弃）——
+    /// text/html 等任意声明不得原样进入上游资源存储
+    #[test]
+    fn t09_data_url_mime_whitelist_sniff_fallback() {
+        use base64::Engine as _;
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+        let agent = image_agent();
+        // 声明 text/html → 嗅探纠正为 image/png
+        let url = format!("data:text/html;base64,{b64}");
+        let (_, mime) = load_image_bytes(&agent, &url).unwrap();
+        assert_eq!(mime, "image/png");
+        // 声明与实际魔数一致（image/png）→ 通过（mime 由嗅探产出，与声明一致）
+        let url2 = format!("data:image/png;base64,{b64}");
+        let (_, mime2) = load_image_bytes(&agent, &url2).unwrap();
+        assert_eq!(mime2, "image/png");
+    }
+
+    /// 审查加固（2026-12-24 M）fail-closed：image/svg+xml（可携带脚本）与伪造
+    /// image/png 的任意字节拒收不上传；真实光栅魔数 + 任意声明均通过
+    #[test]
+    fn t11_declared_mime_never_trusted_fail_closed() {
+        use base64::Engine as _;
+        let agent = image_agent();
+        let b64 = base64::engine::general_purpose::STANDARD;
+        // 真实 PNG 魔数 + image/png 声明 → 通过且 mime=image/png
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        let (_, mime) = load_image_bytes(
+            &agent,
+            &format!("data:image/png;base64,{}", b64.encode(png)),
+        )
+        .unwrap();
+        assert_eq!(mime, "image/png");
+        // image/svg+xml 声明 + SVG 文本（非光栅魔数）→ Err 拒收
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+        let err = load_image_bytes(
+            &agent,
+            &format!("data:image/svg+xml;base64,{}", b64.encode(svg)),
+        )
+        .unwrap_err();
+        assert!(err.contains("不支持的图片类型"), "{err}");
+        // 伪造 image/png 声明 + 任意非图片字节 → Err（声明不构成绕过）
+        let junk = b"totally not an image payload";
+        let err2 = load_image_bytes(
+            &agent,
+            &format!("data:image/png;base64,{}", b64.encode(junk)),
+        )
+        .unwrap_err();
+        assert!(err2.contains("不支持的图片类型"), "{err2}");
+    }
+
+    /// 审查修复（2026-12-24 D）：body_may_contain_images 字节级预扫——三类图片
+    /// 块 type 均含 "image" 子串命中；无图 body / 空 / 短于 needle 不命中；
+    /// 误报（prompt 含 "image" 一词）true 后由 body_has_images 完整解析兜底
+    #[test]
+    fn t10_body_may_contain_images_prescan() {
+        let with_img = serde_json::json!({"messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"https://a/1.png"}}]}]});
+        assert!(body_may_contain_images(serde_json::to_vec(&with_img).unwrap().as_slice()));
+        let input_img = serde_json::json!({"messages":[{"content":[
+            {"type":"input_image","url":"x"}]}]});
+        assert!(body_may_contain_images(serde_json::to_vec(&input_img).unwrap().as_slice()));
+        let no_img = serde_json::json!({"messages":[{"role":"user","content":"hi"}]});
+        assert!(!body_may_contain_images(serde_json::to_vec(&no_img).unwrap().as_slice()));
+        assert!(!body_may_contain_images(b""));
+        assert!(!body_may_contain_images(b"imag"));
+        // 误报路径：预扫 true → 完整解析 false（组合消费不改变正确性）
+        let word_only = serde_json::json!({"messages":[{"content":"describe this image please"}]});
+        let b4 = serde_json::to_vec(&word_only).unwrap();
+        assert!(body_may_contain_images(&b4));
+        assert!(!body_has_images(&b4));
+    }
+
+    /// 审查修复（2026-12-24 L）：JPEG 无长度段标记（RSTn/TEM）不计长度直接跳过
+    /// ——SOF 前混入 RST0 + 填充字节，旧实现按 seg_len 误读跳过 SOF 返回 (0,0)
+    #[test]
+    fn t12_jpeg_lengthless_markers_skipped() {
+        let mut j = vec![0xFF, 0xD8]; // SOI
+        // RST0 + 填充字节（旧实现把 0x00AA 当段长度整段跳过 SOF）
+        j.extend([0xFF, 0xD0, 0x00, 0xAA, 0xBB, 0xCC]);
+        // TEM（无长度段标记）
+        j.extend([0xFF, 0x01, 0x7F]);
+        // SOF0：len=0x000B（1 分量），precision=8，h=32，w=64
+        j.extend([0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x20, 0x00, 0x40, 0x01, 0x11, 0x00]);
+        j.extend([0x00, 0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(image_dims(&j), (64, 32));
     }
 }

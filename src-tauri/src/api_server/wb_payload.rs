@@ -800,6 +800,11 @@ pub fn apply_mcp_tool_alias_forward_value(
         .map(|groups| {
             groups
                 .iter()
+                // 审查加固：仅支持 server_name=local 形态（仓内生产者恒为 local）；
+                // 非 local 组不参与别名改写（full_label 硬改 mcp__local__ 前缀会
+                // 与按真实 server_name 重建的 mcp_tool_name 键不一致），展开与
+                // 回传游标两侧同步过滤，防错位
+                .filter(|g| g.get("server_name").and_then(Value::as_str).unwrap_or("local") == "local")
                 .filter_map(|g| g.get("tools").and_then(Value::as_array))
                 .flatten()
                 .filter(|t| t.get("name").and_then(Value::as_str).is_some())
@@ -836,6 +841,10 @@ pub fn apply_mcp_tool_alias_forward_value(
     let mut cursor = 0usize;
     if let Some(groups) = v.get_mut("mcp_tool_list").and_then(Value::as_array_mut) {
         for g in groups.iter_mut() {
+            // 与 tools_flat 展开同口径：非 local 组不参与改写（防游标错位）
+            if g.get("server_name").and_then(Value::as_str).unwrap_or("local") != "local" {
+                continue;
+            }
             if let Some(tools) = g.get_mut("tools").and_then(Value::as_array_mut) {
                 for t in tools.iter_mut() {
                     if t.get("name").and_then(Value::as_str).is_none() {

@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Trae create_agent_task 明文 JSON 探针（issue #277 方案验证）。
+"""Trae create_agent_task 传输形态探针（明文/加密双模式，issue #277 方案验证）。
 
-用池内真账号（cheng_1836 seq=2756，JWT exp 2027-01-04）直连上游验证
-明文 JSON + agent_version=v3 + render_context.variables.user_input 能否出字。
-不落盘任何凭证；运行后本脚本可删。
+用账号池中任一带 JWT 的账号直连上游验证明文 JSON + agent_version=v3 +
+render_context.variables.user_input 能否出字。不落盘任何凭证；stdout 对
+uid/device_id 做掩码（前 4 后 4）；发真实网络请求前需 --yes 确认（门禁）。
+运行后本脚本可删。
 """
 import json
 import os
@@ -15,139 +16,72 @@ import urllib.error
 import ssl
 import sys
 import base64
-import hashlib
 
-DB = r"C:/Users/tianw/AppData/Roaming/AIWorkAssistant/data/aiwork.sqlite"
+# DB 路径：命令行参数 --db 优先，其次环境变量 AIWORK_DB，默认 %APPDATA% 拼接
+#（审查修复：原硬编码本机绝对路径含个人用户名，已移除）
+def _usage_and_exit(flag):
+    # 最小参数守卫（审查修复）：--db/--ver 末位缺值时打印用法提示并退出，
+    # 避免 argv[i+1] 越界 IndexError 或误把下一个开关当参数值
+    print("用法：python probe_agent_task_277.py [--db <aiwork.sqlite 路径>] "
+          "[--ver <agent_version>] [--plain] [--yes]")
+    print("错误：%s 缺少参数值" % flag)
+    raise SystemExit(2)
+
+def _arg_value(argv, flag):
+    if flag not in argv:
+        return None
+    idx = argv.index(flag) + 1
+    if idx >= len(argv):
+        _usage_and_exit(flag)
+    return argv[idx]
+
+def _resolve_db():
+    value = _arg_value(sys.argv, "--db")
+    if value is not None:
+        return value
+    if os.environ.get("AIWORK_DB"):
+        return os.environ["AIWORK_DB"]
+    return os.path.join(os.environ.get("APPDATA", ""), "AIWorkAssistant", "data", "aiwork.sqlite")
+
+DB = _resolve_db()
 ENDPOINT = "https://trae-api-cn.mchost.guru/api/agent/v3/create_agent_task"
 
-# ---------- AES-256-GCM（trae2api-hub v1.13.0 方案，纯 Python，无依赖） ----------
+# ---------- AES-256-GCM（trae2api-hub v1.13.0 方案） ----------
+# gcm_encrypt 走本机 cryptography 库（需 pip install cryptography；早期版本内嵌
+# 的约 150 行纯 Python AES/GHASH 参考实现未启用，已按审查意见删除，避免死代码
+# 与「无依赖」的口径矛盾）
 BASE_KEY = bytes.fromhex(
     "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955")
 
-_SBOX = None
-_INV_SBOX = None
-_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36, 0x6C, 0xD8]
-
-def _init_aes_tables():
-    global _SBOX, _INV_SBOX
-    if _SBOX is not None:
-        return
-    # AES S-box 生成（仿射变换）
-    p = q = 1
-    sbox = [0] * 256
-    sbox[0] = 0x63
-    while True:
-        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
-        q ^= q << 1
-        q ^= q << 2
-        q ^= q << 4
-        q &= 0xFF
-        if q & 0x80:
-            q ^= 0x09
-        x = q ^ ((q << 1) | (q >> 7)) & 0xFF
-        x ^= (q << 2) & 0xFF
-        x ^= (q << 3) & 0xFF
-        x ^= (q << 4) & 0xFF
-        sbox[p] = x & 0xFF
-        if p == 1:
-            break
-    _SBOX = sbox
-    _INV_SBOX = [0] * 256
-    for i, v in enumerate(sbox):
-        _INV_SBOX[v] = i
-
-_init_aes_tables()
-
-def _xtime(a):
-    a <<= 1
-    if a & 0x100:
-        a = (a ^ 0x1B) & 0xFF
-    return a
-
-def _key_expansion(key):
-    nk = len(key) // 4
-    nr = nk + 6
-    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
-    for i in range(nk, 4 * (nr + 1)):
-        temp = list(w[i - 1])
-        if i % nk == 0:
-            temp = temp[1:] + temp[:1]
-            temp = [_SBOX[b] for b in temp]
-            temp[0] ^= _RCON[i // nk - 1]
-        elif nk > 6 and i % nk == 4:
-            temp = [_SBOX[b] for b in temp]
-        w.append([w[i - nk][j] ^ temp[j] for j in range(4)])
-    return w, nr
-
-def _aes_encrypt_block(w, nr, block):
-    state = [list(block[i::4]) for i in range(4)]  # column-major
-    def add_round_key(r):
-        for c in range(4):
-            for j in range(4):
-                state[j][c] ^= w[4 * r + c][j]
-    add_round_key(0)
-    for rnd in range(1, nr):
-        for j in range(4):
-            for c in range(4):
-                state[j][c] = _SBOX[state[j][c]]
-        # shift rows
-        for j in range(1, 4):
-            state[j] = state[j][j:] + state[j][:j]
-        # mix columns
-        for c in range(4):
-            a = [state[j][c] for j in range(4)]
-            t = a[0] ^ a[1] ^ a[2] ^ a[3]
-            for j in range(4):
-                state[j][c] = a[j] ^ t ^ _xtime(a[j] ^ a[(j + 1) % 4])
-        add_round_key(rnd)
-    for j in range(4):
-        for c in range(4):
-            state[j][c] = _SBOX[state[j][c]]
-    for j in range(1, 4):
-        state[j] = state[j][j:] + state[j][:j]
-    add_round_key(nr)
-    out = bytearray(16)
-    for c in range(4):
-        for j in range(4):
-            out[c * 4 + j] = state[j][c]
-    return bytes(out)
-
-def _gcm_ghash(h, aad, ct):
-    # GF(2^128) GHASH, MSB-first
-    def gf_mul(x, y):
-        z = 0
-        v = y
-        for i in range(127, -1, -1):
-            if (x >> i) & 1:
-                z ^= v
-            v = (v >> 1) ^ (0xE1000000000000000000000000000000 if v & 1 else 0)
-        return z
-    data = aad + b"\x00" * ((16 - len(aad) % 16) % 16)
-    data += ct + b"\x00" * ((16 - len(ct) % 16) % 16)
-    data += len(aad).to_bytes(8, "big") + len(ct).to_bytes(8, "big")
-    y = 0
-    for i in range(0, len(data), 16):
-        y = gf_mul(y ^ int.from_bytes(data[i:i + 16], "big"), h)
-    return y
-
 def gcm_encrypt(key, nonce, plaintext, aad):
-    # 本机有 cryptography 库，直接用（纯 Python 实现留作参考未启用）
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     out = AESGCM(key).encrypt(nonce, plaintext, aad)
     return out[:-16], out[-16:]
 
 # ---------- 凭证加载（不回显） ----------
 def load_account():
+    # 审查修复：原按 `where seq=<个人主键>` 硬编码取号——改为取池内任一带
+    # 非空 JWT 的账号（逐行 JSON 解析过滤，不依赖 JSON1 扩展）
     con = sqlite3.connect(DB)
-    row = con.execute("select data from accounts where seq=2756").fetchone()
-    con.close()
-    d = json.loads(row[0])
-    return {
-        "uid": d["UserID"],
-        "jwt": d["jwt"],
-        "device_id": d["device_id"],  # 15 位纯数字形态
-        "session_id": d["session_id"],  # 64 hex
-    }
+    try:
+        rows = con.execute("select data from accounts order by seq").fetchall()
+    finally:
+        con.close()
+    for (raw,) in rows:
+        try:
+            d = json.loads(raw)
+        except Exception:
+            continue
+        if str(d.get("jwt") or "").strip():
+            return {
+                "uid": d["UserID"],
+                "jwt": d["jwt"],
+                "device_id": d["device_id"],  # 15 位纯数字形态
+                "session_id": d["session_id"],  # 64 hex
+            }
+    raise SystemExit(
+        f"账号池中未找到带 JWT 的账号（DB={DB}）。请先导入账号或用 --db/环境变量 AIWORK_DB 指定库路径"
+    )
 
 # ---------- 请求构造（#277 方案字段组） ----------
 def build_body(acct, prompt, function="solo_agent", model="kimi-k3.2-flash",
@@ -290,14 +224,23 @@ def read_sse(req, timeout=60, max_seconds=90):
         print(body[:600])
         return events, {"http": e.code, "body": body[:600]}
 
+def mask(s):
+    # stdout 掩码（审查修复：uid/device_id 属账号身份信息，只留前 4 后 4）
+    s = str(s)
+    return s if len(s) <= 8 else s[:4] + "..." + s[-4:]
+
 def main():
+    # 显式执行门禁（审查修复）：本脚本会向 Trae 上游发送真实网络请求（消耗账号
+    # 会话），需 --yes 确认才放行；不实现 --help（参数集固定，用法见模块
+    # docstring 与 _usage_and_exit 提示），--db/--ver 缺值时守卫打印用法退出
+    if "--yes" not in sys.argv:
+        print("门禁：本脚本将发送真实网络请求（DB=%s）。确认执行请附加 --yes 重新运行。" % DB)
+        return
     # 判别实验开关：--plain=明文发送；--ver X=agent_version 覆盖（默认 v3）
     plain = "--plain" in sys.argv
-    ver = "v3"
-    if "--ver" in sys.argv:
-        ver = sys.argv[sys.argv.index("--ver") + 1]
+    ver = _arg_value(sys.argv, "--ver") or "v3"
     acct = load_account()
-    print("uid:", acct["uid"], "device_id:", acct["device_id"], "jwt_len:", len(acct["jwt"]))
+    print("uid:", mask(acct["uid"]), "device_id:", mask(acct["device_id"]), "jwt_len:", len(acct["jwt"]))
     print("MODE:", "PLAINTEXT" if plain else "AES-256-GCM", "| agent_version:", ver)
     prompt = "请直接回复两个字符：pong"
     body, conv = build_body(acct, prompt, agent_version=ver)

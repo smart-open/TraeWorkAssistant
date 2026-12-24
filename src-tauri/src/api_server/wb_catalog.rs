@@ -374,6 +374,7 @@ pub fn buddy_ai_fetch_and_replace(data_dir: &Path, uid: &str, token: &str) -> Re
         }
         Err(ureq::Error::Status(code, r)) => {
             let text = r.into_string().unwrap_or_default();
+            crate::fs_utils::log_upstream_response_detail("wb_catalog_intl", code, &text);
             let excerpt: String = text.chars().take(200).collect();
             return Err(format!("Intl 目录接口 HTTP {code}: body 摘要: {excerpt}"));
         }
@@ -382,6 +383,8 @@ pub fn buddy_ai_fetch_and_replace(data_dir: &Path, uid: &str, token: &str) -> Re
     let models = parse_v3_config(&body); // 内部已含静态回填
     if models.is_empty() {
         let text = serde_json::to_string(&body).unwrap_or_else(|_| format!("{body:?}"));
+        // 需求（2026-12-24）：200 但结构不符预期 = 响应未正确处理，详情落 app.log
+        crate::fs_utils::log_upstream_response_detail("wb_catalog_intl", 200, &text);
         let excerpt: String = text.chars().take(200).collect();
         return Err(format!(
             "Intl 目录解析产出 0 个模型（agents[cli].models 结构不符预期，body 摘要: {excerpt}），本地目录保持不变"
@@ -878,6 +881,7 @@ pub fn fetch_and_replace(
             // 常见根因（token 过期 / X-User-Id 用了本地池键）只看状态码无法区分，
             // 带上出站身份可直接判定，不必再靠抓包复现。
             let text = r.into_string().unwrap_or_default();
+            crate::fs_utils::log_upstream_response_detail("wb_catalog_cn", code, &text);
             let excerpt: String = text.chars().take(200).collect();
             let uid_hint = if uid.is_empty() {
                 "<空>".to_string()
@@ -900,6 +904,8 @@ pub fn fetch_and_replace(
         // 诊断增强：附响应体摘要（截 200 字符），定位 200 状态下「结构不符」的
         // 真实形态（200 错误信封 / 多层嵌套 / 端点变更），避免只有 0 模型无从下手
         let text = serde_json::to_string(&body).unwrap_or_else(|_| format!("{body:?}"));
+        // 需求（2026-12-24）：200 但结构不符预期 = 响应未正确处理，详情落 app.log
+        crate::fs_utils::log_upstream_response_detail("wb_catalog_cn", 200, &text);
         let excerpt: String = text.chars().take(200).collect();
         return Err(format!(
             "上游目录解析产出 0 个模型（响应结构与预期不符，body 摘要: {excerpt}），本地目录保持不变"

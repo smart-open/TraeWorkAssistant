@@ -522,11 +522,14 @@ function ApiRecentRequests({ reloadTick }: { reloadTick: number }) {
   const daysRef = useRef(3);
   const reqIdRef = useRef(0);
   // issue #300：latestRef 双轨记录当前查询参数，避免 effect 闭包拿到旧值；
-  // 初始值 = 初始状态，故单个 [reloadTick] effect 同时覆盖首挂载与顶部刷新
+  // 初始值 = 初始状态，在 load 入口同步写入（审查修复：不再渲染期赋值，
+  // 防翻页在途时顶部刷新经渲染读到旧页参数重查旧页）
   const latestRef = useRef({ page: 1, pool: 'all', result: 'all' });
-  latestRef.current = { page, pool, result };
 
   const load = useCallback(async (p: number, pf: string, rf: string, d?: number) => {
+    // latestRef 在入口同步写入（与 daysRef 双轨模式一致），保证翻页在途时
+    // 顶部「刷新」重查的也是最新请求参数
+    latestRef.current = { page: p, pool: pf, result: rf };
     const reqId = ++reqIdRef.current;
     setLoading(true);
     try {
@@ -780,6 +783,10 @@ function ApiLogsTab() {
     try {
       const d = await withMinDelay(api.apiServer.logsList());
       setDates(d);
+      // 审查修复：前两个分支去掉 view 守卫直接 loadDetail——recent 视图下选中
+      // 日期被改写但 content 仍是旧日期，切到「原始日志」视图时内容与选中错位
+      //（recent 视图多一次请求可接受；loadDetail 内部仅重置原始日志视图的
+      // 搜索状态与 content，对 recent 子组件自身状态无副作用）
       if (d.length > 0 && !selectedRef.current) {
         selectedRef.current = d[0];
         setSelected(d[0]);

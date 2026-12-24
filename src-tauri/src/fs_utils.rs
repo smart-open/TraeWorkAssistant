@@ -269,6 +269,98 @@ pub fn app_log_once(data_dir: &Path, msg: &str) {
     }
 }
 
+// ── 上游异常响应详情落盘（2026-12-24 需求：外部请求 API 响应非正确处理
+// 返回时，输出返回的详细信息日志）────────────────────────────────────────────
+
+/// 响应体落日志的截断上限（字符数）：排障保真与日志体积的平衡点——
+/// app.log 有 10MB 轮转兜底（APP_LOG_ROTATE_BYTES），2000 字符足够容纳
+/// 典型 WAF 拦截页 / OAuth 错误信封全文
+const UPSTREAM_BODY_LOG_MAX_CHARS: usize = 2000;
+
+/// 上游响应体日志净化：掩去可能回显的敏感串（JWT / ≥32 位 hex / ≥64 位
+/// opaque token / bearer·token 键后跟随串）→ 控制字符剔除 + 空白压缩单行
+///（app_log 单行格式红线）→ 截断。
+/// 逐 token-run 扫描而非正则：不引入 regex 依赖；run = 连续的
+/// base64url/hex/JWT 常见字符（字母数字 + . _ - + / ~ =），标点原样保留。
+/// 键名-跟随串相邻关系跨标点（`":"`）保持：只在遇到另一个非掩码 run 时重置。
+pub fn sanitize_upstream_body_for_log(body: &str) -> String {
+    let is_run_char = |c: char| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | '/' | '~' | '=')
+    };
+    let mut out = String::with_capacity(body.len().min(8192));
+    let mut prev_token_key = false;
+    let mut last_ws = false; // 连续空白压缩为单空格
+    let mut iter = body.chars().peekable();
+    while let Some(&c) = iter.peek() {
+        if is_run_char(c) {
+            let mut run = String::new();
+            while let Some(&nc) = iter.peek() {
+                if is_run_char(nc) {
+                    run.push(nc);
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            let lc = run.to_ascii_lowercase();
+            // JWT 头固定以字面 "eyJ"（{"alg 的 base64）开头——对原始 run 判断，
+            // 不能用 to_ascii_lowercase 后的 lc（'J'→'j' 使前缀永不命中）
+            let masked = if run.starts_with("eyJ") && run.matches('.').count() >= 2 {
+                Some("<jwt>")
+            } else if run.len() >= 32 && run.chars().all(|c| c.is_ascii_hexdigit()) {
+                Some("<hex>")
+            } else if run.len() >= 64 {
+                // 长 opaque 串（base64 access token 等）；URL 查询参数被掩属
+                // 可接受代价（URL 路径含标点 `:/` 会拆成短 run 不受影响）
+                Some("<token>")
+            } else if prev_token_key && run.len() >= 16 {
+                Some("<token>")
+            } else {
+                None
+            };
+            prev_token_key =
+                masked.is_none() && (lc == "bearer" || lc.contains("token") || lc.ends_with("key"));
+            out.push_str(masked.unwrap_or(&run));
+            last_ws = false;
+        } else {
+            iter.next();
+            if c.is_whitespace() {
+                if !last_ws {
+                    out.push(' ');
+                    last_ws = true;
+                }
+            } else if c.is_control() {
+                continue; // 其余控制字符剔除，防破坏单行格式
+            } else {
+                out.push(c);
+                last_ws = false;
+            }
+        }
+    }
+    let char_count = out.chars().count();
+    if char_count <= UPSTREAM_BODY_LOG_MAX_CHARS {
+        return out;
+    }
+    let cut = out
+        .char_indices()
+        .nth(UPSTREAM_BODY_LOG_MAX_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(out.len());
+    format!("{}…(原始 {} 字符已截断)", &out[..cut], char_count)
+}
+
+/// 上游 API 异常响应详情落 logs/app.log（供各外部请求收口在非 2xx / 响应形态
+/// 异常时调用）。tag 建议含链路名与 URL（URL 不含凭证——token 全在请求头）。
+/// data_dir 恒为 APPDATA 下固定目录（state.rs 单源，无自定义数据目录），故
+/// 直接走 app_log_default。
+pub fn log_upstream_response_detail(tag: &str, status: u16, body: &str) {
+    let msg = format!(
+        "上游异常响应[{tag}] HTTP {status}: {}",
+        sanitize_upstream_body_for_log(body)
+    );
+    app_log_default(&msg);
+}
+
 // ── F-49：响应宽容解析（信封解包 + 递归键查找）────────────────────────────
 // 官方接口字段可能被 data/result/resp/response 等包裹键任意一层包裹
 // （参考 oss-ecosystem-research.md §5.5 dig() 规范），解析层统一采用以抗字段变动。
@@ -376,6 +468,44 @@ mod tests {
         // 非法输入
         assert_eq!(parse_ts_loose(""), None);
         assert_eq!(parse_ts_loose("not-a-date"), None);
+    }
+
+    /// 上游响应体日志净化（2026-12-24 需求）：JWT/长 hex/opaque token 掩码、
+    /// bearer·token 键后跟随串掩码，普通文本与 URL 保真
+    #[test]
+    fn sanitize_upstream_body_masks_sensitive_runs() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig-part";
+        let s = sanitize_upstream_body_for_log(&format!(
+            "{{\"authorization\":\"Bearer {jwt}\",\"id\":\"{}\",\"short\":\"keep-me\"}}",
+            "a".repeat(64)
+        ));
+        assert!(!s.contains("eyJhbGciOiJIUzI1NiJ9"), "JWT 须掩码: {s}");
+        assert!(s.contains("<jwt>"), "JWT 掩码标记: {s}");
+        assert!(!s.contains(&"a".repeat(64)), "长 hex 须掩码: {s}");
+        assert!(s.contains("<hex>"), "hex 掩码标记: {s}");
+        assert!(s.contains("keep-me"), "短值须保留: {s}");
+        // token 键后跟随串（opaque，非 hex 非 JWT）掩码
+        let s2 = sanitize_upstream_body_for_log("\"accessToken\":\"AbCdEf1234567890123456\"");
+        assert!(s2.contains("<token>") && !s2.contains("AbCdEf1234567890123456"));
+        // 普通 URL/域名/错误文本不受影响
+        let keep = sanitize_upstream_body_for_log(
+            "gateway.qoder.com.cn/algo/api/v2/model/list 403 Signature invalid",
+        );
+        assert!(keep.contains("gateway.qoder.com.cn/algo/api/v2/model/list"));
+        assert!(keep.contains("Signature invalid"));
+    }
+
+    /// 净化的单行化与截断：控制字符剔除、空白压缩、超长截断带原始长度标记
+    #[test]
+    fn sanitize_upstream_body_collapses_and_truncates() {
+        let s = sanitize_upstream_body_for_log("<html>\r\n  <body>Blocked\x01</body>\n</html>");
+        assert!(!s.contains('\n') && !s.contains('\r') && !s.contains('\x01'));
+        assert!(s.contains("<html> <body>Blocked</body> </html>"));
+        // 长 run 会被掩码，截断测试用短 run 文本
+        let long = "word ".repeat(600);
+        let t = sanitize_upstream_body_for_log(&long);
+        assert!(t.chars().count() < 3000, "须截断: {}", t.chars().count());
+        assert!(t.contains("已截断"));
     }
 
     /// 定级回归（2026-10-06）：`path` 逐段严格下钻，`dig` 是「候选键名」全树查找。

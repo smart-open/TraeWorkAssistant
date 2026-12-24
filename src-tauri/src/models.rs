@@ -187,10 +187,18 @@ pub struct Settings {
     #[serde(default)]
     pub trae_cn_path: Option<String>,
     /// Trae cloud_agent 通道 BASE_KEY 手动录入（issue #277，环境配置页）：
-    /// 解析优先级 手动 > 环境变量 TRAE_AGENT_BASE_KEY > 客户端自动提取（探针验证缓存）；
-    /// 全部未配置走明文 JSON 通道（双模式自适应，无内置 key 兜底）
+    /// 解析优先级 手动 > 环境变量 TRAE_AGENT_BASE_KEY > 启动自动提取落盘槽 > 进程缓存；
+    /// 全部未配置走明文 JSON 通道（双模式自适应；上游要求加密时传输层以内置参考 key 兜底）。
+    /// UI「手动录入」徽标只看本字段
     #[serde(default)]
     pub trae_agent_base_key: Option<String>,
+    /// BASE_KEY 启动自动提取写入槽（探针验证通过后持久化；issue #277 审查修复：
+    /// 与手动录入槽分离——原实现占用 trae_agent_base_key 导致 manual_set 徽标谎报、
+    /// 环境变量被常驻遮蔽）。解析优先级 手动 > 环境变量 > 本字段 > 进程缓存；
+    /// UI「手动录入」徽标只看 trae_agent_base_key。
+    /// 旧数据兼容：已写入手动字段的存量提取值维持 manual 语义，无需迁移
+    #[serde(default)]
+    pub trae_agent_base_key_auto: Option<String>,
     /// 豆包桌面版 exe 手动路径（环境配置页持久化；app_locate doubao 档案读取）
     #[serde(default)]
     pub doubao_path: Option<String>,

@@ -1033,6 +1033,10 @@ pub fn resolve_target(
     // - 其余：节点链展开——显式节点按链序保位；auto 原位对链上未出现的其余池
     //   按 smart 序兜底；显式空链 ≡ [auto]，缺省走存量映射。除 auto 展开外不再按
     //   POOL_FIXED_ORDER 无条件补尾（issue #239：per_model/显式链严格按链）
+    // 优先级拍板（审查 G，仅注释不改行为）：请求级显式点名池（模型名池前缀
+    // trae/xxx 等解析出的 forced_pool）允许越过 Key 的 bind_pool_strict 绑定——
+    // strict 约束的是「Key 绑定池」对全局调度/回退链的收紧，而 forced_pool 是
+    // 调用方本请求的显式点名，语义上优先于 Key 级静态配置
     let order: Vec<TargetPool> = if let Some(p) = forced_pool {
         vec![p]
     } else if let Some(b) = bind {

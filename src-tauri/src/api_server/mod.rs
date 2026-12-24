@@ -919,14 +919,20 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
 /// cloud_agent（create_agent_task，issue #277）请求级错误短语：加密层/模板层
 /// 拒绝与账号质量无关——错误 key（crypto decrypt failed / base64 decode failed）、
 /// agent_version 非法（8000001 no user input prompt template）、不支持的 agent
-/// （5100000）均不应冷却账号。代码取带引号的 JSON 键精确形态，防 18000001 等
-/// 其它码误匹配
+/// （5100000）均不应冷却账号。代码取带引号的 JSON 键精确形态，且命中后检查
+/// 紧邻后继字符不是 0-9（审查修复 E）：contains 子串会把 80000010 等更长码
+/// 误判成 8000001，后继是数字说明命中的是更长码的一部分，跳过继续向后找
 pub fn is_agent_v3_request_level_error(body: &str) -> bool {
     let lower = body.to_lowercase();
     let code_hit = |key: &str| -> bool {
         for form in [format!("\"code\":{key}"), format!("\"code\": {key}")] {
-            if lower.contains(&form) {
-                return true;
+            let mut from = 0usize;
+            while let Some(rel) = lower[from..].find(&form) {
+                let after = from + rel + form.len();
+                match lower[after..].chars().next() {
+                    Some(c) if c.is_ascii_digit() => from = after,
+                    _ => return true,
+                }
             }
         }
         false
@@ -939,14 +945,14 @@ pub fn is_agent_v3_request_level_error(body: &str) -> bool {
         || code_hit("5100000")
 }
 
-/// 按 HTTP 状态码 + body 判定错误类别
+/// 按 HTTP 状态码 + body 判定错误类别。
+/// 注意（审查修复 2026-12-24 C）：agent-v3 请求级错误判定**已移出本函数**——
+/// "unsupported agent" 等通用短语此前无差别作用于全部上游，wb 等其它池的账号
+/// 级错误命中短语会被误判 ErrKind::None 不冷却、坏账号持续调度。Trae
+/// cloud_agent 通道错误分类走 `classify_trae_error`（显式前置 agent-v3 检查）
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
     // 4001：模型问题非账号问题，不冷却账号
     if is_model_config_mismatch(body) {
-        return ErrKind::None;
-    }
-    // cloud_agent 请求级错误（issue #277）：key/模板/agent 形态问题，不冷却账号
-    if is_agent_v3_request_level_error(body) {
         return ErrKind::None;
     }
     // 积分耗尽（issue #67）：短语命中 → 硬冷却，优先于状态码口径
@@ -989,6 +995,19 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
         s if s >= 400 => ErrKind::Client,
         _ => ErrKind::None,
     }
+}
+
+/// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
+/// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
+/// 再走通用 `classify_error`。原 agent_v3 检查内嵌在通用 classify_error 中，
+/// "unsupported agent" 等通用短语会让其它池（wb_route 等）的账号级错误被判
+/// ErrKind::None 不冷却、坏账号持续调度——现仅 Trae 池错误分类点调用本函数
+/// （routes.rs 流式/聚合两处 SwitchKey 分支）
+pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
+    if is_agent_v3_request_level_error(body) {
+        return ErrKind::None;
+    }
+    classify_error(status, body)
 }
 
 /// 按 SOLO 业务错误码 + message 判定错误类别（流内 error 事件）
@@ -1556,10 +1575,13 @@ mod agent_v3_request_level_tests {
     /// issue #277：cloud_agent 请求级错误——key/模板/agent 形态问题不冷却账号
     #[test]
     fn t01_request_level_errors_none_kind() {
-        // 加密层拒绝（错误 key）：HTTP 400 形态
-        assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::None);
+        // 加密层拒绝（错误 key）：HTTP 400 形态（Trae 池专用分类入口）
+        assert_eq!(classify_trae_error(400, "crypto decrypt failed"), ErrKind::None);
         // 明文误投（base64 层拒绝）
-        assert_eq!(classify_error(400, "{\"error\":\"base64 decode failed\"}"), ErrKind::None);
+        assert_eq!(
+            classify_trae_error(400, "{\"error\":\"base64 decode failed\"}"),
+            ErrKind::None
+        );
         // agent_version 非法（v4 → 8000001，SSE 流内 error 事件形态）
         assert_eq!(
             classify_solo_error(
@@ -1573,8 +1595,26 @@ mod agent_v3_request_level_tests {
         // 数字边界：18000001 等其它码不得误匹配
         assert!(is_agent_v3_request_level_error("\"code\":8000001"));
         assert!(!is_agent_v3_request_level_error("\"code\":18000001"));
+        // 审查修复（E）回归：更长码不得被子串误匹配（后继数字字符判定）
+        assert!(!is_agent_v3_request_level_error("\"code\":80000010"));
+        assert!(!is_agent_v3_request_level_error("\"code\": 18000001"));
+        assert!(!is_agent_v3_request_level_error("\"code\":51000001"));
+        // 后继非数字（逗号/引号/结尾/空格形态）仍正常命中
+        assert!(is_agent_v3_request_level_error(
+            "{\"code\":8000001,\"message\":\"no user input\"}"
+        ));
+        assert!(is_agent_v3_request_level_error("\"code\":8000001"));
+        assert!(is_agent_v3_request_level_error("\"code\": 8000001"));
+        assert!(is_agent_v3_request_level_error("\"code\":5100000"));
         // 既有口径不回归：401 会话失效仍冷却
         assert_eq!(classify_error(401, "unauthorized"), ErrKind::SessionDead);
         assert_eq!(classify_solo_error(4054, "模型请求失败"), ErrKind::SoftRate);
+        // 审查修复（2026-12-24 C）回归：agent_v3 检查已移出通用 classify_error——
+        // 其它池（wb 等）错误体命中通用短语不得免冷却（400 兜底 Client），仅
+        // Trae 池专用入口 classify_trae_error 判 None
+        assert_eq!(classify_error(400, "unsupported agent"), ErrKind::Client);
+        assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::Client);
+        assert_eq!(classify_trae_error(400, "unsupported agent"), ErrKind::None);
+        assert_eq!(classify_trae_error(401, "unauthorized"), ErrKind::SessionDead);
     }
 }

@@ -489,16 +489,32 @@ fn checkin_claim(
     match resp {
         Ok(r) => {
             status = r.status();
-            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
-                v = parsed;
-                parsed_ok = true;
+            // 需求（2026-12-24）：响应不可解析时原体曾被整体丢弃（零痕迹），
+            // 先读原文再解析，失败详情经统一净化落 app.log
+            let raw = r.into_string().unwrap_or_default();
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(parsed) => {
+                    v = parsed;
+                    parsed_ok = true;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    crate::fs_utils::log_upstream_response_detail("buddy_ai_checkin", status, &raw);
+                }
+                Err(_) => {}
             }
         }
         Err(ureq::Error::Status(code, r)) => {
             status = code;
-            if let Ok(parsed) = r.into_json::<serde_json::Value>() {
-                v = parsed;
-                parsed_ok = true;
+            let raw = r.into_string().unwrap_or_default();
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(parsed) => {
+                    v = parsed;
+                    parsed_ok = true;
+                }
+                Err(_) if !raw.trim().is_empty() => {
+                    crate::fs_utils::log_upstream_response_detail("buddy_ai_checkin", code, &raw);
+                }
+                Err(_) => {}
             }
         }
         Err(_) => {}
@@ -1279,7 +1295,11 @@ fn process_account(
         (false, None) => format!("签到完成（会话 completed）；签到回执未取得（{claim_msg}），积分到账未确认"),
     };
     let mut ev = result_ev(acct_id, nickname, "success", &msg);
-    // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）
+    // P2：积分增量随事件落盘（打卡结果表 reward 列，趋势/日历展示用）。
+    // 审查注记（2026-12-24 H，与 buddy_ai.rs 快照口径注释同步）：credit_delayed
+    // （延迟到账）且余额未增长时 claim_credit/gain 均为 None → success 行不含
+    // reward 键（非恒写）——快照 earned 双源口径需容忍缺键，该形态靠余额差分
+    // 跨日追认
     if let Some(g) = claim_credit.or(gain) {
         ev["reward"] = json!(g);
     }

@@ -27,7 +27,7 @@
 use chrono::TimeZone;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tauri::State;
 
 use crate::state::AppState;
@@ -397,10 +397,61 @@ fn split_v2_by_pricing(credits: f64, detail: &Value) -> Option<Vec<(String, f64)
     )
 }
 
+/// v2 单条 primary 会话落账（纯函数便于单测，2026-12-24 G）：同日 primary_aggregation_id
+/// 重复丢弃（v2 cursor 分页跨页可能重复返回同一聚合行，不去重会双计积分），返回是否计入。
+/// split 为 Some 时按明细拆分入账（多模型会话，sessions 行仍记 credits 总额），
+/// None 时整笔计入 model。
+#[allow(clippy::too_many_arguments)]
+fn account_v2_item(
+    agg: &mut BTreeMap<String, UsageDayStat>,
+    sessions: &mut BTreeMap<String, Vec<UsageSessionRow>>,
+    seen_ids: &mut HashSet<String>,
+    date: &str,
+    ts: i64,
+    id: &str,
+    credits: f64,
+    model: &str,
+    split: Option<Vec<(String, f64)>>,
+) -> bool {
+    if !seen_ids.insert(id.to_string()) {
+        return false;
+    }
+    let e = agg.entry(date.to_string()).or_default();
+    e.date = date.to_string();
+    e.sessions += 1;
+    match split {
+        Some(parts) => {
+            for (name, amount) in parts {
+                e.credits += amount;
+                *e.models.entry(name).or_insert(0.0) += amount;
+            }
+        }
+        None => {
+            e.credits += credits;
+            *e.models.entry(model.to_string()).or_insert(0.0) += credits;
+        }
+    }
+    sessions.entry(date.to_string()).or_default().push(UsageSessionRow {
+        session_id: id.to_string(),
+        ts,
+        model: model.to_string(),
+        mode: String::new(),
+        credits,
+        cost_money: 0.0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        preview: String::new(),
+    });
+    true
+}
+
 /// v2 单日拉取（按本地日逐日查询；跨天会话上游按天返回当天消耗，匹配 per-day 存储）。
 /// 单模型 primary item 直接用 models[0] 命名；多模型逐 item 调 detail 拆分，
 /// detail 失败回退「多个模型」占位（credits 仍完整，只是模型维度粗化）。
 /// cursor 分页：has_more=false 或本页不满 page_size 终止，MAX_PAGES 哨兵防死循环。
+/// 重复去重（G）：按日维护已见 primary_aggregation_id 集合，跨页重复行丢弃并计数留观测。
 fn fetch_v2_chunk(
     agent: &ureq::Agent,
     jwt: &str,
@@ -415,6 +466,10 @@ fn fetch_v2_chunk(
         };
         let mut cursor: Option<String> = None;
         let mut page: u32 = 1;
+        // G（2026-12-24）：按日已见 primary_aggregation_id 集合——cursor 分页跨页
+        // 重复返回同一聚合行时去重丢弃，防积分双计；重复数落 app_log 留观测
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut dup_count: usize = 0;
         loop {
             let mut body = json!({
                 "start_date": date,
@@ -435,6 +490,7 @@ fn fetch_v2_chunk(
                 let Some((id, credits, models, ts_ms)) = parse_v2_primary_item(item) else {
                     continue;
                 };
+                let mut split = None;
                 let model = if models.len() == 1 {
                     models[0].clone()
                 } else if models.len() > 1 {
@@ -450,69 +506,45 @@ fn fetch_v2_chunk(
                         "page_size": PAGE_SIZE,
                     });
                     let placeholder = || format!("多个模型（{} 等）", models.join("、"));
-                    let split = match web_usage_post(agent, jwt, V2_DETAIL_URL, detail_body) {
+                    match web_usage_post(agent, jwt, V2_DETAIL_URL, detail_body) {
                         Ok(d) => match split_v2_by_pricing(credits, &d) {
-                            Some(parts) => Some(parts),
+                            Some(parts) => {
+                                split = Some(parts);
+                                placeholder()
+                            }
                             None => {
                                 crate::fs_utils::app_log_default(&format!(
                                     "[usage_history] v2 明细拆分回退占位（pricing_details 缺失/全零）: date={date} id={id}"
                                 ));
-                                None
+                                placeholder()
                             }
                         },
                         Err(e) => {
                             crate::fs_utils::app_log_default(&format!(
                                 "[usage_history] v2 明细拆分请求失败（回退「多个模型」占位）: date={date} id={id} err={e}"
                             ));
-                            None
+                            placeholder()
                         }
-                    };
-                    if let Some(parts) = split {
-                        let e = agg.entry(date.clone()).or_default();
-                        e.date = date.clone();
-                        e.sessions += 1;
-                        for (name, amount) in parts {
-                            e.credits += amount;
-                            *e.models.entry(name).or_insert(0.0) += amount;
-                        }
-                        sessions.entry(date.clone()).or_default().push(UsageSessionRow {
-                            session_id: id.clone(),
-                            ts: if ts_ms > 0 { ts_ms / 1000 } else { day_mid },
-                            model: placeholder(),
-                            mode: String::new(),
-                            credits,
-                            cost_money: 0.0,
-                            input_tokens: 0,
-                            output_tokens: 0,
-                            cache_read_tokens: 0,
-                            cache_write_tokens: 0,
-                            preview: String::new(),
-                        });
-                        continue;
                     }
-                    placeholder()
                 } else {
                     // models 空（上游缺失）：不丢行，占位口径
                     "未知模型".to_string()
                 };
-                let e = agg.entry(date.clone()).or_default();
-                e.date = date.clone();
-                e.credits += credits;
-                e.sessions += 1;
-                *e.models.entry(model.clone()).or_insert(0.0) += credits;
-                sessions.entry(date.clone()).or_default().push(UsageSessionRow {
-                    session_id: id,
-                    ts: if ts_ms > 0 { ts_ms / 1000 } else { day_mid },
-                    model,
-                    mode: String::new(),
+                // G：重复 primary_aggregation_id 去重丢弃（返回 false），计数留观测
+                if account_v2_item(
+                    agg,
+                    sessions,
+                    &mut seen_ids,
+                    &date,
+                    if ts_ms > 0 { ts_ms / 1000 } else { day_mid },
+                    &id,
                     credits,
-                    cost_money: 0.0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    preview: String::new(),
-                });
+                    &model,
+                    split,
+                ) {
+                    continue;
+                }
+                dup_count += 1;
             }
             // 终止条件（对齐 G9 纪律）：has_more 缺失（上游字段变化）不当作 false 哨兵
             // 提前截断——按满页判断：不满页=服务端尾页终止；满页且 next_cursor 存在才
@@ -527,6 +559,11 @@ fn fetch_v2_chunk(
                 _ => break,
             };
             page += 1;
+        }
+        if dup_count > 0 {
+            crate::fs_utils::app_log_default(&format!(
+                "[usage_history] v2 分页重复 primary_aggregation_id 去重丢弃: date={date} count={dup_count}"
+            ));
         }
     }
     Ok(())
@@ -1298,5 +1335,48 @@ mod tests {
         // 缺模型名：过滤后为空 → None
         let noname = json!({ "pricing_details": [ { "usage_amount": 5.0 } ]});
         assert!(split_v2_by_pricing(2.0, &noname).is_none());
+    }
+
+    /// G（2026-12-24）：v2 cursor 分页同 primary_aggregation_id 跨页重复去重——
+    /// 模拟两页含同 id：重复项丢弃只计一次（积分不双计）；不同 id 与多模型拆分
+    /// 路径正常入账
+    #[test]
+    fn v2_duplicate_primary_aggregation_id_counted_once() {
+        let mut agg: BTreeMap<String, UsageDayStat> = BTreeMap::new();
+        let mut sessions: BTreeMap<String, Vec<UsageSessionRow>> = BTreeMap::new();
+        let mut seen = HashSet::new();
+        let date = "2026-12-24";
+        // 第一页：正常入账
+        assert!(account_v2_item(
+            &mut agg, &mut sessions, &mut seen, date, 100, "agg-1", 1.5, "model-a", None
+        ));
+        // 第二页：同 id 跨页重复 → 丢弃（去重命中）
+        assert!(!account_v2_item(
+            &mut agg, &mut sessions, &mut seen, date, 200, "agg-1", 1.5, "model-a", None
+        ));
+        let e = agg.get(date).unwrap();
+        assert_eq!(e.sessions, 1, "重复 id 只计一次");
+        assert!((e.credits - 1.5).abs() < 1e-9, "重复 id 积分不得双计");
+        assert_eq!(sessions.get(date).unwrap().len(), 1);
+        // 其他 id 正常计入；多模型拆分路径同样受去重保护
+        assert!(account_v2_item(
+            &mut agg, &mut sessions, &mut seen, date, 300, "agg-2", 2.0, "model-b", None
+        ));
+        assert!(account_v2_item(
+            &mut agg,
+            &mut sessions,
+            &mut seen,
+            date,
+            400,
+            "agg-3",
+            2.0,
+            "多个模型（x、y）",
+            Some(vec![("x".to_string(), 1.2), ("y".to_string(), 0.8)]),
+        ));
+        let e = agg.get(date).unwrap();
+        assert_eq!(e.sessions, 3);
+        assert!((e.credits - 5.5).abs() < 1e-9);
+        assert!((e.models["x"] - 1.2).abs() < 1e-9);
+        assert!((e.models["y"] - 0.8).abs() < 1e-9);
     }
 }

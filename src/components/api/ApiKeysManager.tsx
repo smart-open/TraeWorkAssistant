@@ -186,6 +186,12 @@ export default function ApiKeysManager({
     // 回落全局时 strict 一并强制 false（只调度所选池仅绑定池时有意义）
     const effNewBindPool =
       newBindPool === '' || isPoolVisible(settings, newBindPool) ? newBindPool : '';
+    // 审查修复：回落全局时同步清空选中池——UI 复选框勾选态与实际提交值联动，
+    // 避免静默回落全局后复选框仍显示勾选
+    if (effNewBindPool !== newBindPool) {
+      setNewBindPool('');
+      setNewBindStrict(false);
+    }
     const effNewBindStrict = effNewBindPool !== '' && newBindStrict;
     const entry: ApiKeyEntry = {
       id: crypto.randomUUID(),
@@ -674,13 +680,13 @@ export default function ApiKeysManager({
           </div>
           <div className="flex gap-1">
             {[
-              { key: '', label: '全局', title: '不绑定，按系统策略选池' },
-              { key: 'trae', label: 'Trae', title: '优先走 Trae，异常可回退' },
-              { key: 'buddy', label: 'Buddy', title: '优先走 Buddy，异常可回退' },
-              { key: 'buddy-ai', label: 'BuddyAI', title: '优先走 BuddyAI 国际池，异常可回退' },
-              { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退' },
-              { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退' },
-              { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退' },
+              { key: '', label: '全局', title: '不绑定，按系统策略选池', strictTitle: '' },
+              { key: 'trae', label: 'Trae', title: '优先走 Trae，异常可回退', strictTitle: '仅调度 Trae 池，不可回退' },
+              { key: 'buddy', label: 'Buddy', title: '优先走 Buddy，异常可回退', strictTitle: '仅调度 Buddy 池，不可回退' },
+              { key: 'buddy-ai', label: 'BuddyAI', title: '优先走 BuddyAI 国际池，异常可回退', strictTitle: '仅调度 BuddyAI 国际池，不可回退' },
+              { key: 'qoder', label: 'Qoder', title: '优先走 Qoder，异常可回退', strictTitle: '仅调度 Qoder 池，不可回退' },
+              { key: 'codearts', label: 'CodeArts', title: '优先走 CodeArts，异常可回退', strictTitle: '仅调度 CodeArts 池，不可回退' },
+              { key: 'custom', label: '自定义', title: '优先走自定义上游组，异常可回退', strictTitle: '仅调度自定义上游组，不可回退' },
               // 应用显隐联动：新增 Key 不提供隐藏应用的池选项
             ].filter((p) => p.key === '' || isPoolVisible(settings, p.key)).map((p) => (
               <button
@@ -690,8 +696,16 @@ export default function ApiKeysManager({
                     ? 'border-indigo-400 bg-indigo-50 text-indigo-600 dark:border-indigo-500 dark:bg-indigo-500/10 dark:text-indigo-300'
                     : 'border-slate-200 text-slate-500 hover:border-slate-300 dark:border-zinc-700 dark:text-zinc-400'
                 }`}
-                onClick={() => setNewBindPool(p.key)}
-                title={p.title}
+                onClick={() => {
+                  setNewBindPool(p.key);
+                  // 审查修复：切回「全局」时同步复位 strict 勾选（与编辑弹框
+                  // switchBindPool 切全局显式复位的策略一致），避免「全局→池」
+                  // 往返后勾选静默复活
+                  if (p.key === '') setNewBindStrict(false);
+                }}
+                // 审查修复：title 反映「只调度所选池」开关语义——勾选 strict 时按
+                // 仅调度所选池口径展示，未勾选时保持优先回退口径
+                title={newBindStrict && p.strictTitle ? p.strictTitle : p.title}
               >
                 {p.label}
               </button>

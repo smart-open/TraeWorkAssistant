@@ -703,6 +703,15 @@ pub(crate) fn note_wb_chat_success(buddy_ai: bool, uid: &str) {
         let mut guard = safe_lock(wb_401_streak_map());
         guard.remove(&key);
     }
+    // 审查修复（2026-12-24）：CN 档 2xx 自愈（含网关 401 刷新+重试成功路径）必须
+    // 同步清除 wb_common::RECENT_WB_401 探活表（写入点 note_wb_chat_401 CN 侧
+    // note_wb_401）——残留会让 ensure_fresh/workbuddy_refresh_token 的「凭证可疑
+    // → 强制探活」快路径在最长 6h 窗口内绕过 fresh 惰性门。键空间一致：本处 uid
+    // 与 wb_common 侧 acct_id 同为 wb_accounts.id（note_wb_chat_401 → note_wb_401
+    // 同一 uid 直传）。intl 档本就不写 CN 探活表，保持现状不清理
+    if !buddy_ai {
+        crate::tasks::wb_common::clear_wb_401(uid);
+    }
     let mut guard = safe_lock(wb_ok_ts_map());
     guard.retain(|_, ts| now_ts() - *ts < WB_401_PEER_OK_WINDOW_SECS * 4);
     guard.insert(key, now_ts());
@@ -4621,6 +4630,34 @@ mod tests {
         safe_lock(wb_ok_ts_map())
             .remove(&format!("g:{intl_uid}"));
         safe_lock(wb_ok_ts_map()).remove(cn_uid);
+    }
+
+    /// CN 档 2xx 自愈必须同步清除 wb_common::RECENT_WB_401 探活表（审查修复
+    /// 2026-12-24）：note_wb_chat_401 CN 侧写入 note_wb_401，网关 401 自愈成功
+    /// （刷新+重试 2xx）若只清 WB_401_STREAK 会残留探活标记最长 6h，绕过
+    /// ensure_fresh/workbuddy_refresh_token 的 fresh 快路径；intl 档不触碰 CN 表
+    #[test]
+    fn wb_401_chat_success_clears_recent_probe_marker() {
+        let uid = "wb-test-streak-clear";
+        crate::tasks::wb_common::clear_wb_401(uid);
+        crate::tasks::wb_common::note_wb_401(uid);
+        assert!(
+            crate::tasks::wb_common::recent_wb_401(uid),
+            "前置：note_wb_401 必须置位近期 401 探活标记"
+        );
+        note_wb_chat_success(false, uid);
+        assert!(
+            !crate::tasks::wb_common::recent_wb_401(uid),
+            "CN 档 2xx 自愈必须同步清除近期 401 探活标记"
+        );
+        // intl 档成功不触碰 CN 探活表（本就不写入，也不误清他人标记）
+        crate::tasks::wb_common::note_wb_401(uid);
+        note_wb_chat_success(true, uid);
+        assert!(
+            crate::tasks::wb_common::recent_wb_401(uid),
+            "intl 档 2xx 不得清除 CN 探活表标记"
+        );
+        crate::tasks::wb_common::clear_wb_401(uid);
     }
 
     /// 同档过滤口径纯函数回归（issue #298 审查修复②）：国际档（"g:" 前缀键）

@@ -38,18 +38,31 @@ export default function Settings() {
   // 防止挂载时旧快照把系统设置弹框等外部通道刚保存的值覆盖回滚
   const baselineRef = useRef<SettingsType | null>(null);
   const [saving, setSaving] = useState(false);
+  // 审查修复（A）：探针回填守卫读最新 form 的 ref——autoFetchBaseKey 是异步闭包，
+  // 直接读渲染期 form 会在探针在途期间用旧值判定，覆盖用户刚键入的 BASE_KEY
+  const formRef = useRef<SettingsType | null>(null);
+  useEffect(() => {
+    formRef.current = form;
+  }, [form]);
+  // 审查修复（B）：keyStatus 写入序号——挂载拉取、保存后刷新与探针并发时，
+  // 仅允许最新一次请求写入，慢响应不覆盖新结果
+  const keyStatusReq = useRef(0);
+  const fetchKeyStatus = async () => {
+    const req = ++keyStatusReq.current;
+    try {
+      const st = await api.env.traeAgentKeyStatus();
+      if (req === keyStatusReq.current) setKeyStatus(st);
+    } catch {
+      /* 状态徽标非关键路径，失败静默 */
+    }
+  };
 
   useEffect(() => {
     void refreshSettings();
     void query();
     // issue #277：环境配置页挂载时拉一次 BASE_KEY 解析状态（来源徽标展示）
-    void (async () => {
-      try {
-        setKeyStatus(await api.env.traeAgentKeyStatus());
-      } catch {
-        /* 状态徽标非关键路径，失败静默 */
-      }
-    })();
+    void fetchKeyStatus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshSettings]);
 
   // settings 加载/变化时同步 form：仅初始化与「用户未编辑且与最新值有差异」两种情形
@@ -93,6 +106,9 @@ export default function Settings() {
     try {
       await withMinDelay(saveSettings(payload));
       baselineRef.current = form; // 保存成功后以提交内容为新基线，恢复对外部变化的跟随
+      // 审查修复：保存成功后刷新 BASE_KEY 状态徽标（手动录入/清除后即时反映新来源，
+      // 清掉 manual_invalid 红字残留；快路径无网络，失败静默不影响保存结果）
+      await fetchKeyStatus();
       toast('success', '配置已保存');
     } catch {
       /* toast 已发出 */
@@ -179,6 +195,7 @@ export default function Settings() {
     manual: '手动录入',
     env: '环境变量',
     auto: '自动提取',
+    builtin: '内置参考 key',
     plaintext: '明文通道',
   };
 
@@ -187,21 +204,29 @@ export default function Settings() {
   const autoFetchBaseKey = async () => {
     setProbingKey(true);
     try {
+      const req = ++keyStatusReq.current;
       const r = await withMinDelay(api.env.traeAgentKeyProbe());
-      setKeyStatus(r);
+      // 审查修复（B）：仅当仍是最新一次请求才写入，挂载慢响应不覆盖探针结果
+      if (req === keyStatusReq.current) setKeyStatus(r);
       // 仅当探针通过、且探针验证的就是自动提取值（手动/环境变量均未配置）时才
       // 自动回填——dll 扫描候选可能不止一个且首个未必正确，未经探针验证的候选
-      // 回填保存后会覆盖已验证来源（审查修复：原实现扫到即回填，不校验探针结论）
-      if (r.auto_key && r.probe_result?.ok && !r.manual_set && !r.env_set && !form?.trae_agent_base_key) {
+      // 回填保存后会覆盖已验证来源（审查修复：原实现扫到即回填，不校验探针结论；
+      // 输入框判空改读 formRef，探针在途期间用户键入的值不会被旧闭包判定覆盖回填）
+      if (r.auto_key && r.probe_result?.ok && !r.manual_set && !r.env_set && !formRef.current?.trae_agent_base_key) {
         update('trae_agent_base_key', r.auto_key);
-        toast('success', '已从本地 Trae 客户端提取 BASE_KEY（探针验证通过）并回填输入框（点击「保存」生效）');
-      }
-      if (r.probe_result) {
+        // 审查修复：回填与探针通过合并为一条 toast；后端探针成功已 set_auto_key
+        // 即时生效（本次运行），文案如实说明持久化需点击「保存」
+        toast(
+          'success',
+          `已自动配置并即时生效（本次运行），点击『保存』后持久化（当前生效：${KEY_SOURCE_LABEL[r.resolved_source] ?? r.resolved_source} ${r.resolved_key_masked}）`,
+        );
+      } else if (r.probe_result) {
         if (r.probe_result.ok) {
           toast('success', `BASE_KEY 探针通过（当前生效：${KEY_SOURCE_LABEL[r.resolved_source] ?? r.resolved_source} ${r.resolved_key_masked}）`);
-        } else if (r.probe_result.message?.includes('无需探针')) {
-          // 明文模式（未配置 key）：探针不适用，非失败
-          toast('info', r.probe_result.message);
+        } else if (r.probe_result.not_applicable === true) {
+          // 审查修复：明文模式（未配置 key）探针不适用，非失败——判定改用后端恒写的
+          // not_applicable 布尔字段，不再耦合「无需探针」文案
+          toast('info', r.probe_result.message ?? '未配置 BASE_KEY（当前明文通道），无需探针');
         } else {
           toast('error', `BASE_KEY 探针失败：${r.probe_result.message ?? '未知原因'}${r.auto_key && !r.manual_set && !r.env_set ? '（本地客户端扫描到候选但未通过验证，请勿盲信，可手动核验 harness.dll 中的 64 位 hex）' : ''}`);
         }

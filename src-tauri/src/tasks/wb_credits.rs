@@ -791,12 +791,21 @@ fn fetch_credits_once(
         let (nc, fail, _detail) = wb_common::refresh_token_once_locked(state, agent, aid, creds);
         if let Some(nc) = nc {
             let headers2 = wb_common::build_auth_headers(&nc, true);
-            let (p2, b2, _saw2, _nd2, d2) = fetch_round(agent, &headers2, (&summary_url, &paid_url, &free_url));
+            let (p2, b2, saw2, _nd2, d2) = fetch_round(agent, &headers2, (&summary_url, &paid_url, &free_url));
             pkgs = p2;
             balance = b2;
             diag = d2;
             new_creds = Some(nc);
-            wb_common::clear_wb_401(aid);
+            // 审查修复（2026-12-24 D）：新凭证二次抓取仍见 401 时不清探活标记——
+            // 凭证仍可疑，保留窗口内强制探活（原实现无条件清除，丢掉 _saw2 证据）
+            if !saw2 {
+                wb_common::clear_wb_401(aid);
+            } else {
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("wb: 账号 {aid} 刷新成功但新凭证取数仍 401（保留近期 401 探活标记）"),
+                );
+            }
         } else if matches!(
             fail,
             Some(wb_common::RefreshFail::Auth) | Some(wb_common::RefreshFail::NoRefreshToken)

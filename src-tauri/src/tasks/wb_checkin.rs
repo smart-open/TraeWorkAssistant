@@ -750,6 +750,9 @@ fn process_account(state: &AppState, agent: &ureq::Agent, acct: &Value, opts: &C
         match new {
             Some(new) => {
                 sync_pool_expiry(state, &aid, &new);
+                // 审查修复（2026-12-24 B）：刷新成功即凭证自愈，清除近期 401 探活标记
+                //（键空间 = wb_accounts.id，与 note_wb_401 / 其他 clear_wb_401 清写点一致）
+                wb_common::clear_wb_401(&aid);
                 headers = wb_common::build_auth_headers(&new, false);
                 let r = checkin_do(agent, &headers, &urls);
                 kind = r.0;
@@ -991,6 +994,10 @@ where
         let (new, fail_reason, fail_detail) = wb_common::refresh_token_once_locked(state, agent, acct_id, creds);
         if let Some(new) = new {
             sync_pool_expiry(state, acct_id, &new);
+            // 审查修复（2026-12-24 B）：成长链刷新成功同样清除近期 401 探活标记
+            //（键空间 = wb_accounts.id；重试语义不变——若新凭证重试仍 401，
+            // 下方按需 mark_needs_relogin，不受标记清除影响）
+            wb_common::clear_wb_401(acct_id);
             let h2 = wb_common::build_auth_headers(&new, false);
             let (kind2, msg2) = f(&h2);
             // 二次失败处理（审查 P1-4）：刷新成功但新凭证仍 401 → 凭证实际已失效，

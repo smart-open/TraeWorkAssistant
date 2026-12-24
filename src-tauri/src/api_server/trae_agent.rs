@@ -31,6 +31,7 @@
 //! - nonce 12 字节随机；AAD = `X-Requested-At`（unix 秒 ASCII）；
 //! - 请求体 = base64(nonce ‖ ciphertext ‖ tag)。
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,13 @@ pub const DEFAULT_BASE_KEY_HEX: &str =
     "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955";
 /// settings kv 中手动录入键的字段名（Trae · 环境配置页）
 pub const BASE_KEY_SETTINGS_FIELD: &str = "trae_agent_base_key";
+/// settings kv 中启动自动提取落盘槽的字段名（models::Settings.trae_agent_base_key_auto）。
+/// 审查修复（2026-12-24 A）单源化：常量唯一权威定义在本文件，commands::env 经
+/// `ta::AUTO_KEY_SETTINGS_FIELD` 引用；传输层解析链（resolve_base_key /
+/// resolve_encryption_key_skipping）新增槽级与此同源，与 env.rs status 链
+/// （手动 > 环境变量 > 落盘槽 > 进程缓存）完全对齐，消除「UI 报 auto 而传输层
+/// 走明文」「槽 K1 与缓存 K2 并存时两链各取一个」的矛盾态
+pub const AUTO_KEY_SETTINGS_FIELD: &str = "trae_agent_base_key_auto";
 /// 全部解析路径失败（明文模式）时的 UI 指引文案
 pub const BASE_KEY_GUIDANCE: &str = "未配置 Agent 通道 BASE_KEY，当前走明文 JSON 通道。可点击「自动获取」从本机 Trae CN 客户端提取（启动时也会自动尝试并回填本输入框），或手动录入 64 位 hex（从客户端安装目录 resources/app/modules/ai-agent/harness.dll 中查找），或设置环境变量 TRAE_AGENT_BASE_KEY。配置后自动切换 AES-256-GCM 加密通道（贴近官方客户端形态），加密失败自动降级明文重发。";
 
@@ -66,6 +74,8 @@ const HARNESS_SEARCH_MAX_DEPTH: usize = 4;
 const KEY_CANDIDATE_CAP: usize = 16;
 /// 手动键 kv 读取缓存 TTL（热路径每请求解析 BASE_KEY，避免逐请求读 sqlite）
 const MANUAL_KEY_TTL: Duration = Duration::from_secs(10);
+/// 启动自动提取落盘槽 kv 读取缓存 TTL（仿 MANUAL_KEY_TTL 口径）
+const AUTO_SLOT_TTL: Duration = Duration::from_secs(10);
 
 /// BASE_KEY 来源（UI 徽标 + 可观测）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +86,9 @@ pub enum KeySource {
     Env,
     /// 本地客户端自动提取（harness.dll 扫描 + 探针验证的进程内缓存）
     Auto,
+    /// 加密瀑布末级内置参考常量（DEFAULT_BASE_KEY_HEX）：非用户配置来源，
+    /// 独立标 Builtin 防 UI/日志误报「自动提取」（审查修复 H）
+    Builtin,
 }
 
 impl KeySource {
@@ -84,6 +97,7 @@ impl KeySource {
             KeySource::Manual => "manual",
             KeySource::Env => "env",
             KeySource::Auto => "auto",
+            KeySource::Builtin => "builtin",
         }
     }
 }
@@ -119,10 +133,21 @@ pub fn key_masked(hex: &str) -> String {
     format!("{}…{}", &t[..8], &t[t.len() - 4..])
 }
 
-// ==================== BASE_KEY 三级解析 ====================
+/// key 身份 hex 归一化（审查修复 2026-12-24 E）：由解析后的字节产出裸小写 hex
+/// （strip 0x/0X 前缀 + lowercase 的等价规范形）。parse_key_hex 容忍 0x 前缀与
+/// 大写，但同 key 以 "0x…" 与裸 hex 两形态出现时，瀑布 skip 比对与 ENC_BREAKER
+/// 键分桶会按字面失配（同一 key 被跳过表漏过/熔断桶分裂）——各解析级返回的
+/// 身份串统一经本函数归一（env.rs 状态链/probe 持久化本就按字节产出，天然归一）
+fn key_identity_hex(k: &[u8; 32]) -> String {
+    k.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ==================== BASE_KEY 解析链（status 链与传输层单源） ====================
 
 static MANUAL_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 static AUTO_KEY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// 启动自动提取落盘槽读取缓存（单槽；进程内单 data_dir 假设与 MANUAL_CACHE 一致）
+static AUTO_SLOT_CACHE: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 
 /// 手动键缓存读取（TTL 10s；settings 保存后最迟 10s 生效，无需命令旁路失效）
 fn manual_key_cached(data_dir: &std::path::Path) -> Option<String> {
@@ -156,7 +181,46 @@ pub fn set_auto_key(key: Option<String>) {
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = key;
 }
 
-/// 手动键缓存清除（启动提取回填环境配置字段后立即生效，不等 10s TTL）
+/// 启动自动提取落盘槽（settings.trae_agent_base_key_auto）带短 TTL 的读取缓存
+/// （10s，仿 manual_key_cached 模式；空值同样缓存防未配置场景逐请求读库）。
+/// 审查修复（2026-12-24 A）：此前仅 env.rs status 链读该槽、传输层解析链不读，
+/// 启动早期/提取任务未回灌进程缓存时出现「UI 报 auto 传输层走明文」的可达矛盾态；
+/// 现两条链同序同源（手动 > 环境变量 > 落盘槽 > 进程缓存）
+fn auto_slot_cached(data_dir: &std::path::Path) -> Option<String> {
+    let cache = AUTO_SLOT_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, v)) = guard.as_ref() {
+            if at.elapsed() < AUTO_SLOT_TTL {
+                let v = v.clone();
+                return (!v.is_empty()).then_some(v);
+            }
+        }
+    }
+    let settings: serde_json::Value = crate::store::db(data_dir).kv_get("app_settings");
+    let v = settings
+        .get(AUTO_KEY_SETTINGS_FIELD)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), v.clone()));
+    (!v.is_empty()).then_some(v)
+}
+
+/// 仅供测试：清空落盘槽读取缓存（不同 data_dir 的临时库串测隔离；
+/// 单槽缓存跨测试目录会串值，与 breaker_test_lock 同理测试须串行持锁）
+#[cfg(test)]
+pub fn reset_auto_slot_cache_for_test() {
+    let cache = AUTO_SLOT_CACHE.get_or_init(|| Mutex::new(None));
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 手动键缓存清除（settings 保存路径可调用立即生效，不等 10s TTL；当前生产
+/// 路径改走独立落盘槽后暂无调用点，仅测试隔离使用——审查修复 2026-12-24 F④
+/// 删除启动提取成功路径的 no-op 调用）
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn invalidate_manual_cache() {
     let cache = MANUAL_CACHE.get_or_init(|| Mutex::new(None));
     *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -173,26 +237,42 @@ pub fn auto_key_cached() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// BASE_KEY 解析（优先级：手动 > 环境变量 > 自动提取缓存；任一级格式非法视为
-/// 未配置继续降级；**不含内置参考常量兜底**——启动提取「任一显式来源已存在
-/// 则跳过」判定专用。传输层加密 key 解析见 `resolve_encryption_key_skipping`）
+/// 槽级/缓存级命中值恰为内置参考常量时标 Builtin（2026-12-24 审查修复，标签
+/// 双口径统一）：启动提取候选瀑布含常量末位，常量通过探针后写入槽/缓存是真实
+/// 可达形态——env.rs status 链已按值报 builtin，传输层若标 Auto 会让日志/UI
+/// 误导「已配置用户来源 key」
+fn key_source_for_value(k: &[u8; 32]) -> KeySource {
+    match parse_key_hex(DEFAULT_BASE_KEY_HEX) {
+        Some(b) if b == *k => KeySource::Builtin,
+        _ => KeySource::Auto,
+    }
+}
+
+/// BASE_KEY 解析（优先级：手动 > 环境变量 > 启动提取落盘槽 > 自动提取进程缓存；
+/// 任一级格式非法视为未配置继续降级；**不含内置参考常量兜底**——启动提取「任一
+/// 显式来源已存在则跳过」判定专用。传输层加密 key 解析见
+/// `resolve_encryption_key_skipping`）。审查修复（2026-12-24 A）：新增落盘槽级
+/// （env 级之后、进程缓存级之前）与 env.rs status 链同序同源；返回身份串按
+/// `key_identity_hex` 归一（审查修复 E）
 pub fn resolve_base_key(data_dir: &std::path::Path) -> Option<([u8; 32], KeySource, String)> {
     if let Some(s) = manual_key_cached(data_dir) {
         if let Some(k) = parse_key_hex(&s) {
-            return Some((k, KeySource::Manual, s));
+            return Some((k, KeySource::Manual, key_identity_hex(&k)));
         }
     }
     if let Ok(v) = std::env::var(BASE_KEY_ENV) {
-        // 身份 hex 统一 trim：跳过表/熔断表按键比对的是 trim 后值，返回未 trim
-        // 原值会使瀑布换级跳过判断失配（同一坏 key 被无限重试，审查修复）
-        let t = v.trim().to_string();
-        if let Some(k) = parse_key_hex(&t) {
-            return Some((k, KeySource::Env, t));
+        if let Some(k) = parse_key_hex(v.trim()) {
+            return Some((k, KeySource::Env, key_identity_hex(&k)));
+        }
+    }
+    if let Some(s) = auto_slot_cached(data_dir) {
+        if let Some(k) = parse_key_hex(&s) {
+            return Some((k, key_source_for_value(&k), key_identity_hex(&k)));
         }
     }
     if let Some(s) = auto_key_cached() {
         if let Some(k) = parse_key_hex(&s) {
-            return Some((k, KeySource::Auto, s));
+            return Some((k, key_source_for_value(&k), key_identity_hex(&k)));
         }
     }
     None
@@ -213,7 +293,8 @@ pub fn transport_mode_from_parts(
     ] {
         if let Some(v) = value {
             if let Some(k) = parse_key_hex(v) {
-                return TransportMode::Encrypted(k, source, v.trim().to_string());
+                // 身份串同主链口径归一（审查修复 E）
+                return TransportMode::Encrypted(k, source, key_identity_hex(&k));
             }
         }
     }
@@ -256,36 +337,54 @@ pub fn resolve_encryption_key_skipping(
     data_dir: &std::path::Path,
     skip_hexes: &[String],
 ) -> Option<([u8; 32], KeySource, String)> {
-    let skipped = |hex: &str| skip_hexes.iter().any(|s| s == hex);
+    // skip 表条目同样按归一化身份比对（审查修复 2026-12-24 E）：0x 前缀/大写
+    // 形态与裸小写 hex 是同一 key；非法 skip 条目永不命中（与旧口径一致）
+    let skipped = |hex: &str| {
+        skip_hexes
+            .iter()
+            .any(|s| parse_key_hex(s).map(|k| key_identity_hex(&k)).as_deref() == Some(hex))
+    };
     if let Some(s) = manual_key_cached(data_dir) {
-        if !skipped(&s) {
-            if let Some(k) = parse_key_hex(&s) {
-                return Some((k, KeySource::Manual, s));
+        if let Some(k) = parse_key_hex(&s) {
+            let hex = key_identity_hex(&k);
+            if !skipped(&hex) {
+                return Some((k, KeySource::Manual, hex));
             }
         }
     }
     if let Ok(v) = std::env::var(BASE_KEY_ENV) {
-        // 身份 hex 统一 trim（同 resolve_base_key：skip_hexes/熔断表按键比对
-        // trim 后值，返回未 trim 原值会使跳过判断失配 → 同一坏 key 无限重试）
-        let t = v.trim().to_string();
-        if !skipped(&t) {
-            if let Some(k) = parse_key_hex(&t) {
-                return Some((k, KeySource::Env, t));
+        if let Some(k) = parse_key_hex(v.trim()) {
+            let hex = key_identity_hex(&k);
+            if !skipped(&hex) {
+                return Some((k, KeySource::Env, hex));
+            }
+        }
+    }
+    // 启动提取落盘槽级（审查修复 2026-12-24 A）：env 级之后、进程缓存级之前，
+    // 与 resolve_base_key / env.rs status 链同序同源
+    if let Some(s) = auto_slot_cached(data_dir) {
+        if let Some(k) = parse_key_hex(&s) {
+            let hex = key_identity_hex(&k);
+            if !skipped(&hex) {
+                return Some((k, key_source_for_value(&k), hex));
             }
         }
     }
     if let Some(s) = auto_key_cached() {
-        if !skipped(&s) {
-            if let Some(k) = parse_key_hex(&s) {
-                return Some((k, KeySource::Auto, s));
+        if let Some(k) = parse_key_hex(&s) {
+            let hex = key_identity_hex(&k);
+            if !skipped(&hex) {
+                return Some((k, key_source_for_value(&k), hex));
             }
         }
     }
     let k = parse_key_hex(DEFAULT_BASE_KEY_HEX)?;
-    if skipped(DEFAULT_BASE_KEY_HEX) {
+    let hex = key_identity_hex(&k);
+    if skipped(&hex) {
         return None;
     }
-    Some((k, KeySource::Auto, DEFAULT_BASE_KEY_HEX.to_string()))
+    // 末级内置参考常量标 Builtin（非用户配置来源，不得标 Auto 误导 UI/日志——审查修复 H）
+    Some((k, KeySource::Builtin, hex))
 }
 
 /// 加密 key 活跃解析（传输决策用）：逐级瀑布跳过**熔断态** key（曾反复被上游
@@ -307,7 +406,9 @@ pub fn resolve_active_encryption_key(
 
 /// 上游要求加密标志（进程级）：明文探路被加密层拒绝后置位——已知上游要求
 /// 加密时后续请求跳过明文探路直达加密，避免每请求「明文失败→加密」双倍开销。
-/// 仅在上游策略回退（加密直达反而收到加密层拒绝，理论上不应发生）时复位
+/// 如实描述（审查修复 H）：加密模式一经置位持续到进程重启或探针验证成功，
+/// 不做反向复位——全仓不存在 set_encryption_required(false) 调用点，
+/// 此前注释宣称的「上游策略回退时复位」路径实际不存在
 static ENCRYPTION_REQUIRED: OnceLock<Mutex<bool>> = OnceLock::new();
 
 fn encryption_required_slot() -> &'static Mutex<bool> {
@@ -319,7 +420,9 @@ pub fn encryption_required() -> bool {
     *encryption_required_slot().lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 置位/复位「上游要求加密」标志（探路路径调用）
+/// 置位「上游要求加密」标志（探路路径调用）。当前全仓调用点仅传 true——
+/// 不存在复位调用方（加密模式一经置位持续到进程重启或探针成功，审查修复 H）；
+/// bool 参数仅为保持既有签名，不构成可依赖的反向复位语义
 pub fn set_encryption_required(required: bool) {
     *encryption_required_slot().lock().unwrap_or_else(|e| e.into_inner()) = required;
 }
@@ -327,6 +430,9 @@ pub fn set_encryption_required(required: bool) {
 /// 传输形态解析（请求时调用）：**决策缓存直达优先**——已探路（明文通过或加密
 /// key 验证通过）直接返回缓存形态，不再逐请求重复解析；未探路返回 None 让
 /// 调用方先发明文探路（首次明文被上游拒绝时调用方切加密并回写缓存）。
+/// 例外（审查修复 2026-12-24 B）：明文已探通缓存命中时若用户此后配置了 key
+/// （resolve_base_key 任一级命中），清明文缓存并返回加密形态——「配置后自动
+/// 切换加密」；加密成功后由 send_encrypted 回写加密决策，稳定直达不振荡。
 /// ENCRYPTION_REQUIRED 置位时返回 None = 已确认要求加密但全部 key 均熔断
 /// （调用方明文直发收敛，不进加密瀑布）
 pub fn resolve_transport_mode(data_dir: &std::path::Path) -> Option<TransportMode> {
@@ -338,6 +444,22 @@ pub fn resolve_transport_mode(data_dir: &std::path::Path) -> Option<TransportMod
                 let (key, source, hex) = resolve_active_encryption_key(data_dir)?;
                 Some(TransportMode::Encrypted(key, source, hex))
             } else {
+                // 明文决策死缓存修复（审查 2026-12-24 B）：明文缓存一旦写入便恒
+                // 明文直达，无视用户新配置的 key——UI 承诺「配置后自动切换加密」
+                // 不成立。此处查 resolve_base_key（手动/env/落盘槽/进程缓存四级，
+                // 经 A 单源化，不含内置常量兜底——无用户配置时不得借常量升加密），
+                // 有可用 key 即清明文缓存并转入加密直达（key 经
+                // resolve_active_encryption_key 解析、跳过熔断态；加密层再拒绝会
+                // 触发瀑布换级 + 清缓存；加密成功由 send_encrypted 回写加密决策，
+                // 不产生明文/加密逐请求振荡）。None（全部级熔断或无任何 key）才
+                // 保持明文直达。调用方为 spawn_blocking 同步上下文，本函数是同步
+                // kv+TTL 缓存读取可直接用
+                if resolve_base_key(data_dir).is_some() {
+                    if let Some((key, source, hex)) = resolve_active_encryption_key(data_dir) {
+                        set_transport_decision(None);
+                        return Some(TransportMode::Encrypted(key, source, hex));
+                    }
+                }
                 Some(TransportMode::Plaintext("明文已探通（缓存直达）".to_string()))
             }
         }
@@ -372,45 +494,76 @@ pub fn is_encryption_layer_failure(body: &str) -> bool {
 // key「格式合法但值不合法」（上游换版旧 key / 误录 hex）时，仅有 per-request
 // 明文兜底会让每个请求都付出「加密尝试失败 → 明文重发」的双倍代价且永不收敛。
 // 连续失败达阈值后本进程对该 key 直接走明文；key 变更（手动缓存 TTL 刷新 /
-// set_auto_key / 环境变量重启生效）后 hex 不一致自动复位恢复加密尝试。
+// set_auto_key / 环境变量重启生效）后 hex 不一致自动恢复加密尝试。
+// 审查修复（High-A）：改按 key 独立计数（HashMap）——多级 key 瀑布下
+// send_encrypted 每请求会顺序对 manual/env/常量各记一次失败，旧单槽实现
+// 被不同 hex 相互覆盖/清零，任何 key 都累计不到 ENC_FAILURE_LIMIT；
+// 分桶后各级独立累计，且成功/过期只影响对应 key。
 
 /// 连续加密层失败熔断阈值
 pub const ENC_FAILURE_LIMIT: u32 = 3;
 
-static ENC_BREAKER: OnceLock<Mutex<Option<(String, u32)>>> = OnceLock::new();
+/// 熔断条目保留时长（TTL）：条目自最后一次失败起保留 30 分钟，过期即在访问时
+/// 惰性清除——防长期不用的坏 key 条目无界增长，同时保证长静默后自动恢复加密尝试
+const ENC_BREAKER_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// key hex → (连续加密层失败计数, 最后一次失败时刻)
+static ENC_BREAKER: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
 
 /// 记一次加密层失败；返回 true = 连续失败达阈值，本请求起对该 key 熔断走明文
 pub fn note_encryption_failure(key_hex: &str) -> bool {
-    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(None));
+    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut() {
-        Some((hex, fails)) if hex == key_hex => {
-            *fails += 1;
+    let now = Instant::now();
+    // 惰性 TTL 清理：过期条目整体清除（其余 key 的计数进度不受影响）
+    guard.retain(|_, (_, at)| now.duration_since(*at) < ENC_BREAKER_TTL);
+    let entry = guard.entry(key_hex.to_string()).or_insert((0, now));
+    entry.0 += 1;
+    entry.1 = now;
+    entry.0 >= ENC_FAILURE_LIMIT
+}
+
+/// 加密成功（HTTP 200）：仅清除该 key 的失败计数——瀑布场景同一请求可能先对
+/// 低级 key 记失败、高级 key 成功，不得连带清掉其他 key 的熔断进度
+pub fn note_encryption_success(key_hex: &str) {
+    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(HashMap::new()));
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key_hex);
+}
+
+/// 熔断是否打开（对该 key）：计数达阈值且未过 TTL 才视为熔断态；过期条目
+/// 顺手清除，长静默 key 自动恢复加密尝试。key 无记录 = 未熔断
+pub fn encryption_breaker_open(key_hex: &str) -> bool {
+    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match guard.get(key_hex) {
+        Some((fails, at)) if now.duration_since(*at) < ENC_BREAKER_TTL => {
             *fails >= ENC_FAILURE_LIMIT
         }
         _ => {
-            *guard = Some((key_hex.to_string(), 1));
+            // 无记录或已过 TTL：顺手清掉过期条目（含无记录时的 no-op remove）
+            guard.remove(key_hex);
             false
         }
     }
 }
 
-/// 加密成功（HTTP 200）：复位同 key 连续失败计数；key 已换则清空旧状态
-pub fn note_encryption_success(key_hex: &str) {
-    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(None));
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_mut() {
-        Some((hex, fails)) if hex == key_hex => *fails = 0,
-        _ => *guard = None,
-    }
+/// 熔断条目判定（纯函数便于单测）：TTL 内且计数达阈值 = 熔断
+#[cfg(test)]
+fn breaker_entry_open(fails: u32, last_failure: Instant, now: Instant) -> bool {
+    now.duration_since(last_failure) < ENC_BREAKER_TTL && fails >= ENC_FAILURE_LIMIT
 }
 
-/// 熔断是否打开（对该 key）。key 与熔断记录不一致（用户已换 key）视为未熔断，
-/// 自动恢复加密尝试——更新 key 无需重启
-pub fn encryption_breaker_open(key_hex: &str) -> bool {
-    let slot = ENC_BREAKER.get_or_init(|| Mutex::new(None));
-    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    matches!(&*guard, Some((hex, fails)) if hex == key_hex && *fails >= ENC_FAILURE_LIMIT)
+/// 仅供测试：清空熔断表（测试间状态隔离）
+#[cfg(test)]
+pub fn reset_encryption_breaker_for_test() {
+    ENC_BREAKER
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 // ==================== AES-256-GCM 请求体加密 ====================
@@ -640,7 +793,7 @@ pub fn probe_key(
     let plaintext = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let enc = encrypt_body(key, &plaintext)?;
     let url = format!("{}{}", super::AGENT_HOST, EP_AGENT_TASK);
-    let probe_result: Result<String, String> = match super::streaming_agent()
+    let (probe_status, probe_result): (u16, Result<String, String>) = match super::streaming_agent()
         .post(&url)
         .set("content-type", "application/json")
         .set("accept", "text/event-stream")
@@ -669,11 +822,15 @@ pub fn probe_key(
         // 非 2xx 不是「请求失败」：探针语义里 HTTP 400 + crypto decrypt failed
         // 恰是「key 无效」的判定形态，必须读出响应体参与分类（此前 send_string
         // 对非 2xx 直接 Err，400 被误报为「探针请求失败: status code 400」）
-        Ok(resp) => resp.into_string().map_err(|e| format!("探针响应读取失败: {e}")),
-        Err(ureq::Error::Status(_, resp)) => resp
-            .into_string()
-            .map_err(|e| format!("探针响应读取失败: {e}")),
-        Err(e) => Err(format!("探针请求失败: {e}")),
+        Ok(resp) => (
+            200u16,
+            resp.into_string().map_err(|e| format!("探针响应读取失败: {e}")),
+        ),
+        Err(ureq::Error::Status(code, resp)) => (
+            code,
+            resp.into_string().map_err(|e| format!("探针响应读取失败: {e}")),
+        ),
+        Err(e) => (0u16, Err(format!("探针请求失败: {e}"))),
     };
     let body_text = probe_result?;
     if body_text.contains("crypto decrypt failed")
@@ -685,15 +842,85 @@ pub fn probe_key(
     if body_text.contains("8000001") {
         return Ok(());
     }
-    Err(format!(
-        "探针返回非预期形态：{}",
-        &body_text.chars().take(200).collect::<String>()
-    ))
+    // 需求（2026-12-24）：探针返回非预期形态 = 响应未正确处理，详细信息落
+    // app.log（统一净化已脱敏 key 素材）；预期判定形态（key 无效/8000001）不落
+    crate::fs_utils::log_upstream_response_detail("trae_probe", probe_status, &body_text);
+    // 审查修复（I）：预览截 120 字符并剔除控制字符——上游异常响应可能含
+    // \r/\x00 等，直接拼进错误会污染日志行结构与可读性
+    let preview: String = body_text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    Err(format!("探针返回非预期形态：{preview}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 熔断表测试串行锁：reset 是全局清空，两个熔断测试并行跑会互相清掉对方
+    /// 的计数进度（此前 observed 为 flaky）——持锁期间独占熔断表
+    fn breaker_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 解析链测试串行锁：MANUAL_CACHE / AUTO_KEY / AUTO_SLOT_CACHE / 传输决策 /
+    /// ENCRYPTION_REQUIRED / 进程环境变量均为进程级全局态，触碰这些状态的解析
+    /// 测试并行执行会互相污染（单槽缓存跨临时 data_dir 串值）——持锁串行
+    fn resolve_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 测试临时数据目录（store::db sqlite 落盘）；返回目录供清理
+    fn temp_data_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "aiw_test_trae_agent_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 测试 kv 写入（app_settings 单字段）
+    fn set_settings_kv(dir: &std::path::Path, field: &str, value: &str) {
+        crate::store::db(dir)
+            .kv_update("app_settings", |current| {
+                if let Some(obj) = current.as_object_mut() {
+                    obj.insert(field.to_string(), serde_json::json!(value));
+                }
+                Ok::<_, String>(true)
+            })
+            .unwrap();
+    }
+
+    /// 解析链全局态复位 + 环境变量级屏蔽（返回原值供恢复）：手动缓存/进程自动
+    /// 缓存/落盘槽缓存清空，TRAE_AGENT_BASE_KEY 暂时摘除（env 级优先于槽级，
+    /// 会遮蔽槽级断言）
+    fn reset_resolve_globals() -> Option<String> {
+        set_auto_key(None);
+        invalidate_manual_cache();
+        reset_auto_slot_cache_for_test();
+        let saved = std::env::var(BASE_KEY_ENV).ok();
+        std::env::remove_var(BASE_KEY_ENV);
+        saved
+    }
+
+    fn restore_resolve_globals(saved: Option<String>) {
+        if let Some(v) = saved {
+            std::env::set_var(BASE_KEY_ENV, v);
+        }
+        set_auto_key(None);
+        invalidate_manual_cache();
+        reset_auto_slot_cache_for_test();
+    }
 
     #[test]
     fn parse_key_hex_accepts_valid_and_rejects_bad() {
@@ -790,6 +1017,8 @@ mod tests {
     /// 熔断态对新 key 不生效
     #[test]
     fn encryption_breaker_trips_resets_and_key_change() {
+        let _serial = breaker_test_lock();
+        reset_encryption_breaker_for_test();
         // 初始未熔断；1、2 次失败未达阈值
         assert!(!encryption_breaker_open("k-test-1"));
         assert!(!note_encryption_failure("k-test-1"));
@@ -813,6 +1042,56 @@ mod tests {
         // 成功记录对未熔断 key 同样安全
         note_encryption_success("k-test-2");
         assert!(!encryption_breaker_open("k-test-2"));
+    }
+
+    /// 审查修复（A）回归：多级 key 瀑布下各 key 独立计数——旧单槽实现里
+    /// 不同 hex 的失败互相覆盖、成功互相清零，任何 key 都达不到阈值；
+    /// 新分桶实现各级独立累计，成功只清对应 key
+    #[test]
+    fn encryption_breaker_counts_keys_independently() {
+        let _serial = breaker_test_lock();
+        reset_encryption_breaker_for_test();
+        // 模拟瀑布：每请求顺序对 manual/env 两级各记一次失败（旧实现下
+        // 交替覆盖永远到不了阈值）
+        for _ in 0..(ENC_FAILURE_LIMIT - 1) {
+            assert!(!note_encryption_failure("hex-manual"));
+            assert!(!note_encryption_failure("hex-env"));
+        }
+        // 各级独立累计：分别再记一次即各自达阈值
+        assert!(note_encryption_failure("hex-manual"));
+        assert!(encryption_breaker_open("hex-manual"));
+        assert!(note_encryption_failure("hex-env"));
+        assert!(encryption_breaker_open("hex-env"));
+        // 成功只清对应 key：manual 成功不影响 env 的熔断态
+        note_encryption_success("hex-manual");
+        assert!(!encryption_breaker_open("hex-manual"));
+        assert!(encryption_breaker_open("hex-env"));
+        // 末级内置常量级的失败/成功同样独立
+        assert!(!note_encryption_failure("hex-builtin"));
+        assert!(!note_encryption_failure("hex-builtin"));
+        assert!(note_encryption_failure("hex-builtin"));
+        assert!(encryption_breaker_open("hex-builtin"));
+        note_encryption_success("hex-builtin");
+        assert!(!encryption_breaker_open("hex-builtin"));
+        assert!(encryption_breaker_open("hex-env"));
+    }
+
+    /// 熔断 TTL 判定（纯函数）：TTL 内达阈值 = 熔断；未达阈值或过期均不熔断
+    #[test]
+    fn breaker_entry_respects_ttl() {
+        let now = Instant::now();
+        assert!(breaker_entry_open(ENC_FAILURE_LIMIT, now, now));
+        assert!(!breaker_entry_open(ENC_FAILURE_LIMIT - 1, now, now));
+        // 超过 TTL 的旧条目不再熔断（惰性清除前的读路径口径）
+        let stale = now - ENC_BREAKER_TTL;
+        assert!(!breaker_entry_open(ENC_FAILURE_LIMIT, stale, now));
+    }
+
+    /// KeySource::Builtin 标签（审查修复 H）：末级内置常量不得复用 auto 标签
+    #[test]
+    fn key_source_builtin_label() {
+        assert_eq!(KeySource::Builtin.as_str(), "builtin");
+        assert_ne!(KeySource::Builtin.as_str(), KeySource::Auto.as_str());
     }
 
     #[test]
@@ -899,5 +1178,80 @@ mod tests {
         assert_eq!(cands, vec![key.to_string()]);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// 审查修复（2026-12-24 A）：启动提取落盘槽（trae_agent_base_key_auto）已设
+    /// 而进程缓存为空时，resolve_base_key 槽级命中。
+    /// 审查修复（2026-12-24 M2）：槽值恰为内置参考常量时报 Builtin（标签双口径
+    /// 统一——env.rs status 链按值报 builtin，传输层不得标 Auto 误导日志）
+    #[test]
+    fn resolve_base_key_hits_persisted_auto_slot_when_cache_empty() {
+        let _serial = resolve_test_lock();
+        let saved = reset_resolve_globals();
+        let dir = temp_data_dir("slot");
+        set_settings_kv(&dir, AUTO_KEY_SETTINGS_FIELD, DEFAULT_BASE_KEY_HEX);
+        let r = resolve_base_key(&dir).expect("落盘槽已设、进程缓存为空 → 槽级命中");
+        assert!(matches!(r.1, KeySource::Builtin), "实际来源: {:?}", r.1);
+        // 身份串归一（裸小写 hex，审查修复 E）
+        assert_eq!(r.2, DEFAULT_BASE_KEY_HEX);
+        restore_resolve_globals(saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 审查修复（2026-12-24 B）：明文决策死缓存——明文已探通（Some(None)）后
+    /// 用户配置了 key（手动级），resolve_transport_mode 必须清明文缓存并转加密
+    /// 形态（UI「配置后自动切换加密」承诺）；无任何 key 配置时保持明文直达
+    #[test]
+    fn plaintext_decision_flips_to_encrypted_when_key_configured() {
+        let _serial = resolve_test_lock();
+        let saved = reset_resolve_globals();
+        set_encryption_required(false);
+        // 场景 1：明文已探通 + 手动 key 配置 → 加密形态 + 明文缓存清除
+        let dir = temp_data_dir("ptflip");
+        set_settings_kv(&dir, BASE_KEY_SETTINGS_FIELD, DEFAULT_BASE_KEY_HEX);
+        invalidate_manual_cache();
+        set_transport_decision(Some(None));
+        let mode = resolve_transport_mode(&dir).expect("有可用 key 必须返回加密形态");
+        assert!(
+            matches!(mode, TransportMode::Encrypted(_, KeySource::Manual, _)),
+            "应为手动级加密形态"
+        );
+        assert_eq!(transport_decision_cached(), None, "明文缓存必须被清除");
+        // 场景 2：明文已探通 + 无任何 key 配置 → 保持明文直达（决策不清除）
+        //（单槽缓存跨临时目录串值：切目录前复位两级 kv 读取缓存）
+        invalidate_manual_cache();
+        reset_auto_slot_cache_for_test();
+        let dir2 = temp_data_dir("ptkeep");
+        set_transport_decision(Some(None));
+        let mode2 = resolve_transport_mode(&dir2);
+        assert!(matches!(mode2, Some(TransportMode::Plaintext(_))));
+        assert_eq!(transport_decision_cached(), Some(None), "无 key 不清缓存");
+        // 收尾：决策缓存复位（进程级全局态不泄漏给并行测试）
+        set_transport_decision(None);
+        set_encryption_required(false);
+        restore_resolve_globals(saved);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// 审查修复（2026-12-24 E）：0x 前缀/大写形态与裸小写 hex 视为同一身份——
+    /// skip 表放 "0x{常量大写}" 必须跳过末级常量；返回身份串恒为归一化裸小写
+    #[test]
+    fn encryption_key_skip_identity_normalizes_0x_prefix_and_case() {
+        let _serial = resolve_test_lock();
+        let saved = reset_resolve_globals();
+        let dir = temp_data_dir("norm");
+        // skip 表含 0x 前缀 + 大写形态的内置常量 → 归一化身份命中，末级被跳过
+        let upper = format!("0x{}", DEFAULT_BASE_KEY_HEX.to_uppercase());
+        assert!(
+            resolve_encryption_key_skipping(&dir, &[upper]).is_none(),
+            "0x/大写形态的 skip 必须命中归一化身份"
+        );
+        // 跳过无关 key → 常量返回，身份为归一化裸小写（非 0x 前缀形态）
+        let r = resolve_encryption_key_skipping(&dir, &["deadbeef".to_string()]).unwrap();
+        assert!(matches!(r.1, KeySource::Builtin));
+        assert_eq!(r.2, DEFAULT_BASE_KEY_HEX);
+        restore_resolve_globals(saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -131,13 +131,19 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
         .iter()
         .filter_map(|a| a.get("balance").and_then(Value::as_f64))
         .sum();
-    // 审查修复（H4）：earned 改「较上一快照余额差分」（max(差分, 0)）——对齐国内
-    // credits.rs append_credits_snapshot 口径；issue #275 改版后 buddy-ai 打卡同样
-    // 产生签到 reward 落库（结果表 reward 列），故沿用国内双源口径：
-    // earned = max(当日余额差分(≥0), 当日签到 reward 合计)。先消耗后到账（差分为
-    // 负被钳 0）时 reward 兜住当日真实入账。沿用国内 2026-10-06
-    // 账号集合可比性守卫：与上一快照集合不一致（增/删账号）时新账号余额会被误记
-    // 为「当日获得」，此时 earned 记 Null（前端趋势留空，不画 0）
+    // 审查修复（H4）：earned 改「较上一快照余额差分」（max(差分, 0)）+ 当日签到
+    // reward 合计双源取大。审查注记（2026-12-24）：本口径与国内 credits.rs
+    // append_credits_snapshot 形似但非严格对齐，属有意取舍，残余缺口如实记录：
+    // ① 集合变化（set_changed）当日 earned 记 Null——当日真实 reward 一并丢弃
+    //   （国内侧或仍可记）；
+    // ② 首日无历史快照时仅 checkin_reward > 0 才记 reward，否则 Null（与国内
+    //   首日分支条件不同）；
+    // ③ 「先消耗后到账」形态当日差分被钳 0，只能靠 success 行 reward 兜底，但
+    //   credit_delayed 且余额未增长时 success 行无 reward 键 → 当日 earned 可能
+    //   漏记（靠余额差分跨日追认）；到账确认轮回填属后续项。
+    // 沿用国内 2026-10-06 账号集合可比性守卫：与上一快照集合不一致（增/删账号）
+    // 时新账号余额会被误记为「当日获得」，此时 earned 记 Null（前端趋势留空，
+    // 不画 0）
     let hist = crate::store::docs::buddy_ai_credits_history_load(&db);
     let prev_snapshot = hist
         .get("snapshots")
@@ -153,7 +159,7 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
     // 集合指纹（排序去重账号 id + 余额是否已观测标记；空明细 → None，视为不可判，
     // 维持差分行为）。审查复审修复：仅比对 id 感知不到既有账号余额 None→Some 的
     // 首次观测——该账号全部余额会被误记为当日 earned（虚增），纳入指纹后此类
-    // 首观测视为集合变化，当日 earned 记 Null 等待下一快照
+    // 首观测视为集合变化，当日 earned 只记签到 reward（防误增收益）
     fn fingerprint(accs: &[Value]) -> Option<Vec<String>> {
         let mut ids: Vec<String> = accs
             .iter()
@@ -185,13 +191,18 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
     // 当日签到 reward 合计（90 天滚动签到日志；reward 列缺省回退 message「+N」解析）
     let checkin_reward = buddy_ai_checkin_reward_today(&db, &today);
     let earned = if set_changed {
-        Value::Null
+        // 审查修复（2026-12-24 F）：对齐国内 credits.rs（earned = checkin_reward）——
+        // 集合变化时差分不可信，只记可确证的签到 reward，不再记 Null（口径漂移）
+        Value::from(checkin_reward)
     } else {
         let diff = prev_total.map(|prev| (total - prev).max(0.0));
         match diff {
             // 双源取大：余额差分兜不住「先消耗后到账」的当日（差分被钳 0），reward 补上
+            //（但 credit_delayed 且余额未增长时 success 行无 reward 键，该形态可能漏记，
+            // 见上方审查注记③）
             Some(d) => Value::from(d.max(checkin_reward)),
-            // 首日无历史差分 → 退化为仅签到 reward（对齐国内 credits.rs 口径）
+            // 首日无历史差分 → 退化为仅签到 reward（与国内 credits.rs 首日分支
+            // 条件不同：此处要求 reward > 0 才记值，否则 Null）
             None if checkin_reward > 0.0 => Value::from(checkin_reward),
             None => Value::Null,
         }
@@ -211,7 +222,9 @@ fn buddy_ai_credits_snapshot_save(state: &AppState, pool: &WbPool) {
 
 /// 当日签到 reward 合计（纯聚合，便于单测口径；对齐国内 credits.rs checkin_reward_today）：
 /// 优先 reward 列，缺省回退 message「+N」解析。issue #275 改版后新链路 success 行
-/// 恒写 reward（领取回执 credit 或余额增量），本函数是快照 earned 双源口径的一源
+/// 通常写 reward（领取回执 credit 或已观测的余额增量），但 credit_delayed（延迟
+/// 到账）且余额未增长时 success 行确无 reward 键——本函数漏计该形态（靠快照余额
+/// 差分跨日追认），本函数是快照 earned 双源口径的一源
 fn buddy_ai_checkin_reward_today(store: &std::sync::Arc<crate::store::Store>, today: &str) -> f64 {
     let results: Value = crate::store::docs::buddy_ai_checkin_results_load(store);
     results
