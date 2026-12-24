@@ -38,6 +38,12 @@ const FULL_PULL_DAYS: i64 = 365;
 const CHUNK_DAYS: i64 = 30;
 /// 单账号单块分页安全上限（防 total 异常导致死循环；50 页 × 20 = 1000 会话/块）
 const MAX_PAGES: u32 = 50;
+
+/// v2 多模型会话明细拆分请求上限（单账号单次拉取窗口）：每个 detail 一次上游
+/// 串行往返，多模型会话密集且分页近上限时最坏每账号数百次请求，放大限流/
+/// 风控风险并拉长调度任务时长——超限后剩余多模型会话直接落「多个模型」占位
+///（credits 完整，仅模型维度粗化），并落 app_log 留观测
+const MAX_V2_DETAIL_REQUESTS: usize = 200;
 /// 单页大小（对齐官方控制台实测值 20）
 const PAGE_SIZE: u32 = 20;
 /// 用量类型 7 = Cloud-IDE 会话积分消耗（实测口径）
@@ -460,6 +466,8 @@ fn fetch_v2_chunk(
     agg: &mut BTreeMap<String, UsageDayStat>,
     sessions: &mut BTreeMap<String, Vec<UsageSessionRow>>,
 ) -> Result<(), String> {
+    // M3 审查修复：明细拆分请求预算（跨整段拉取窗口共享），见 MAX_V2_DETAIL_REQUESTS
+    let mut detail_budget: usize = MAX_V2_DETAIL_REQUESTS;
     for date in each_local_date(start_ts, end_ts) {
         let Some(day_mid) = local_midnight_ts(&date) else {
             continue;
@@ -496,34 +504,44 @@ fn fetch_v2_chunk(
                 } else if models.len() > 1 {
                     // 多模型会话：调 detail 按 pricing_details 拆分；失败留痕并回退
                     //「多个模型」占位（credits 仍完整，只是模型维度粗化；不传播错误——
-                    // 该日数据仍有效，下次增量起点已越过本日，粗化固化可接受）
-                    let detail_body = json!({
-                        "start_date": date,
-                        "end_date": date,
-                        "primary_aggregation_id": id,
-                        "primary_aggregation_type": 3,
-                        "source_product": 1,
-                        "page_size": PAGE_SIZE,
-                    });
+                    // 该日数据仍有效，下次增量起点已越过本日，粗化固化可接受）。
+                    // M3 审查修复（2026-12-24）：detail 请求有总量预算——耗尽后剩余
+                    // 多模型会话直接占位，不再无上限串行打上游（限流/风控放大面）
                     let placeholder = || format!("多个模型（{} 等）", models.join("、"));
-                    match web_usage_post(agent, jwt, V2_DETAIL_URL, detail_body) {
-                        Ok(d) => match split_v2_by_pricing(credits, &d) {
-                            Some(parts) => {
-                                split = Some(parts);
-                                placeholder()
-                            }
-                            None => {
+                    if detail_budget == 0 {
+                        crate::fs_utils::app_log_default_once(
+                            "[usage_history] v2 明细拆分请求预算耗尽，剩余多模型会话落「多个模型」占位",
+                        );
+                        placeholder()
+                    } else {
+                        detail_budget -= 1;
+                        let detail_body = json!({
+                            "start_date": date,
+                            "end_date": date,
+                            "primary_aggregation_id": id,
+                            "primary_aggregation_type": 3,
+                            "source_product": 1,
+                            "page_size": PAGE_SIZE,
+                        });
+                        match web_usage_post(agent, jwt, V2_DETAIL_URL, detail_body) {
+                            Ok(d) => match split_v2_by_pricing(credits, &d) {
+                                Some(parts) => {
+                                    split = Some(parts);
+                                    placeholder()
+                                }
+                                None => {
+                                    crate::fs_utils::app_log_default(&format!(
+                                        "[usage_history] v2 明细拆分回退占位（pricing_details 缺失/全零）: date={date} id={id}"
+                                    ));
+                                    placeholder()
+                                }
+                            },
+                            Err(e) => {
                                 crate::fs_utils::app_log_default(&format!(
-                                    "[usage_history] v2 明细拆分回退占位（pricing_details 缺失/全零）: date={date} id={id}"
+                                    "[usage_history] v2 明细拆分请求失败（回退「多个模型」占位）: date={date} id={id} err={e}"
                                 ));
                                 placeholder()
                             }
-                        },
-                        Err(e) => {
-                            crate::fs_utils::app_log_default(&format!(
-                                "[usage_history] v2 明细拆分请求失败（回退「多个模型」占位）: date={date} id={id} err={e}"
-                            ));
-                            placeholder()
                         }
                     }
                 } else {

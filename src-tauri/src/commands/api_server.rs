@@ -3281,12 +3281,16 @@ fn wb_catalog_sync_impl_inner(
 }
 
 /// 目录接口鉴权拒绝判定（issue #297 交叉置信回写用）：fetch_and_replace 的错误
-/// 格式为 `目录接口 HTTP {code}: …`（wb_catalog.rs），返回命中的状态码字符串
-/// （401/403；含冒号匹配防「4010」这类更宽状态码被前缀误吞），None = 非
-/// 鉴权拒绝（网络/解析/5xx，不进交叉回写集）。独立小函数避免调用侧散落裸前缀字符串。
+/// 格式为 `目录接口 HTTP {code}: …`（wb_catalog.rs，国际档带 `Intl ` 前缀），
+/// 返回命中的状态码字符串（401/403；含冒号匹配防「4010」这类更宽状态码被误吞），
+/// None = 非鉴权拒绝（网络/解析/5xx，不进交叉回写集）。独立小函数避免调用侧
+/// 散落裸前缀字符串。
+/// 审查修复（H2，2026-12-24）：改 contains——starts_with 对国际档
+/// `Intl 目录接口 HTTP {code}:` 恒不命中，国际档 401/403 此前永不进交叉回写集
+///（#297 对国际账号静默失效）
 fn wb_catalog_auth_reject_code(err: &str) -> Option<String> {
     for code in ["401", "403"] {
-        if err.starts_with(&format!("目录接口 HTTP {code}:")) {
+        if err.contains(&format!("目录接口 HTTP {code}:")) {
             return Some(code.to_string());
         }
     }

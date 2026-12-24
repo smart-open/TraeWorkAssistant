@@ -820,7 +820,9 @@ pub(crate) fn no_healthy_detail_with_model(
     // 收紧 Key 绑定池的调度/回退；请求级显式点名池（模型名池前缀 forced_pool）
     // 优先于 strict 绑定、允许越过——诊断文案中的 strict 仅指 Key 级硬限制
     let strict = if rk.bind_pool_strict && rk.bind_pool().is_some() {
-        " strict=no-fallback"
+        // 审查修复（L4，2026-12-24）：文案注明请求级池前缀点名可越过，防排障时
+        // 误信 no-fallback 而漏查 forced_pool 分支
+        " strict=no-fallback(池前缀点名可越过)"
     } else {
         ""
     };
@@ -1841,11 +1843,17 @@ pub async fn messages(
             )
         }
     };
-    if peek.get("messages").and_then(|m| m.as_array()).is_none() {
+    // 审查修复（M，2026-12-24）：空数组同样本地 400（与 OpenAI 入口 issue #299
+    // 口径对齐）——空 messages 经 anthropic_to_openai 直投上游只回语义模糊 4001
+    if peek
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .is_none_or(|a| a.is_empty())
+    {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "messages: field required",
+            "messages: field required and must not be empty",
         );
     }
     let stream = peek.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);

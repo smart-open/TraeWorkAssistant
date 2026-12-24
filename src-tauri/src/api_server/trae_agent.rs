@@ -582,11 +582,18 @@ pub struct EncryptedRequest {
     pub requested_at_ms: String,
 }
 
-/// 每请求随机 salt/nonce：rand 未入依赖，uuid v4（122 随机位）派生——
-/// salt 取 16 字节的前 8 字节，nonce 取另一 uuid 的前 12 字节
+/// 每请求随机 salt/nonce：rand 未入依赖，uuid v4 派生。审查修复（L）：
+/// v4 的 bytes[6]（版本位高半字节恒 0x4）与 bytes[8]（变体位高 2 位恒 10）
+/// 含常量位——只取每个 uuid 前 6 字节（完全随机）跨 uuid 拼满 n 字节，
+/// GCM nonce/salt 熵不被版本位削顶
 fn random_bytes(n: usize) -> Vec<u8> {
-    let u = uuid::Uuid::new_v4();
-    u.as_bytes()[..n.min(16)].to_vec()
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let u = uuid::Uuid::new_v4();
+        out.extend_from_slice(&u.as_bytes()[..6]);
+    }
+    out.truncate(n);
+    out
 }
 
 /// AES-256-GCM 加密：key = BASE_KEY[:8] ⊕ salt ‖ BASE_KEY[8:]；AAD = unix 秒 ASCII；

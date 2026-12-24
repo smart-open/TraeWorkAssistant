@@ -756,23 +756,18 @@ fn main() {
             // 探针验证通过后写入自动提取槽（settings.trae_agent_base_key_auto）持久化；
             // 解析优先级 手动 > 环境变量 > 自动槽 > 进程缓存，UI「手动录入」徽标只看手动字段。
             // 后台线程执行（含网络探针，最坏十余秒不拖慢窗口）；失败不阻断启动。
-            // 注：函数内只消费 kv/vault/定位缓存（均按 data_dir 全局 keyed），此处
-            // 构造独立 AppState 不影响既有锁语义
+            // 审查修复（L3，2026-12-24）：复用 setup 闭包已有的 state（AppState:
+            // Clone）——原实现后台线程另构独立 AppState，正确性依赖「new() 无
+            // 启动副作用」这一注释约定，后续 new() 增加迁移/初始化逻辑会双跑且
+            // 难以察觉
             {
+                let st = state.inner().clone();
                 let data_dir = state.data_dir.clone();
-                tauri::async_runtime::spawn_blocking(move || match AppState::new() {
-                    Ok(st) => {
-                        if let Err(e) = commands::env::trae_agent_startup_key_extract(&st) {
-                            fs_utils::app_log(
-                                &data_dir,
-                                &format!("BASE_KEY 启动提取失败: {e}"),
-                            );
-                        }
-                    }
-                    Err(e) => {
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(e) = commands::env::trae_agent_startup_key_extract(&st) {
                         fs_utils::app_log(
                             &data_dir,
-                            &format!("BASE_KEY 启动提取：AppState 构造失败: {e}"),
+                            &format!("BASE_KEY 启动提取失败: {e}"),
                         );
                     }
                 });

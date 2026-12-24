@@ -801,11 +801,15 @@ function ApiLogsTab() {
         setSelected(d[0]);
         void loadDetail(d[0]);
       } else if (d.length === 0 && selectedRef.current) {
-        // 日志全部清理 → 清空选中态与内容，避免残留旧数据
+        // 日志全部清理 → 清空选中态与内容，避免残留旧数据；
+        // 审查修复（L2）：同步重置原始日志搜索态，防清空后切原始视图残留旧关键词
         selectedRef.current = '';
         setSelected('');
         setContent(null);
         setFiltered(false);
+        setKw('');
+        setStartTime('');
+        setEndTime('');
       } else if (view === 'raw' && selectedRef.current) {
         // 原始日志视图：重拉当前选中日期内容（含已过滤态则回到原始整日内容）
         void loadDetail(selectedRef.current);

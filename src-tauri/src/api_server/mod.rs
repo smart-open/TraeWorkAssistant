@@ -925,7 +925,13 @@ pub fn is_paid_restricted_error(text: &str) -> bool {
 pub fn is_agent_v3_request_level_error(body: &str) -> bool {
     let lower = body.to_lowercase();
     let code_hit = |key: &str| -> bool {
-        for form in [format!("\"code\":{key}"), format!("\"code\": {key}")] {
+        // 审查修复（L，2026-12-24）：补字符串值形态 `"code":"8000001"`——上游
+        // 以字符串返回 code 时免冷却判定不应退化
+        for form in [
+            format!("\"code\":{key}"),
+            format!("\"code\": {key}"),
+            format!("\"code\":\"{key}\""),
+        ] {
             let mut from = 0usize;
             while let Some(rel) = lower[from..].find(&form) {
                 let after = from + rel + form.len();
@@ -1606,6 +1612,9 @@ mod agent_v3_request_level_tests {
         assert!(is_agent_v3_request_level_error("\"code\":8000001"));
         assert!(is_agent_v3_request_level_error("\"code\": 8000001"));
         assert!(is_agent_v3_request_level_error("\"code\":5100000"));
+        // 审查修复（L，2026-12-24）：字符串值形态同样命中（后继数字判定不受影响）
+        assert!(is_agent_v3_request_level_error("\"code\":\"8000001\""));
+        assert!(!is_agent_v3_request_level_error("\"code\":\"18000001\""));
         // 既有口径不回归：401 会话失效仍冷却
         assert_eq!(classify_error(401, "unauthorized"), ErrKind::SessionDead);
         assert_eq!(classify_solo_error(4054, "模型请求失败"), ErrKind::SoftRate);

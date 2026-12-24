@@ -1320,14 +1320,27 @@ pub fn ensure_fresh(
     let (new, fail, detail) = refresh_token_once_ex(agent, &creds);
     if let Some(new) = new {
         clear_wb_401(acct_id);
-        let _ = save_token_store(state, acct_id, &new);
+        // 审查修复（M，2026-12-24）：落库失败显式留痕（对齐换源自愈分支口径）——
+        // RT 一次性轮换，旧 RT 已作废，落库失败时新凭证仅本轮内存有效，重启后
+        // store 仍是旧凭证，下轮刷新必 Auth 死且无日志解释。返回值维持 refreshed
+        //（调用方只消费 new，fail 无结构化消费者），可观测性由 app_log 承担
+        if let Err(e) = save_token_store(state, acct_id, &new) {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "wb: 账号 {acct_id} 刷新成功但落库失败（{e}）——新凭证仅本轮内存有效，重启后需重新登录",
+                ),
+            );
+        }
         return (new, true, "refreshed");
     }
     if matches!(fail, RefreshFail::Auth)
         || (matches!(fail, RefreshFail::NoRefreshToken) && recent_wb_401(acct_id))
     {
         let mut reason = if matches!(fail, RefreshFail::Auth) {
-            "兜底续期刷新被上游拒绝（凭证级失效），需重新登录".to_string()
+            // 审查修复（L）：中性文案——本函数调用面含签到链与 run_renew_only，
+            // 「兜底续期」措辞会把签到期触发误导向续期链归因
+            "凭证刷新被上游拒绝（凭证级失效），需重新登录".to_string()
         } else {
             "网关观测到 401 且无 refreshToken（不可自愈），需重新登录".to_string()
         };

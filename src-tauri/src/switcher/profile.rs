@@ -107,16 +107,27 @@ pub fn exe_matches(path: &std::path::Path, prof: &AppProfile) -> bool {
 
 /// CodeBuddy 系 roaming 登录真源目录多候选解析（issue #290）。
 /// 官方品牌改名 WorkBuddy Code 后，%APPDATA% 目录暂未变（本机实测 1.122.1），
-/// 但防官方后续迁移：候选按序取首个在盘目录，全部不在盘回落首个候选
+/// 但防官方后续迁移：单候选在盘取该目录，全部不在盘回落首个候选
 /// （保持旧行为——全新装快照/恢复时目录尚不存在，与旧单值语义一致）。
+/// 审查修复（L，2026-12-24）：多候选同时在盘（官方迁移后旧目录残留常见）按
+/// state.vscdb mtime 取登录态较新者——原「按序取首个在盘」会永远命中含陈旧
+/// 凭证的旧目录，快照/恢复读错真源。
 fn cb_storage_dir(appdata: &str, candidates: &[&str]) -> PathBuf {
     let dirs = candidates
         .iter()
         .map(|c| PathBuf::from(format!("{appdata}\\{c}\\User\\globalStorage")))
         .collect::<Vec<_>>();
-    dirs.iter()
-        .find(|d| d.is_dir())
-        .cloned()
+    let existing: Vec<PathBuf> = dirs.iter().filter(|d| d.is_dir()).cloned().collect();
+    if existing.len() <= 1 {
+        return existing.into_iter().next().unwrap_or_else(|| dirs[0].clone());
+    }
+    existing
+        .into_iter()
+        .max_by_key(|d| {
+            std::fs::metadata(d.join("state.vscdb"))
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+        })
         .unwrap_or_else(|| dirs[0].clone())
 }
 

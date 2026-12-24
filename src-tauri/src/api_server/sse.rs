@@ -51,10 +51,6 @@ struct PendingToolCall {
     /// arguments 无法按对象 patch 合并时的原文续写串（used_raw 置位）
     raw: String,
     used_raw: bool,
-    /// 续传标记：该 id 的调用已在先前事件边界 flush 下发（index 见值），
-    /// 本条目是其后到参数片段——flush 时按原 index/id 续发 delta，
-    /// 不占用新 index（审查修复：同 id 分片被 flush 边界拆裂的残留路径）
-    cont_index: Option<u64>,
 }
 
 /// SSE 跨行状态
@@ -66,9 +62,6 @@ struct SseState {
     tool_idx: u64,
     /// 累积中的 tool_call 参数分片（遇到下一个非 tool_call 事件边界再 flush）
     pending_tool_calls: Vec<PendingToolCall>,
-    /// 已 flush 下发的 toolcall_id → 分配的 index：其后到同 id 片段按原
-    /// index 续发 delta（OpenAI 增量语义），不再拆成残片调用
-    flushed_ids: std::collections::HashMap<String, u64>,
     /// scan_line 一次扫描可能产出多个事件（先 flush tool_calls 再当前事件）：
     /// 事件队列暂存，调用方下一次调用继续吐出
     queued_events: std::collections::VecDeque<SoloEvent>,
@@ -89,7 +82,6 @@ impl SseState {
             data: String::new(),
             tool_idx: 0,
             pending_tool_calls: Vec::new(),
-            flushed_ids: std::collections::HashMap::new(),
             queued_events: std::collections::VecDeque::new(),
             queued_lines: std::collections::VecDeque::new(),
             done_seen: false,
@@ -153,6 +145,8 @@ fn accumulate_tool_call_event(st: &mut SseState, data: &str) {
     let pos = if !id.is_empty() {
         st.pending_tool_calls.iter().position(|p| p.id == id)
     } else if !name.is_empty() {
+        // 无 id 回退：按同名末条定位（上游实测恒带 toolcall_id；两条同名无 id
+        // 调用交错时理论上可能并流，属回退路径理论风险，注释固化假设）
         st.pending_tool_calls.iter().rposition(|p| p.name == name)
     } else if !st.pending_tool_calls.is_empty() {
         Some(st.pending_tool_calls.len() - 1)
@@ -162,20 +156,12 @@ fn accumulate_tool_call_event(st: &mut SseState, data: &str) {
     let idx = match pos {
         Some(i) => i,
         None => {
-            // 新累积项；若该 id 此前已 flush 下发，则标记为续传条目
-            // （按原 index 续发 delta），避免产出第二条同 id 残片调用
-            let cont_index = if id.is_empty() {
-                None
-            } else {
-                st.flushed_ids.get(&id).copied()
-            };
             st.pending_tool_calls.push(PendingToolCall {
                 id: id.clone(),
                 name: name.clone(),
                 args: Map::new(),
                 raw: String::new(),
                 used_raw: false,
-                cont_index,
             });
             st.pending_tool_calls.len() - 1
         }
@@ -223,27 +209,17 @@ fn flush_pending_tool_calls(st: &mut SseState) -> Option<SoloEvent> {
     let pending = std::mem::take(&mut st.pending_tool_calls);
     let mut calls = Vec::with_capacity(pending.len());
     for mut p in pending {
-        // 续传条目（同 id 已 flush）：只补发参数 delta，无 name 也合法
-        // （OpenAI 增量语义按 index/id 续传）；空参数空原文的纯空片段跳过
-        if p.cont_index.is_some() {
-            if p.args.is_empty() && p.raw.trim().is_empty() {
-                continue;
-            }
-        } else if p.name.is_empty() {
-            // 空名畸形项（无 tool_name 也无分片回填）：跳过，不产出空 delta
-            // 扰动 sent_any 语义（口径同 #277 原 tool_call 分支守卫）
+        // 空名畸形项（无 tool_name 也无分片回填）：跳过，不产出空 delta
+        // 扰动 sent_any 语义（口径同 #277 原 tool_call 分支守卫）。
+        // 审查修复（M1，2026-12-24）：删除 cont_index/flushed_ids 死代码——
+        // flush 仅发生在收尾边界（其后 done_seen 置位、片段不再累积）与 EOF
+        // drain（其后循环退出）两个位置，「flush 后同 id 再累积续传」不可达；
+        // 且续传条目按完整对象重发会让客户端按 index 拼出非法 JSON
+        if p.name.is_empty() {
             continue;
         }
-        let idx = if let Some(ci) = p.cont_index {
-            ci
-        } else {
-            let i = st.tool_idx;
-            if !p.id.is_empty() {
-                st.flushed_ids.insert(p.id.clone(), i);
-            }
-            st.tool_idx += 1;
-            i
-        };
+        let idx = st.tool_idx;
+        st.tool_idx += 1;
         let merged = if p.used_raw && !p.raw.trim().is_empty() {
             match serde_json::from_str::<Value>(p.raw.trim()) {
                 Ok(Value::Object(m)) => {
@@ -297,8 +273,7 @@ fn flush_pending_tool_calls(st: &mut SseState) -> Option<SoloEvent> {
                 serde_json::to_string(&merged).unwrap_or_else(|_| "{}".into()),
             )
         };
-        // 续传条目可能无 name（片段仅携带参数）：name 缺省不写入 delta，
-        // 客户端按 index/id 续传 arguments，避免空名覆盖既有调用名
+        // name 缺省不写入 delta（防御性：片段仅携带参数形态），避免空名覆盖
         let mut function = Map::new();
         if !name.is_empty() {
             function.insert("name".into(), json!(name));
@@ -397,6 +372,11 @@ fn process_line(st: &mut SseState, line: &str) {
     if let Some(rest) = line.strip_prefix("event:") {
         st.event = rest.trim().to_string();
     } else if let Some(rest) = line.strip_prefix("data:") {
+        // 审查修复（L）：SSE 规范多行 data 以 \n join——当前上游事件均单行
+        // JSON 不受影响，防御性对齐规范（直连会把多行事件粘连成非法 JSON）
+        if !st.data.is_empty() {
+            st.data.push('\n');
+        }
         st.data.push_str(rest);
     }
 }

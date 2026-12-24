@@ -340,6 +340,10 @@ export default function Settings() {
                   <Search size={15} /> {probingKey ? '获取中…' : '自动获取'}
                 </button>
               </div>
+              {/* L 审查修复：录入即时格式校验（不阻断保存，后端仍兜底回退） */}
+              {form.trae_agent_base_key && !/^[0-9a-fA-F]{64}$/.test(form.trae_agent_base_key) && (
+                <p className="mt-1 text-xs text-red-500">格式非法：需 64 位 hex（当前值将被后端回退忽略）</p>
+              )}
               <p className="mt-1 text-xs text-slate-400">
                 cloud_agent 通道加密密钥（64 位 hex，全局一份、所有账号共用）。优先级：此处手动录入 &gt; 环境变量 TRAE_AGENT_BASE_KEY &gt; 本地客户端自动提取（启动时自动提取并通过探针验证后也会回填此处）；全部未配置时走明文 JSON 通道，加密通道被上游拒绝时自动降级明文重发。
               </p>

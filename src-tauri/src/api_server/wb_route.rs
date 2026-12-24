@@ -746,6 +746,9 @@ fn note_wb_chat_401(state: &WbView, uid: &str, name: &str) {
     }
     crate::tasks::wb_common::note_wb_401(uid);
     if wb_401_streak_should_mark(streak, has_peer) {
+        // 二轮审查修正（2026-12-24）：命中即无条件消耗计数（回到原语义）——
+        // 回调 None 的降级构造若不消耗，阈值后每次 401 都触发一条判定日志
+        // 刷屏；消耗后每满 3 次 401 至多一条，有界。回写仅在回调注入时进行
         safe_lock(wb_401_streak_map()).remove(&key);
         let reason = format!(
             "网关连续 {} 次 401 且同池其他账号请求正常（交叉判定凭证已失效），需重新登录",

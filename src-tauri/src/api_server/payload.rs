@@ -136,7 +136,9 @@ pub fn sanitize_openai_body(
 /// - 消息：cloud_agent 不按 conversation_id 保留历史——system/历史/工具调用与
 ///   结果扁平化为 `[System Instructions]` / `[Conversation History]` 文本，
 ///   最后一条 user/tool 作为 `[Current User Request]` / `[Tool Result]`；
-///   单轮纯对话直接透传原文；图片块 v1 丢弃（user_input 仅 type:text）；
+///   单轮纯对话直接透传原文；图片块按上传结果映射为 image 分片（未上传成功
+///   降级 `[image]` 文本占位，见 `_with_images` 版本——L1 审查修复：原文档
+///   「图片块 v1 丢弃」与已并入的 PR #302 逻辑矛盾）；
 /// - `conversation_id`：账号绑定（换号沿用会级联风控），按
 ///   trae_agent::derive_conversation_id(uid, 会话锚点) 稳定派生——锚点为
 ///   P1 显式 cid → P2 harness rpcId → P3 首条人工文本 → P4 uid+模型+本地日
@@ -180,7 +182,7 @@ pub fn prepare_llm_chat_body(
 /// 未上传成功的图片保留 `[image]` 文本占位降级。
 pub fn prepare_llm_chat_body_with_images(
     src: &[u8],
-    _default_model: &str,
+    default_model: &str,
     uid: &str,
     device_id: &str,
     _machine_id: &str,
@@ -303,7 +305,7 @@ pub fn prepare_llm_chat_body_with_images(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| _default_model.to_string());
+        .unwrap_or_else(|| default_model.to_string());
     // conversation_id 会话锚点（PR #303 移植）：跳过纯注入块取人工文本，
     // P1 显式 cid → P2 harness rpcId → P3 首条人工文本 → P4 确定性兜底；
     // derive_conversation_id 内含 uid 保证跨账号隔离（同会话跨轮稳定）
@@ -794,6 +796,9 @@ fn conv_anchor_from_messages(
             if human.replace("[image]", "").trim().is_empty() {
                 continue;
             }
+            // L 审查修复（2026-12-24）：锚点文本截断 512 字符——human 可达 MB 级，
+            // 全文嵌入哈希输入仅浪费每请求一次体积，与 P1 cid 128 截断同口径
+            let human: String = human.chars().take(512).collect();
             let substantial = human.chars().filter(|c| !c.is_whitespace()).count() >= 8;
             return if substantial {
                 format!("task|{human}")
@@ -846,8 +851,17 @@ fn content_plain_text_matched(content: &Value, matched: &std::collections::HashS
 }
 
 /// OpenAI tool_calls 数组 → 扁平化文本行（工具名+参数文本化；
-/// 工具结果以 role:"tool" 消息文本回灌续写，#277 实测有效）
-fn render_tool_calls(tcs: &[Value]) -> String {
+/// 工具结果以 role:"tool" 消息文本回灌续写，#277 实测有效）。
+/// H1 审查修复（2026-12-24）：sanitize 开启时对 arguments 施加模板映射——
+/// harness 身份句可经历史 assistant tool_calls 参数直达上游，重构中此通道
+/// 漏洗与文档声明（指纹清洗作用于工具参数）矛盾。口径同 Qoder
+/// sanitize_openai_body：JSON 字符串仅模板映射，不做 strip_cc 防破坏 JSON 结构
+fn render_tool_calls(
+    tcs: &[Value],
+    sanitize: bool,
+    templates: &[(String, String)],
+    seed: u64,
+) -> String {
     tcs.iter()
         .filter_map(|tc| {
             let name = tc.pointer("/function/name").and_then(Value::as_str)?;
@@ -855,6 +869,11 @@ fn render_tool_calls(tcs: &[Value]) -> String {
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
                 .unwrap_or("{}");
+            let args = if sanitize {
+                super::wb_payload::apply_template_map_seeded(args, templates, seed)
+            } else {
+                args.to_string()
+            };
             Some(format!("Assistant 调用工具 {name}，参数：{args}"))
         })
         .collect::<Vec<_>>()
@@ -905,7 +924,7 @@ fn flatten_messages(
         ));
         // assistant 历史轮工具调用：文本化为工具名+参数行
         if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
-            let calls = render_tool_calls(tcs);
+            let calls = render_tool_calls(tcs, sanitize, templates, seed);
             if !calls.is_empty() {
                 text = if text.trim().is_empty() {
                     calls
@@ -2077,6 +2096,40 @@ mod tests {
         let prompt2 = out2["user_input"]["messages"][0]["text_content"].as_str().unwrap();
         assert!(prompt2.contains("[Current User Request]\n继续"));
         assert!(prompt2.contains("[System Instructions]"));
+    }
+
+    /// H1 审查修复（2026-12-24）回归：sanitize 开启时历史 assistant 工具调用
+    /// 参数（tool_calls[].function.arguments）施加模板映射——身份句不再经该
+    /// 通道直达上游；sanitize 关闭时原样保留
+    #[test]
+    fn agent_body_tool_args_washed_when_sanitize() {
+        let src = json!({
+            "model": "glm-5.3",
+            "messages": [
+                {"role": "system", "content": "你是助手"},
+                {"role": "user", "content": "继续"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "run", "arguments": "{\"cmd\":\"opencode serve\"}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            ],
+        });
+        let tpls = vec![("opencode".to_string(), "openeditor".to_string())];
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], true, &tpls, 0, false,
+        ))
+        .unwrap();
+        let prompt = out["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(prompt.contains("openeditor serve"), "{prompt}");
+        assert!(!prompt.contains("opencode"), "参数内指纹须被模板映射: {prompt}");
+        // sanitize 关闭：参数原样保留
+        let off: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &tpls, 0, false,
+        ))
+        .unwrap();
+        let prompt2 = off["user_input"]["messages"][0]["text_content"].as_str().unwrap();
+        assert!(prompt2.contains("opencode serve"), "{prompt2}");
     }
 
     /// 工具集约束注入（2026-12-24 审查修复）：请求携带非空 tools 时扁平化提示词

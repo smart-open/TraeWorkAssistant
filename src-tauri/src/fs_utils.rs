@@ -298,6 +298,20 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
     };
     let mut out = String::with_capacity(body.len().min(8192));
     let mut prev_token_key = false;
+    // M 审查修复（2026-12-24）：键值两路敏感键判定统一为同一谓词——此前
+    // `key=value` 同 run 分支含 secret/password/passwd，而键名-跟随串分支
+    // （prev_token_key）只认 bearer/token/key，`"password":"…"` 等键值异
+    // run 形态的值部（16–63 字符、非 hex 非 JWT）两路都不命中，原样落日志
+    let is_sensitive_key = |key: &str| {
+        key.contains("token")
+            || key.contains("secret")
+            || key.contains("password")
+            || key.contains("passwd")
+            || key.contains("bearer")
+            || key.contains("api_key")
+            || key.contains("apikey")
+            || key.ends_with("key")
+    };
     let mut last_ws = false; // 连续空白压缩为单空格
     let mut iter = body.chars().peekable();
     while let Some(&c) = iter.peek() {
@@ -320,15 +334,7 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
             let eq_masked = match run.find('=') {
                 Some(eq) => {
                     let key = run[..eq].to_ascii_lowercase();
-                    let sensitive = key.contains("token")
-                        || key.contains("secret")
-                        || key.contains("password")
-                        || key.contains("passwd")
-                        || key.contains("bearer")
-                        || key.contains("api_key")
-                        || key.contains("apikey")
-                        || key.ends_with("key");
-                    if sensitive {
+                    if is_sensitive_key(&key) {
                         Some(format!("{}<token>", &run[..=eq]))
                     } else {
                         None
@@ -354,8 +360,7 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
             } else {
                 None
             };
-            prev_token_key =
-                masked.is_none() && (lc == "bearer" || lc.contains("token") || lc.ends_with("key"));
+            prev_token_key = masked.is_none() && is_sensitive_key(&lc);
             out.push_str(&masked.unwrap_or(run));
             last_ws = false;
         } else {
@@ -537,6 +542,18 @@ mod tests {
         assert!(
             s4.contains("api_key=<token>") && !s4.contains("0123456789abcdef"),
             "api_key 查询串值须掩码: {s4}"
+        );
+        // M 审查修复（2026-12-24）：键值异 run 形态的 password/secret 值与 token
+        // 同一敏感键谓词（此前 prev_token_key 不认这两个键名，值部原样落日志）
+        let s5 = sanitize_upstream_body_for_log("\"password\":\"AbCdEf1234567890123456\"");
+        assert!(
+            s5.contains("<token>") && !s5.contains("AbCdEf1234567890123456"),
+            "password 键后跟随串须掩码: {s5}"
+        );
+        let s6 = sanitize_upstream_body_for_log("\"secret\":\"ShortOpaque123456\"");
+        assert!(
+            s6.contains("<token>") && !s6.contains("ShortOpaque123456"),
+            "secret 键后跟随串须掩码: {s6}"
         );
         // 普通 URL/域名/错误文本不受影响
         let keep = sanitize_upstream_body_for_log(

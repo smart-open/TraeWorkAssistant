@@ -432,6 +432,15 @@ fn image_dims(bytes: &[u8]) -> (u32, u32) {
     (0, 0)
 }
 
+/// 单请求图片数量上限（M2 审查修复）：image_refs 无上限时最坏发生
+/// 「轮换次数 × N 图 × 20MB」的下载+上传放大——超限部分不上传，payload 侧
+/// 对未上传图片降级 `[image]` 文本占位
+const MAX_IMAGES_PER_REQUEST: usize = 8;
+
+/// 单请求图片处理总预算（M3 审查修复）：单次操作各有超时但整体无上限，慢滴
+/// 服务端可让轮换阻塞线程近乎无限期挂起——超时后剩余图片降级占位，请求收敛
+const IMAGE_TOTAL_BUDGET: Duration = Duration::from_secs(90);
+
 fn image_agent() -> ureq::Agent {
     // 审查修复（SSRF 补强，对齐 wb_toolexec 惯例）：redirects(0)——图片下载 URL
     // 与上传响应的 302 均可被引导至内网地址（盲探测面），且跨宿主重定向可能
@@ -477,11 +486,37 @@ pub fn prepare_images_for_account(
         return out;
     }
     let agent = image_agent();
+    let started = std::time::Instant::now();
+    let mut uncached_seen = 0usize;
     for (hash, url) in refs {
+        // 缓存命中零成本（二轮审查修复）：先查缓存再判上限/预算——数量上限与
+        // 总时长预算只应约束「下载+上传」的资源放大，已缓存图片不受其误伤
         if let Some(id) = cache_get(uid, &hash) {
             out.insert(hash, id);
             continue;
         }
+        // M2/M3 审查修复：数量上限与总时长预算——超限部分不上传，
+        // payload 侧对未上传图片降级 `[image]` 文本占位（请求收敛不放大）
+        if uncached_seen >= MAX_IMAGES_PER_REQUEST {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!(
+                    "[trae_images] 未缓存图片数量超上限 {MAX_IMAGES_PER_REQUEST}，剩余图片降级文本占位 uid={uid}"
+                ),
+            );
+            break;
+        }
+        if started.elapsed() > IMAGE_TOTAL_BUDGET {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!(
+                    "[trae_images] 图片处理总预算 {}s 超时，剩余图片降级文本占位 uid={uid}",
+                    IMAGE_TOTAL_BUDGET.as_secs()
+                ),
+            );
+            break;
+        }
+        uncached_seen += 1;
         let result = (|| -> Result<String, String> {
             let (bytes, mime) = load_image_bytes(&agent, &url)?;
             upload_one(&agent, data_dir, &bytes, &mime, jwt, device_id, machine_id)

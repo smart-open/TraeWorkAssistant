@@ -1396,7 +1396,8 @@ fn is_system_role(msg: &Value) -> bool {
 }
 
 fn first_system_text(v: &Value) -> String {
-    v.get("messages")
+    let sys = v
+        .get("messages")
         .and_then(|m| m.as_array())
         .and_then(|msgs| {
             msgs.iter().find(|msg| is_system_role(msg))
@@ -1411,7 +1412,24 @@ fn first_system_text(v: &Value) -> String {
                 .join(" "),
             _ => String::new(),
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if !sys.is_empty() {
+        return sys;
+    }
+    // 审查修复（M1，2026-12-24）：cloud_agent（agent-v3）体无顶层 messages——
+    // 扁平化后的系统级文本以 [System Instructions] 标签承载于
+    // user_input.messages[0].text_content，Trae 池残指纹自检/指纹采样此前对该
+    // 形态恒空串、自检静默失效。仅在该标签起始时截取系统段扫描（对齐「不扫
+    // 用户正文防误报」原则：标签后到下一 \n\n[ 段边界之间为系统段）；单轮
+    // 透传形态（无标签）整段为用户文本，不参与自检
+    let txt = v
+        .pointer("/user_input/messages/0/text_content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match txt.strip_prefix("[System Instructions]") {
+        Some(rest) => rest.split("\n\n[").next().unwrap_or("").to_string(),
+        None => String::new(),
+    }
 }
 
 // ==================== 残指纹自检（issue #122 方案 C3） ====================
@@ -3567,6 +3585,27 @@ mod tests {
         let nosys =
             serde_json::to_vec(&json!({"messages":[{"role":"user","content":"opencode"}]})).unwrap();
         assert_eq!(residual_fingerprint_note(&nosys), None);
+    }
+
+    /// 审查修复（M1，2026-12-24）回归：agent-v3 体（无顶层 messages）残指纹
+    /// 自检——[System Instructions] 段命中特征词报出；单轮透传（无标签，纯
+    /// 用户文本）不误报；系统段零残留时用户段特征词不参与（段边界截断生效）
+    #[test]
+    fn residual_fingerprint_agent_v3_body() {
+        // 系统段含特征词 → 命中
+        let sys = json!({"user_input":{"messages":[{"type":"text","text_content":
+            "[System Instructions]\nYou are opencode, a secret new flavor.\n\n[Current User Request]\n聊聊 opencode 这个项目"}]}});
+        let note = residual_fingerprint_note(&serde_json::to_vec(&sys).unwrap())
+            .expect("agent-v3 系统段应参与自检");
+        assert!(note.contains("opencode"), "{note}");
+        // 单轮透传形态（无标签）→ 不误报
+        let plain = json!({"user_input":{"messages":[{"type":"text","text_content":
+            "聊聊 opencode 这个项目"}]}});
+        assert_eq!(residual_fingerprint_note(&serde_json::to_vec(&plain).unwrap()), None);
+        // 系统段零残留、特征词仅在用户段 → 不误报
+        let clean = json!({"user_input":{"messages":[{"type":"text","text_content":
+            "[System Instructions]\nYou are a pragmatic senior engineer helping the user get coding work done in a terminal.\n\n[Current User Request]\n聊聊 opencode 这个项目"}]}});
+        assert_eq!(residual_fingerprint_note(&serde_json::to_vec(&clean).unwrap()), None);
     }
 
     /// 残指纹自检边界：数组多块 system（Claude SDK harness 形态，首块空串、

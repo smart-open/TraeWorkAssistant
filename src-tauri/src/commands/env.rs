@@ -999,10 +999,19 @@ fn trae_agent_key_status_impl(state: &AppState) -> TraeAgentKeyStatus {
     }
 }
 
-/// BASE_KEY 解析状态查询（快路径，无网络）：UI 打开环境配置页时调用
-#[tauri::command(async)]
-pub fn trae_agent_base_key_status(state: State<AppState>) -> TraeAgentKeyStatus {
-    trae_agent_key_status_impl(&state)
+/// BASE_KEY 解析状态查询（快路径，无网络）：UI 打开环境配置页时调用。
+/// 审查修复（M2，2026-12-24）：实现内含 exe 定位 + harness.dll 全量扫描（可达
+/// 数十 MB、多形态扫描），同步体在 async command 上直接占用 tokio worker 会拖慢
+/// 同期所有命令/网关任务——仿探针命令包进 spawn_blocking。返回 Result 仅为
+/// async command 含借用入参的签名要求；前端对 Err 走既有静默分支
+#[tauri::command]
+pub async fn trae_agent_base_key_status(
+    state: State<'_, AppState>,
+) -> Result<TraeAgentKeyStatus, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || trae_agent_key_status_impl(&st))
+        .await
+        .map_err(|e| format!("BASE_KEY 状态查询任务执行失败: {e}"))
 }
 
 /// BASE_KEY 真实性探针（有网络，零积分）：取池内首个带 JWT 的账号，以
