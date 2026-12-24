@@ -1143,8 +1143,13 @@ fn trae_agent_base_key_probe_impl(state: &AppState) -> TraeAgentKeyStatus {
                     ta::note_encryption_success(&key_hex);
                     // 同步刷新 auto_key 字段：前端探针成功且 manual/env 均未配置时
                     // 以 auto_key 自动回填输入框（Settings autoFetchBaseKey）——
-                    // 候选瀑布新探通过的 key 不回写会让回填链路断裂（审查修复）
-                    st.auto_key = Some(key_hex.clone());
+                    // 候选瀑布新探通过的 key 不回写会让回填链路断裂（审查修复）。
+                    // 回填限定扫描候选命中（与上方 F⑤ 写 auto 缓存同口径）：槽
+                    // 显式路径/内置参考常量命中不回填——公开常量不得进 UI 手动
+                    // 输入框（T4 同源缺口，2026-12-24 修复批复审补）
+                    if ci >= scan_begin && ci < scan_end {
+                        st.auto_key = Some(key_hex.clone());
+                    }
                     if !st.resolved_valid {
                         // 审查修复（2026-12-24 F①）：验证命中的是内置参考常量时
                         // 报 "builtin" 而非 "auto"
