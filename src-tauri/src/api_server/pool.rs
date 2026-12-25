@@ -1925,11 +1925,21 @@ impl ApiPool {
     ///
     /// `unfreeze`：上游文案解析出的解冻时刻；None 时按 `kind` 的默认时长
     /// （SoftRate=60s）。有效区间钳制到 `[now+1s, now+7d]`。
+    /// PlanLimit 缺省口径与账号级 `note_error_until` 一致：取「固定 12h」与
+    /// 「次日 04:00」的较早者——套餐额度按自然日重置，04:00 恢复后不必空等满 12h
+    /// （冷却期选不到号 → 成功清冷却永不触发，平铺 12h 会跨过重置点）。
     pub fn note_model_error(&self, uid: &str, model: &str, kind: ErrKind, unfreeze: Option<i64>) {
         let now = now_ts();
         let until = match unfreeze {
             Some(u) => u.clamp(now + 1, now + 7 * 24 * 3600),
-            None => now + kind.cooldown_duration().as_secs().max(1) as i64,
+            None => {
+                let fixed = now + kind.cooldown_duration().as_secs().max(1) as i64;
+                if kind == ErrKind::PlanLimit {
+                    fixed.min(next_0400(now))
+                } else {
+                    fixed
+                }
+            }
         };
         // 只对已存在账号生效（与 note_error 口径一致），顺带取展示名
         let name = {
@@ -2021,17 +2031,31 @@ impl ApiPool {
                     kind.as_str(),
                     until - now,
                     fmt_local_ts(until),
-                    if unfreeze.is_some() { "上游解冻时刻" } else { "固定时长" }
+                    if unfreeze.is_some() {
+                        "上游解冻时刻"
+                    } else if kind == ErrKind::PlanLimit {
+                        "固定时长与次日重置取早"
+                    } else {
+                        "固定时长"
+                    }
                 ),
             );
         }
     }
 
     /// 清除账号×模型冷却（成功请求提前恢复用）；同时删持久化行。
+    ///
+    /// 快速路径：本账号在内存中**无任何条目**时跳过删库——本方法在每次成功请求
+    /// 上都会走到，无条件 DELETE 会造成成功热路径写放大。安全性依据：启动/热重载
+    /// `restore_model_cooldowns` 会把库中全部未过期行注入内存，内存无条目即库中
+    /// 不存在未过期行（过期行由 `delete_expired`/purge 回收，本就不阻塞选号）。
+    /// 保留「uid 有条目但无该 model」时的删库：覆盖过期行尚未回收的窗口，
+    /// 保证重启后不复活。
     pub fn clear_model_error(&self, uid: &str, model: &str) {
         let ctx = safe_lock(&self.log_ctx).clone();
         let removed = {
             let mut map = safe_lock(&self.account_model_cooldowns);
+            let had_uid_entry = map.contains_key(uid);
             let removed = map
                 .get_mut(uid)
                 .and_then(|inner| inner.remove(model))
@@ -2039,16 +2063,17 @@ impl ApiPool {
             if map.get(uid).map_or(false, |inner| inner.is_empty()) {
                 map.remove(uid);
             }
-            // 即使内存无条目也删一次：防“内存已清、库行残留”导致重启后复活。
-            // 与 note_model_error 同锁：删库与 UPSERT 严格互斥，晚到的 429 不会
-            // 在删库之后落下旧行（否则重启后已成功的模型冷却复活）。
-            if let Some((dir, label)) = &ctx {
-                let _ = crate::store::docs::account_model_cooldown_delete(
-                    &crate::store::db(dir),
-                    label,
-                    uid,
-                    model,
-                );
+            // uid 有条目时仍删一次（与 note_model_error 同锁：删库与 UPSERT 严格
+            // 互斥，晚到的 429 不会在删库之后落下旧行导致重启后复活）。
+            if had_uid_entry {
+                if let Some((dir, label)) = &ctx {
+                    let _ = crate::store::docs::account_model_cooldown_delete(
+                        &crate::store::db(dir),
+                        label,
+                        uid,
+                        model,
+                    );
+                }
             }
             removed
         };
@@ -5524,5 +5549,44 @@ mod tests {
             rows[0].until - now
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PlanLimit 模型级冷却缺省口径与账号级一致：min(固定 12h, 次日 04:00)，
+    /// 不得跨过自然日重置点（冷却期选不到号 → 成功清冷却永不触发，
+    /// 平铺 12h 会让 04:00 恢复的额度空等半天）；SoftRate 不受封顶影响。
+    #[test]
+    fn model_cooldown_plan_limit_capped_at_next_0400() {
+        let pool = build_pool(&[("uid_a", 10.0, 0)]);
+        let now = now_ts();
+
+        pool.note_model_error("uid_a", "m", ErrKind::PlanLimit, None);
+        let rem = pool.model_cooldown_remaining("uid_a", "m").expect("应有冷却");
+        assert!(rem <= 12 * 3600, "PlanLimit 冷却不得超 12h，实际 {rem}s");
+        assert!(
+            now + rem <= next_0400(now),
+            "PlanLimit 冷却不得跨过次日 04:00 重置点（cap={}，until={}）",
+            next_0400(now),
+            now + rem
+        );
+
+        // 明示解冻时刻优先尊重、不叠加 04:00 封顶（对齐账号级 unfreeze 语义裁决）
+        pool.note_model_error("uid_a", "m2", ErrKind::PlanLimit, Some(now + 11 * 3600));
+        let rem2 = pool
+            .model_cooldown_remaining("uid_a", "m2")
+            .expect("应有冷却");
+        assert!(
+            rem2 >= 11 * 3600 - 2,
+            "明示解冻时刻不封顶，实际 {rem2}s"
+        );
+
+        // SoftRate 缺省 60s，不吃 PlanLimit 封顶口径
+        pool.note_model_error("uid_a", "m3", ErrKind::SoftRate, None);
+        let rem3 = pool
+            .model_cooldown_remaining("uid_a", "m3")
+            .expect("应有冷却");
+        assert!(
+            (1..=60).contains(&rem3),
+            "SoftRate 缺省应为 60s，实际 {rem3}s"
+        );
     }
 }

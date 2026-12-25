@@ -5739,15 +5739,21 @@ mod tests {
 
         note_trae_error(&f.state, uid, "kimi-k3.1-pro", ErrKind::PlanLimit, None);
 
-        // 该模型进入账号×模型冷却（PlanLimit 固定 12h）
+        // 该模型进入账号×模型冷却（PlanLimit 缺省口径 = min(12h, 次日04:00)，
+        // 对齐账号级 note_error_until——额度次日重置后不空等满 12h）
         let rem = f
             .state
             .pool
             .model_cooldown_remaining(uid, "kimi-k3.1-pro")
             .expect("kimi-k3.1-pro 应进入模型级冷却");
         assert!(
-            (43_199..=43_200).contains(&rem),
-            "PlanLimit 应为 12h，实际 {rem}s"
+            rem <= 12 * 3600 && rem > 0,
+            "PlanLimit 冷却不得超 12h 上限，实际 {rem}s"
+        );
+        assert!(
+            (now_ts() as i64) + (rem as i64)
+                <= crate::api_server::pool::next_0400(now_ts() as i64),
+            "PlanLimit 冷却不得跨过次日 04:00 重置点，实际 {rem}s"
         );
         // 同账号其他模型不受影响
         assert!(
