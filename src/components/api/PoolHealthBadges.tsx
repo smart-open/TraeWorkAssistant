@@ -2,11 +2,12 @@ import { Badge } from '../ui';
 import type { PoolStatus } from '../../types';
 
 /**
- * 池账号运行时健康徽标（三池共用：Trae/Buddy/Qoder）
+ * 池账号运行时健康徽标（四池共用：Trae/Buddy/BuddyAI/Qoder）
  *
  * 后端可观测字段：disabled（401/403 禁用）、hard_credit（积分耗尽硬冷却，
  * 次日 04:00 自动恢复探测 F-29 v1.2）、cooling + cooldown_reason（软冷却）、
- * credits / credits_expire_at（零积分 / 积分过期）、inflight（在途并发）。
+ * credits / credits_expire_at（零积分 / 积分过期）、inflight（在途并发）、
+ * account_model_cooldowns（429 账号×模型冷却）。
  * 可选口径对齐后端 pool::selectable——任一不可选条件命中即不显示「就绪」，
  * 杜绝「界面就绪、实际取不到号」的可观测盲点。
  *
@@ -37,6 +38,121 @@ export function cooldownReasonLabel(reason: string | null | undefined): string {
   return REASON_LABELS[reason.toLowerCase()] ?? reason;
 }
 
+/** 剩余秒数 → 紧凑展示（14h40m / 42m / 42s） */
+export function fmtRemaining(secs: number): string {
+  if (secs <= 0) return '0s';
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  if (h > 0) return `${h}h${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${secs}s`;
+}
+
+/**
+ * 到期时刻 → 本地时间标签：当天只给 `HH:MM`，跨天补 `MM-DD HH:MM`。
+ * 徽标直接展示「恢复时刻」而不是倒计时——用户关心的是几点恢复，
+ * 剩余秒数放 hover 辅助判断。
+ */
+export function fmtUntilLabel(until: number, nowSec: number): string {
+  const d = new Date(until * 1000);
+  const n = new Date(nowSec * 1000);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const sameDay =
+    d.getFullYear() === n.getFullYear() &&
+    d.getMonth() === n.getMonth() &&
+    d.getDate() === n.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${mo}-${day} ${hh}:${mm}`;
+}
+
+/** 徽标渲染决策（纯函数，便于单测覆盖展示优先级） */
+export interface HealthBadgePlan {
+  showDisabled: boolean;
+  showHardCredit: boolean;
+  showCooling: boolean;
+  /** 模型级限流徽标（账号级状态存在时恒为 null，明细改走 hover） */
+  model: { text: string; title: string } | null;
+  /** 账号级徽标的 hover 明细（无模型冷却时为 undefined） */
+  modelDetailTitle?: string;
+  showCreditsExhausted: boolean;
+  showCreditsExpired: boolean;
+  showInflight: boolean;
+  inflight: number;
+  showReady: boolean;
+}
+
+/**
+ * 展示优先级：
+ * disabled > hard_credit > 账号级 cooling > 模型级冷却。
+ * 同一行同时存在账号级与模型级时只显示账号级，模型明细挂到 hover。
+ */
+export function healthBadgePlan(
+  s: PoolStatus,
+  nowSec: number,
+  running: boolean,
+  tokenInvalid = false,
+  creditsFetchedAt: number | null = null,
+): HealthBadgePlan {
+  const creditsExhausted = s.credits != null && s.credits <= 0;
+  const creditsExpired =
+    s.credits_expire_at != null && s.credits_expire_at > 0 && s.credits_expire_at < nowSec;
+  // 快照新鲜度门槛（对齐 pool.rs reserve_filter_active：非负且 ≤24h 视为新鲜，
+  // 缺失/未来时间戳视为陈旧 fail-open）——陈旧快照不判死
+  const snapshotFresh =
+    creditsFetchedAt != null &&
+    creditsFetchedAt <= nowSec &&
+    nowSec - creditsFetchedAt <= 24 * 3600;
+  const selectable =
+    !s.disabled &&
+    !s.cooling &&
+    !s.hard_credit &&
+    !creditsExhausted &&
+    !(creditsExpired && snapshotFresh);
+  const modelCds = (s.account_model_cooldowns ?? [])
+    .filter((c) => c.until > nowSec)
+    .sort((a, b) => a.until - b.until);
+  const first = modelCds[0];
+  // 账号级状态优先：disabled / hard_credit / cooling 任一存在时不展示模型徽标
+  const accountLevel = !!s.disabled || !!s.hard_credit || s.cooling;
+  // hover 明细：每个模型一行，绝对恢复时刻为主、剩余秒数辅助判断
+  const detail = modelCds
+    .map(
+      (c) =>
+        `${c.model} · 至 ${fmtUntilLabel(c.until, nowSec)}（剩 ${fmtRemaining(
+          c.remaining_s ?? c.until - nowSec,
+        )}）`,
+    )
+    .join('\n');
+  const inflight = s.inflight ?? 0;
+  return {
+    showDisabled: s.disabled && !tokenInvalid,
+    showHardCredit: !!s.hard_credit,
+    showCooling: s.cooling,
+    model:
+      !accountLevel && first
+        ? {
+            // 单模型直接给「模型 + 恢复时刻」；多模型收成计数，明细全部放 hover
+            text:
+              modelCds.length === 1
+                ? `限流 ${first.model} · 至 ${fmtUntilLabel(first.until, nowSec)}`
+                : `限流 ${modelCds.length} 个模型`,
+            title: detail,
+          }
+        : null,
+    modelDetailTitle: detail || undefined,
+    showCreditsExhausted: creditsExhausted,
+    showCreditsExpired: creditsExpired,
+    showInflight: running && selectable && inflight > 0,
+    inflight,
+    // 有模型级限流时不显示「就绪」：账号对其他模型可用，但打「就绪」会与旁边的
+    // 「限流 X」徽标自相矛盾
+    showReady: running && selectable && inflight === 0 && modelCds.length === 0,
+  };
+}
+
 /** rfc3339 快照采集时间 → Unix 秒（无效/缺失返回 null = 快照未知，与后端 None 同口径 fail-open） */
 export function rfc3339ToUnixSecs(v: string | null | undefined): number | null {
   if (!v) return null;
@@ -60,38 +176,35 @@ export function PoolHealthBadges({
   creditsFetchedAt?: number | null;
 }) {
   if (!s) return null;
-  const nowSec = Math.floor(Date.now() / 1000);
-  const creditsExhausted = s.credits != null && s.credits <= 0;
-  const creditsExpired =
-    s.credits_expire_at != null && s.credits_expire_at > 0 && s.credits_expire_at < nowSec;
-  // 快照新鲜度门槛（对齐 pool.rs reserve_filter_active：非负且 ≤24h 视为新鲜，
-  // 缺失/未来时间戳视为陈旧 fail-open）——陈旧快照不判死
-  const snapshotFresh =
-    creditsFetchedAt != null &&
-    creditsFetchedAt <= nowSec &&
-    nowSec - creditsFetchedAt <= 24 * 3600;
-  const selectable =
-    !s.disabled &&
-    !s.cooling &&
-    !s.hard_credit &&
-    !creditsExhausted &&
-    !(creditsExpired && snapshotFresh);
+  const plan = healthBadgePlan(
+    s,
+    Math.floor(Date.now() / 1000),
+    running,
+    tokenInvalid,
+    creditsFetchedAt,
+  );
   return (
     <>
-      {s.disabled && !tokenInvalid && <Badge tone="red">已禁用</Badge>}
-      {s.hard_credit && <Badge tone="red">积分耗尽·次日04:00恢复</Badge>}
-      {s.cooling && (
-        <Badge tone="amber">冷却中·{cooldownReasonLabel(s.cooldown_reason)}</Badge>
+      {plan.showDisabled && <Badge tone="red">已禁用</Badge>}
+      {plan.showHardCredit && (
+        <Badge tone="red" title={plan.modelDetailTitle}>
+          积分耗尽·次日04:00恢复
+        </Badge>
       )}
-      {creditsExhausted && <Badge tone="amber">零积分</Badge>}
-      {creditsExpired && <Badge tone="amber">积分已过期</Badge>}
-      {running &&
-        selectable &&
-        ((s.inflight ?? 0) > 0 ? (
-          <Badge tone="amber">在途 {s.inflight}</Badge>
-        ) : (
-          <Badge tone="green">就绪</Badge>
-        ))}
+      {plan.showCooling && (
+        <Badge tone="amber" title={plan.modelDetailTitle}>
+          冷却中·{cooldownReasonLabel(s.cooldown_reason)}
+        </Badge>
+      )}
+      {plan.model && (
+        <Badge tone="amber" title={plan.model.title}>
+          {plan.model.text}
+        </Badge>
+      )}
+      {plan.showCreditsExhausted && <Badge tone="amber">零积分</Badge>}
+      {plan.showCreditsExpired && <Badge tone="amber">积分已过期</Badge>}
+      {plan.showInflight && <Badge tone="amber">在途 {plan.inflight}</Badge>}
+      {plan.showReady && <Badge tone="green">就绪</Badge>}
     </>
   );
 }

@@ -431,8 +431,6 @@ pub async fn do_start(
         custom_lb_counters: Mutex::new(std::collections::HashMap::new()),
         model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         default_model,
         data_dir: state.data_dir.clone(),
         total_requests: std::sync::atomic::AtomicU64::new(0),
@@ -1852,6 +1850,30 @@ fn apply_pool_snapshot(
         pool_file.codearts_enabled_uids.clone()
     };
     codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
+
+    // 429 账号×模型冷却恢复（独立表 account_model_cooldowns）：
+    // 先删已解冻行，再按池标签注入；内存已有条目取 max（热重载不缩短窗口）。
+    // 账号已不在池内的行不注入；过期行由上面的 delete_expired 兜底清理。
+    {
+        let store = crate::store::db(&state.data_dir);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let expired = crate::store::docs::account_model_cooldowns_delete_expired(&store, now)
+            .unwrap_or(0);
+        if expired > 0 {
+            crate::fs_utils::app_log(
+                &state.data_dir,
+                &format!("account model cooldown cleanup: removed {expired} expired row(s)"),
+            );
+        }
+        let model_cds = crate::store::docs::account_model_cooldowns_load(&store);
+        pool.restore_model_cooldowns("trae", &model_cds);
+        wb_pool.restore_model_cooldowns("buddy", &model_cds);
+        qoder_pool.restore_model_cooldowns("qoder", &model_cds);
+        buddy_ai_pool.restore_model_cooldowns("buddy-ai", &model_cds);
+    }
     Ok((pool.count(), wb_uids.len(), wb_accounts.len(), qoder_pool.count(), codearts_pool.count()))
 }
 

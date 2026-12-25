@@ -34,11 +34,31 @@ export function PoolStatusBadge({ status }: { status: PoolStatus | undefined }) 
       </Badge>
     );
   }
-  if (!status.cooling || !status.cooldown_until) return null;
+  // 账号级冷却优先（更严重）；无账号级冷却时展示账号×模型冷却。
+  // PlanLimit（套餐限额）自 2026-11-11 起也归模型维度：账号本身健康，只挡该模型，
+  // 若这里不显示，用户会误以为「徽标消失=没在限流」而找不到 429 的原因。
+  const modelCds = status.account_model_cooldowns ?? [];
+  if (status.cooling && status.cooldown_until) {
+    return (
+      <CooldownBadge
+        type={status.cooldown_reason || 'SoftRate'}
+        until={status.cooldown_until}
+      />
+    );
+  }
+  if (modelCds.length === 0) return null;
+  // 最近到期的一条做主展示（同账号多模型同时受限时附 +N）
+  const sorted = [...modelCds].sort((a, b) => a.until - b.until);
+  const first = sorted[0];
   return (
     <CooldownBadge
-      type={status.cooldown_reason || 'SoftRate'}
-      until={status.cooldown_until}
+      type={first.kind || 'SoftRate'}
+      until={first.until}
+      model={first.model}
+      extra={sorted.length > 1 ? `+${sorted.length - 1}` : undefined}
+      title={`模型级冷却（只挡这些模型，账号本身可用）：${sorted
+        .map((m) => `${m.model}（到期 ${new Date(m.until * 1000).toLocaleTimeString()}）`)
+        .join('、')}`}
     />
   );
 }

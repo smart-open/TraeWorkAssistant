@@ -1833,42 +1833,51 @@ pub fn cooldown_clear_all(
     // 审查修复（2026-11-20，Medium）：原只清 Trae 池——#206 引入的账号×模型冷却
     // 与 WB/BuddyAi 池账号级冷却、两池模型级冷却均不在覆盖面，用户点「清除冷却」
     // 后 429 冷却的账号×模型对依然生效（只能等 TTL 最长 7 天或重启网关）
-    let mem_count = {
+    // 429 账号×模型冷却：独立表全清（不过滤池/账号——按钮语义就是全清）
+    let model_count = {
+        let store = crate::store::db(&state.data_dir);
+        let n = crate::store::docs::account_model_cooldowns_load(&store).len();
+        crate::store::docs::account_model_cooldowns_clear(&store)?;
+        n
+    };
+
+    // 同时清除运行中五池的内存冷却状态（此前只清 Trae，Buddy/BuddyAi/Qoder
+    // 点完按钮仍残留，用户感知为“清除无效”）
+    let (mem_account_entries, mem_model_entries) = {
         let guard = runtime
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(rt) => {
-                let mut n = rt.shared.pool.clear_cooldowns();
-                n += rt.shared.wb_pool.clear_cooldowns();
-                n += rt.shared.buddy_ai_pool.clear_cooldowns();
+                let a = rt.shared.pool.clear_cooldowns_detailed();
+                let b = rt.shared.wb_pool.clear_cooldowns_detailed();
+                let c = rt.shared.buddy_ai_pool.clear_cooldowns_detailed();
+                let d = rt.shared.qoder_pool.clear_cooldowns_detailed();
                 // CodeArts 池内存冷却同口径清理（CodeArts 资源调度页「清除冷却」覆盖六池）
-                n += rt.shared.codearts_pool.clear_cooldowns();
+                let e = rt.shared.codearts_pool.clear_cooldowns_detailed();
+                let account_entries = a.1 + b.1 + c.1 + d.1 + e.1;
+                let mut model_entries = a.2 + b.2 + c.2 + d.2 + e.2;
                 // 模型级冷却两表（F-34，CN/Intl 独立实例）
                 for tbl in [
                     &rt.shared.model_cooldowns,
                     &rt.shared.buddy_ai_model_cooldowns,
                 ] {
                     let mut m = tbl.lock().unwrap_or_else(|e| e.into_inner());
-                    n += m.len();
+                    model_entries += m.len();
                     m.clear();
                 }
-                // 账号×模型冷却两表（issue #206，CN/Intl 独立实例）
-                for tbl in [
-                    &rt.shared.wb_account_model_cooldowns,
-                    &rt.shared.buddy_ai_account_model_cooldowns,
-                ] {
-                    let mut m = tbl.lock().unwrap_or_else(|e| e.into_inner());
-                    n += m.len();
-                    m.clear();
-                }
-                n
+                // 账号×模型冷却已统一到各池池内表（clear_cooldowns_detailed 覆盖），
+                // 不再有独立的路由级表
+                (account_entries, model_entries)
             }
-            None => 0,
+            None => (0, 0),
         }
     };
 
-    Ok(file_count.max(mem_count))
+    // 「条数」口径：账号级取文件/内存两份副本的较大者，模型级取内存/库两份副本的
+    // 较大者，再相加。两类记录各清一次，不能互相 max，也不能无条件相加——同一
+    // (uid, model) 在内存和独立表各存一份，直接相加会显示成清除了两条。
+    Ok(file_count.max(mem_account_entries) + mem_model_entries.max(model_count))
 }
 
 /// 使用 refresh_token 刷新 JWT（ExchangeToken）

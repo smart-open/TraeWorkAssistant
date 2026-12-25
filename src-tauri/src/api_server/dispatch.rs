@@ -1262,42 +1262,26 @@ pub fn resolve_target(
                     log_dispatch_exhausted(state, model, key_id, preferred, &pool_reasons);
                     return Err(match (pool, reason) {
                         // 审查修复（模型冷却归因）：错误携带真实目标池，冷却表
-                        // 本就按池独立（CN=wb 视图 / Intl=intl 视图 / qoder 独立表）
-                        (TargetPool::Buddy, FallbackReason::ModelCooldown) => {
-                            let view = super::wb_route::WbView::wb(state.clone());
-                            let secs = super::wb_route::model_cooling_remaining(&view, &final_buddy_model(&sources))
-                                .unwrap_or(0);
-                            DispatchError::ModelCooling(secs, TargetPool::Buddy)
-                        }
-                        // buddy-ai 模型级冷却同构映射（独立冷却表：同名模型跨区不混轮）
-                        (TargetPool::BuddyAi, FallbackReason::ModelCooldown) => {
-                            let view = super::wb_route::WbView::intl(state.clone());
-                            let secs = super::wb_route::model_cooling_remaining(&view, &final_buddy_model(&sources))
-                                .unwrap_or(0);
-                            DispatchError::ModelCooling(secs, TargetPool::BuddyAi)
-                        }
-                        // Qoder 模型级冷却同构映射（审查修复）：单源排队冷却显式 429。
-                        // issue #289：冷却最近归因随错误透传——响应文案据此区分
-                        // 「上游排队/限流」「上游 5xx」「首字超时」，用户不再裸猜
-                        (TargetPool::Qoder, FallbackReason::ModelCooldown) => {
-                            let model = sources.qoder.clone().unwrap_or_default();
-                            let secs = super::qoder_route::model_cooling_remaining_secs(&model)
-                                .unwrap_or(0) as i64;
-                            let attribution =
-                                super::qoder_route::model_cooling_attribution(&model);
-                            DispatchError::ModelCoolingWithCause(
-                                secs,
-                                TargetPool::Qoder,
-                                attribution.map(|a| (a.kind.to_string(), a.detail, a.at)),
-                            )
-                        }
-                        // CodeArts 模型级冷却同构映射：独立静态表（与 WB 池隔离）
-                        (TargetPool::CodeArts, FallbackReason::ModelCooldown) => {
-                            let secs = super::codearts_route::model_cooling_remaining_secs(
-                                &sources.codearts.clone().unwrap_or_default(),
-                            )
-                            .unwrap_or(0) as i64;
-                            DispatchError::ModelCooling(secs, TargetPool::CodeArts)
+                        // 本就按池独立（CN=wb 视图 / Intl=intl 视图 / qoder 独立表 /
+                        // Trae 账号×模型表 / CodeArts 静态表）。rem 取整池表与账号×模型表
+                        // 的较大值：429 只写账号×模型表，单源时必须给客户端正确的重试秒数。
+                        // issue #289：Qoder 模型级冷却最近归因随错误透传——响应文案据此
+                        // 区分「上游排队/限流」「上游 5xx」「首字超时」，用户不再裸猜
+                        (p, FallbackReason::ModelCooldown) => {
+                            let secs =
+                                model_cooling_secs(state, p, &sources, key_allowed_for(p).as_ref());
+                            if p == TargetPool::Qoder {
+                                let model = sources.qoder.clone().unwrap_or_default();
+                                let attribution =
+                                    super::qoder_route::model_cooling_attribution(&model);
+                                DispatchError::ModelCoolingWithCause(
+                                    secs,
+                                    TargetPool::Qoder,
+                                    attribution.map(|a| (a.kind.to_string(), a.detail, a.at)),
+                                )
+                            } else {
+                                DispatchError::ModelCooling(secs, p)
+                            }
                         }
                         // CodeArts 池全在软冷却（上游限流）：回 429 + 退避秒数，
                         // 不回 503「无健康账号」——限流瞬时，退避后重试即可成功
@@ -1518,6 +1502,42 @@ fn smart_pool_order(
     sorted
 }
 
+/// 模型冷却剩余秒数（单源时给客户端的 429 retry-after）：
+/// 整池表（Server/NotFound/Client/Qoder 排队）与账号×模型表（429）取较大值，
+/// 避免 14.7h 的账号×模型窗口被 10-40s 的整池渐进窗缩短。
+fn model_cooling_secs(
+    state: &Arc<ApiSharedState>,
+    pool: TargetPool,
+    sources: &ModelSources,
+    allowed: Option<&HashSet<String>>,
+) -> i64 {
+    let model = final_model_for(pool, sources, "");
+    let secs = match pool {
+        TargetPool::Buddy => {
+            let view = super::wb_route::WbView::wb(state.clone());
+            super::wb_route::model_cooling_remaining(&view, &model)
+                .max(state.wb_pool.model_cooldown_remaining_max_in(&model, allowed))
+        }
+        TargetPool::BuddyAi => {
+            let view = super::wb_route::WbView::intl(state.clone());
+            super::wb_route::model_cooling_remaining(&view, &model)
+                .max(state.buddy_ai_pool.model_cooldown_remaining_max_in(&model, allowed))
+        }
+        TargetPool::Trae => state.pool.model_cooldown_remaining_max_in(&model, allowed),
+        TargetPool::Qoder => super::qoder_route::model_cooling_remaining_secs(
+            &sources.qoder.clone().unwrap_or_default(),
+        )
+        .map(|v| v as i64),
+        TargetPool::CodeArts => super::codearts_route::model_cooling_remaining_secs(
+            &sources.codearts.clone().unwrap_or_default(),
+        )
+        .map(|v| v as i64),
+        TargetPool::Custom => None,
+    };
+    // 0 会让客户端看到 "retry after 0s"；竞态/刚过期时至少给 1s
+    secs.unwrap_or(0).max(1)
+}
+
 /// 首选池健康检查：Buddy 池额外检查模型级冷却（优先级高于账号级）
 /// `allowed`：Key 绑定的白名单（仅绑定池生效），None = 不感知白名单
 fn pool_health(
@@ -1534,11 +1554,9 @@ fn pool_health(
             if super::wb_route::model_cooling_remaining(&view, &model).is_some() {
                 return Err(FallbackReason::ModelCooldown);
             }
-            // issue #206：账号级 until 不再钉 429——改按账号×模型冷却对判定，
-            // 部分账号 (uid, model) 冷却不影响其他账号可用性
-            if !state.wb_pool.has_selectable_matching(allowed, false, &|uid| {
-                super::wb_route::account_model_cooling_remaining(&view, uid, &model).is_none()
-            }) {
+            // issue #206：账号×模型冷却由池内 account_model_cooldowns 判定，
+            // 下方 has_selectable_for_model 再按模型维度细化
+            if !state.wb_pool.has_selectable_in(allowed, false) {
                 // issue #237 归因细化（与 Trae/Qoder/CodeArts 同构）：reserve_credits
                 // 对 wb_pool 同样生效（pool_set/策略热应用写全 5 池），账号级状态健康
                 // 但被积分维度（零积分/积分过期/低于保留阈值）整池排除时单独归因，
@@ -1549,6 +1567,12 @@ fn pool_health(
                 }
                 return Err(FallbackReason::NoHealthyAccount);
             }
+            if !state
+                .wb_pool
+                .has_selectable_for_model(&model, allowed, false)
+            {
+                return Err(FallbackReason::ModelCooldown);
+            }
             Ok(())
         }
         TargetPool::BuddyAi => {
@@ -1558,10 +1582,9 @@ fn pool_health(
             if super::wb_route::model_cooling_remaining(&view, &model).is_some() {
                 return Err(FallbackReason::ModelCooldown);
             }
-            // issue #206：同构账号×模型冷却判定（独立冷却表）
-            if !state.buddy_ai_pool.has_selectable_matching(allowed, false, &|uid| {
-                super::wb_route::account_model_cooling_remaining(&view, uid, &model).is_none()
-            }) {
+            // issue #206：账号×模型冷却由池内 account_model_cooldowns 判定，
+            // 下方 has_selectable_for_model 再按模型维度细化
+            if !state.buddy_ai_pool.has_selectable_in(allowed, false) {
                 // issue #237 归因细化（与 Buddy 池同构）：buddy_ai_pool 同样受
                 // reserve_credits 约束，健康账号被积分维度整池排除时单独归因
                 if state.buddy_ai_pool.credit_blocked_stats_in(allowed) > 0 {
@@ -1569,9 +1592,16 @@ fn pool_health(
                 }
                 return Err(FallbackReason::NoHealthyAccount);
             }
+            if !state
+                .buddy_ai_pool
+                .has_selectable_for_model(&model, allowed, false)
+            {
+                return Err(FallbackReason::ModelCooldown);
+            }
             Ok(())
         }
         TargetPool::Trae => {
+            let model = final_model_for(TargetPool::Trae, sources, "");
             if !state.pool.has_selectable_in(allowed, false) {
                 // issue #237 归因细化：账号级状态健康但被保留积分阈值/零积分
                 // 整池排除时单独归因——「调低账号保持剩余积分或补积分」与
@@ -1581,6 +1611,11 @@ fn pool_health(
                     return Err(FallbackReason::CreditReserve);
                 }
                 return Err(FallbackReason::NoHealthyAccount);
+            }
+            // Trae 无整池模型表，429 只写账号×模型表：全账号同模型冷却时
+            // 必须在这里判 ModelCooldown，否则取号为空会直接 503、丢跨池回退。
+            if !state.pool.has_selectable_for_model(&model, allowed, false) {
+                return Err(FallbackReason::ModelCooldown);
             }
             Ok(())
         }
@@ -1850,8 +1885,6 @@ mod tests {
             wb_sticky: super::super::wb_sticky::StickyStore::default(),
             model_cooldowns: std::sync::Mutex::new(HashMap::new()),
             buddy_ai_model_cooldowns: std::sync::Mutex::new(HashMap::new()),
-            wb_account_model_cooldowns: std::sync::Mutex::new(HashMap::new()),
-            buddy_ai_account_model_cooldowns: std::sync::Mutex::new(HashMap::new()),
             default_model: "deepseek-v4-flash".into(),
             data_dir: dir.clone(),
             total_requests: std::sync::atomic::AtomicU64::new(0),
@@ -4026,7 +4059,6 @@ mod tests {
         let f = fixture(&[], Some(&["kimi", "deepseek"]), None);
         f.seed_healthy(false); // buddy 池健康账号 b1
         f.seed_healthy_extra_wb("b2"); // 第二个健康账号（单账号冷却后仍有候选）
-        let view = super::super::wb_route::WbView::wb(f.state.clone());
         let mk_sources = |m: &str| ModelSources {
             buddy: Some((m.to_string(), None)),
             buddy_intl_only: false,
@@ -4047,18 +4079,33 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        super::super::wb_route::note_account_model_cooldown(&view, "b1", "kimi", now + 3600);
+        f.state.wb_pool.note_model_error(
+            "b1",
+            "kimi",
+            crate::api_server::ErrKind::SoftRate,
+            Some(now + 3600),
+        );
         assert!(
             pool_health(&f.state, TargetPool::Buddy, &sources, true, None).is_ok(),
             "单账号×模型冷却不得导致全池 NoHealthy（issue #206）"
         );
 
-        // 全部账号对 kimi 冷却 → NoHealthyAccount（该模型维度确实无号可用）
-        super::super::wb_route::note_account_model_cooldown(&view, "b1", "kimi", now + 7200);
-        super::super::wb_route::note_account_model_cooldown(&view, "b2", "kimi", now + 7200);
+        // 全部账号对 kimi 冷却 → ModelCooldown（账号级健康但模型维度无号可用）
+        f.state.wb_pool.note_model_error(
+            "b1",
+            "kimi",
+            crate::api_server::ErrKind::SoftRate,
+            Some(now + 7200),
+        );
+        f.state.wb_pool.note_model_error(
+            "b2",
+            "kimi",
+            crate::api_server::ErrKind::SoftRate,
+            Some(now + 7200),
+        );
         assert_eq!(
             pool_health(&f.state, TargetPool::Buddy, &sources, true, None).unwrap_err(),
-            FallbackReason::NoHealthyAccount
+            FallbackReason::ModelCooldown
         );
 
         // 换模型 deepseek：冷却表按模型隔离 → 健康
