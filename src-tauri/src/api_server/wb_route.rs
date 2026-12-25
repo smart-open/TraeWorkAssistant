@@ -118,18 +118,6 @@ impl WbView {
         }
     }
 
-    /// 家族账号×模型冷却表视图（issue #206：429/SoftRate 记 (uid, model) 对，
-    /// 不钉账号级 until；CN/Intl 独立实例同 §4.2）
-    pub fn route_account_model_cooldowns(
-        &self,
-    ) -> &Mutex<std::collections::HashMap<(String, String), i64>> {
-        if self.buddy_ai {
-            &self.state.buddy_ai_account_model_cooldowns
-        } else {
-            &self.state.wb_account_model_cooldowns
-        }
-    }
-
     /// 池标签（请求日志 pool 列 + Key 白名单约束作用域）
     pub fn pool_label(&self) -> &'static str {
         if self.buddy_ai { "buddy-ai" } else { "buddy" }
@@ -273,57 +261,6 @@ pub fn note_model_failure_ex(state: &WbView, model: &str, msg: Option<&str>) {
 
 // ==================== 账号×模型维度冷却（issue #206） ====================
 
-/// 账号×模型冷却钳制下限（60s）与上限（7 天，防异常远期值钉死配对）
-const AM_COOLDOWN_MIN_SECS: i64 = 60;
-const AM_COOLDOWN_MAX_SECS: i64 = 7 * 24 * 3600;
-
-/// 记录一次账号×模型维度冷却（issue #206）：429（SoftRate）上游实为模型维度
-/// 限流——只记 (uid, model) 对的冷却截止，不写账号级 until（否则一个模型被限
-/// → 全池进冷却 → 其他模型 503 no healthy account）。
-/// 值钳制 [now+60s, now+7d]，且取与既有值的较大者防缩短。
-pub(crate) fn note_account_model_cooldown(state: &WbView, uid: &str, model: &str, until: i64) {
-    let now = now_ts();
-    let until = until.clamp(now + AM_COOLDOWN_MIN_SECS, now + AM_COOLDOWN_MAX_SECS);
-    let mut map = safe_lock(&state.route_account_model_cooldowns());
-    let entry = map
-        .entry((uid.to_string(), model.to_string()))
-        .or_insert(until);
-    if until > *entry {
-        *entry = until;
-    }
-}
-
-/// 指定账号×模型的冷却剩余秒数（None = 未冷却/已过期）
-pub(crate) fn account_model_cooling_remaining(
-    state: &WbView,
-    uid: &str,
-    model: &str,
-) -> Option<i64> {
-    let map = safe_lock(&state.route_account_model_cooldowns());
-    let until = *map.get(&(uid.to_string(), model.to_string()))?;
-    let now = now_ts();
-    if until > now {
-        Some(until - now)
-    } else {
-        None
-    }
-}
-
-/// 成功请求后清除账号×模型冷却对（与 clear_model_failure 同触发点）
-pub(crate) fn clear_account_model_cooldown(state: &WbView, uid: &str, model: &str) {
-    safe_lock(&state.route_account_model_cooldowns())
-        .remove(&(uid.to_string(), model.to_string()));
-}
-
-/// 清空指定账号的全部账号×模型冷却（账号级禁用/凭证失效等场景调用）
-pub(crate) fn clear_account_model_cooldowns_for(
-    state: &WbView,
-    uid: &str,
-) {
-    let mut map = safe_lock(&state.route_account_model_cooldowns());
-    map.retain(|k, _| k.0 != uid);
-}
-
 /// 从限额文案解析精确恢复时刻（agent2api parse_quota_reset_at 同源语义）：
 /// 命中 `UTC+8` 字面量后向前扫描 `YYYY-MM-DD HH:MM:SS`（按 UTC+8 解释为 Unix 秒）。
 /// 零正则依赖（项目约定）；有效性钳制：必须在未来且 ≤7 天——上游改措辞/时区
@@ -425,6 +362,19 @@ pub(crate) fn parse_account_unfreeze_at(msg: &str) -> Option<i64> {
         return Some(ts);
     }
     parse_relative_unfreeze_secs(msg).map(|secs| now_ts() + secs)
+}
+
+/// HTTP `Retry-After`（秒）→ 绝对解冻时刻。
+///
+/// 方案 §3.2：有效区间 `[now+1s, now+7d]`，异常值应**落回 kind 默认时长**
+/// （SoftRate=60s），而不是被 `note_model_error` 钳到边界——否则
+/// `Retry-After: 1209600` 会形成 7 天冷却、`Retry-After: 0` 只冷却约 1 秒。
+/// body 侧解析（`parse_quota_reset_at` / 相对秒）已自带未来且 ≤7 天的校验，
+/// 需要过滤的只有这个裸秒值。
+pub(crate) fn retry_after_unfreeze(secs: Option<u64>) -> Option<i64> {
+    const MAX_SECS: u64 = 7 * 24 * 3600;
+    secs.filter(|s| *s > 0 && *s <= MAX_SECS)
+        .map(|s| now_ts() + s as i64)
 }
 
 /// 相对秒形态解析（零正则，项目约定）：
@@ -553,26 +503,15 @@ pub(crate) fn note_wb_error(
         return;
     }
     if kind == ErrKind::SoftRate {
-        // issue #206：解冻时刻解析（复用账号级解析逻辑）→ Retry-After → 固定时长
+        // issue #206：解冻优先级 上游文案解析 > Retry-After（有效区间 [1s, 7d]）>
+        // 固定时长兜底。冷却记入池内持久化表：只锁 (uid, model)，不写账号级
+        // until、不写整池模型表（防回归 issue #159），且重启后仍生效；窗口明细
+        // 由 note_model_error 统一落 app.log。
         let unfreeze = parse_account_unfreeze_at(upstream_msg.unwrap_or(""))
-            .or_else(|| retry_after_secs.map(|s| now_ts() + s.max(1) as i64))
-            .unwrap_or_else(|| {
-                now_ts() + kind.cooldown_duration().as_secs() as i64
-            });
-        note_account_model_cooldown(state, uid, model, unfreeze);
+            .or_else(|| retry_after_unfreeze(retry_after_secs));
+        state.route_pool().note_model_error(uid, model, kind, unfreeze);
         // 有意不进 note_error_until → 不计 e.failures（审查确认的取舍）：429 是
-        // 模型维度限流而非账号质量问题，成功率因子（weighted_score）不应惩罚账号；
-        // 补 F-80 风格观测行（审查问题 3）：账号级冷却不再落 account cooldown 日志，
-        // 429 限流事件须可从 app.log 回答「该账号对该模型为何不可用/何时解冻」
-        state.logger.log_sched_event(&format!(
-            "account cooldown: pool={} acct-model uid={} model={} kind=soft_rate \
-             action=am_cooldown secs={} until={}",
-            state.pool_label(),
-            uid,
-            model,
-            unfreeze - now_ts(),
-            unfreeze,
-        ));
+        // 模型维度限流而非账号质量问题，成功率因子（weighted_score）不应惩罚账号
         return;
     }
     // 其余类别维持既有账本：账号级 note_error_until（含熔断/禁用/硬冷却）
@@ -585,7 +524,8 @@ pub(crate) fn note_wb_error(
     if kind.unbinds_sticky() {
         state.route_sticky().unbind_uid(uid);
         // 硬冷却/禁用类：账号整体不可用，连带清其全部账号×模型冷却对
-        clear_account_model_cooldowns_for(state, uid);
+        //（内存 + 持久化行），避免残留行继续污染账号页冷却展示
+        state.route_pool().clear_model_errors_for(uid);
     }
 }
 
@@ -1286,7 +1226,6 @@ fn race_first_byte(
     let body = converted.to_vec();
     // issue #206：对冲取号同样按账号×模型冷却过滤（模型名随闭包捕获）
     let model2 = model.to_string();
-    let view2 = state.clone();
     // 对冲闭包 move 捕获（同 body 取快照）：conv_id 随闭包存续
     let conv_id2 = conv_id.to_string();
     // 审查修复（L2）：捕获对冲账号 uid（仅建连成功 = 对冲实际发起时记录）——
@@ -1294,12 +1233,12 @@ fn race_first_byte(
     let hedge_uid_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
     let hedge_uid_slot = hedge_uid_cell.clone();
     let spawn_backup = move || -> Option<(Box<dyn Read + Send>, HedgeLease)> {
-        let (picked2, ev) = state2.route_pool().pick_excluding_constrained_ev_matching(
+        let (picked2, ev) = state2.route_pool().pick_excluding_constrained_for_model(
             &tried2,
             allowed2.as_ref(),
             dedicated2.as_deref(),
             false,
-            &|uid| account_model_cooling_remaining(&view2, uid, &model2).is_none(),
+            Some(&model2),
         )?;
         // F-77⑤ 可观测：对冲取号同样记录 busy 让位/降级事件
         if let Some(ev) = ev {
@@ -1458,7 +1397,7 @@ pub(crate) fn budget_retry_round(
     }
     let mut kept = HashSet::new();
     for uid in tried.iter() {
-        if account_model_cooling_remaining(state, uid, model).is_some() {
+        if state.route_pool().model_cooldown_remaining(uid, model).is_some() {
             kept.insert(uid.clone());
         }
     }
@@ -1698,13 +1637,10 @@ pub(crate) fn run_wb_stream(
                 return None;
             }
             // issue #206：绑定账号对该模型冷却中（429 模型维度限流）→ 忽略粘性，
-            // 走正常调度换可用账号
-            if account_model_cooling_remaining(state, &b.uid, model).is_some() {
-                return None;
-            }
+            // 走正常调度换可用账号（池内冷却表在 pick_by_uid_for_model 内判定）
             state
                 .route_pool()
-                .pick_by_uid(&b.uid, false)
+                .pick_by_uid_for_model(&b.uid, false, Some(model))
                 .map(|_| (b.uid, b.conv_id, b.explicit))
         });
     let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
@@ -1719,7 +1655,13 @@ pub(crate) fn run_wb_stream(
         .and_then(|(u, _, explicit)| {
             state
                 .route_pool()
-                .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
+                .pick_sticky_yield_for_model(
+                    u,
+                    allowed_set.as_ref(),
+                    false,
+                    Some(model),
+                    *explicit,
+                )
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -1727,18 +1669,18 @@ pub(crate) fn run_wb_stream(
                     p
                 })
         })
-        // issue #206：专一绑定账号对该模型冷却中 → 让位走正常调度（不直调
-        // pick_by_uid 绕过模型谓词；空 tried + 恒 allowed/dedicated 与直调等价）
+        // issue #206：专一绑定账号对该模型冷却中 → 让位走正常调度（空 tried +
+        // 恒 allowed/dedicated 与直调等价）
         .or_else(|| {
             dedicated.as_deref().and_then(|uid| {
                 state
                     .route_pool()
-                    .pick_excluding_constrained_ev_matching(
+                    .pick_excluding_constrained_for_model(
                         &HashSet::new(),
                         allowed_set.as_ref(),
                         Some(uid),
                         false,
-                        &|u| account_model_cooling_remaining(state, u, model).is_none(),
+                        Some(model),
                     )
                     .map(|(p, _)| p)
             })
@@ -1777,12 +1719,12 @@ pub(crate) fn run_wb_stream(
         // ── 取号：粘性/专一命中优先，否则按 Key 约束 + 调度策略；换号后仅走策略 ──
         let picked = match first_pick.take() {
             Some(p) => p,
-            None => match state.route_pool().pick_excluding_constrained_ev_matching(
+            None => match state.route_pool().pick_excluding_constrained_for_model(
                 &tried,
                 allowed_set.as_ref(),
                 dedicated.as_deref(),
                 false,
-                &|uid| account_model_cooling_remaining(&state, uid, &model).is_none(),
+                Some(&model),
             ) {
                 Some((p, ev)) => {
                     // F-77⑤ 可观测：busy_yield / busy_fallback 调度事件
@@ -1816,6 +1758,31 @@ pub(crate) fn run_wb_stream(
                         continue;
                     }
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
+                    // 429 账号×模型冷却兜底：账号级仍有可选、但全被该模型冷却挡掉时，
+                    // 返回 429 + 正确剩余秒，而不是误导性的 503 no_healthy_account
+                    //（积分耗尽/禁用仍走下方 503，healthy_total == 0 时自然跳过）。
+                    if state
+                        .route_pool()
+                        .selectable_stats_in(None, false)
+                        .0
+                        > 0
+                    {
+                        if let Some(rem) = state
+                            .route_pool()
+                            .model_cooldown_remaining_max_in(model, allowed_set.as_ref())
+                        {
+                            // 429 是终局：记账在此落（503 收尾与跨池移交的记账后置在下方，
+                            // 移交成功由接收池记账）——三处只能命中一处
+                            state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, true, duration_ms, 0, 0);
+                            let msg = format!("model {model} cooling down, retry after {rem}s");
+                            state.logger.log_request(
+                                state.pool_label(), "POST", "/v2/chat/completions", &model, true, 429, "none",
+                                duration_ms, &key_name, "", Some(&msg),
+                            );
+                            send_stream_error_wb(tx, proto, 429, &msg);
+                            return;
+                        }
+                    }
                     // 审查 P2：轮换耗尽收尾对齐 routes.rs（issue #57 可观测）——
                     // 空完成主导 → 明示渠道指纹拦截语义（账号/模型无关，提示更新
                     // wb_template_map.json），否则维持原文案；code 保持 no_healthy_account
@@ -2263,8 +2230,8 @@ pub(crate) fn run_wb_stream(
                             // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
                             note_wb_chat_success(state.buddy_ai, win_uid);
                             clear_model_failure(state, model);
-                            // issue #206：成功同时清该账号×模型冷却对
-                            clear_account_model_cooldown(state, win_uid, model);
+                            // issue #206：成功同时清该账号×模型冷却（内存 + 持久化）
+                            state.route_pool().clear_model_error(win_uid, model);
                             // 绑定粘性会话（Mutex 内 re-check 防 TOCTOU）
                             state.sticky_bind(&sticky_key, win_uid, &conv_id, now_ts());
                             state.route_sticky().save(&state.data_dir);
@@ -2510,13 +2477,10 @@ pub(crate) fn run_wb_aggregate_inner(
                     return None;
                 }
                 // issue #206：绑定账号对该模型冷却中（429 模型维度限流）→ 忽略粘性，
-                // 走正常调度换可用账号（口径同流式路径 sticky0）
-                if account_model_cooling_remaining(&state, &b.uid, &model).is_some() {
-                    return None;
-                }
+                // 走正常调度换可用账号（池内冷却表在 pick_by_uid_for_model 内判定）
                 state
                     .route_pool()
-                    .pick_by_uid(&b.uid, false)
+                    .pick_by_uid_for_model(&b.uid, false, Some(&model))
                     .map(|_| (b.uid, b.conv_id, b.explicit))
             });
         let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
@@ -2529,7 +2493,13 @@ pub(crate) fn run_wb_aggregate_inner(
             .and_then(|(u, _, explicit)| {
                 state
                     .route_pool()
-                    .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
+                    .pick_sticky_yield_for_model(
+                        u,
+                        allowed_set.as_ref(),
+                        false,
+                        Some(&model),
+                        *explicit,
+                    )
                     .map(|(p, ev)| {
                         if let Some(ev) = ev {
                             state.logger.log_sched_event(&ev);
@@ -2542,12 +2512,12 @@ pub(crate) fn run_wb_aggregate_inner(
                 dedicated.as_deref().and_then(|uid| {
                     state
                         .route_pool()
-                        .pick_excluding_constrained_ev_matching(
+                        .pick_excluding_constrained_for_model(
                             &HashSet::new(),
                             allowed_set.as_ref(),
                             Some(uid),
                             false,
-                            &|u| account_model_cooling_remaining(&state, u, &model).is_none(),
+                            Some(&model),
                         )
                         .map(|(p, _)| p)
                 })
@@ -2580,13 +2550,13 @@ pub(crate) fn run_wb_aggregate_inner(
             }
             let picked = match first_pick.take() {
                 Some(p) => p,
-                None => match state.route_pool().pick_excluding_constrained_ev_matching(
-                &tried,
-                allowed_set.as_ref(),
-                dedicated.as_deref(),
-                false,
-                &|uid| account_model_cooling_remaining(&state, uid, &model).is_none(),
-            ) {
+                None => match state.route_pool().pick_excluding_constrained_for_model(
+                    &tried,
+                    allowed_set.as_ref(),
+                    dedicated.as_deref(),
+                    false,
+                    Some(&model),
+                ) {
                     Some((p, ev)) => {
                         if let Some(ev) = ev {
                             state.logger.log_sched_event(&ev);
@@ -2809,8 +2779,8 @@ pub(crate) fn run_wb_aggregate_inner(
                                 // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
                                 note_wb_chat_success(state.buddy_ai, win_uid);
                                 clear_model_failure(&state, &model);
-                                // issue #206：成功同时清该账号×模型冷却对
-                                clear_account_model_cooldown(&state, win_uid, &model);
+                                // issue #206：成功同时清该账号×模型冷却（内存 + 持久化）
+                                state.route_pool().clear_model_error(win_uid, &model);
                                 state.sticky_bind(&sticky_key, win_uid, &conv_id, now_ts());
                                 state.route_sticky().save(&state.data_dir);
                                 state.logger.log_request_ttfb(
@@ -3731,16 +3701,13 @@ pub async fn wb_tool_exec_chat(
         let resp_id = format!("resp_{}", now_ts());
 
         'accounts: loop {
-            let picked = match state
-                .route_pool()
-                .pick_excluding_constrained_ev_matching(
-                    &tried,
-                    allowed_set.as_ref(),
-                    dedicated.as_deref(),
-                    false,
-                    &|uid| account_model_cooling_remaining(&state, uid, &model).is_none(),
-                )
-            {
+            let picked = match state.route_pool().pick_excluding_constrained_for_model(
+                &tried,
+                allowed_set.as_ref(),
+                dedicated.as_deref(),
+                false,
+                Some(&model),
+            ) {
                 Some((p, ev)) => {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -4114,8 +4081,8 @@ pub async fn wb_tool_exec_chat(
                     // issue #298 P2：成功样本记账 + 清本账号连续 401 计数
                     note_wb_chat_success(state.buddy_ai, &picked.uid);
                     clear_model_failure(&state, &model);
-                    // issue #206：成功同时清该账号×模型冷却对
-                    clear_account_model_cooldown(&state, &picked.uid, &model);
+                    // issue #206：成功同时清该账号×模型冷却（内存 + 持久化）
+                    state.route_pool().clear_model_error(&picked.uid, &model);
                     success_uid = Some(picked.uid.clone());
                     final_completion = Some(c);
                     break 'accounts;
@@ -5255,6 +5222,28 @@ mod tests {
         assert!(!budget_exhausted(0, 6), "空 tried 首轮不判耗尽");
     }
 
+    /// 播种健康 WB 账号：sync_from_wb 是整池替换语义，多账号必须一次喂入
+    fn seed_wb_accounts(state: &super::super::ApiSharedState, uids: &[&str]) {
+        let accounts: Vec<super::super::pool::WbSyncAccount> = uids
+            .iter()
+            .map(|uid| super::super::pool::WbSyncAccount {
+                uid: (*uid).into(),
+                name: "acc".into(),
+                token: "tk".into(),
+                domain: "d".into(),
+                enterprise_id: String::new(),
+                global_region: false,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            })
+            .collect();
+        let enabled: Vec<String> = uids.iter().map(|u| u.to_string()).collect();
+        state.wb_pool.sync_from_wb(&accounts, &enabled);
+    }
+
     /// 预算重开轮换判定（issue #213 阶段2）：冷却账号保留、非冷却账号清空、
     /// 全部冷却中（无状态变化）→ None 落耗尽收尾防空转
     #[test]
@@ -5263,6 +5252,9 @@ mod tests {
             "wb_route_budget_retry_test",
         )));
         let state = WbView::wb(shared);
+        // note_model_error 只对池内已存在账号生效 → 一次播种两账号
+        //（sync_from_wb 为整池替换，分两次调用会只剩后一个）
+        seed_wb_accounts(&state.state, &["wb-a", "wb-b"]);
         let model = "gpt-test";
         let tried: HashSet<String> = ["wb-a".to_string(), "wb-b".to_string()].into_iter().collect();
 
@@ -5276,7 +5268,9 @@ mod tests {
 
         // 一账号进冷却（SoftRate 账号×模型冷却）→ 冷却账号保留在 tried（pick 继续
         // 排除，不烧已判定不可用的号），非冷却账号清空（可被 pick 重选）
-        note_account_model_cooldown(&state, "wb-a", model, now_ts() + 120);
+        state
+            .route_pool()
+            .note_model_error("wb-a", model, ErrKind::SoftRate, Some(now_ts() + 120));
         let next = budget_retry_round(&state, &tried, model, 3, 9).expect("有冷却变化必须重开");
         assert!(next.contains("wb-a"), "冷却中的账号必须保留（pick 继续排除它）");
         assert!(!next.contains("wb-b"), "非冷却账号必须清空（重开轮换可再选中）");
@@ -5289,7 +5283,9 @@ mod tests {
         assert!(!next2.contains("wb-b"));
 
         // 全部已试账号均进冷却 → 无可重试候选，落耗尽收尾防空转
-        note_account_model_cooldown(&state, "wb-b", model, now_ts() + 120);
+        state
+            .route_pool()
+            .note_model_error("wb-b", model, ErrKind::SoftRate, Some(now_ts() + 120));
         assert!(budget_retry_round(&state, &tried2, model, 6, 9).is_none());
 
         // rounds 达 budget → 不再重开

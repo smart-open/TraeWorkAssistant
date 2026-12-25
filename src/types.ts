@@ -939,6 +939,16 @@ export interface PoolStatus {
   inflight?: number;
   /** refresh_token 是否已判定失效（F-78 批次 3：展示「Token 失效」徽标，需重新 OAuth 登录） */
   refresh_invalid?: boolean;
+  /** 429 账号×模型冷却（未过期；旧后端未返回时为 undefined） */
+  account_model_cooldowns?: AccountModelCooldown[];
+}
+
+/** 429 账号×模型冷却（只影响该账号的该模型） */
+export interface AccountModelCooldown {
+  model: string;
+  until: number;
+  kind?: string;
+  remaining_s?: number;
 }
 
 /** WB 池逐账号诊断（issue #278 P0-2）：wb_pool_diagnose 命令返回项 */

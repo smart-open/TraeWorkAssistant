@@ -130,13 +130,6 @@ pub struct ApiSharedState {
     /// buddy-ai（国际版）模型级冷却独立实例（§4.2：Intl 池冷却表独立——同名模型
     /// 跨区不混轮，CN 侧模型故障不得冷却 Intl 池同型号，反之亦然）
     pub buddy_ai_model_cooldowns: Mutex<std::collections::HashMap<String, (i64, u32)>>,
-    /// 账号×模型维度冷却（issue #206）：(uid, model) → 冷却截止 Unix 秒。
-    /// 上游 429（SoftRate）实为模型维度限流——只记该账号对该模型的冷却，
-    /// 不再钉账号级 until，避免一个模型被限 → 全池进冷却 → 其他模型 503。
-    /// 严禁把 SoftRate 写入整池 model_cooldowns（会回归 issue #159）
-    pub wb_account_model_cooldowns: Mutex<std::collections::HashMap<(String, String), i64>>,
-    /// buddy-ai 档账号×模型冷却独立实例（§4.2 同名模型跨区不混轮）
-    pub buddy_ai_account_model_cooldowns: Mutex<std::collections::HashMap<(String, String), i64>>,
     pub default_model: String,
     /// 数据目录（读取/持久化 api_models.json 的 function 自学习覆盖）
     pub data_dir: std::path::PathBuf,
@@ -286,8 +279,6 @@ pub(crate) fn test_shared_state(data_dir: std::path::PathBuf) -> ApiSharedState 
         pool_sticky: Mutex::new(std::collections::HashMap::new()),
         model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-        buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
         default_model: String::new(),
         logger: ApiLogger::new(data_dir.join("logs")),
         data_dir,
@@ -1332,8 +1323,6 @@ mod inflight_tests {
             pool_sticky: Mutex::new(std::collections::HashMap::new()),
             model_cooldowns: Mutex::new(std::collections::HashMap::new()),
             buddy_ai_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-            wb_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
-            buddy_ai_account_model_cooldowns: Mutex::new(std::collections::HashMap::new()),
             default_model: String::new(),
             data_dir: dir.clone(),
             total_requests: AtomicU64::new(0),
