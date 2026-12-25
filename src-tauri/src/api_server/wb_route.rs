@@ -2208,7 +2208,10 @@ pub(crate) fn run_wb_stream(
                                 }
                                 // 已清洗仍命中：指纹拦截与账号无关，换号必再命中
                                 //（issue #57 口径）——Fatal 终局，同上方 HTTP-Err Fatal
-                                let fatal_msg = format!("upstream 400 error: 11128 {}", msg);
+                                // 11128 fatal_11128 错误面（docker sec 批）：客户端透传帧与日志先净化——msg 来自
+                                // 流内 error 事件，可能携带上游敏感串；is_illegal_channel_error 等
+                                // 功能判定在上方已消费原文不受影响
+                                let fatal_msg = format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg));
                                 // 记账（审查修复）：仅未流出（sent_any=false，通用记账
                                 // 块跳过）时补账——已流出时通用块已落终态行，再补即
                                 // requests 重复虚高。归因统一 win_uid（对冲胜者可能与
@@ -2230,7 +2233,7 @@ pub(crate) fn run_wb_stream(
                                 // until）；其余类别维持既有账号级/模型级分账（issue #159）
                                 note_wb_error(state, win_uid, model, kind, Some(&msg), None);
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
+                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, sanitize_err_text(&msg)));
                             }
                             if !sent_any {
                                 // 流未开始：错误不下发，允许换号重试
@@ -2239,7 +2242,7 @@ pub(crate) fn run_wb_stream(
                             state.logger.log_request_ttfb(
                                 state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
                                 duration_ms, Some(ttfb_ms), &key_name,
-                                &state.route_pool().name_of(win_uid), Some(&msg),
+                                &state.route_pool().name_of(win_uid), Some(&sanitize_err_text(&msg)),
                             );
                             return; // 已有数据流出：就地收尾
                         }
@@ -2393,7 +2396,7 @@ pub(crate) fn run_wb_stream(
                                 "wb uid={} status={} body={}",
                                 picked.uid,
                                 status,
-                                safe_slice(&resp_body, 200)
+                                safe_slice(&sanitize_err_text(&resp_body), 200)
                             ));
                             state.logger.log_request(
                                 state.pool_label(), "POST", "/v2/chat/completions", model, true, status, &picked.uid,
@@ -2404,7 +2407,7 @@ pub(crate) fn run_wb_stream(
                             break; // 换号
                         }
                         RetryAction::Fatal => {
-                            let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+                            let msg = format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 300));
                             // 终态记账对齐 SwitchKey/耗尽收尾（审查 F3）：Fatal 是请求
                             // 终局，此前仅 log_request 导致用量统计页缺口
                             state.record_usage_bucket(state.usage_bucket(), model, &picked.uid, key_id, false, true,
@@ -2875,7 +2878,10 @@ pub(crate) fn run_wb_aggregate_inner(
                                     );
                                     // 已清洗仍命中：指纹拦截与账号无关，换号必再命中
                                     //（issue #57 口径）——Fatal 终局，外层透传 400
-                                    let fatal_msg = format!("upstream 400 error: 11128 {}", msg);
+                                    // 11128 错误面（docker sec 批）：客户端透传帧与日志先净化——msg 来自
+                                    // 流内 error 事件，可能携带上游敏感串；is_illegal_channel_error 等
+                                    // 功能判定在上方已消费原文不受影响
+                                    let fatal_msg = format!("upstream 400 error: 11128 {}", sanitize_err_text(&msg));
                                     state.record_usage_bucket(state.usage_bucket(), &model, &picked.uid, &key_id, false, stream, duration_ms, 0, 0);
                                     state.logger.log_request_ttfb(
                                         state.pool_label(), "POST", "/v2/chat/completions", &model, stream, 400, win_uid,
@@ -2897,13 +2903,13 @@ pub(crate) fn run_wb_aggregate_inner(
                                     note_wb_error(&state, win_uid, &model, kind, Some(&msg), None);
                                 }
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, msg));
+                                    Some(format!("wb uid={} code={} msg={}", win_uid, code, sanitize_err_text(&msg)));
                                 // 每请求终态单行（审查问题6）：换号是中间态不落账
                                 // （终局由后续成功行/耗尽 none 行统一落）
                                 state.logger.log_request_ttfb(
                                     state.pool_label(), "POST", "/v2/chat/completions", &model, stream, 200, win_uid,
                                     duration_ms, Some(ttfb_ms), &key_name,
-                                    &state.route_pool().name_of(win_uid), Some(&msg),
+                                    &state.route_pool().name_of(win_uid), Some(&sanitize_err_text(&msg)),
                                 );
                                 // 流内错误且未产出内容 → 换号重试
                                 break;
@@ -3032,12 +3038,12 @@ pub(crate) fn run_wb_aggregate_inner(
                                     state.pool_label(), "POST", "/v2/chat/completions", &model, stream, status, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64,
                                     &key_name, &state.route_pool().name_of(&picked.uid),
-                                    Some(&safe_slice(&resp_body, 300)),
+                                    Some(&safe_slice(&sanitize_err_text(&resp_body), 300)),
                                 );
                                 let fatal_msg = format!(
                                     "upstream {} error: {}",
                                     status,
-                                    safe_slice(&resp_body, 300)
+                                    safe_slice(&sanitize_err_text(&resp_body), 300)
                                 );
                                 // Sse sink Fatal 收尾（伪流式静默断流修复，口径同 11128
                                 // Fatal 分支）：发 proto 错误帧防客户端静默断流
@@ -3861,8 +3867,8 @@ pub async fn wb_tool_exec_chat(
                                     Some(&super::transport_cut_note(&msg)),
                                 );
                                 *safe_lock(&state.last_error) =
-                                    Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
-                                break Err(msg);
+                                    Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)));
+                                break Err(sanitize_err_text(&msg));
                             }
                             // 11128 流内形态（issue #123）：口径同下方 Err 分支——
                             // round 回退重跑当前轮（不消耗轮次，下一轮循环顶部
@@ -3896,9 +3902,9 @@ pub async fn wb_tool_exec_chat(
                                     );
                                 }
                                 *safe_lock(&state.last_error) = Some(format!(
-                                    "wb-toolexec uid={} code={} msg={}", picked.uid, code, msg
+                                    "wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)
                                 ));
-                                break Err(msg);
+                                break Err(sanitize_err_text(&msg));
                             }
                             let kind = classify_wb_error(code, &msg);
                             if kind != ErrKind::None {
@@ -3906,8 +3912,8 @@ pub async fn wb_tool_exec_chat(
                                 note_wb_error(&state, &picked.uid, &model, kind, Some(&msg), None);
                             }
                             *safe_lock(&state.last_error) =
-                                Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
-                            break Err(msg);
+                                Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, sanitize_err_text(&msg)));
+                            break Err(sanitize_err_text(&msg));
                         }
                         let Some(completion) = completion else {
                             break Err("上游返回空响应".to_string());
@@ -4092,10 +4098,10 @@ pub async fn wb_tool_exec_chat(
                                     note_wb_error(&state, &picked.uid, &model, kind,
                                         upstream.as_deref(), retry_after);
                                 }
-                                break Err(format!("upstream {} error: {}", status, safe_slice(&resp_body, 200)));
+                                break Err(format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 200)));
                             }
                             RetryAction::Fatal => {
-                                break Err(format!("upstream {} error: {}", status, safe_slice(&resp_body, 300)));
+                                break Err(format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 300)));
                             }
                         }
                     }
@@ -4351,6 +4357,13 @@ fn internal_error_response() -> Response {
         .status(StatusCode::INTERNAL_SERVER_ERROR)
         .body(Body::from("{\"error\":{\"message\":\"internal error\"}}"))
         .unwrap()
+}
+
+/// 错误面净化（docker sec 批）：流内/HTTP 错误摘要先过净化管道再截断——上游
+/// 响应体可能携带 token/authorization 素材，直达 last_error/日志/客户端错误帧；
+/// 功能性消费（classify_wb_error/note_wb_error/upstream_msg）保持原文不影响分类
+fn sanitize_err_text(s: &str) -> String {
+    crate::fs_utils::sanitize_upstream_body_for_log(s)
 }
 
 /// 字符边界安全截断（审查 P2-2）：字节落点在多字节字符内时回退到前一个边界，

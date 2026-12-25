@@ -375,7 +375,12 @@ pub fn buddy_ai_fetch_and_replace(data_dir: &Path, uid: &str, token: &str) -> Re
         Err(ureq::Error::Status(code, r)) => {
             let text = r.into_string().unwrap_or_default();
             crate::fs_utils::log_upstream_response_detail("wb_catalog_intl", code, &text);
-            let excerpt: String = text.chars().take(200).collect();
+            // docker sec 批审查修复：Err 摘要先过净化再截 200——上游响应体可能携带
+            // token/authorization 素材，原样进 Err 字符串会绕过净化管道直达 UI/日志
+            let excerpt: String = crate::fs_utils::sanitize_upstream_body_for_log(&text)
+                .chars()
+                .take(200)
+                .collect();
             return Err(format!("Intl 目录接口 HTTP {code}: body 摘要: {excerpt}"));
         }
         Err(e) => return Err(format!("Intl 目录请求失败: {e}")),
@@ -882,7 +887,12 @@ pub fn fetch_and_replace(
             // 带上出站身份可直接判定，不必再靠抓包复现。
             let text = r.into_string().unwrap_or_default();
             crate::fs_utils::log_upstream_response_detail("wb_catalog_cn", code, &text);
-            let excerpt: String = text.chars().take(200).collect();
+            // docker sec 批审查修复：Err 摘要先过净化再截 200——上游响应体可能携带
+            // token/authorization 素材，原样进 Err 字符串会绕过净化管道直达 UI/日志
+            let excerpt: String = crate::fs_utils::sanitize_upstream_body_for_log(&text)
+                .chars()
+                .take(200)
+                .collect();
             let uid_hint = if uid.is_empty() {
                 "<空>".to_string()
             } else if uid.starts_with("wb-") {

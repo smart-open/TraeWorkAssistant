@@ -264,8 +264,14 @@ fn app_profile(target_app: Option<&str>) -> AppProfile {
             display: "WorkBuddy",
             reg_patterns: &["WorkBuddy", "CodeBuddy"],
             reg_exe_names: &["WorkBuddy.exe"],
-            exe_candidates: &["%LOCALAPPDATA%\\Programs\\WorkBuddy\\WorkBuddy.exe"],
-            proc_names: &["WorkBuddy"],
+            // issue #310（2026-12-25 实测 5.13.2）：新安装目录 WorkBuddyCN（stub
+            // 启动器 + versions\<版本>\WorkBuddy-app.exe），候选补 stub 路径
+            exe_candidates: &[
+                "%LOCALAPPDATA%\\Programs\\WorkBuddy\\WorkBuddy.exe",
+                "%LOCALAPPDATA%\\Programs\\WorkBuddyCN\\WorkBuddy.exe",
+            ],
+            // #310：主进程改名 WorkBuddy-app.exe，运行中检测须双名并存
+            proc_names: &["WorkBuddy", "WorkBuddy-app"],
             user_data_dir: format!("{home}\\.workbuddy"),
             settings_key: Some("workbuddy_path"),
         },
@@ -284,7 +290,8 @@ fn app_profile(target_app: Option<&str>) -> AppProfile {
                 "%LOCALAPPDATA%\\Programs\\WorkBuddyAI\\WorkBuddy AI.exe",
                 "%LOCALAPPDATA%\\Programs\\WorkBuddy\\WorkBuddyAI.exe",
             ],
-            proc_names: &["WorkBuddyAI", "WorkBuddy AI"],
+            // issue #310：5.12.5 起主进程改名 WorkBuddyAI-app.exe（versions\<版本>\ 布局）
+            proc_names: &["WorkBuddyAI", "WorkBuddy AI", "WorkBuddyAI-app"],
             user_data_dir: format!("{home}\\.workbuddy-ai"),
             settings_key: Some("workbuddy_ai_path"),
         },
@@ -1090,8 +1097,11 @@ fn trae_agent_base_key_probe_impl(state: &AppState) -> TraeAgentKeyStatus {
         let mut cands: Vec<String> = Vec::new();
         // 启动自动提取落盘槽（若已设）：探针验证过的 key 优先复探——命中即确认
         // 仍有效，也避免未验证的扫描假阳性候选抢先（2026-12-24 审查修复）
+        // 审查修复（docker ⑨）：记录槽候选索引——证伪清槽需要精确定位槽位
+        let mut slot_at: Option<usize> = None;
         if let Some(a) = &auto_field {
             if ta::parse_key_hex(a).is_some() {
+                slot_at = Some(cands.len());
                 cands.push(a.clone());
             }
         }
@@ -1107,7 +1117,9 @@ fn trae_agent_base_key_probe_impl(state: &AppState) -> TraeAgentKeyStatus {
         // ASCII/UTF16/raw32/XOR 均无），dll 候选可能全部为假阳性——追加参考
         // 常量（2026-12-23 线上探针验证可用）作为末位候选，探针通过才生效，
         // 纪律同扫描候选（未通过验证绝不进解析链）
-        if !cands.iter().any(|c| c == ta::DEFAULT_BASE_KEY_HEX) {
+        // 审查修复（docker ⑨）：常量去重改归一化身份比较——裸串比较会把同 key
+        // 的 0x 前缀/大写形态误判为非常量而重复追加候选
+        if !cands.iter().any(|c| cand_is_default_key(c)) {
             cands.push(ta::DEFAULT_BASE_KEY_HEX.to_string());
         }
         let accounts = crate::vault::load_accounts(&state);
@@ -1170,7 +1182,51 @@ fn trae_agent_base_key_probe_impl(state: &AppState) -> TraeAgentKeyStatus {
                     st.probe_result = Some(ProbeOutcome { ok: true, not_applicable: false, message: None });
                     return st;
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    // 审查修复（docker ⑨）：证伪槽自愈——槽候选被「key 无效」确定性
+                    // 拒绝时原子移除落盘槽 + 复位进程内槽缓存，否则坏 key 每次启动
+                    // 仍被解析链优先尝试（探针证伪槽不自愈）；网络态失败不清除
+                    //（可能只是瞬时故障，槽 key 未必真的失效）
+                    if Some(ci) == slot_at && e.contains("key 无效") {
+                        let store = crate::store::db(&state.data_dir);
+                        match store.kv_update("app_settings", |current| {
+                            let had = current
+                                .get(ta::AUTO_KEY_SETTINGS_FIELD)
+                                .and_then(|v| v.as_str())
+                                .is_some();
+                            if let Some(obj) = current.as_object_mut() {
+                                obj.remove(ta::AUTO_KEY_SETTINGS_FIELD);
+                            }
+                            Ok::<_, String>(had)
+                        }) {
+                            Ok(()) => {
+                                ta::invalidate_auto_slot_cache();
+                                // 审查复核（2026-12-25）：进程缓存级（AUTO_KEY）同值一并复位——
+                                // 启动提取/状态探针成功路径会 set_auto_key 回灌，同会话内该
+                                // key 被上游吊销后槽证伪仅清槽时，解析链降级到进程缓存级仍
+                                // 命中同一坏 key，每请求先打一轮失败（skip 机制仅当次跳过）
+                                // 才落到内置常量；同值才清，异值缓存（如手动「自动获取」的
+                                // 其他 key）不受影响
+                                if ta::auto_key_cached().and_then(|s| ta::parse_key_hex(&s))
+                                    == ta::parse_key_hex(&c)
+                                {
+                                    ta::set_auto_key(None);
+                                }
+                                crate::fs_utils::app_log(
+                                    &state.data_dir,
+                                    "BASE_KEY 启动提取槽候选被探针证伪（key 无效），已移除落盘槽并复位缓存",
+                                );
+                            }
+                            Err(kv_err) => {
+                                crate::fs_utils::app_log(
+                                    &state.data_dir,
+                                    &format!("BASE_KEY 证伪槽移除写失败（下次启动重试）: {kv_err}"),
+                                );
+                            }
+                        }
+                    }
+                    last_err = Some(e);
+                }
             }
         }
         if let Some(e) = last_err {
@@ -1230,6 +1286,18 @@ fn trae_agent_base_key_probe_impl(state: &AppState) -> TraeAgentKeyStatus {
     st
 }
 
+/// 内置参考 key 身份判定（docker ⑨ 归一化）：容忍 0x/0X 前缀与大写形态——
+/// 裸串比较会把同 key 的 "0x…" 变体误判为非常量（重复追加候选/虚假归因）
+fn cand_is_default_key(c: &str) -> bool {
+    match crate::api_server::trae_agent::parse_key_hex(c) {
+        Some(k) => {
+            let hex: String = k.iter().map(|b| format!("{b:02x}")).collect();
+            hex == crate::api_server::trae_agent::DEFAULT_BASE_KEY_HEX
+        }
+        None => false,
+    }
+}
+
 /// 启动期 BASE_KEY 自动提取（issue #277 双模式，main.rs setup 后台线程调用）：
 /// 手动/环境变量/已持久化自动 key/进程缓存任一格式合法 → 跳过不覆盖；否则定位
 /// 本地 Trae 客户端 → harness.dll 扫描候选（缺 dll/无候选按空候选继续，不再落
@@ -1262,7 +1330,8 @@ pub fn trae_agent_startup_key_extract(state: &AppState) -> Result<Option<String>
     let mut cands = ta::auto_extract(&exe).unwrap_or_default();
     // 客户端新版已不再静态嵌入 BASE_KEY（dll 候选可能全部假阳性）——追加参考
     // 常量作末位候选，探针通过才持久化，纪律同扫描候选
-    if !cands.iter().any(|c| c == ta::DEFAULT_BASE_KEY_HEX) {
+    // 审查修复（docker ⑨）：常量去重改归一化身份比较（裸串比较会漏 0x/大写形态）
+    if !cands.iter().any(|c| cand_is_default_key(c)) {
         cands.push(ta::DEFAULT_BASE_KEY_HEX.to_string());
     }
     // 探针身份：池内首个带 JWT 账号（vault::load_accounts 回填；启动时 vault 迁移已完成）
@@ -1298,9 +1367,14 @@ pub fn trae_agent_startup_key_extract(state: &AppState) -> Result<Option<String>
                     .map(|s| s.trim() != hex)
                     .unwrap_or(true);
                 if changed {
-                    if let Some(obj) = current.as_object_mut() {
-                        obj.insert(ta::AUTO_KEY_SETTINGS_FIELD.to_string(), serde_json::json!(hex));
-                    }
+                    // 审查修复（docker D）：槽位根损坏为非 JSON 对象时 as_object_mut
+                    // 返回 None 会静默跳过写入仍假成功——fail-closed 上抛
+                    let Some(obj) = current.as_object_mut() else {
+                        return Err(
+                            "app_settings 条目损坏为非 JSON 对象，BASE_KEY 启动提取槽写入失败".to_string(),
+                        );
+                    };
+                    obj.insert(ta::AUTO_KEY_SETTINGS_FIELD.to_string(), serde_json::json!(hex));
                 }
                 Ok::<_, String>(changed)
             })?;
@@ -1308,10 +1382,17 @@ pub fn trae_agent_startup_key_extract(state: &AppState) -> Result<Option<String>
             // 手动键缓存与本槽无关，不再触发 invalidate_manual_cache no-op——
             // 审查修复 2026-12-24 F④）
             ta::set_auto_key(Some(hex.clone()));
+            // 审查修复（docker ⑬）：日志归因如实——内置常量命中不得虚假归因
+            // 「从本地 Trae 客户端扫描」（新版客户端不内嵌 key，常量兜底属常态）
+            let attribution = if cand_is_default_key(&hex) {
+                "内置参考 key 命中".to_string()
+            } else {
+                format!("从本地 Trae 客户端（{exe}）扫描候选命中")
+            };
             crate::fs_utils::app_log(
                 &state.data_dir,
                 &format!(
-                    "BASE_KEY 启动提取：从本地 Trae 客户端（{exe}）扫描候选探针验证通过，已写入启动自动提取槽（{}），Agent 通道切换加密模式",
+                    "BASE_KEY 启动提取：{attribution}，已写入启动自动提取槽（{}），Agent 通道切换加密模式",
                     ta::key_masked(&hex)
                 ),
             );

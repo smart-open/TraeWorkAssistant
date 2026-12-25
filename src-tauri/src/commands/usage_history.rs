@@ -266,7 +266,8 @@ fn fetch_account_usage(
             chunk_end = chunk_start - 1;
         }
     }
-    // v2 段：按本地日逐日查询（跨天会话上游按天返回当天消耗），无需分块
+    // v2 段：按本地日逐日查询（跨天会话上游按天返回当天消耗），无需分块；
+    // 截断观测已在 fetch_v2_chunk 内逐日落 app_log（docker A1）
     if let Some((s, e)) = v2_win {
         fetch_v2_chunk(&agent, jwt, s, e, &mut agg, &mut sessions)?;
     }
@@ -457,6 +458,8 @@ fn account_v2_item(
 /// 单模型 primary item 直接用 models[0] 命名；多模型逐 item 调 detail 拆分，
 /// detail 失败回退「多个模型」占位（credits 仍完整，只是模型维度粗化）。
 /// cursor 分页：has_more=false 或本页不满 page_size 终止，MAX_PAGES 哨兵防死循环。
+/// 返回是否发生截断（MAX_PAGES 耗尽 / cursor 缺失但有下一页）——截断时尾部数据
+/// 丢失但结果仍会报「成功」，落 app_log 留痕可观测（docker A1 审查修复）。
 /// 重复去重（G）：按日维护已见 primary_aggregation_id 集合，跨页重复行丢弃并计数留观测。
 fn fetch_v2_chunk(
     agent: &ureq::Agent,
@@ -465,9 +468,12 @@ fn fetch_v2_chunk(
     end_ts: i64,
     agg: &mut BTreeMap<String, UsageDayStat>,
     sessions: &mut BTreeMap<String, Vec<UsageSessionRow>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // M3 审查修复：明细拆分请求预算（跨整段拉取窗口共享），见 MAX_V2_DETAIL_REQUESTS
     let mut detail_budget: usize = MAX_V2_DETAIL_REQUESTS;
+    // docker A1 审查修复：v2 段截断不再静默——MAX_PAGES 耗尽 / cursor 缺失两条
+    // break 路径置位并逐日落 app_log（此前尾部丢失仍报「完整」，与 legacy 口径不一致）
+    let mut truncated = false;
     for date in each_local_date(start_ts, end_ts) {
         let Some(day_mid) = local_midnight_ts(&date) else {
             continue;
@@ -489,6 +495,13 @@ fn fetch_v2_chunk(
                 body["cursor"] = json!(c);
             }
             let resp = web_usage_post(agent, jwt, V2_PRIMARY_URL, body)?;
+            // docker A4 审查修复：items 键缺失（上游结构漂移）观测——此前静默按
+            // 0 条计入并终止分页，结构漂移不可感
+            if resp.get("items").is_none() {
+                crate::fs_utils::app_log_default_once(&format!(
+                    "[usage_history] v2 响应缺 items 键（疑似上游结构漂移，当日按 0 条处理）: date={date}"
+                ));
+            }
             let items = resp
                 .get("items")
                 .and_then(Value::as_array)
@@ -498,6 +511,14 @@ fn fetch_v2_chunk(
                 let Some((id, credits, models, ts_ms)) = parse_v2_primary_item(item) else {
                     continue;
                 };
+                // docker A2 审查修复：重复行预跳过——cursor 跨页重复行的多模型项
+                // 此前先打 detail 请求（消耗 200 预算的一次上游往返）后才被
+                // account_v2_item 按 seen_ids 去重丢弃；在 model/split 计算前按
+                // seen_ids 预跳过（与内部 insert 语义兼容，dup_count 落日志不变）
+                if seen_ids.contains(&id) {
+                    dup_count += 1;
+                    continue;
+                }
                 let mut split = None;
                 let model = if models.len() == 1 {
                     models[0].clone()
@@ -566,15 +587,39 @@ fn fetch_v2_chunk(
             }
             // 终止条件（对齐 G9 纪律）：has_more 缺失（上游字段变化）不当作 false 哨兵
             // 提前截断——按满页判断：不满页=服务端尾页终止；满页且 next_cursor 存在才
-            // 发起下一页（cursor 缺失如实截断）；MAX_PAGES 哨兵防死循环
+            // 发起下一页（cursor 缺失如实截断）；MAX_PAGES 哨兵防死循环。
+            // 两条截断路径不再静默（docker A1）：置位 truncated + app_log 留痕——
+            // 尾部丢失但结果仍报「成功」，与 legacy 路径 truncated 上报口径对齐
             let full_page = (items.len() as u32) >= PAGE_SIZE;
-            if !full_page || page >= MAX_PAGES {
+            // 审查复核（2026-12-25）：cursor 先于 MAX_PAGES 判定提取——自然尾页
+            // 恰逢上限时（满页但无下一页）不得误报「截断」，误导排查
+            let next_cursor = resp
+                .get("next_cursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if !full_page {
+                break;
+            }
+            if page >= MAX_PAGES {
+                if next_cursor.is_some() {
+                    truncated = true;
+                    crate::fs_utils::app_log_default(&format!(
+                        "[usage_history] v2 段达到 MAX_PAGES 上限截断，当日 {date} 尾部数据可能丢失"
+                    ));
+                }
                 break;
             }
             // cursor 缺失但有下一页：无法继续（如实截断，不伪造终止）
-            cursor = match resp.get("next_cursor").and_then(Value::as_str) {
-                Some(c) if !c.is_empty() => Some(c.to_string()),
-                _ => break,
+            cursor = match next_cursor {
+                Some(c) => Some(c),
+                None => {
+                    truncated = true;
+                    crate::fs_utils::app_log_default(&format!(
+                        "[usage_history] v2 段满页但 next_cursor 缺失，当日 {date} 尾部数据可能丢失"
+                    ));
+                    break;
+                }
             };
             page += 1;
         }
@@ -584,7 +629,7 @@ fn fetch_v2_chunk(
             ));
         }
     }
-    Ok(())
+    Ok(truncated)
 }
 
 /// 会话积分提取（T1.5 回归口径）：credits_float 优先，旧版字段 amount_float 兜底；
@@ -946,7 +991,11 @@ pub fn usage_history_fetch_impl(
                 out.push(acc);
             }
             None => out.push(UsageHistoryAccount {
-                error: errors.get(&uid).cloned(),
+                // docker A3 审查修复：无缓存占位账号失败不再无原因——同文件
+                // trae_expired_ents 同场景有文案，此处对齐给默认解释
+                error: Some(errors.get(&uid).cloned().unwrap_or_else(|| {
+                    "无可用缓存数据（本次拉取未完成或账号无有效凭证）".into()
+                })),
                 user_id: uid,
                 name,
                 ok: false,

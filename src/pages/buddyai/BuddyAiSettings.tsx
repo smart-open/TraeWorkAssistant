@@ -98,6 +98,9 @@ export default function BuddyAiSettings() {
   const pushToast = useAppStore((s) => s.pushToast);
   const settings = useAppStore((s) => s.settings);
   const refreshSettings = useAppStore((s) => s.refreshSettings);
+  // 审查修复（docker B2）：保存走 store.saveSettings 复用 settingsLoaded 守卫——
+  // 设置读取失败回退默认值时直调 settingsSet 会以默认值整表覆盖真实配置
+  const saveSettings = useAppStore((s) => s.saveSettings);
 
   // 路径表单：输入框直显（自动检测预填，可人工替换），随右上角「保存配置」统一提交
   const [pathForm, setPathForm] = useState({ workbuddy_ai_path: '', codebuddy_ai_path: '' });
@@ -198,7 +201,7 @@ export default function BuddyAiSettings() {
     const nextForm = { ...creditsForm, hours, days };
     setCreditsForm(nextForm);
     try {
-      await api.misc.settingsSet({
+      await saveSettings({
         workbuddy_ai_path: pathForm.workbuddy_ai_path.trim() || null,
         codebuddy_ai_path: pathForm.codebuddy_ai_path.trim() || null,
         buddy_ai_renew_enabled: renewForm.enabled,

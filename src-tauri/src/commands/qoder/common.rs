@@ -324,32 +324,6 @@ fn is_stale_ide_manual(_p: &Path) -> bool {
     false
 }
 
-/// Work 本体已安装检测（0.4.3+ 拆分形态：Windows `%LOCALAPPDATA%\Programs\Qoder CN\`，
-/// macOS `/Applications/Qoder CN.app`——审查修复：补齐 mac 分支）
-#[cfg(target_os = "windows")]
-fn work_body_installed() -> bool {
-    std::env::var("LOCALAPPDATA")
-        .ok()
-        .map(|l| {
-            PathBuf::from(l)
-                .join("Programs")
-                .join("Qoder CN")
-                .join("Qoder CN.exe")
-                .exists()
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
-fn work_body_installed() -> bool {
-    Path::new("/Applications/Qoder CN.app").exists()
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn work_body_installed() -> bool {
-    false
-}
-
 /// IDE exe 候选：settings.qoder_ide_path 人工指定优先，否则默认安装布局。
 /// 实测（2026-09-30，Qoder CN 0.4.3 起 IDE 与 Work 拆分安装目录）：
 /// 真 IDE = `%LOCALAPPDATA%\Programs\Qoder CN IDE\Qoder CN IDE.exe`（VS Code fork），
@@ -386,15 +360,24 @@ pub(crate) fn ide_exe_candidates(state: &AppState) -> Vec<PathBuf> {
         let base = programs.join("Qoder CN");
         out.push(base.join("Qoder CN.exe"));
         // 国际版形态：.qoder-versions\<ver>\Qoder CN.exe（版本化目录枚举，最多 4 个）
+        // 审查修复（issue #276）：字符串排序 0.6.11 < 0.6.9 错序，改数字段降序
         if let Ok(entries) = std::fs::read_dir(base.join(".qoder-versions")) {
-            let mut vers: Vec<PathBuf> = entries
+            let mut vers: Vec<(Vec<(u64, String)>, PathBuf)> = entries
                 .into_iter()
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_dir())
+                .map(|p| {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    (crate::switcher::profile::version_sort_key(&name), p)
+                })
                 .collect();
-            vers.sort();
-            for v in vers.into_iter().rev().take(4) {
+            vers.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, v) in vers.into_iter().take(4) {
                 out.push(v.join("Qoder CN.exe"));
             }
         }
@@ -437,9 +420,13 @@ pub(crate) fn ide_data_dir() -> Option<PathBuf> {
 }
 
 /// QoderWork exe 候选：settings.qoderwork_path 人工指定优先，否则默认安装布局。
-/// 实测（2026-09-30，0.4.3）：Work 本体 = `%LOCALAPPDATA%\Programs\Qoder CN\Qoder CN.exe`
-/// （Electron，带 Launcher 转发能力）；`%LOCALAPPDATA%\Qoder CN\Qoder CN Launcher\` 为
-/// 旧版 Launcher 形态，保留兜底。
+/// issue #276（2026-12-24）：0.6.x 起增量更新只写 `%LOCALAPPDATA%\Programs\
+/// Qoder CN\.qoder-versions\<ver>\`（Launcher state.ini 的 appExecutable 指向
+/// 该处），根目录 `Qoder CN.exe` 恒为首装基座旧版（如 0.2.5，从不被增量更新
+/// 替换）——版本化目录按版本降序枚举优先（最多 4 个），根目录 exe 与旧版
+/// Launcher 形态降为兜底。原「手动值指向 Launcher 且本体已装则忽略手动值」
+/// 的 stale_launcher 降级系 0.4.3 时代假设（当时根目录 exe 是带转发能力的
+/// 新本体），如今恰好把正确路径排除，已删除。
 /// macOS 适配预留：预期候选为 `/Applications/Qoder CN.app/Contents/MacOS/<可执行名>`
 /// （Electron 惯例；Launcher/state.ini targetVersion 逻辑为 Windows Launcher 特有，
 /// macOS 若无 Launcher 形态则直接回退 exe 版本探测，launcher_version 天然返回 None）
@@ -448,27 +435,37 @@ pub(crate) fn work_exe_candidates(state: &AppState) -> Vec<PathBuf> {
     if let Some(p) = state.settings().qoderwork_path.as_deref() {
         let p = p.trim();
         if !p.is_empty() {
-            let pb = PathBuf::from(p);
-            // 过期手动值降级：指向旧版 Launcher 且 Work 本体已安装 → 忽略手动值
-            // 走默认候选（用户曾保存 0.4.3 前 Launcher 路径，本体优先）
-            let stale_launcher = pb
-                .file_name()
-                .map(|f| f == "Qoder CN Launcher.exe")
-                .unwrap_or(false)
-                && work_body_installed();
-            if !stale_launcher {
-                out.push(pb);
-                return out;
-            }
+            out.push(PathBuf::from(p));
+            return out;
         }
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        out.push(
-            PathBuf::from(&local)
-                .join("Programs")
-                .join("Qoder CN")
-                .join("Qoder CN.exe"),
-        );
+        let base = PathBuf::from(&local).join("Programs").join("Qoder CN");
+        // 版本化目录枚举（审查修复 issue #276：字符串排序 0.6.11 < 0.6.9 错序，
+        // 改数字段降序取最新 4 个）
+        if let Ok(entries) = std::fs::read_dir(base.join(".qoder-versions")) {
+            let mut vers: Vec<(Vec<(u64, String)>, PathBuf)> = entries
+                .into_iter()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .map(|p| {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    (crate::switcher::profile::version_sort_key(&name), p)
+                })
+                .collect();
+            vers.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, v) in vers.into_iter().take(4) {
+                out.push(v.join("Qoder CN.exe"));
+            }
+        }
+        // 首装基座旧版兜底（0.6.x 布局下从不被增量更新替换，仅旧装机形态有效）
+        out.push(base.join("Qoder CN.exe"));
+        // 旧版 Launcher 形态兜底
         out.push(
             PathBuf::from(&local)
                 .join("Qoder CN")

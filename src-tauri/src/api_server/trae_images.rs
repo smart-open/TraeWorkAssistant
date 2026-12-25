@@ -167,7 +167,7 @@ fn sniff_mime(bytes: &[u8]) -> &'static str {
 }
 
 /// 读原图：data URL（仅 base64）解码；http(s) 下载；上限 20MB。返回 (bytes, mime)。
-fn load_image_bytes(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, String), String> {
+fn load_image_bytes(agent: &ureq::Agent, url: &str, deadline: Instant) -> Result<(Vec<u8>, String), String> {
     if let Some(rest) = url.strip_prefix("data:") {
         let (meta, payload) = rest.split_once(',').ok_or("data URL 缺少逗号")?;
         if !meta.to_lowercase().contains(";base64") {
@@ -199,13 +199,38 @@ fn load_image_bytes(agent: &ureq::Agent, url: &str) -> Result<(Vec<u8>, String),
     // 链路本地/localhost，fail-closed）；重定向由 image_agent redirects(0) 关闭
     super::wb_toolexec::url_allowed(url)?;
     let resp = agent.get(url).call().map_err(|e| format!("下载图片失败: {e}"))?;
+    // 审查修复（docker L）：redirects(0) 下 3xx 以 Ok 返回——SSRF 面（302 可被
+    // 引导至内网地址盲探测），显式拒绝不读体
+    if (300..400).contains(&resp.status()) {
+        return Err(format!("图片下载被重定向（HTTP {}），拒绝", resp.status()));
+    }
     // 声明 content-type 不再读取（2026-12-24 M 加固：一律魔数嗅探，声明仅作
     // 参考丢弃，伪造 image/* 头不构成绕过）
     let mut buf: Vec<u8> = Vec::new();
-    resp.into_reader()
-        .take((MAX_IMAGE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("读取图片失败: {e}"))?;
+    // 审查修复（docker M1）：整读改 16KB 分块循环 + 单图 deadline——原 read_to_end
+    // 配 60s read 超时只约束单次 read 等待，慢滴服务端每 59s 吐 1 字节即可让单图
+    // 近乎无限期阻塞，期间轮换循环顶的断连检测永不执行；deadline = 进入单图时
+    // + IMAGE_TOTAL_BUDGET（与多图预算共用同一常量，语义升级为「总预算覆盖
+    // 下载全程」），超时 Err 走既有「降级 [image] 占位」路径
+    {
+        let mut reader = resp
+            .into_reader()
+            .take((MAX_IMAGE_BYTES + 1) as u64);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "图片下载总预算 {}s 超时（慢滴服务端）",
+                    IMAGE_TOTAL_BUDGET.as_secs()
+                ));
+            }
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) => return Err(format!("读取图片失败: {e}")),
+            }
+        }
+    }
     if buf.len() > MAX_IMAGE_BYTES {
         return Err("图片超过 20MB 上限".into());
     }
@@ -274,7 +299,16 @@ fn upload_one(
     jwt: &str,
     device_id: &str,
     machine_id: &str,
+    deadline: Instant,
 ) -> Result<String, String> {
+    // docker M 补口：upload_one 步间同样受总预算约束（agent 60s 总超时限制单请求，
+    // start/PUT/commit 三步最坏 3×60s 仍可超预算）——步前检查 deadline，超时即放弃
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "图片上传总预算 {}s 超时",
+            IMAGE_TOTAL_BUDGET.as_secs()
+        ));
+    }
     let (w, h) = image_dims(bytes);
     let uuid = uuid::Uuid::new_v4().simple().to_string();
     let target = if w > 0 && h > 0 {
@@ -317,6 +351,10 @@ fn upload_one(
         format!("https://{}", host.trim_end_matches('/'))
     };
     let put_url = format!("{}/{}", base, store_uri.trim_start_matches('/'));
+    // 审查修复（docker M，与下载侧对称）：PUT 目标 host 同样过 SSRF 校验
+    // fail-closed——上游 get_resource_upload_url 响应被中间层污染时，
+    // upload_hosts[0] 可引导服务端向任意地址 PUT（携带 Authorization 头）
+    super::wb_toolexec::url_allowed(&put_url)?;
     let crc = format!("{:08x}", crc32(bytes));
     let mut put = agent
         .put(&put_url)
@@ -325,7 +363,12 @@ fn upload_one(
     if !auth.is_empty() {
         put = put.set("Authorization", auth);
     }
-    put.send_bytes(bytes).map_err(|e| format!("PUT 图片失败: {e}"))?;
+    let put_resp = put.send_bytes(bytes).map_err(|e| format!("PUT 图片失败: {e}"))?;
+    // 审查修复（docker M）：redirects(0) 下 3xx 以 Ok 返回——重定向时资源
+    // 未落盘却继续 commit 会产出无效 image_id，显式拒绝（fail-closed）
+    if (300..400).contains(&put_resp.status()) {
+        return Err(format!("PUT 图片被重定向（HTTP {}），拒绝继续", put_resp.status()));
+    }
     // commit：有 session_key 才需要；失败不阻断（资源已上传，image_id 可用）
     if !session_key.is_empty() {
         let commit = json!({
@@ -446,6 +489,9 @@ fn image_agent() -> ureq::Agent {
     // 与上传响应的 302 均可被引导至内网地址（盲探测面），且跨宿主重定向可能
     // 携带 x-ide-token/Authorization 头外泄；302 一律 fail-closed 明示失败
     ureq::AgentBuilder::new()
+        // 审查修复（docker M1 补强）：60s 总超时兜底——分段超时（connect/write/
+        // read）+ deadline 双保险，任何一段卡死都不会钉死轮换线程
+        .timeout(Duration::from_secs(60))
         .timeout_connect(Duration::from_secs(8))
         .timeout_write(Duration::from_secs(60))
         .timeout_read(Duration::from_secs(60))
@@ -517,9 +563,10 @@ pub fn prepare_images_for_account(
             break;
         }
         uncached_seen += 1;
+        let deadline = started + IMAGE_TOTAL_BUDGET;
         let result = (|| -> Result<String, String> {
-            let (bytes, mime) = load_image_bytes(&agent, &url)?;
-            upload_one(&agent, data_dir, &bytes, &mime, jwt, device_id, machine_id)
+            let (bytes, mime) = load_image_bytes(&agent, &url, deadline)?;
+            upload_one(&agent, data_dir, &bytes, &mime, jwt, device_id, machine_id, deadline)
         })();
         match result {
             Ok(id) => {
@@ -666,7 +713,7 @@ mod tests {
             "http://2130706433/a.png",
             "ftp://example.com/a.png",
         ] {
-            let err = load_image_bytes(&agent, url).unwrap_err();
+            let err = load_image_bytes(&agent, url, Instant::now()).unwrap_err();
             assert!(
                 err.contains("SSRF") || err.contains("仅支持 http/https") || err.contains("不支持的图片地址类型"),
                 "url={url} 应被 SSRF 校验拦截，实际错误: {err}"
@@ -684,11 +731,11 @@ mod tests {
         let agent = image_agent();
         // 声明 text/html → 嗅探纠正为 image/png
         let url = format!("data:text/html;base64,{b64}");
-        let (_, mime) = load_image_bytes(&agent, &url).unwrap();
+        let (_, mime) = load_image_bytes(&agent, &url, Instant::now()).unwrap();
         assert_eq!(mime, "image/png");
         // 声明与实际魔数一致（image/png）→ 通过（mime 由嗅探产出，与声明一致）
         let url2 = format!("data:image/png;base64,{b64}");
-        let (_, mime2) = load_image_bytes(&agent, &url2).unwrap();
+        let (_, mime2) = load_image_bytes(&agent, &url2, Instant::now()).unwrap();
         assert_eq!(mime2, "image/png");
     }
 
@@ -704,6 +751,7 @@ mod tests {
         let (_, mime) = load_image_bytes(
             &agent,
             &format!("data:image/png;base64,{}", b64.encode(png)),
+            Instant::now(),
         )
         .unwrap();
         assert_eq!(mime, "image/png");
@@ -712,6 +760,7 @@ mod tests {
         let err = load_image_bytes(
             &agent,
             &format!("data:image/svg+xml;base64,{}", b64.encode(svg)),
+            Instant::now(),
         )
         .unwrap_err();
         assert!(err.contains("不支持的图片类型"), "{err}");
@@ -720,6 +769,7 @@ mod tests {
         let err2 = load_image_bytes(
             &agent,
             &format!("data:image/png;base64,{}", b64.encode(junk)),
+            Instant::now(),
         )
         .unwrap_err();
         assert!(err2.contains("不支持的图片类型"), "{err2}");

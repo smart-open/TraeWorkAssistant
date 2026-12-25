@@ -60,6 +60,20 @@ pub fn is_transport_reset_error(body: &str) -> bool {
         || m.contains("connection reset")
 }
 
+/// Trae 上游「access_rejected」（issue #277 评论，2026-12-24）：HTTP 403 +
+/// JSON 报文 `{"code":4011,"message":"access_rejected [U002]"}` = Trae 上游
+/// 端点/通道策略级拒绝（同批账号直连 create_agent_task 正常），与账号质量
+/// 无关——正确处置是 Fatal 快速失败（不冷却、不换号、透传上游错误体），
+/// 恰与 11140 账号级风控（换号有意义）相反。
+/// **仅限 Trae 池路径调用**：retry_plan 是 wb/qoder/codearts/trae 四池共享
+/// 纯函数，Trae 专属短语不得挪进共享判定——判定在 routes.rs 两处 Trae
+/// retry_plan 调用点前置改判 Fatal + classify_trae_error 门控，共享口径不动
+pub fn is_access_rejected_error(body: &str) -> bool {
+    // 按报告的 message 原文短语匹配，大小写不敏感；to_ascii_lowercase 仅
+    // ASCII，无多字节 panic 面
+    body.to_ascii_lowercase().contains("access_rejected")
+}
+
 /// 上游瞬态重试类业务码识别（issue #212/#151）：4054「模型请求失败，请稍后
 /// 重试」为模型侧瞬态过载（语义等同 5xx），既不该按 400 → Fatal 透传终止，
 /// 也不该按未知 4xx → Client 误冷却 10 分钟。数字边界匹配复用
@@ -384,5 +398,21 @@ mod tests {
         assert!(!is_account_restricted_error(
             r#"{"code":11128,"msg":"request illegal"}"#
         ));
+    }
+
+    /// U002 判别（issue #277 评论，2026-12-24）：Trae 通道策略级拒绝短语识别 +
+    /// 共享 retry_plan 口径钉死——若短语被误挪进共享函数，本测试即失败
+    /// （wb/qoder/codearts 三个调用方的 403 行为会随之静默改变）
+    #[test]
+    fn access_rejected_identified_and_shared_plan_unchanged() {
+        let body = r#"{"code":4011,"message":"access_rejected [U002]"}"#;
+        assert!(is_access_rejected_error(body));
+        // 大小写不敏感
+        assert!(is_access_rejected_error("ACCESS_REJECTED"));
+        assert!(!is_access_rejected_error("normal forbidden page"));
+        // 共享 retry_plan 对 403 维持既有换号口径（U002 改判 Fatal 仅发生在
+        // routes.rs 两处 Trae 调用点的前置判别）
+        assert_eq!(retry_plan(403, body, 0, None), RetryAction::SwitchKey);
+        assert_eq!(retry_plan(401, body, 0, None), RetryAction::SwitchKey);
     }
 }

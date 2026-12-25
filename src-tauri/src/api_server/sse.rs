@@ -202,7 +202,7 @@ fn accumulate_tool_call_event(st: &mut SseState, data: &str) {
 
 /// 把累积的 tool_call 分片统一转成一条 OpenAI `tool_calls` 事件
 /// （多调用 index 递增；run_mcp 解包 + mcp__local__ 前缀剥离口径同 #277）
-fn flush_pending_tool_calls(st: &mut SseState) -> Option<SoloEvent> {
+fn flush_pending_tool_calls(st: &mut SseState, validate_args: bool) -> Option<SoloEvent> {
     if st.pending_tool_calls.is_empty() {
         return None;
     }
@@ -236,6 +236,10 @@ fn flush_pending_tool_calls(st: &mut SseState) -> Option<SoloEvent> {
                     Value::Object(merged_args)
                 }
                 _ if !p.args.is_empty() => Value::Object(p.args),
+                // EOF 校验（审查修复，docker M2 同源）：raw 非法 JSON 且无对象参数 =
+                // 上游断流留下的半截调用——EOF drain 时丢弃，不向客户端下发非法
+                // arguments（done 收尾边界保持透传，validate_args=false 不受影响）
+                _ if validate_args => continue,
                 _ => Value::String(p.raw),
             }
         } else {
@@ -311,7 +315,8 @@ fn drain_scan_tail(st: &mut SseState, flush_pending: bool) -> Option<SoloEvent> 
         return Some(ev);
     }
     if flush_pending && !st.done_seen {
-        return flush_pending_tool_calls(st);
+        // EOF drain：validate_args=true——断流半截 tool_call 不得下发非法 arguments
+        return flush_pending_tool_calls(st, true);
     }
     None
 }
@@ -349,7 +354,7 @@ fn process_line(st: &mut SseState, line: &str) {
         // 仅收尾边界 flush（done/turn_completion）：见 scan_line 函数头注释
         if matches!(event.trim(), "done" | "turn_completion") {
             if !st.pending_tool_calls.is_empty() {
-                if let Some(flush) = flush_pending_tool_calls(st) {
+                if let Some(flush) = flush_pending_tool_calls(st, false) {
                     if let Some(c) = cur {
                         st.queued_events.push_back(c);
                     }
@@ -3928,6 +3933,51 @@ mod agent_v3_tool_call_tests {
             "对象形态累积的 args 不得被 raw 整段丢弃"
         );
         assert_eq!(args["query"], "half", "raw 续写片段完整解析后并入");
+    }
+
+    /// t14（docker M2 回归）：EOF flush 丢弃 raw 非法 JSON 半截调用——上游断流时
+    /// 客户端不得收到非法 arguments；done 收尾边界（validate_args=false）保持透传
+    #[test]
+    fn t14_eof_flush_drops_invalid_raw_tool_call() {
+        // EOF drain：非法 raw + 无对象参数 → 整项丢弃
+        let mut st = SseState::new();
+        st.pending_tool_calls.push(PendingToolCall {
+            id: "call_0".into(),
+            name: "web_search".into(),
+            args: Map::new(),
+            raw: "{\"query\":\"sec".into(),
+            used_raw: true,
+        });
+        assert!(drain_scan_tail(&mut st, true).is_none());
+        // 合法 raw 的 EOF flush 正常下发
+        let mut st = SseState::new();
+        st.pending_tool_calls.push(PendingToolCall {
+            id: "call_1".into(),
+            name: "web_search".into(),
+            args: Map::new(),
+            raw: "{\"query\":\"x\"}".into(),
+            used_raw: true,
+        });
+        let ev = drain_scan_tail(&mut st, true).expect("合法 raw EOF flush 应产出");
+        let tc = ev.tool_calls.expect("应为 tool_calls 事件");
+        // arguments 是 JSON 字符串，序列化后内部引号带反斜杠转义
+        assert!(tc.to_string().contains("{\\\"query\\\":\\\"x\\\"}"));
+        // done 收尾边界（process_line 内 flush 走 validate_args=false）：非法 raw
+        // 保持透传（既有语义不变）——直接断言 flush 本体
+        let mut st = SseState::new();
+        st.pending_tool_calls.push(PendingToolCall {
+            id: "call_2".into(),
+            name: "web_search".into(),
+            args: Map::new(),
+            raw: "{\"query\":\"sec".into(),
+            used_raw: true,
+        });
+        let ev = flush_pending_tool_calls(&mut st, false).expect("收尾边界透传非法 raw（既有语义）");
+        let tc = ev.tool_calls.expect("应为 tool_calls 事件");
+        assert!(tc.to_string().contains("sec"), "非法 raw 收尾边界原样透传");
+        // done_seen 置位后 EOF drain 不再 flush（迟到 delta 语义 A 修复不受影响）
+        st.done_seen = true;
+        assert!(drain_scan_tail(&mut st, true).is_none());
     }
 
     /// 审查 Medium 修复回归：raw 整体解析为对象且与 args 同键冲突时，以 raw

@@ -6,7 +6,16 @@
 
 ---
 
-## [未发布]
+## [3.9.16] · 2026-12-25 · WorkBuddy 5.13.2 切换失效修复 + Qoder CN 版本化目录适配（#310/#276）
+
+### 修复加强
+
+- **WorkBuddy 5.13.2 切换账号不生效修复（issue #310）**：客户端改版后主进程由 `WorkBuddy.exe` 改名 `WorkBuddy-app.exe`（启动器 stub + `versions\<版本>\` 的 `WorkBuddyCN` 新安装布局），进程精确匹配恒 miss，切换必 30 秒超时。切换器/环境检测/注入前置关闭的进程画像新旧名并存（含 WorkBuddy AI 端 5.12.5 起的 `WorkBuddyAI-app.exe` 同源改名，双端互不误杀回归）；新增**进程画像漂移探针**——stop 阶段发现安装目录下未入白名单的疑似客户端进程即告警并写 switcher.log，切换超时文案追加归因并经前端透出到进度与 toast，客户端下次改名可第一时间现形；BASE_KEY 探针与客户端版本探测的静态候选同步补 `WorkBuddyCN` 新安装布局（含 versions 子目录枚举）。
+- **Qoder CN 切换账号反复弹「本地数据由更高版本创建」修复（issue #276）**：Qoder CN 0.6.x 增量更新只写 `.qoder-versions\<版本>\`，根目录 `Qoder CN.exe` 恒为首装旧基座——切换/保存快照改为优先启动版本化目录中最新版客户端；同时修复设置页手动指定的 QoderWork 路径因内部键名不一致被静默丢弃的问题。
+
+### 验证
+
+- `cargo test`（1714 通过 / 0 失败 / 23 忽略）、`cargo check` 零警告、`tsc` 零错误、`vitest` 104 全过。
 
 ---
 

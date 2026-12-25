@@ -943,7 +943,10 @@ pub fn is_agent_v3_request_level_error(body: &str) -> bool {
         }
         false
     };
-    (lower.contains("crypto") && lower.contains("decrypt"))
+    // 审查修复（mac 三路同源）：收紧为 "decrypt failed" 短语——crypto/decrypt
+    // 双子串判定会被错误正文任意语境同含两词的形态误判请求级免冷却（坏账号
+    // 持续调度）；"crypto decrypt failed" 实测形态仍命中
+    lower.contains("decrypt failed")
         || lower.contains("base64 decode failed")
         || lower.contains("no user input prompt template")
         || lower.contains("unsupported agent")
@@ -1011,6 +1014,15 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
 /// （routes.rs 流式/聚合两处 SwitchKey 分支）
 pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
     if is_agent_v3_request_level_error(body) {
+        return ErrKind::None;
+    }
+    // issue #277 评论（2026-12-24）：Trae 上游端点/通道策略级拒绝（HTTP 403 +
+    // JSON {"code":4011,"message":"access_rejected [U002]"}）与账号质量无关
+    //（同批账号直连正常）——换号完全无意义，判 ErrKind::None 不冷却兜底；
+    // status == 403 门控：401/5xx 携带该短语不得吞掉 SessionDead/Server 冷却
+    // 语义（坏账号持续调度）。换号终态改判由 routes.rs 两处 Trae retry_plan
+    // 调用点前置承担（ Fatal 快速失败）
+    if status == 403 && retry::is_access_rejected_error(body) {
         return ErrKind::None;
     }
     classify_error(status, body)
@@ -1231,6 +1243,16 @@ pub fn streaming_agent() -> ureq::Agent {
         .timeout_connect(std::time::Duration::from_secs(10)) // 连接超时 10s
         .max_idle_connections(20)
         .max_idle_connections_per_host(20)
+        .build()
+}
+
+/// 探针专用短超时 Agent（审查修复，docker L 同源）：复用 streaming_agent 时
+/// 300s 空闲读无总超时，key 候选瀑布最坏可悬挂 ~96 分钟占线程——探针语义下
+/// key 错误本就秒回 400，45s 总超时 + 10s 连接足够；总超时兜底保证候选瀑布有界
+pub fn probe_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(45))
+        .timeout_connect(std::time::Duration::from_secs(10))
         .build()
 }
 
@@ -1625,5 +1647,12 @@ mod agent_v3_request_level_tests {
         assert_eq!(classify_error(400, "crypto decrypt failed"), ErrKind::Client);
         assert_eq!(classify_trae_error(400, "unsupported agent"), ErrKind::None);
         assert_eq!(classify_trae_error(401, "unauthorized"), ErrKind::SessionDead);
+        // U002（issue #277 评论，2026-12-24）：403 + access_rejected = Trae 上游
+        // 端点/通道策略级拒绝，与账号质量无关 → None 不冷却；401/5xx 携带该
+        // 短语不得吞掉 SessionDead/Server 冷却语义（status == 403 门控）
+        let u002 = r#"{"code":4011,"message":"access_rejected [U002]"}"#;
+        assert_eq!(classify_trae_error(403, u002), ErrKind::None);
+        assert_eq!(classify_trae_error(401, u002), ErrKind::SessionDead);
+        assert_eq!(classify_trae_error(500, u002), ErrKind::Server);
     }
 }

@@ -112,7 +112,12 @@ fn default_exe_candidates(global_region: bool) -> Option<String> {
             format!(r"{}\Programs\WorkBuddy\WorkBuddyAI.exe", local),
         ]
     } else {
-        vec![format!(r"{}\Programs\WorkBuddy\WorkBuddy.exe", local)]
+        vec![
+            format!(r"{}\Programs\WorkBuddy\WorkBuddy.exe", local),
+            // issue #310（2026-12-25 实测 5.13.2）：新安装目录 WorkBuddyCN
+            //（stub 启动器 + versions\<版本>\WorkBuddy-app.exe 布局）
+            format!(r"{}\Programs\WorkBuddyCN\WorkBuddy.exe", local),
+        ]
     };
     // Program Files 系统级安装兜底
     for pf in ["ProgramFiles", "ProgramFiles(x86)"]

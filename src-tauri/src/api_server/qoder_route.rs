@@ -499,6 +499,13 @@ fn entry_supports_images(entry: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// 错误面净化（对齐 wb_route::sanitize_err_text 口径）：HTTP 层错误摘要先过
+/// 净化管道再截断——上游响应体可能携带 token/authorization 素材，直达
+/// last_error/日志/客户端错误帧；功能性消费（classify/note/retry_plan）保持原文
+fn sanitize_err_text(s: &str) -> String {
+    crate::fs_utils::sanitize_upstream_body_for_log(s)
+}
+
 /// 字符边界安全截断（自抄 wb_route::safe_slice，私有不可复用）：
 /// 字节落点在多字节字符内时回退到前一个边界，避免超长上游响应体
 /// 整段进入错误消息/日志
@@ -527,7 +534,13 @@ fn envelope_context_reject(entry: &Value, meta: Option<&ErrMeta>) -> Option<Stri
     let detail = if meta.raw.is_empty() {
         meta.message.clone()
     } else {
-        format!("{}: {}", meta.message, safe_slice(&meta.raw, 300))
+        // 审查修复（docker sec 批）：先净化后截断——信封拒绝详情原样直达
+        // 客户端错误帧与日志可能携带 token 素材；hint 信号检查保持原文不受影响
+        format!(
+            "{}: {}",
+            meta.message,
+            safe_slice(&crate::fs_utils::sanitize_upstream_body_for_log(&meta.raw), 300)
+        )
     };
     Some(format!("upstream {} error: {detail}{hint}", meta.status))
 }
@@ -1194,7 +1207,7 @@ pub(crate) fn run_qoder_stream(
                         // 同 HTTP 分支 safe_slice 口径
                         "qoder identity uid={} err={}",
                         picked.uid,
-                        safe_slice(&e, 200)
+                        safe_slice(&sanitize_err_text(&e), 200)
                     ));
                     state.logger.log_request(
                         "qoder", "POST", "/v1/chat/completions", model, true, 503, &picked.uid,
@@ -1707,7 +1720,7 @@ pub(crate) fn run_qoder_stream(
                                 picked.uid,
                                 model,
                                 status,
-                                safe_slice(&resp_body, 200),
+                                safe_slice(&sanitize_err_text(&resp_body), 200),
                                 now_cn_timestamp()
                             ));
                             state.logger.log_request(
@@ -1722,7 +1735,7 @@ pub(crate) fn run_qoder_stream(
                             let msg = format!(
                                 "upstream {} error: {}{}",
                                 status,
-                                safe_slice(&resp_body, 300),
+                                safe_slice(&sanitize_err_text(&resp_body), 300),
                                 qoder_upstream::context_override_hint(&entry, status),
                             );
                             // 终态记账对齐「每请求一行」口径（审查 F3）：Fatal 是请求
@@ -2029,7 +2042,7 @@ pub async fn qoder_aggregate_chat(
                             // 审查修复：同流式分支，err 原文截断脱敏
                             "qoder identity uid={} err={}",
                             picked.uid,
-                            safe_slice(&e, 200)
+                            safe_slice(&sanitize_err_text(&e), 200)
                         ));
                         continue;
                     }
@@ -2409,7 +2422,7 @@ pub async fn qoder_aggregate_chat(
                                     picked.uid,
                                     model,
                                     status,
-                                    safe_slice(&resp_body, 200),
+                                    safe_slice(&sanitize_err_text(&resp_body), 200),
                                     now_cn_timestamp()
                                 ));
                                 // 记账口径对齐流式路径（每请求一行）：换号中间态不记
@@ -2436,12 +2449,12 @@ pub async fn qoder_aggregate_chat(
                                     status, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64, &key_name,
                                     &state.qoder_pool.name_of(&picked.uid),
-                                    Some(&safe_slice(&resp_body, 300)),
+                                    Some(&safe_slice(&sanitize_err_text(&resp_body), 300)),
                                 );
                                 return Err(format!(
                                     "upstream {} error: {}{}",
                                     status,
-                                    safe_slice(&resp_body, 300),
+                                    safe_slice(&sanitize_err_text(&resp_body), 300),
                                     qoder_upstream::context_override_hint(&entry, status),
                                 ));
                             }

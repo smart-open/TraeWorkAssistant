@@ -277,6 +277,10 @@ fn probe_exe_candidates() -> Vec<PathBuf> {
     let mut cands = vec![
         programs.join("WorkBuddy").join("WorkBuddyAI.exe"),
         programs.join("WorkBuddy").join("WorkBuddy.exe"),
+        // issue #310（2026-12-25 实测 5.13.2）：新安装目录 WorkBuddyCN——根目录
+        // WorkBuddy.exe 为 stub 启动器，真主进程在 versions\<版本>\WorkBuddy-app.exe
+        //（密钥随主进程走，stub 扫不出 keyId）；下方枚举 versions 子目录逐一入候选
+        programs.join("WorkBuddyCN").join("WorkBuddy.exe"),
         programs.join("WorkBuddyAI").join("WorkBuddyAI.exe"),
         programs.join("WorkBuddyAI").join("WorkBuddy AI.exe"),
         programs.join("CodeBuddy CN").join("CodeBuddy CN.exe"),
@@ -288,6 +292,17 @@ fn probe_exe_candidates() -> Vec<PathBuf> {
             .join("WorkBuddy Code CN.exe"),
         programs.join("WorkBuddy Code").join("WorkBuddy Code.exe"),
     ];
+    // 5.13.2 versions 布局的主进程候选（存在才入列；多版本共存时全部尝试，
+    // keyId 匹配自会筛出正确者）
+    let wb_cn_versions = programs.join("WorkBuddyCN").join("versions");
+    if let Ok(entries) = std::fs::read_dir(&wb_cn_versions) {
+        for v in entries.flatten() {
+            let exe = v.path().join("WorkBuddy-app.exe");
+            if exe.is_file() {
+                cands.push(exe);
+            }
+        }
+    }
     for p in registry_family_exes() {
         if !cands.contains(&p) {
             cands.push(p);
@@ -307,6 +322,9 @@ const FAMILY_EXES: &[&str] = &[
     // issue #290（2026-12-22 品牌改名 WorkBuddy Code）：改名落地后的新 exe 名
     "workbuddy code.exe",
     "workbuddy code cn.exe",
+    // issue #310（2026-12-25 实测 5.13.x）：主进程改名 -app 形态（stub + versions 布局）
+    "workbuddy-app.exe",
+    "workbuddyai-app.exe",
 ];
 /// 注册表 DisplayName 匹配的家族模式串（大小写不敏感 contains）。
 /// issue #290："WorkBuddy Code" 新品牌名由 "WorkBuddy" 片段自然覆盖（contains 语义），

@@ -62,8 +62,12 @@ def gcm_encrypt(key, nonce, plaintext, aad):
 # ---------- 凭证加载（不回显） ----------
 def load_account():
     # 审查修复：原按 `where seq=<个人主键>` 硬编码取号——改为取池内任一带
-    # 非空 JWT 的账号（逐行 JSON 解析过滤，不依赖 JSON1 扩展）
-    con = sqlite3.connect(DB)
+    # 非空 JWT 的账号（逐行 JSON 解析过滤，不依赖 JSON1 扩展）；
+    # 审查修复（docker L）：pathname2url 只读打开（file:...?mode=ro）——
+    # 原裸 sqlite3.connect 打开即可写，探针误操作可能污染账号库
+    from urllib.parse import pathname2url
+    db_url = "file:" + pathname2url(DB) + "?mode=ro"
+    con = sqlite3.connect(db_url, uri=True)
     try:
         rows = con.execute("select data from accounts order by seq").fetchall()
     finally:
@@ -224,6 +228,11 @@ def read_sse(req, timeout=60, max_seconds=90):
         print("HTTPError", e.code)
         print(scrub(body[:600]))
         return events, {"http": e.code, "body": scrub(body[:600])}
+    except Exception as e:
+        # 审查修复（docker）：SSE 流中途 IncompleteRead/ConnectionReset 裸
+        # traceback 会丢 RESULT 结论——兜底返回已收集事件与错误摘要
+        print("SSE 流中断:", scrub(str(e)[:200]))
+        return events, {"http": 0, "body": "stream interrupted: " + scrub(str(e)[:200])}
 
 def mask(s):
     # stdout 掩码（审查修复：uid/device_id 属账号身份信息，只留前 4 后 4）
@@ -251,7 +260,9 @@ def main():
     plain = "--plain" in sys.argv
     ver = _arg_value(sys.argv, "--ver") or "v3"
     acct = load_account()
-    _IDENTITY_SCRUB.extend(v for v in (acct.get("uid"), acct.get("device_id"), acct.get("jwt")) if v)
+    _IDENTITY_SCRUB.extend(
+        v for v in (acct.get("uid"), acct.get("device_id"), acct.get("jwt"), acct.get("session_id")) if v
+    )
     print("uid:", mask(acct["uid"]), "device_id:", mask(acct["device_id"]), "jwt_len:", len(acct["jwt"]))
     print("MODE:", "PLAINTEXT" if plain else "AES-256-GCM", "| agent_version:", ver)
     prompt = "请直接回复两个字符：pong"

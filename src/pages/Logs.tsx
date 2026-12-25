@@ -263,8 +263,14 @@ function ProxyLogsTab() {
   }, [fetchList]);
 
   const onSearch = () => {
-    setPage(0);
-    void fetchList();
+    // 审查复核（docker B23）：page ≠ 0 时仅 setPage(0)——fetchList 依赖 page，
+    // 直接再调会与 effect 触发的新请求并发（reqId 守卫虽防乱序覆盖，仍多打
+    // 一次后端日志解析）；page 已为 0 时 effect 不会触发，需手动取数
+    if (page === 0) {
+      void fetchList();
+    } else {
+      setPage(0);
+    }
   };
 
   const showDetail = async (id: string) => {
@@ -326,7 +332,7 @@ function ProxyLogsTab() {
           placeholder="搜索关键字（URL/Header/Body）…"
           className="input !py-1.5 !text-xs flex-1"
         />
-        <button onClick={onSearch} className="btn-outline !py-1.5">
+        <button onClick={onSearch} disabled={loading} className="btn-outline !py-1.5">
           <Search size={14} /> 查询
         </button>
         <button onClick={() => { setKw(''); setStartDate(''); setEndDate(''); setPage(0); }} className="btn-ghost !py-1.5">

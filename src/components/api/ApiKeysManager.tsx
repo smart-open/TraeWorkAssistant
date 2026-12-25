@@ -643,7 +643,7 @@ export default function ApiKeysManager({
           <RefreshCw size={13} />
           重新生成
         </button>
-        <div className="w-20 shrink-0">
+        <div className="w-24 shrink-0">
           <label
             className="mb-1 block text-xs text-slate-500 dark:text-zinc-400"
             title="每日请求次数上限，0 = 不限"
@@ -674,7 +674,7 @@ export default function ApiKeysManager({
                 onChange={(e) => setNewBindStrict(e.target.checked)}
               />
               <span className={newBindPool === '' ? 'text-slate-400 dark:text-zinc-600' : 'text-slate-600 dark:text-zinc-300'}>
-                只调度所选池（默认优先走所选池）
+                勾选后仅调度所选池（不跨池回退）；不勾选优先走所选池（异常可回退）
               </span>
             </label>
           </div>

@@ -2921,7 +2921,26 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             }
                         }
                         // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）
-                        match retry_plan(status, &resp_body, same_attempt, retry_after) {
+                        // U002 前置判别（issue #277 评论，2026-12-24）：HTTP 403 + JSON
+                        // message 含 access_rejected = Trae 上游端点/通道策略级拒绝
+                        //（同批账号直连正常，与账号质量无关）——换号完全无意义，改判
+                        // Fatal 快速失败（不冷却不换号，透传上游错误体），防整池逐号
+                        // 轮烧 + 全池熔断；补写 last_error 保诊断入口。其余 403 换号
+                        // 口径不变；共享 retry_plan 不感知 Trae 专属短语
+                        let action = if status == 403
+                            && super::retry::is_access_rejected_error(&resp_body)
+                        {
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&sanitize_err_text(&resp_body), 200)
+                            ));
+                            RetryAction::Fatal
+                        } else {
+                            retry_plan(status, &resp_body, same_attempt, retry_after)
+                        };
+                        match action {
                             RetryAction::RetrySame { delay_ms } => {
                                 // 同账号重试：不 note_error 不冷却
                                 same_attempt += 1;
@@ -2981,7 +3000,8 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 if kind.unbinds_sticky() {
                                     state.trae_sticky.unbind_uid(&picked.uid);
                                 }
-                                let preview = safe_slice(&resp_body, 200);
+                                let preview = sanitize_err_text(&resp_body);
+                                let preview = safe_slice(&preview, 200);
                                 *safe_lock(&state.last_error) =
                                     Some(format!("uid={} status={} body={}", picked.uid, status, preview));
                                 // 每请求终态单行（审查问题6）：SwitchKey → 换号是中间态，
@@ -2999,7 +3019,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             }
                             RetryAction::Fatal => {
                                 // 不冷却：请求本身问题（换号无意义），终止并透传上游错误体
-                                let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+                                let msg = format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 300));
                                 // 终态记账补齐（审查问题6，对齐 wb_route Fatal F3 口径）：
                                 // Fatal 是请求终局，此前仅 log_request 导致用量统计页缺口
                                 state.record_usage(
@@ -3542,7 +3562,7 @@ async fn run_trae_aggregate_inner(
                                     "uid={} code={} msg={}",
                                     picked.uid,
                                     code,
-                                    safe_slice(&msg, 300)
+                                    safe_slice(&sanitize_err_text(&msg), 300)
                                 ));
                                 // 每请求终态单行（审查问题6）：账号级错误换号是中间态
                                 // 不落账（终局由后续成功行/耗尽 none 行统一落）；请求级
@@ -3573,13 +3593,13 @@ async fn run_trae_aggregate_inner(
                                         let fatal_msg = format!(
                                             "upstream code={} msg={}",
                                             code,
-                                            safe_slice(&msg, 300)
+                                            safe_slice(&sanitize_err_text(&msg), 300)
                                         );
                                         send_trae_pseudo_error_frame(&tx, proto, 400, &fatal_msg);
                                     }
                                     return Err(AggregateFail::Upstream(
                                         400,
-                                        format!("upstream code={} msg={}", code, safe_slice(&msg, 300)),
+                                        format!("upstream code={} msg={}", code, safe_slice(&sanitize_err_text(&msg), 300)),
                                     ));
                                 }
                                 break; // 账号级错误：冷却换号
@@ -3651,7 +3671,26 @@ async fn run_trae_aggregate_inner(
                             }
                         }
                         // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）
-                        match retry_plan(status, &resp_body, same_attempt, retry_after) {
+                        // U002 前置判别（issue #277 评论，2026-12-24）：HTTP 403 + JSON
+                        // message 含 access_rejected = Trae 上游端点/通道策略级拒绝
+                        //（同批账号直连正常，与账号质量无关）——换号完全无意义，改判
+                        // Fatal 快速失败（不冷却不换号，透传上游错误体），防整池逐号
+                        // 轮烧 + 全池熔断；补写 last_error 保诊断入口。其余 403 换号
+                        // 口径不变；共享 retry_plan 不感知 Trae 专属短语
+                        let action = if status == 403
+                            && super::retry::is_access_rejected_error(&resp_body)
+                        {
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&sanitize_err_text(&resp_body), 200)
+                            ));
+                            RetryAction::Fatal
+                        } else {
+                            retry_plan(status, &resp_body, same_attempt, retry_after)
+                        };
+                        match action {
                             RetryAction::RetrySame { delay_ms } => {
                                 // 同账号重试：不 note_error 不冷却
                                 same_attempt += 1;
@@ -3720,7 +3759,7 @@ async fn run_trae_aggregate_inner(
                             }
                             RetryAction::Fatal => {
                                 // 不冷却：请求本身问题（换号无意义），终止并透传上游错误体
-                                let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+                                let msg = format!("upstream {} error: {}", status, safe_slice(&sanitize_err_text(&resp_body), 300));
                                 // 终态记账补齐（审查问题6，对齐流式路径/wb/qoder Fatal 口径）：
                                 // Fatal 是请求终局，此前仅 log_request 导致用量统计页缺口
                                 state.record_usage(
@@ -4749,6 +4788,13 @@ fn uuid_like_id() -> String {
     buf[0..8].copy_from_slice(&seed.to_le_bytes());
     buf[8..16].copy_from_slice(&(seed.wrapping_add(0x9e3779b97f4a7c15)).to_le_bytes());
     buf.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// 错误面净化（docker sec 批，同 wb_route::sanitize_err_text 口径）：上游错误体
+/// 先过净化管道再截断，防 token/authorization 素材直达 last_error/日志/客户端错误帧；
+/// 功能性消费（is_transport_cut/classify_solo_error/retry_plan/is_agent_v3_*）保持原文
+fn sanitize_err_text(s: &str) -> String {
+    crate::fs_utils::sanitize_upstream_body_for_log(s)
 }
 
 fn safe_slice(s: &str, n: usize) -> &str {

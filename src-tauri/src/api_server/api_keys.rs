@@ -63,7 +63,7 @@ pub struct ResolvedKey {
     /// 专一模式绑定的上游账号 uid（空 = allowed_accounts 首个）；混合白名单时
     /// 同样可带池前缀（专一锁定其归属池，排除另一池）
     pub dedicated_account: String,
-    /// 资源池绑定："" = 跟随全局调度 | "trae" | "buddy" | "buddy-ai" | "qoder"
+    /// 资源池绑定："" = 跟随全局调度 | "trae" | "buddy" | "buddy-ai" | "qoder" | "codearts" | "custom"
     pub bind_pool: String,
     /// 只调度所选池（默认 false = 优先走所选池，异常可回退）。
     /// true 时选池候选序仅含绑定池：绑定池不可用即显式报错，不跨池回退

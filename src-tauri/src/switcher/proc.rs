@@ -150,6 +150,150 @@ pub fn running_exe_exact(names: &[&str]) -> Option<std::path::PathBuf> {
         .find_map(|p| p.exe().map(|e| e.to_path_buf()))
 }
 
+// ── 画像漂移探针（issue #310 观测项，2026-12-25）────────────────────────────
+// 实测形态：Buddy 5.13.2 主进程由 WorkBuddy.exe 改名 WorkBuddy-app.exe（stub
+// 启动器 + versions\<版本>\ 布局）——精确白名单恒 miss，stop_app 恒报「未运行」
+// 从不关客户端：恢复在运行中被覆盖、启动走单实例拉回旧会话，切换必 30s 超时。
+// 探针在 stop 阶段扫「安装目录之下、映像名不在任何档案白名单」的存活进程，命中
+// 即告警并随会话暂存（Session::stop_drift_procs），切换超时/回退文案追加归因——
+// 让下次改名第一时间在 switcher.log 现形，而非依赖用户复现 + 人工对日志。
+
+/// 归一化家族名：小写 + 去空白（"WorkBuddy AI" → "workbuddyai"）。仅用于家族
+/// 前缀仲裁；proc_names 白名单带空格，比对用普通小写，两者不可混用
+fn norm_family(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// 疑似客户端进程判定（纯函数，供单测直测）：
+/// ①映像名不在任何档案白名单（新旧名一律不算漂移）；
+/// ②非更新/卸载/修复辅助进程（常驻服务不算）；
+/// ③属本档案家族前缀（防同装目录的他族客户端串台——WorkBuddy 与 WorkBuddyAI
+///   共用 Programs\WorkBuddy，CN 操作时不得把国际端改名进程误报为本端漂移；
+///   更长的同族名优先认领前缀）。
+fn is_drift_stem(stem: &str, prof: &AppProfile, known: &[String], family_norms: &[String]) -> bool {
+    let stem_l = stem.to_ascii_lowercase();
+    if known.iter().any(|n| *n == stem_l) {
+        return false;
+    }
+    const NOISE: [&str; 4] = ["update", "uninstall", "repair", "crashpad"];
+    if NOISE.iter().any(|n| stem_l.contains(n)) {
+        return false;
+    }
+    let self_norm = norm_family(&prof.app_name);
+    if !stem_l.starts_with(&self_norm) {
+        return false;
+    }
+    if family_norms.iter().any(|f| f.len() > self_norm.len() && stem_l.starts_with(f)) {
+        return false;
+    }
+    true
+}
+
+/// 本档案安装目录前缀集（小写、带尾分隔符；供测试的纯函数）：
+/// exe_candidates 各自父目录 + exe_cache 父目录（settings 手动指定路径的用户，
+/// 其安装目录最准）。尾分隔符必须有——"…\WorkBuddy" 是 "…\WorkBuddyCN" 的
+/// 字符串前缀，组件级比对才能防混串。
+fn install_dir_prefixes(prof: &AppProfile, exe_cache: Option<&std::path::Path>) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    let push = |p: &std::path::Path, out: &mut Vec<String>| {
+        if let Some(dir) = p.parent() {
+            let mut s = dir.to_string_lossy().to_ascii_lowercase();
+            if !s.ends_with('\\') {
+                s.push('\\');
+            }
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    };
+    for c in &prof.exe_candidates {
+        push(c, &mut prefixes);
+    }
+    if let Some(cache) = exe_cache {
+        push(cache, &mut prefixes);
+    }
+    prefixes
+}
+
+/// exe 是否落在本档案安装目录之下（小写字符串前缀 + 尾分隔符，语义见上）
+fn exe_under_install_dirs(exe_l: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|pfx| exe_l.starts_with(pfx))
+}
+
+/// 全档案扫描上下文：已知名并集（小写）+ 各档案归一化家族名。
+/// profile_for 只用 app_data_dir 拼 profiles_dir，传 temp 目录无副作用。
+fn family_scan_context() -> (Vec<String>, Vec<String>) {
+    const ALL: [crate::switcher::TargetApp; 8] = [
+        crate::switcher::TargetApp::Trae,
+        crate::switcher::TargetApp::Doubao,
+        crate::switcher::TargetApp::WorkBuddy,
+        crate::switcher::TargetApp::CodeBuddy,
+        crate::switcher::TargetApp::Qoder,
+        crate::switcher::TargetApp::QoderWork,
+        crate::switcher::TargetApp::WorkBuddyAI,
+        crate::switcher::TargetApp::CodeBuddyAI,
+    ];
+    let mut known = Vec::new();
+    let mut families = Vec::new();
+    for t in ALL {
+        let p = profile::profile_for(t, std::env::temp_dir().as_path());
+        known.extend(p.proc_names.iter().map(|n| n.to_ascii_lowercase()));
+        families.push(norm_family(p.app_name));
+    }
+    (known, families)
+}
+
+/// 扫描「疑似本应用客户端但映像名未入任何档案白名单」的存活进程。
+/// 返回 "映像名（完整路径）" 列表；无 exe 路径的进程跳过。
+fn unexpected_family_procs(sess: &Session) -> Vec<String> {
+    let prefixes = install_dir_prefixes(&sess.prof, sess.exe_cache.as_deref());
+    if prefixes.is_empty() {
+        return Vec::new();
+    }
+    let (known, families) = family_scan_context();
+    snapshot()
+        .processes()
+        .iter()
+        .filter_map(|(_, p)| {
+            let exe = p.exe()?;
+            let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+            if !exe_under_install_dirs(&exe_l, &prefixes) {
+                return None;
+            }
+            let name = p.name().to_string_lossy().to_string();
+            let stem = strip_exe_suffix(&name);
+            if is_drift_stem(stem, &sess.prof, &known, &families) {
+                Some(format!("{name}（{}）", exe.display()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// stop 阶段漂移告警：命中即 Warn（落 switcher.log + 前端进度）并暂存进会话，
+/// 供切换超时/回退文案追加归因。
+fn warn_drift_procs(sess: &mut Session, sink: &dyn ProgressSink) {
+    let drift = unexpected_family_procs(sess);
+    if drift.is_empty() {
+        return;
+    }
+    sess.stop_drift_procs = drift.clone();
+    sink.step(
+        "stop",
+        super::StepStatus::Warn,
+        &format!(
+            "发现疑似 {} 客户端进程：{}——映像名不在进程画像白名单内，客户端新版可能已改名主进程，\
+             旧实例未被关闭会覆盖恢复的登录态；若本次操作未生效，请携带 switcher.log 反馈",
+            sess.prof.app_name,
+            drift.join("、")
+        ),
+    );
+}
+
+
 /// Stop-Trae 对译：三级关闭。
 /// 自身/父进程排除逻辑不再需要：精确映像名匹配（Trae CN.exe 等）永不命中
 /// ai-work-assistant.exe；旧版进程名「Trae Work 助手」的兼容排除为死代码，删除
@@ -162,6 +306,9 @@ pub fn stop_app(sess: &mut Session, sink: &dyn ProgressSink) -> Result<(), Strin
         if sess.exe_cache.is_none() {
             sess.exe_cache = super::locate::find_exe(sess);
         }
+        // 画像漂移探针（issue #310）：白名单恒 miss 的客户端残留实例在此现形。
+        // 放 find_exe 之后——exe_cache（settings 手动指定路径）父目录一并纳入扫描
+        warn_drift_procs(sess, sink);
         return Ok(());
     }
     sink.step(
@@ -217,6 +364,9 @@ pub fn stop_app(sess: &mut Session, sink: &dyn ProgressSink) -> Result<(), Strin
             "进程未在 5 秒内完全退出，可能仍有文件锁，请手动关闭后重试",
         );
     }
+    // 画像漂移探针（issue #310）：白名单内进程已关闭，但改名的新主进程可能仍活着
+    //（本轮不会被杀，恢复内容会被它覆盖）——同样告警并暂存
+    warn_drift_procs(sess, sink);
     Ok(())
 }
 
@@ -468,6 +618,80 @@ mod tests {
         // 自身应用不应命中任何白名单
         let cb = prof(TargetApp::CodeBuddy);
         assert!(!name_matches(&cb, "ai-work-assistant.exe"));
+    }
+
+    #[test]
+    fn workbuddy_新旧主进程名并存且不串台() {
+        // issue #310（2026-12-25 实测 Buddy 5.13.2）：主进程改名 WorkBuddy-app.exe
+        //（stub 启动器 + versions\<版本>\ 布局）——旧白名单恒 miss，stop_app 恒报
+        //「未运行」从不关客户端：恢复在运行中被覆盖 + 启动单实例拉起旧会话，
+        // 切换必 30s 超时。锁定新旧名都命中、国际端互不误杀。
+        let cn = prof(TargetApp::WorkBuddy);
+        assert!(name_matches(&cn, "WorkBuddy.exe"));
+        assert!(name_matches(&cn, "WorkBuddy-app.exe"));
+        assert!(!name_matches(&cn, "WorkBuddyAI-app.exe"));
+        assert!(!name_matches(&cn, "WorkBuddyUpdate.exe"));
+        let ai = prof(TargetApp::WorkBuddyAI);
+        assert!(name_matches(&ai, "WorkBuddyAI-app.exe"));
+        assert!(name_matches(&ai, "WorkBuddyAI.exe"));
+        assert!(!name_matches(&ai, "WorkBuddy-app.exe"));
+        // 第 5 级 exe 发现（proc_patterns 精确 glob）同样认得新主进程名
+        assert!(crate::switcher::glob_match_ci("WorkBuddy-app.exe", "WorkBuddy-app.exe"));
+        assert!(!crate::switcher::glob_match_ci(
+            "WorkBuddy-app.exe",
+            "WorkBuddyAI-app.exe"
+        ));
+    }
+
+    #[test]
+    fn is_drift_stem_漂移判定语义() {
+        let cn = prof(TargetApp::WorkBuddy);
+        let (known, families) = family_scan_context();
+        // 白名单已知名一律不报（含 #310 新旧主进程名）
+        assert!(!is_drift_stem("WorkBuddy", &cn, &known, &families));
+        assert!(!is_drift_stem("WorkBuddy-app", &cn, &known, &families));
+        assert!(!is_drift_stem("WorkBuddyAI-app", &cn, &known, &families));
+        // 假想的未来改名 → 报
+        assert!(is_drift_stem("WorkBuddy-app2", &cn, &known, &families));
+        // 同装目录的他族改名不报：更长的同族名优先认领前缀（防 CN/AI 串台）
+        assert!(!is_drift_stem("WorkBuddyAI-app2", &cn, &known, &families));
+        let ai = prof(TargetApp::WorkBuddyAI);
+        assert!(!is_drift_stem("WorkBuddy-app2", &ai, &known, &families));
+        assert!(is_drift_stem("WorkBuddyAI-app2", &ai, &known, &families));
+        // 更新/卸载/修复辅助进程与常驻服务不报
+        assert!(!is_drift_stem("WorkBuddyUpdateService", &cn, &known, &families));
+        assert!(!is_drift_stem("RepairApp", &cn, &known, &families));
+        assert!(!is_drift_stem("Uninstall WorkBuddy", &cn, &known, &families));
+        assert!(!is_drift_stem("WorkBuddyCrashpadHandler", &cn, &known, &families));
+    }
+
+    #[test]
+    fn install_dir_prefix_组件级边界防混串() {
+        let cn = prof(TargetApp::WorkBuddy);
+        let prefixes = install_dir_prefixes(&cn, None);
+        // 新旧两处安装目录都在候选父级里
+        assert!(prefixes.iter().any(|p| p.ends_with("programs\\workbuddy\\")));
+        assert!(prefixes.iter().any(|p| p.ends_with("programs\\workbuddycn\\")));
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default().to_ascii_lowercase();
+        assert!(exe_under_install_dirs(
+            &format!(r"{local}\programs\workbuddy\versions\5.13.2\workbuddy-app.exe"),
+            &prefixes
+        ));
+        assert!(exe_under_install_dirs(
+            &format!(r"{local}\programs\workbuddycn\versions\5.13.2\workbuddy-app.exe"),
+            &prefixes
+        ));
+        // 字符串前缀陷阱：…\workbuddy\ 不是 …\workbuddytest\ 的合法目录前缀
+        assert!(!exe_under_install_dirs(
+            &format!(r"{local}\programs\workbuddytest\workbuddy-app.exe"),
+            &prefixes
+        ));
+        // exe_cache 父目录（settings 手动指定路径）一并纳入
+        let with_cache = install_dir_prefixes(
+            &cn,
+            Some(std::path::Path::new("C:\\custom\\wb\\WorkBuddy.exe")),
+        );
+        assert!(with_cache.iter().any(|p| p.ends_with("custom\\wb\\")));
     }
 
     #[test]

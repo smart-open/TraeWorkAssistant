@@ -449,8 +449,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         // verify 超时（authfile 布局）：切换动作完成但登录身份未确认 → warn 而非 success，
         // 避免「切换成功」toast 掩盖客户端未登录的事实（switcher.log 实测 4/4 超时）
         const warnUnconfirmed = e.success && /未确认登录身份/.test(raw);
+        // issue #310 画像漂移归因：后端 done 原文的【漂移告警：…】段原样透出
+        //（stop 阶段探针命中「疑似客户端进程未入白名单」时后端追加；其余文案会被下方改写丢弃）
+        const driftHint = raw.match(/【漂移告警：[\s\S]*?】/)?.[0] ?? '';
         const doneLine = warnUnconfirmed
-          ? '[警告] 已切换，但 30 秒内未确认登录身份，请打开客户端核实'
+          ? `[警告] 已切换，但 30 秒内未确认登录身份，请打开客户端核实${driftHint}`
           : e.success
             ? '[完成] 登录态切换成功'
             : `[失败] ${reason ?? '登录态切换未完成，请查看日志'}`;
@@ -495,7 +498,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           get().pushToast(
             warnUnconfirmed ? 'warn' : e.success ? 'success' : 'error',
             warnUnconfirmed
-              ? '已执行切换，但 30 秒内未确认登录身份——请打开客户端核实；若未登录，请重新登录后「保存当前登录态」'
+              ? `已执行切换，但 30 秒内未确认登录身份——请打开客户端核实；若未登录，请重新登录后「保存当前登录态」${driftHint}`
               : e.success
                 ? '登录态切换完成'
                 : `切换失败：${reason ?? '请查看系统日志'}`,

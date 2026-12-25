@@ -24,6 +24,9 @@ export default function BuddyAiCheckin() {
   const pushToast = useAppStore((s) => s.pushToast);
   const settings = useAppStore((s) => s.settings);
   const refreshSettings = useAppStore((s) => s.refreshSettings);
+  // 审查修复（docker B2）：保存走 store.saveSettings 复用 settingsLoaded 守卫——
+  // 设置读取失败回退默认值时直调 settingsSet 会以旧快照覆盖真实配置
+  const saveSettings = useAppStore((s) => s.saveSettings);
   const [gap, setGap] = useState(3);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
@@ -80,7 +83,7 @@ export default function BuddyAiCheckin() {
     const nextGap = Number.isFinite(gap) ? Math.min(Math.max(Math.round(gap), 0), 600) : 0;
     setSaving(true);
     try {
-      await withMinDelay(api.misc.settingsSet({ buddy_ai_checkin_gap_secs: nextGap }), 400);
+      await withMinDelay(saveSettings({ buddy_ai_checkin_gap_secs: nextGap }), 400);
       await refreshSettings();
       pushToast('success', '账号间隔已保存');
     } catch (err) {

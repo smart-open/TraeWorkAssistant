@@ -91,11 +91,14 @@ pub fn images_for_app(app_kind: &str) -> Vec<&'static str> {
         "Trae" => vec!["Trae CN.exe"],
         // 豆包桌面版（Chromium 壳，主进程即 Doubao.exe）
         "Doubao" => vec!["Doubao.exe"],
-        // WorkBuddy 桌面版（批次3 会话备份/恢复前置关闭）
-        "WorkBuddy" => vec!["WorkBuddy.exe"],
+        // WorkBuddy 桌面版（批次3 会话备份/恢复前置关闭）。
+        // issue #310（2026-12-25 实测 5.13.2）：主进程改名 WorkBuddy-app.exe
+        //（stub 启动器 + versions\<版本>\ 布局），旧名恒 miss 杀不掉——新旧并存
+        "WorkBuddy" => vec!["WorkBuddy.exe", "WorkBuddy-app.exe"],
         // WorkBuddy AI 国际版客户端（buddy-ai 抓包代理注入前置关闭；仅 AI 形态映像，
-        // 不含国内 WorkBuddy.exe——两客户端可并存，注入国际版不得误杀国内实例）
-        "WorkBuddy AI" => vec!["WorkBuddyAI.exe", "WorkBuddy AI.exe"],
+        // 不含国内 WorkBuddy.exe——两客户端可并存，注入国际版不得误杀国内实例）。
+        // #310：5.12.5 起主进程改名 WorkBuddyAI-app.exe，同批追加
+        "WorkBuddy AI" => vec!["WorkBuddyAI.exe", "WorkBuddy AI.exe", "WorkBuddyAI-app.exe"],
         // CodeBuddy 桌面版（安装形态含 CN 后缀，与 trae-switch-bridge.ps1 ProcNames 对齐；
         // 此前缺失导致 Rust 侧 graceful_kill_app 杀不掉 CodeBuddy，与桥行为不一致存竞态）。
         // issue #290（2026-12-22 品牌改名）：新 exe 名防御性追加（官方暂未改 exe 名，

@@ -131,6 +131,21 @@ fn cb_storage_dir(appdata: &str, candidates: &[&str]) -> PathBuf {
         .unwrap_or_else(|| dirs[0].clone())
 }
 
+/// 版本目录名排序键（issue #276 审查修复）：字符串排序会把 `0.6.11` 排在
+/// `0.6.9` 之后（'1'<'9'），降序枚举反而先启动旧版——必须按数字段比较。
+/// 每段取前导 ASCII 数字解析（`0.6.11-beta` → 11），解析失败回退 0，
+/// 非数字目录名恒排在数字段之后无影响（段间元组序）
+pub(crate) fn version_sort_key(dir_name: &str) -> Vec<(u64, String)> {
+    dir_name
+        .trim_start_matches('v')
+        .split('.')
+        .map(|seg| {
+            let digits: &str = seg.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
+            (digits.parse::<u64>().unwrap_or(0), seg.to_string())
+        })
+        .collect()
+}
+
 /// 档案表（PS switch 块逐项对译；参数顺序见各分支注释）
 pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
@@ -197,17 +212,28 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
             // F2-3 双端解耦：auth 文件虽与 CodeBuddy 共用同一物理文件，但实测确认
             // CodeBuddy 从不回写共享 auth 文件（登录真源在自身 vscdb）——
             // 切/存 WorkBuddy 不关停 CodeBuddy，两端完全独立（ProcNames 仅本端）
-            proc_names: &["WorkBuddy"],
+            // issue #310（2026-12-25 实测 Buddy 5.13.2）：客户端改为「stub 启动器 +
+            // versions\<版本>-app.exe」布局，主进程改名 WorkBuddy-app.exe（auth 目录
+            // logout-origin.json 自称 workbuddy-daemon）——精确匹配旧名恒 miss，
+            // stop_app 恒报「未运行」从不关客户端：恢复在运行中被覆盖（实测恢复目标
+            // uid 后 4 分钟被存活实例回写为旧账号）、启动走单实例拉起旧会话，切换必
+            // 30s 超时。新旧名并存（5.12.x 仍为 WorkBuddy.exe 直接运行）
+            proc_names: &["WorkBuddy", "WorkBuddy-app"],
             // 审查修复（2026-10-17 双客户端并存实测）："WorkBuddy*" 通配会命中国际版
             // WorkBuddyAI.exe——第 5 级 exe 发现/进程列表会把国际进程误认作国内在跑；
-            // 收窄为本名精确 glob（与 proc_names 精确组语义对齐）
-            proc_patterns: &["WorkBuddy.exe"],
-            exe_names: &["WorkBuddy.exe"],
+            // 收窄为精确映像名 glob（与 proc_names 精确组语义对齐）。#310 新名
+            // "WorkBuddy-app.exe" 为精确 glob，不会命中国际 "WorkBuddyAI-app.exe"
+            proc_patterns: &["WorkBuddy.exe", "WorkBuddy-app.exe"],
+            exe_names: &["WorkBuddy.exe", "WorkBuddy-app.exe"],
             lnk_patterns: &["*WorkBuddy*"],
             reg_patterns: &["*WorkBuddy*"],
-            exe_candidates: vec![PathBuf::from(format!(
-                "{local}\\Programs\\WorkBuddy\\WorkBuddy.exe"
-            ))],
+            exe_candidates: vec![
+                PathBuf::from(format!("{local}\\Programs\\WorkBuddy\\WorkBuddy.exe")),
+                // issue #310（2026-12-25 实测 5.13.2）：新安装目录 WorkBuddyCN——
+                // 根目录 WorkBuddy.exe 为 stub 启动器（真主进程 versions\<版本>\
+                // WorkBuddy-app.exe），启动 stub 即可拉起客户端
+                PathBuf::from(format!("{local}\\Programs\\WorkBuddyCN\\WorkBuddy.exe")),
+            ],
             cb_global_storage_dir: None,
             icube_items: &[],
             force_agent_window: false,
@@ -375,11 +401,15 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
             profiles_dir: data.join("data").join("profiles_workbuddy_ai"),
             settings_path_key: "workbuddy_ai_path",
             graceful_wait_secs: 5,
-            proc_names: &["WorkBuddyAI", "WorkBuddy AI"],
+            // issue #310 同源（2026-12-25 实测）：AI 端 5.12.5 起主进程同样改名
+            // WorkBuddyAI-app.exe（versions\<版本>\ 布局）——精确组补新名；
+            // proc_patterns "WorkBuddyAI*" 通配本就覆盖 -app 形态
+            proc_names: &["WorkBuddyAI", "WorkBuddy AI", "WorkBuddyAI-app"],
             proc_patterns: &["WorkBuddyAI*", "WorkBuddy AI*"],
             // 审查修复（2026-10-17 并存实测）：白名单剔除国内专属 "WorkBuddy.exe"——
-            // 留着会让 lnk/注册表级把国内 exe 误认成国际客户端（串台）
-            exe_names: &["WorkBuddyAI.exe", "WorkBuddy AI.exe"],
+            // 留着会让 lnk/注册表级把国内 exe 误认成国际客户端（串台）。
+            // #310：新主进程名 WorkBuddyAI-app.exe 追加（AI 专属，不含国内形态）
+            exe_names: &["WorkBuddyAI.exe", "WorkBuddy AI.exe", "WorkBuddyAI-app.exe"],
             lnk_patterns: &["*WorkBuddyAI*", "*WorkBuddy AI*"],
             reg_patterns: &["WorkBuddyAI", "WorkBuddy AI"],
             // 2026-10-17 并存实测：国际版安装器未落 WorkBuddyAI\ 独立目录，而是与国内
@@ -413,7 +443,11 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
             layout: Layout::ElectronRoot,
             data_dir: PathBuf::from(format!("{appdata}\\com.qodercn.app.stable")),
             profiles_dir: data.join("data").join("profiles_qoder_work"),
-            settings_path_key: "qoder_work_path",
+            // issue #276：必须与 models::Settings 的 serde 字段名一致（qoderwork_path）。
+            // 原 "qoder_work_path" 在 app_settings JSON 中恒不存在 → 用户手动指定的
+            // QoderWork exe 路径在切换器六级发现第 1 级被静默丢弃，掉进候选路径
+            // 命中根目录旧基座
+            settings_path_key: "qoderwork_path",
             // Electron 退出前要落盘 leveldb/cookie（同豆包 chromium 布局 8s 理由）
             graceful_wait_secs: 8,
             // 进程名 "Qoder CN" 与 IDE 壳同名（Work 接管了该进程名）：精确匹配
@@ -423,10 +457,45 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
             exe_names: &["Qoder CN.exe"],
             lnk_patterns: &["*Qoder*"],
             reg_patterns: &["*Qoder*"],
-            exe_candidates: vec![
-                PathBuf::from(format!("{local}\\Programs\\Qoder CN\\Qoder CN.exe")),
-                PathBuf::from(format!("{program_files}\\Qoder CN\\Qoder CN.exe")),
-            ],
+            // issue #276（2026-12-24）：0.6.x 起增量更新只写 `Programs\Qoder CN\
+            // .qoder-versions\<ver>\`（Launcher state.ini 指定 appExecutable），
+            // 根目录 Qoder CN.exe 恒为首装基座旧版——版本化目录按版本降序枚举
+            // 优先，根目录 exe 降为兜底；否则切换/保存快照重启旧基座，客户端
+            // 检测到数据由更高版本创建反复弹「部分功能可能不兼容」
+            exe_candidates: {
+                let mut cands: Vec<PathBuf> = Vec::new();
+                if let Ok(entries) =
+                    std::fs::read_dir(format!("{local}\\Programs\\Qoder CN\\.qoder-versions"))
+                {
+                    // 审查修复：字符串排序会把 0.6.11 排在 0.6.9 之后（'1'<'9'），
+                    // 必须按数字段比较（version_sort_key）后降序取最新 4 个
+                    let mut vers: Vec<(Vec<(u64, String)>, PathBuf)> = entries
+                        .into_iter()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .map(|p| {
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            (version_sort_key(&name), p)
+                        })
+                        .collect();
+                    vers.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, v) in vers.into_iter().take(4) {
+                        cands.push(v.join("Qoder CN.exe"));
+                    }
+                }
+                cands.push(PathBuf::from(format!(
+                    "{local}\\Programs\\Qoder CN\\Qoder CN.exe"
+                )));
+                cands.push(PathBuf::from(format!(
+                    "{program_files}\\Qoder CN\\Qoder CN.exe"
+                )));
+                cands
+            },
             cb_global_storage_dir: None,
             icube_items: &[],
             force_agent_window: false,
@@ -455,17 +524,27 @@ mod tests {
         let wb = profile_for(TargetApp::WorkBuddy, &data);
         assert_eq!(wb.layout, Layout::Authfile);
         assert_eq!(wb.graceful_wait_secs, 5);
-        assert_eq!(wb.proc_names, &["WorkBuddy"]);
+        // issue #310（2026-12-25 实测 5.13.2）：主进程改名 WorkBuddy-app.exe，
+        // 新旧名并存；CN 名单不含国际形态（"WorkBuddyAI-app" 精确比较不命中）
+        assert_eq!(wb.proc_names, &["WorkBuddy", "WorkBuddy-app"]);
         // 2026-10-17 双客户端并存实测：国内通配 "WorkBuddy*" 会误杀国际
-        // WorkBuddyAI.exe，proc_patterns 收窄为精确映像名
-        assert_eq!(wb.proc_patterns, &["WorkBuddy.exe"]);
+        // WorkBuddyAI.exe，proc_patterns 收窄为精确映像名（#310 新名为精确 glob）
+        assert_eq!(wb.proc_patterns, &["WorkBuddy.exe", "WorkBuddy-app.exe"]);
+        assert_eq!(wb.exe_names, &["WorkBuddy.exe", "WorkBuddy-app.exe"]);
 
         // 2026-10-17 并存实测：国际 exe 与国内同装于 Programs\WorkBuddy\
         // （独立 exe 名区分，未落 WorkBuddyAI\ 独立目录），候选表以独立
         // 目录为标准布局、共享目录路径兜底
         let wbai = profile_for(TargetApp::WorkBuddyAI, &data);
-        assert_eq!(wbai.proc_names, &["WorkBuddyAI", "WorkBuddy AI"]);
-        assert_eq!(wbai.exe_names, &["WorkBuddyAI.exe", "WorkBuddy AI.exe"]);
+        // issue #310：5.12.5 起主进程改名 WorkBuddyAI-app.exe，精确组补新名
+        assert_eq!(
+            wbai.proc_names,
+            &["WorkBuddyAI", "WorkBuddy AI", "WorkBuddyAI-app"]
+        );
+        assert_eq!(
+            wbai.exe_names,
+            &["WorkBuddyAI.exe", "WorkBuddy AI.exe", "WorkBuddyAI-app.exe"]
+        );
         assert_eq!(wbai.exe_candidates.len(), 3);
         assert!(wbai.exe_candidates.contains(&PathBuf::from(format!(
             "{}\\Programs\\WorkBuddy\\WorkBuddyAI.exe",
@@ -544,10 +623,16 @@ mod tests {
             PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("com.qodercn.app.stable")
         );
         assert_eq!(qw.profiles_dir, data.join("data").join("profiles_qoder_work"));
-        assert_eq!(qw.settings_path_key, "qoder_work_path");
+        assert_eq!(qw.settings_path_key, "qoderwork_path");
         assert_eq!(qw.graceful_wait_secs, 8);
         assert_eq!(qw.proc_names, &["Qoder CN"]);
-        assert_eq!(qw.exe_candidates.len(), 2);
+        // issue #276：exe_candidates 含版本化目录枚举（机器相关），根目录基座与
+        // Program Files 两个兜底恒在
+        assert!(qw.exe_candidates.len() >= 2);
+        assert!(qw
+            .exe_candidates
+            .iter()
+            .any(|p| p.file_name() == Some(std::ffi::OsStr::new("Qoder CN.exe"))));
         assert!(qw.cb_global_storage_dir.is_none());
         assert!(qw.icube_items.is_empty());
     }
@@ -571,5 +656,24 @@ mod tests {
         // 白名单外的 exe 拒绝（TRAE SOLO CN 随 Trae Work 退役，恒不在白名单）
         assert!(!exe_matches(std::path::Path::new("C:\\x\\TRAE SOLO CN.EXE"), &trae));
         assert!(!exe_matches(std::path::Path::new("C:\\x\\Doubao.exe"), &trae));
+    }
+
+    #[test]
+    fn version_sort_key_数字段比较修复字符串错序() {
+        // issue #276 审查修复：字符串排序 "0.6.11" < "0.6.9"（'1'<'9'），
+        // 恰为用户机器的实际版本对——降序枚举会优先启动旧版。数字段比较后
+        // 0.6.11 必须严格大于 0.6.9
+        let k9 = version_sort_key("0.6.9");
+        let k11 = version_sort_key("0.6.11");
+        assert!(k11 > k9, "0.6.11 必须大于 0.6.9（数字段比较）");
+        assert!(version_sort_key("0.10.0") > version_sort_key("0.9.5"));
+        // 前导 v 与段后缀（如 beta）解析不 panic：数字段取前导数字
+        assert_eq!(version_sort_key("v0.6.11"), k11);
+        assert_eq!(
+            version_sort_key("0.6.11-beta"),
+            vec![(0, "0".to_string()), (6, "6".to_string()), (11, "11-beta".to_string())]
+        );
+        // 非数字段回退 0，不排在数字段之前
+        assert!(version_sort_key("0.6") < version_sort_key("0.6.1"));
     }
 }

@@ -194,6 +194,12 @@ pub fn token_store_upsert_secure(
         return crate::store::docs::wb_token_store_upsert(&crate::store::db(data_dir), id, &rec);
     }
     let mut entry = crate::vault::ns_get(data_dir, "wb", id).unwrap_or_else(|| serde_json::json!({}));
+    // vault 旧条目损坏为非对象（String/Array 等）时 index 赋值会 panic——
+    // panic 点在续期/导入/OAuth 回写路径上，防御性归零重建（与
+    // token_store_upsert_secure_in 同口径）
+    if !entry.is_object() {
+        entry = serde_json::json!({});
+    }
     if !acc.is_empty() {
         entry["access_token"] = serde_json::json!(acc);
     }
@@ -807,19 +813,27 @@ pub fn refresh_fail_detail(parsed: Option<&Value>, raw: &str) -> Option<String> 
             }
         }
         if !parts.is_empty() {
-            return Some(collapse(&parts.join(": ")));
+            // 审查修复（docker sec 批）：OAuth 字段提取后先过净化再透传——上游
+            // 错误信封可能携带 token/authorization 素材，原样进 relogin_reason /
+            // 网关错误会直达 app.log 与 UI；掩码优先于截断
+            return Some(crate::fs_utils::sanitize_upstream_body_for_log(&collapse(
+                &parts.join(": "),
+            )));
         }
     }
     let raw = collapse(raw.trim());
     if raw.is_empty() {
         return None;
     }
-    let cut = raw
+    // 审查修复（docker sec 批）：raw 回退路径同样先净化再截断——JWT/长 hex/
+    // 长 opaque 串掩码优先于 160 字符截断，防 token 跨边界残留
+    let sanitized = crate::fs_utils::sanitize_upstream_body_for_log(&raw);
+    let cut = sanitized
         .char_indices()
         .nth(160)
         .map(|(i, _)| i)
-        .unwrap_or(raw.len());
-    Some(raw[..cut].to_string())
+        .unwrap_or(sanitized.len());
+    Some(sanitized[..cut].to_string())
 }
 
 /// 上游错误细节 → 用户可读处置提示（issue #118）。
@@ -1509,9 +1523,21 @@ pub fn refresh_token_once_locked(
         }
     }
     if let Some(n) = &new {
-        let _ = save_token_store(state, acct_id, n);
+        // 审查修复（docker C-M2）：落库失败不再静默——调用方误以为已持久化，
+        // RT 一次性轮换下重启即失联；留痕可观测（与 refreshed_unsaved 口径一致）
+        if let Err(e) = save_token_store(state, acct_id, n) {
+            fs_utils::app_log(
+                &state.data_dir,
+                &format!(
+                    "wb: 账号 {acct_id} 刷新成功但落库失败（{e}）——新凭证仅本轮内存有效，重启后需重新登录"
+                ),
+            );
+        }
     }
-    (new, Some(fail), detail)
+    // 审查修复（docker C-L1）：刷新成功路径不再残留 fail 判别值（如
+    // NoRefreshToken）——调用方按 fail 分流时成功会被误带失败语义
+    let fail_out = if new.is_some() { None } else { Some(fail) };
+    (new, fail_out, detail)
 }
 
 #[cfg(test)]
@@ -1629,9 +1655,10 @@ mod tests {
         let d = refresh_fail_detail(None, &raw).unwrap();
         assert_eq!(d.chars().count(), 160);
         assert!(raw.starts_with(&d), "截断结果必须是原文前缀");
-        // ASCII 长文同样按 160 字符截断
+        // ASCII 长文：300 个 hex 字符 run 先被净化掩码为 <hex>（掩码优先于截断，
+        // docker sec 批口径同步），不再按 160 字符截断
         let d = refresh_fail_detail(None, &"a".repeat(300)).unwrap();
-        assert_eq!(d.chars().count(), 160);
+        assert_eq!(d, "<hex>");
         // 审查修复：多行 HTML/WAF 原文压缩为单行（不破坏 app_log 单行格式）
         let d = refresh_fail_detail(None, "<html>\r\n  <body>Blocked\r\n</body>\n</html>").unwrap();
         assert_eq!(d, "<html> <body>Blocked </body> </html>");

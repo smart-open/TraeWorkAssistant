@@ -308,6 +308,15 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
             || key.contains("password")
             || key.contains("passwd")
             || key.contains("bearer")
+            // 审查修复（docker sec 批）：谓词面补缺口——authorization/session/cookie/
+            // sid_guard/ttwid/accesskey 等凭证形态键名此前原样落日志
+            || key.contains("auth")
+            || key.contains("credential")
+            || key.contains("session")
+            || key.contains("cookie")
+            || key.contains("sid_guard")
+            || key.contains("ttwid")
+            || key.starts_with("accesskey")
             || key.contains("api_key")
             || key.contains("apikey")
             || key.ends_with("key")
@@ -355,12 +364,34 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
                 // 长 opaque 串（base64 access token 等）；URL 查询参数被掩属
                 // 可接受代价（URL 路径含标点 `:/` 会拆成短 run 不受影响）
                 Some("<token>".to_string())
-            } else if prev_token_key && run.len() >= 16 {
+            } else if run.starts_with("sk-") && run.len() >= 16 {
+                // 审查修复（docker sec 批）：sk- 裸串（OpenAI 风格密钥）即使不满足
+                // 64 字符 opaque 下限也掩码（sk- + 40+ 字符 run 常见形态）
+                Some("<token>".to_string())
+            } else if prev_token_key
+                && (run.chars().any(|c| c.is_ascii_digit()) || run.len() >= 16)
+                && !(run.chars().all(|c| c.is_ascii_digit()) && run.len() <= 6)
+            {
+                // 审查修复（docker sec 批）：取消 16 字符绝对下限——真实短 token
+                // 几乎必含数字（shorttok123 等），含数字即掩；纯字母 ≥16 的长
+                // opaque 词也掩。纯字母短 run（revoked/rotated/is/not 等自然
+                // 语言词）透传：保护 refresh_fail_hint（"token is not active"
+                // 会话分类）与 is_revoked_detail（invalid_grant+revoked 换源
+                // 自愈判定）的关键词语义不被掩码破坏；纯数字 ≤6 位豁免
+                //（total_tokens: 4096 等用量字段保真，
+                // access_token: 1234567890123456 含数字掩码）
                 Some("<token>".to_string())
             } else {
                 None
             };
-            prev_token_key = masked.is_none() && is_sensitive_key(&lc);
+            // 武装态重置加特判（docker sec 批 s7 实证）："authorization":"Basic
+            // <凭证>" 中 scheme 词 basic/bearer 是非掩码短 run，按原逻辑会重置
+            // 武装态，紧随的凭证 run 漏掩——scheme 词保持武装态不变
+            prev_token_key = if lc == "basic" || lc == "bearer" {
+                prev_token_key
+            } else {
+                masked.is_none() && is_sensitive_key(&lc)
+            };
             out.push_str(&masked.unwrap_or(run));
             last_ws = false;
         } else {
@@ -561,6 +592,56 @@ mod tests {
         );
         assert!(keep.contains("gateway.qoder.com.cn/algo/api/v2/model/list"));
         assert!(keep.contains("Signature invalid"));
+    }
+
+    /// docker sec 批回归：authorization Basic / sessionid / accessKeyId /
+    /// 裸 sk- / 短 token 掩码与用量数字豁免
+    #[test]
+    fn sanitize_upstream_body_masks_credential_key_forms() {
+        // s7："authorization":"Basic <凭证>"——scheme 词 basic 不重置武装态
+        //（紧随的凭证 run 掩码），凭证不落日志
+        let s7 = sanitize_upstream_body_for_log(
+            r#""authorization":"Basic AbCdEf1234567890123456""#,
+        );
+        assert!(
+            s7.contains("<token>") && !s7.contains("AbCdEf1234567890123456"),
+            "Basic 凭证须掩码: {s7}"
+        );
+        // s8：sessionid 键名
+        let s8 = sanitize_upstream_body_for_log(r#""sessionid":"opaque-session-value-123""#);
+        assert!(
+            s8.contains("<token>") && !s8.contains("opaque-session-value-123"),
+            "sessionid 值须掩码: {s8}"
+        );
+        // s9：accessKeyId 前缀键名
+        let s9 = sanitize_upstream_body_for_log(r#""accessKeyId":"AKIDEXAMPLE123456""#);
+        assert!(
+            s9.contains("<token>") && !s9.contains("AKIDEXAMPLE123456"),
+            "accessKeyId 值须掩码: {s9}"
+        );
+        // s10：裸 sk- 串（无键名跟随）也掩码
+        let s10 = sanitize_upstream_body_for_log("got sk-AbCdEf1234567890123 in response");
+        assert!(
+            s10.contains("<token>") && !s10.contains("sk-AbCdEf1234567890123"),
+            "裸 sk- 串须掩码: {s10}"
+        );
+        // 短 token（<16 字符）键后跟随串掩码——含数字即掩（原 16 字符下限漏掩）
+        let s11 = sanitize_upstream_body_for_log(r#""token":"shorttok123""#);
+        assert!(s11.contains("<token>") && !s11.contains("shorttok123"), "{s11}");
+        // 纯数字 ≤6 位豁免：用量字段保真
+        let s12 = sanitize_upstream_body_for_log(r#""total_tokens": 4096"#);
+        assert!(s12.contains("4096"), "用量数字须保真: {s12}");
+        // 审查复核（2026-12-25）：纯字母短 run 透传——保护 refresh_fail_hint
+        //（"token is not active" 会话分类）与 is_revoked_detail（invalid_grant
+        // + revoked 换源自愈判定）的关键词不被掩码破坏；含数字 run 仍掩
+        let s13 = sanitize_upstream_body_for_log(
+            r#"{"error":"invalid_grant","error_description":"token is not active (revoked)"}"#,
+        );
+        assert!(s13.contains("invalid_grant"), "{s13}");
+        assert!(s13.contains("revoked") && s13.contains("is not active"), "{s13}");
+        // 纯字母 ≥16 的长 opaque 串仍掩（不对自然语言误放行长串）
+        let s14 = sanitize_upstream_body_for_log(r#""token":"AbCdEfGhIjKlMnOp""#);
+        assert!(s14.contains("<token>") && !s14.contains("AbCdEfGhIjKlMnOp"), "{s14}");
     }
 
     /// 净化的单行化与截断：控制字符剔除、空白压缩、超长截断带原始长度标记

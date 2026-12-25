@@ -173,6 +173,11 @@ pub struct Session {
     /// meta.json → 此值 → 槽名——槽名 wb-<hash> 是池 id ≠ uuid 体系真实 uid，
     /// 无此暂存时 meta 写失败场景三信号确认恒不命中、每次切换空转 30 秒
     pub bootstrap_uid: Option<String>,
+    /// 画像漂移探针（issue #310 观测项，2026-12-25）：stop 阶段发现「疑似客户端
+    /// 进程但映像名不在任何档案白名单」时的名字+路径快照——客户端新版可能改名
+    /// 主进程（5.13.2 的 WorkBuddy-app.exe 即此形态），未关掉的旧实例会覆盖恢复
+    /// 内容。由 proc::stop_app 写入，authfile 切换超时/回退文案追加归因提示
+    pub stop_drift_procs: Vec<String>,
 }
 
 impl Session {
@@ -201,6 +206,7 @@ impl Session {
             expected_current_uid: args.expected_current_uid.clone(),
             bootstrap_done: false,
             bootstrap_uid: None,
+            stop_drift_procs: Vec::new(),
         }
     }
 }
@@ -1294,12 +1300,13 @@ fn switch_flow(
     //（switcher.log 实测 4/4 超时）；Reverted = live 身份被客户端回退到旧账号（信号④），
     // 同样如实告知
     if sess.prof.layout == Layout::Authfile {
+        let drift_hint = drift_hint(sess);
         match authfile::confirm_switch(sess, uid, sink, launched_at) {
             authfile::VerifyResult::Timeout => {
                 return done(
                     sink,
                     &format!(
-                        "已切换至账号 {uid}（警告：30 秒内未确认登录身份，请打开客户端核实；若客户端未登录，请重新登录后「保存当前登录态」）"
+                        "已切换至账号 {uid}（警告：30 秒内未确认登录身份，请打开客户端核实；若客户端未登录，请重新登录后「保存当前登录态」）{drift_hint}"
                     ),
                 );
             }
@@ -1307,7 +1314,7 @@ fn switch_flow(
                 return done(
                     sink,
                     &format!(
-                        "已切换至账号 {uid}（警告：客户端实际登录身份已回退到其他账号，本次切换可能未生效，请打开客户端核实；若未登录，请重新切换或在客户端登录后「保存当前登录态」）"
+                        "已切换至账号 {uid}（警告：客户端实际登录身份已回退到其他账号，本次切换可能未生效，请打开客户端核实；若未登录，请重新切换或在客户端登录后「保存当前登录态」）{drift_hint}"
                     ),
                 );
             }
@@ -1340,6 +1347,23 @@ fn switch_flow(
         }
     }
     done(sink, &format!("已切换至账号 {uid}"))
+}
+
+/// 画像漂移归因提示（proc::stop_app 探针命中时非空）：追加到 authfile 切换
+/// 超时/回退的 done 文案——「恢复被运行中的未识别旧实例覆盖」是 #310 实测的
+/// 超时根因，与「凭证失效」「结构漂移」的处置路径完全不同，必须在报错瞬间
+/// 给出指向性归因，而不是等用户复现后人工对日志。
+fn drift_hint(sess: &Session) -> String {
+    if sess.stop_drift_procs.is_empty() {
+        return String::new();
+    }
+    // 【漂移告警：…】定界（而非全角括号）——进程列表自身含全角括号路径，且前端
+    // store.ts onSwitchDone 会按此标记把提示透出到 toast（其余文案被前端改写丢弃）
+    format!(
+        "【漂移告警：关闭阶段发现未入进程画像的疑似客户端进程 {}——旧实例未被关闭会覆盖恢复的登录态，\
+         本次未生效很可能由此所致，请携带 switcher.log 反馈】",
+        sess.stop_drift_procs.join("、")
+    )
 }
 
 /// KeepAlive（PS 1514-1528）：运行中跳过；否则启动 → 8s 联网刷新 → 优雅关闭。

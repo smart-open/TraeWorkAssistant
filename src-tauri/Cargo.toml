@@ -1,6 +1,6 @@
 [package]
 name = "ai-work-assistant"
-version = "3.9.15"
+version = "3.9.16"
 description = "AI Work 助手 - 多账号签到与管理桌面端"
 edition = "2021"
 # issue #288：tauri 2.12.7（tao 0.37.3）要求 MSRV 1.90，rust-version 随之抬升
