@@ -2589,6 +2589,37 @@ pub(crate) fn run_wb_aggregate_inner(
                             tried = new_tried;
                             continue;
                         }
+                        // PR #309 复审补齐：429 账号×模型冷却兜底（对齐 run_wb_stream
+                        // 流式路径）——账号级仍有可选、但全被该模型冷却挡掉时返回 429
+                        // + 正确剩余秒，而非误导性 no_healthy_account（积分耗尽/禁用
+                        // 仍走下方 503 收尾，healthy_total == 0 时自然跳过）。
+                        if state.route_pool().selectable_stats_in(None, false).0 > 0 {
+                            if let Some(rem) = state
+                                .route_pool()
+                                .model_cooldown_remaining_max_in(model, allowed_set.as_ref())
+                            {
+                                // 429 是终局：记账在此落（503 收尾与 Sse 移交的记账后置
+                                // 在下方，移交成功由接收池记账）——只能命中一处
+                                state.record_usage_bucket(state.usage_bucket(), &model, "none", key_id, false, stream,
+                                    start_ts.elapsed().as_millis() as u64, 0, 0);
+                                let msg = format!("model {model} cooling down, retry after {rem}s");
+                                state.logger.log_request(
+                                    state.pool_label(), "POST", "/v2/chat/completions", model, stream, 429, "none",
+                                    start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg),
+                                );
+                                return match sink {
+                                    AggregateSink::Sse { tx, proto, .. } => {
+                                        send_pseudo_exhaust_frame(&tx, proto, "model_cooldown", &msg);
+                                        Ok(AggregateOutcome::SseSent)
+                                    }
+                                    // Json 出口：模型冷却 429 是网关主动终局（非上游账号
+                                    // 级 429 透传），不落入下方「401/403/429 维持 503」
+                                    // 既有决策——用独立前缀标记剩余秒，wb_aggregate_chat
+                                    // 据此返回 429 + Retry-After（parse_model_cooldown_err）
+                                    AggregateSink::Json => Err(format!("model_cooldown {rem}: {msg}")),
+                                };
+                            }
+                        }
                         // 审查 P2：轮换耗尽收尾对齐 routes.rs——空完成主导 → 指纹拦截语义
                         let (healthy_total, _) = state.route_pool().selectable_stats_in(None, false);
                         let (hard_credit_cnt, _) = state.route_pool().hard_credit_stats();
@@ -2628,7 +2659,7 @@ pub(crate) fn run_wb_aggregate_inner(
                             }
                             state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, stream,
                                 start_ts.elapsed().as_millis() as u64, 0, 0);
-                            send_pseudo_exhaust_frame(&tx, proto, &exhaust_msg);
+                            send_pseudo_exhaust_frame(&tx, proto, "no_healthy_account", &exhaust_msg);
                             return Ok(AggregateOutcome::SseSent);
                         }
                         state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, stream,
@@ -2863,7 +2894,7 @@ pub(crate) fn run_wb_aggregate_inner(
                                     // Err——否则客户端只收到 keep-alive 后连接静默关闭
                                     //（Json sink 由 wb_aggregate_chat 外层映射 HTTP 错误，跳过）
                                     if let AggregateSink::Sse { tx, proto, .. } = &sink {
-                                        send_pseudo_exhaust_frame(tx, *proto, &fatal_msg);
+                                        send_pseudo_exhaust_frame(tx, *proto, "no_healthy_account", &fatal_msg);
                                     }
                                     return Err(fatal_msg);
                                 }
@@ -3018,7 +3049,7 @@ pub(crate) fn run_wb_aggregate_inner(
                                 // Sse sink Fatal 收尾（伪流式静默断流修复，口径同 11128
                                 // Fatal 分支）：发 proto 错误帧防客户端静默断流
                                 if let AggregateSink::Sse { tx, proto, .. } = &sink {
-                                    send_pseudo_exhaust_frame(tx, *proto, &fatal_msg);
+                                    send_pseudo_exhaust_frame(tx, *proto, "no_healthy_account", &fatal_msg);
                                 }
                                 return Err(fatal_msg);
                             }
@@ -3092,6 +3123,26 @@ pub async fn wb_aggregate_chat(
         // Json sink 恒走 Completion（SseSent 仅 Sse sink 产生；Json 出口合成由 S5 接线）
         Ok(Ok(AggregateOutcome::SseSent)) => internal_error_response(),
         Ok(Err(msg)) => {
+            // PR #309 复审补齐：模型冷却 429 兜底（聚合内核 Json 出口标记）——
+            // 模型冷却 429 是网关主动终局（对齐 #289 流式/跨池口径），非上游账号级
+            // 429 透传，不落入下方「401/403/429 维持 503」决策：返回 429 + Retry-After。
+            if let Some((rem, detail)) = parse_model_cooldown_err(&msg) {
+                let body = match proto {
+                    Protocol::Anthropic => json!({
+                        "type": "error",
+                        "error": {"type": "rate_limit_error", "message": detail},
+                    }),
+                    _ => json!({
+                        "error": {"message": detail, "type": "api_error", "code": "model_cooldown"},
+                    }),
+                };
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("retry-after", rem.to_string())
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap_or_else(|_| internal_error_response());
+            }
             // 审查修复：Fatal 错误透传上游状态码（对齐 SOLO 聚合路径 AggregateFail::Upstream）。
             // 上游 400/404/413 等请求级错误此前被统一降级 503 no_healthy_account，
             // 严格客户端（Codex/Claude Code）会按「可重试临时故障」无意义重试；
@@ -3117,6 +3168,17 @@ pub async fn wb_aggregate_chat(
             &format!("task join error: {}", e),
         ),
     }
+}
+
+/// 模型冷却 429 标记解析（PR #309 复审补齐）：聚合内核 Json 出口以
+/// `model_cooldown {rem}: {detail}` 前缀标记模型冷却终局，wb_aggregate_chat
+/// 据此返回 429 + Retry-After（rem = 池内该模型最大剩余冷却秒）。其余错误
+/// 消息返回 None，维持「upstream NNN」透传 / 503 降级既有口径。
+fn parse_model_cooldown_err(msg: &str) -> Option<(i64, &str)> {
+    let rest = msg.strip_prefix("model_cooldown ")?;
+    let (rem, detail) = rest.split_once(':')?;
+    let rem = rem.trim().parse::<i64>().ok()?;
+    Some((rem, detail.trim_start()))
 }
 
 // ==================== 伪流式 SSE 帧合成（issue #213 §4.4） ====================
@@ -3183,10 +3245,14 @@ fn send_raw(tx: &SseTx, frame: &str) -> bool {
 /// 伪流式耗尽收尾错误帧（issue #213 S5）：本池轮换耗尽且无 fallback 或移交
 /// 失败时，按客户端协议发各自错误帧（文案/帧形态/归因对齐 wb_stream_chat
 /// 耗尽收尾既有口径：Anthropic 收 event: error、Responses 收 response.failed、
-/// OpenAI 系 data: 错误帧 + [DONE]）
+/// OpenAI 系 data: 错误帧 + [DONE]）。
+/// `code`：错误码字段（OpenAI 系 error.code / Responses error.code）——常规耗尽
+/// 传 "no_healthy_account"，模型冷却 429 兜底传 "model_cooldown"（Anthropic 帧
+/// 无 code 字段，忽略）
 fn send_pseudo_exhaust_frame(
     tx: &SseTx,
     proto: Protocol,
+    code: &str,
     exhaust_msg: &str,
 ) {
     match proto {
@@ -3200,14 +3266,14 @@ fn send_pseudo_exhaust_frame(
                 "object": "response",
                 "status": "failed",
                 "output": [],
-                "error": {"code": "no_healthy_account", "message": exhaust_msg},
+                "error": {"code": code, "message": exhaust_msg},
             });
             let body = json!({"type": "response.failed", "response": resp});
             let _ = send_raw(tx, &format!("event: response.failed\ndata: {body}\n\n"));
         }
         _ => {
             let err_body = json!({
-                "error": {"message": exhaust_msg, "type": "api_error", "code": "no_healthy_account"}
+                "error": {"message": exhaust_msg, "type": "api_error", "code": code}
             });
             let _ = send_raw(tx, &format!("data: {err_body}\n\n"));
             let _ = send_raw(tx, "data: [DONE]\n\n");
@@ -5164,9 +5230,9 @@ mod tests {
         synth_anthropic(&tx, &completion, "c", "m");
         synth_responses(&tx, &completion, "c", "m", &HashSet::new());
         synth_openai_text(&tx, &completion, "c", "m");
-        send_pseudo_exhaust_frame(&tx, Protocol::OpenAi, "耗尽");
-        send_pseudo_exhaust_frame(&tx, Protocol::Anthropic, "耗尽");
-        send_pseudo_exhaust_frame(&tx, Protocol::Responses, "耗尽");
+        send_pseudo_exhaust_frame(&tx, Protocol::OpenAi, "no_healthy_account", "耗尽");
+        send_pseudo_exhaust_frame(&tx, Protocol::Anthropic, "no_healthy_account", "耗尽");
+        send_pseudo_exhaust_frame(&tx, Protocol::Responses, "no_healthy_account", "耗尽");
     }
 
     /// 伪流式耗尽收尾错误帧（S5）：各协议帧形态对齐 wb_stream_chat 耗尽口径
@@ -5174,7 +5240,7 @@ mod tests {
     fn pseudo_exhaust_frame_per_proto() {
         // OpenAi：data 错误帧 + [DONE]
         let frames = collect_frames(move |tx| {
-            send_pseudo_exhaust_frame(tx, Protocol::OpenAi, "池内无可用账号");
+            send_pseudo_exhaust_frame(tx, Protocol::OpenAi, "no_healthy_account", "池内无可用账号");
         });
         assert_eq!(frames.len(), 2);
         let err = data_payload(&frames[0]).unwrap();
@@ -5184,14 +5250,14 @@ mod tests {
 
         // OpenAiText：同 OpenAi 帧形态（data 错误帧 + [DONE]）
         let frames = collect_frames(move |tx| {
-            send_pseudo_exhaust_frame(tx, Protocol::OpenAiText, "池内无可用账号");
+            send_pseudo_exhaust_frame(tx, Protocol::OpenAiText, "no_healthy_account", "池内无可用账号");
         });
         assert_eq!(frames.len(), 2);
         assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
 
         // Anthropic：event: error 帧（message 为耗尽文案）
         let frames = collect_frames(move |tx| {
-            send_pseudo_exhaust_frame(tx, Protocol::Anthropic, "池内无可用账号");
+            send_pseudo_exhaust_frame(tx, Protocol::Anthropic, "no_healthy_account", "池内无可用账号");
         });
         assert_eq!(frames.len(), 1);
         assert!(frames[0].starts_with("event: error\ndata: "));
@@ -5202,7 +5268,7 @@ mod tests {
 
         // Responses：event: response.failed 帧（error.code = no_healthy_account）
         let frames = collect_frames(move |tx| {
-            send_pseudo_exhaust_frame(tx, Protocol::Responses, "池内无可用账号");
+            send_pseudo_exhaust_frame(tx, Protocol::Responses, "no_healthy_account", "池内无可用账号");
         });
         assert_eq!(frames.len(), 1);
         assert!(frames[0].starts_with("event: response.failed\ndata: "));
@@ -5210,6 +5276,50 @@ mod tests {
         assert_eq!(body["type"], json!("response.failed"));
         assert_eq!(body["response"]["status"], json!("failed"));
         assert_eq!(body["response"]["error"]["code"], json!("no_healthy_account"));
+    }
+
+    /// PR #309 复审补齐：model_cooldown 码透传（OpenAI 系 data 帧 / Responses
+    /// response.failed 帧的 error.code 字段均须携带传入 code）
+    #[test]
+    fn pseudo_exhaust_frame_model_cooldown_code() {
+        // OpenAi：error.code = model_cooldown
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::OpenAi, "model_cooldown", "model gpt-x cooling down, retry after 90s");
+        });
+        assert_eq!(frames.len(), 2);
+        let err = data_payload(&frames[0]).unwrap();
+        assert_eq!(err["error"]["code"], json!("model_cooldown"));
+        assert_eq!(frames.last().unwrap(), "data: [DONE]\n\n");
+
+        // Responses：response.error.code = model_cooldown
+        let frames = collect_frames(move |tx| {
+            send_pseudo_exhaust_frame(tx, Protocol::Responses, "model_cooldown", "cooling");
+        });
+        assert_eq!(frames.len(), 1);
+        let body: Value = serde_json::from_str(frames[0].split("\ndata: ").nth(1).unwrap().trim_end()).unwrap();
+        assert_eq!(body["response"]["error"]["code"], json!("model_cooldown"));
+    }
+
+    /// PR #309 复审补齐：模型冷却 429 标记解析——合法前缀、缺前缀、坏数字、
+    /// 缺冒号、前后空白均按约定解析/拒绝
+    #[test]
+    fn parse_model_cooldown_err_boundaries() {
+        let (rem, detail) =
+            parse_model_cooldown_err("model_cooldown 90: model gpt-x cooling down, retry after 90s")
+                .expect("合法标记须解析");
+        assert_eq!(rem, 90);
+        assert_eq!(detail, "model gpt-x cooling down, retry after 90s");
+
+        // 前后空白容忍
+        assert_eq!(
+            parse_model_cooldown_err("model_cooldown  7 : msg").map(|(r, _)| r),
+            Some(7)
+        );
+        // 非本类错误（Fatal/upstream/耗尽）不误吞
+        assert!(parse_model_cooldown_err("upstream 500 error: boom").is_none());
+        assert!(parse_model_cooldown_err("池内无可用账号").is_none());
+        assert!(parse_model_cooldown_err("model_cooldown notanumber: msg").is_none());
+        assert!(parse_model_cooldown_err("model_cooldown 90").is_none());
     }
 
     /// 预算耗尽判定（issue #213 阶段2）：budget=0 旧行为恒耗尽；rounds 达 budget 耗尽
