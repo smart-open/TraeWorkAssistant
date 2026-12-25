@@ -303,6 +303,25 @@ fn probe_exe_candidates() -> Vec<PathBuf> {
             }
         }
     }
+    // 审查修复：AI 端 5.12.5 起主进程同源改名 WorkBuddyAI-app.exe（versions\<版本>\
+    // 布局，profile.rs 同口径）——只枚举 CN 端会漏扫 AI 端新布局装机，只剩注册表
+    // 回退兜底；共享目录 Programs\WorkBuddy\versions 为并存实测防御性兜底
+    //（与 exe_candidates 口径对齐）。同族双名并存，keyId 匹配自会筛出正确者
+    for versions_dir in [
+        programs.join("WorkBuddyAI").join("versions"),
+        programs.join("WorkBuddy").join("versions"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&versions_dir) {
+            for v in entries.flatten() {
+                for exe_name in ["WorkBuddyAI-app.exe", "WorkBuddy-app.exe"] {
+                    let exe = v.path().join(exe_name);
+                    if exe.is_file() && !cands.contains(&exe) {
+                        cands.push(exe);
+                    }
+                }
+            }
+        }
+    }
     for p in registry_family_exes() {
         if !cands.contains(&p) {
             cands.push(p);

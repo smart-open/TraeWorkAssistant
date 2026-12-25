@@ -3093,11 +3093,26 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                 .model_cooldown_remaining_max_in(&model, trae_allowed.as_ref())
             {
                 let msg = format!("model {model} cooling down, retry after {rem}s");
-                state.record_usage(false, &model, "none", &key_id, false, true, duration_ms, 0, 0);
+                // 请求行先落（M-2 口径：移交成功同样留行 = 本池尝试记录）
                 state.logger.log_request(
                     "trae", "POST", proto.log_path(), &model, stream,
                     429, "none", duration_ms, &key_name, "", Some(&msg),
                 );
+                // 指纹短记忆口径维持（对齐 503 收尾每轮调用）：模型冷却耗尽非指纹拦截
+                super::wb_payload::mark_channel_fp_block("trae", false);
+                // 审查修复（PR #309 双审 Medium）：429 终局前先试跨池移交——双源模型
+                // 本池全冷却时由健康 fallback 池立即接管，不因 429 提前终局损失可用性；
+                // 移交失败/无链才 429 终局（A-1 口径：记账后置到移交失败之后，防双记账）
+                if !fallback.is_empty() && !tx.is_closed() {
+                    let ok = super::cross_pool::continue_stream_on_next_pool(
+                        &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, &tx,
+                        guard, &std::collections::HashSet::new(), start_ts,
+                    );
+                    if ok {
+                        return;
+                    }
+                }
+                state.record_usage(false, &model, "none", &key_id, false, true, duration_ms, 0, 0);
                 send_stream_error(&tx, proto, 429, &msg);
                 return;
             }
@@ -3243,6 +3258,22 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
             Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", "cross-pool transfer state leak"),
         },
         Err(AggregateFail::Upstream(status, msg)) => {
+            // 审查修复：账号×模型冷却 429 兜底终局改回 429 + model_cooldown 码 +
+            // Retry-After 头（对齐 wb_route Json 出口口径），标准客户端可退避重试；
+            // 其余 Fatal 维持上游错误体透传
+            if status == 429 {
+                if let Some(rem) = parse_model_cooldown_msg(&msg) {
+                    let resp = match proto {
+                        // Anthropic 429 惯例 rate_limit_error（Claude Code 按该 type
+                        // 退避）——对齐 wb_route Json 出口口径（审查修复 L）
+                        Protocol::Anthropic => {
+                            anthropic_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", &msg)
+                        }
+                        _ => openai_error(StatusCode::TOO_MANY_REQUESTS, "model_cooldown", &msg),
+                    };
+                    return attach_retry_after(resp, rem);
+                }
+            }
             // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
             //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
             let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -3867,11 +3898,39 @@ async fn run_trae_aggregate_inner(
                 .model_cooldown_remaining_max_in(&model, trae_allowed.as_ref())
             {
                 let msg = format!("model {model} cooling down, retry after {rem}s");
-                state.record_usage(false, &model, "none", &key_id, false, stream, duration_ms, 0, 0);
+                // 请求行先落（M-2 口径：移交成功同样留行 = 本池尝试记录）
                 state.logger.log_request(
                     "trae", "POST", proto.log_path(), &model, stream,
                     429, "none", duration_ms, &key_name, "", Some(&msg),
                 );
+                // 指纹短记忆口径维持（对齐 503 收尾每轮调用）：模型冷却耗尽非指纹拦截
+                super::wb_payload::mark_channel_fp_block("trae", false);
+                // 审查修复（PR #309 双审 Medium）：429 终局前先试跨池移交（仅 Sse
+                // 出口可移交，Json 出口恒空链）——移交失败/无链才 429 终局
+                //（A-1 口径：记账后置到移交失败之后，防双记账）
+                if !fallback.is_empty() {
+                    if let TraeAggregateSink::Sse { tx } = &sink {
+                        if !tx.is_closed() {
+                            let chat_id = match proto {
+                                Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
+                                Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
+                                Protocol::Anthropic => format!("msg_{}", now_ts()),
+                                Protocol::Responses => format!("resp_{}", now_ts()),
+                            };
+                            let ok = super::cross_pool::continue_stream_on_next_pool(
+                                &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, tx,
+                                guard, &std::collections::HashSet::new(), start_ts,
+                            );
+                            if ok {
+                                return Err(AggregateFail::Transferred);
+                            }
+                        }
+                    }
+                }
+                state.record_usage(false, &model, "none", &key_id, false, stream, duration_ms, 0, 0);
+                if let TraeAggregateSink::Sse { tx } = &sink {
+                    send_trae_pseudo_error_frame(&tx, proto, 429, &msg);
+                }
                 return Err(AggregateFail::Upstream(429, msg));
             }
         }
@@ -3983,6 +4042,17 @@ async fn run_trae_aggregate_inner(
             format!("task join error: {}", join_err),
         )),
     }
+}
+
+/// 账号×模型冷却 429 兜底消息解析（`model {model} cooling down, retry after {rem}s`）：
+/// 聚合 Json 出口据此改回 429 + `model_cooldown` 码 + `Retry-After` 头（对齐
+/// wb_route parse_model_cooldown_err 口径）。其余消息返回 None 维持 upstream 透传。
+fn parse_model_cooldown_msg(msg: &str) -> Option<u64> {
+    let rest = msg
+        .strip_prefix("model ")?
+        .split_once(" cooling down, retry after ")?
+        .1;
+    rest.strip_suffix('s')?.trim().parse::<u64>().ok()
 }
 
 /// 伪流式 Fatal 错误帧（issue #241）：按客户端协议发错误帧收尾，防 HTTP 200
@@ -4904,6 +4974,32 @@ fn safe_slice(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== Trae 聚合 429 冷却兜底 Json 出口（审查修复） ====================
+
+    /// parse_model_cooldown_msg：标准兜底消息、缺后缀/坏数字/非本类错误不误吞
+    #[test]
+    fn parse_model_cooldown_msg_boundaries() {
+        assert_eq!(
+            parse_model_cooldown_msg("model glm-5.3 cooling down, retry after 42s"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_model_cooldown_msg("model k2 cooling down, retry after 3600s"),
+            Some(3600)
+        );
+        // 非 429 兜底文案（Fatal 透传体）：不误吞
+        assert_eq!(parse_model_cooldown_msg("upstream 500 error: boom"), None);
+        // 秒数缺失/非数字：不误吞
+        assert_eq!(
+            parse_model_cooldown_msg("model glm-5.3 cooling down, retry after "),
+            None
+        );
+        assert_eq!(
+            parse_model_cooldown_msg("model glm-5.3 cooling down, retry after XXs"),
+            None
+        );
+    }
 
     // ==================== Trae 模型多模态门控（审查修复 C） ====================
 

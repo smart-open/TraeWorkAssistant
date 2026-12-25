@@ -88,8 +88,9 @@ pub fn is_retry_later_error(body: &str) -> bool {
 
 /// `"code": <code>` 宽松匹配：容忍键/冒号/值之间的序列化空白差异
 /// （Go encoding/json 紧凑无空格，但报文可能经中间层重序列化）；
-/// 值须带数字边界（`111280`/`111289` 不误撞），键名引号边界天然排除
-/// `some_code` 等字段名
+/// 数字值须带数字边界（`111280`/`111289` 不误撞），键名引号边界天然排除
+/// `some_code` 等字段名；字符串值形态（`"code":"11128"`，含冒号后带空格的
+/// 重序列化形态）以闭引号边界精确匹配（审查修复：此前仅无空格紧凑形态命中）
 pub(crate) fn contains_code_value(body: &str, code: &str) -> bool {
     const KEY: &str = "\"code\"";
     let mut rest = body;
@@ -100,6 +101,14 @@ pub(crate) fn contains_code_value(body: &str, code: &str) -> bool {
             if let Some(tail) = after_colon.strip_prefix(code) {
                 if !tail.starts_with(|c: char| c.is_ascii_digit()) {
                     return true;
+                }
+            }
+            // 字符串值形态："code": "<code>"——闭引号即数字边界（"111281" 不误撞）
+            if let Some(after_quote) = after_colon.strip_prefix('"') {
+                if let Some(tail) = after_quote.strip_prefix(code) {
+                    if tail.starts_with('"') {
+                        return true;
+                    }
                 }
             }
         }
@@ -362,9 +371,15 @@ mod tests {
         assert!(is_illegal_channel_error(r#"{"error":{"code": 11128 }}"#));
         assert!(is_illegal_channel_error(r#"{"error" : {"code"
 : 11128}}"#));
+        // 字符串值形态（含冒号后带空格的重序列化形态）均命中（审查修复）
+        assert!(is_illegal_channel_error(r#"{"code":"11128"}"#));
+        assert!(is_illegal_channel_error(r#"{"code": "11128" }"#));
         // 数字边界：更长数字不误撞
         assert!(!is_illegal_channel_error(r#"{"code":111280}"#));
         assert!(!is_illegal_channel_error(r#"{"code":111289}"#));
+        // 字符串值数字边界：更长字符串数字/非闭合形态不误撞
+        assert!(!is_illegal_channel_error(r#"{"code":"111280"}"#));
+        assert!(!is_illegal_channel_error(r#"{"code":"111281"}"#));
         // 键名引号边界：some_code 等字段不误撞
         assert!(!is_illegal_channel_error(r#"{"some_code":11128}"#));
         // 关键词兜底仍有效

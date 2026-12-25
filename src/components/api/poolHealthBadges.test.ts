@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { fmtRemaining, fmtUntilLabel, healthBadgePlan } from './PoolHealthBadges';
+import { fmtModelName, fmtRemaining, fmtUntilLabel, healthBadgePlan } from './PoolHealthBadges';
 import type { PoolStatus } from '../../types';
 
 /** 本地时间 2026-11-02 12:00:00（避免断言绑死 UTC 偏移） */
@@ -129,5 +129,14 @@ describe('healthBadgePlan 展示优先级', () => {
     expect(fmtRemaining(42)).toBe('42s');
     expect(fmtRemaining(42 * 60)).toBe('42m');
     expect(fmtRemaining(14 * 3600 + 40 * 60)).toBe('14h40m');
+  });
+
+  it('fmtModelName：异常长模型名截断展示（全名保留在 hover title）', () => {
+    // 恰好 24 字符不截断
+    expect(fmtModelName('x'.repeat(24))).toBe('x'.repeat(24));
+    // 25 字符截断为 24 + 省略号
+    expect(fmtModelName('x'.repeat(25))).toBe(`${'x'.repeat(24)}…`);
+    // 正常短名原样
+    expect(fmtModelName('glm-5')).toBe('glm-5');
   });
 });

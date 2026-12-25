@@ -1771,14 +1771,27 @@ pub(crate) fn run_wb_stream(
                             .route_pool()
                             .model_cooldown_remaining_max_in(model, allowed_set.as_ref())
                         {
-                            // 429 是终局：记账在此落（503 收尾与跨池移交的记账后置在下方，
-                            // 移交成功由接收池记账）——三处只能命中一处
-                            state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, true, duration_ms, 0, 0);
                             let msg = format!("model {model} cooling down, retry after {rem}s");
+                            // 请求行先落（M-2 口径：移交成功同样留行 = 本池尝试记录）
                             state.logger.log_request(
                                 state.pool_label(), "POST", "/v2/chat/completions", &model, true, 429, "none",
                                 duration_ms, &key_name, "", Some(&msg),
                             );
+                            // 指纹短记忆口径维持（对齐 503 收尾每轮调用）：模型冷却耗尽非指纹拦截
+                            super::wb_payload::mark_channel_fp_block(state.pool_label(), false);
+                            // 审查修复（PR #309 双审 Medium）：429 终局前先试跨池移交——
+                            // 双源模型本池全冷却时由健康 fallback 池立即接管，不因 429
+                            // 提前终局损失可用性；移交失败/无链才 429 终局（A-1 口径：
+                            // 记账后置到移交失败之后，防双记账）
+                            if !fallback.is_empty() && !tx.is_closed() {
+                                if super::cross_pool::continue_stream_on_next_pool(
+                                    &state.state, state.pool_label(), fallback, body_vec, proto, key_id,
+                                    chat_id, tx, guard, encoded, start_ts,
+                                ) {
+                                    return;
+                                }
+                            }
+                            state.record_usage_bucket(state.usage_bucket(), &model, "none", &key_id, false, true, duration_ms, 0, 0);
                             send_stream_error_wb(tx, proto, 429, &msg);
                             return;
                         }
@@ -2598,15 +2611,31 @@ pub(crate) fn run_wb_aggregate_inner(
                                 .route_pool()
                                 .model_cooldown_remaining_max_in(model, allowed_set.as_ref())
                             {
-                                // 429 是终局：记账在此落（503 收尾与 Sse 移交的记账后置
-                                // 在下方，移交成功由接收池记账）——只能命中一处
-                                state.record_usage_bucket(state.usage_bucket(), &model, "none", key_id, false, stream,
-                                    start_ts.elapsed().as_millis() as u64, 0, 0);
                                 let msg = format!("model {model} cooling down, retry after {rem}s");
+                                // 请求行先落（M-2 口径：移交成功同样留行 = 本池尝试记录）
                                 state.logger.log_request(
                                     state.pool_label(), "POST", "/v2/chat/completions", model, stream, 429, "none",
                                     start_ts.elapsed().as_millis() as u64, &key_name, "", Some(&msg),
                                 );
+                                // 指纹短记忆口径维持（对齐 503 收尾每轮调用）：模型冷却耗尽非指纹拦截
+                                super::wb_payload::mark_channel_fp_block(state.pool_label(), false);
+                                // 审查修复（PR #309 双审 Medium）：429 终局前先试跨池移交
+                                //（仅 Sse 出口有链，Json 出口恒无移交）——移交失败/无链才
+                                // 429 终局（A-1 口径：记账后置到移交失败之后，防双记账）
+                                if !fallback.is_empty() {
+                                    if let AggregateSink::Sse { tx, proto, chat_id } = &sink {
+                                        if !tx.is_closed() {
+                                            if super::cross_pool::continue_stream_on_next_pool(
+                                                &state.state, state.pool_label(), &fallback, &body_vec, *proto,
+                                                key_id, chat_id, tx, guard, encoded, start_ts,
+                                            ) {
+                                                return Ok(AggregateOutcome::SseSent);
+                                            }
+                                        }
+                                    }
+                                }
+                                state.record_usage_bucket(state.usage_bucket(), &model, "none", key_id, false, stream,
+                                    start_ts.elapsed().as_millis() as u64, 0, 0);
                                 return match sink {
                                     AggregateSink::Sse { tx, proto, .. } => {
                                         send_pseudo_exhaust_frame(&tx, proto, "model_cooldown", &msg);

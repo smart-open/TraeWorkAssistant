@@ -743,6 +743,12 @@ pub fn account_delete(
     }
     crate::api_server::org_index::invalidate(&state.data_dir);
 
+    // 审查修复：账号×模型冷却孤儿行清理——未过期行最长 7 天才被过期回收，
+    // 纯数据卫生问题，失败不阻断删除（落日志可重试）
+    if let Err(e) = crate::store::docs::account_model_cooldowns_delete_account(&crate::store::db(&state.data_dir), &user_id) {
+        fs_utils::app_log(&state.data_dir, &format!("账号 {user_id} 账号×模型冷却行清理失败: {e}"));
+    }
+
     if delete_profile {
         // P0 防目录逃逸：user_id 直接拼进 profiles/ 路径并整目录删除，先做字符集白名单校验
         fs_utils::ensure_uid_safe(&user_id)?;
@@ -1785,9 +1791,16 @@ pub fn credits_daily_list(state: State<AppState>) -> Vec<CreditsDailySnapshot> {
     file.snapshots
 }
 
-/// 手动清除指定账号的冷却状态
+/// 手动清除指定账号的冷却状态（账号级持久表 + 账号×模型级）。
+/// 审查口径说明：网关池内存的账号级软冷却（e.until/hard_until）无 per-uid
+/// 清理 API（仅全量 clear_cooldowns_detailed），此处不清——其 TTL 短（软冷却
+/// 默认 60s），到期自愈；模型级条目本命令全清
 #[tauri::command]
-pub fn cooldown_clear(state: State<AppState>, user_id: String) -> Result<(), String> {
+pub fn cooldown_clear(
+    state: State<AppState>,
+    runtime: State<'_, std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>,
+    user_id: String,
+) -> Result<(), String> {
     // C8（审查）：写库前持 ACCOUNT_COOLDOWNS_LOCK（叶子锁），与签到写方
     //（save_cooldown）互斥，防整表读改写互相覆盖
     let _g = crate::store::docs::ACCOUNT_COOLDOWNS_LOCK
@@ -1799,6 +1812,20 @@ pub fn cooldown_clear(state: State<AppState>, user_id: String) -> Result<(), Str
     if cd.cooldowns.remove(&user_id).is_some() {
         cd.updated_at = Some(fs_utils::now_iso());
         crate::store::docs::account_cooldowns_save(&crate::store::db(&state.data_dir), &cd)?;
+    }
+    drop(_g);
+    // 审查修复（PR #309 复审）：账号×模型冷却同步清理——此前只删账号级表，模型级
+    // 条目残留（徽标继续显示、该账号该模型最长 7 天内持续被跳过）。独立表按 uid
+    // 删行 + 运行中五池内存条目（clear_model_errors_for 内存+库一并删，幂等）
+    let store = crate::store::db(&state.data_dir);
+    crate::store::docs::account_model_cooldowns_delete_account(&store, &user_id)?;
+    let guard = runtime.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rt) = guard.as_ref() {
+        rt.shared.pool.clear_model_errors_for(&user_id);
+        rt.shared.wb_pool.clear_model_errors_for(&user_id);
+        rt.shared.buddy_ai_pool.clear_model_errors_for(&user_id);
+        rt.shared.qoder_pool.clear_model_errors_for(&user_id);
+        rt.shared.codearts_pool.clear_model_errors_for(&user_id);
     }
     Ok(())
 }
@@ -1826,18 +1853,6 @@ pub fn cooldown_clear_all(
             cd.updated_at = Some(fs_utils::now_iso());
             crate::store::docs::account_cooldowns_save(&crate::store::db(&state.data_dir), &cd)?;
         }
-        n
-    };
-
-    // 同时清除运行中 API 池的内存冷却状态
-    // 审查修复（2026-11-20，Medium）：原只清 Trae 池——#206 引入的账号×模型冷却
-    // 与 WB/BuddyAi 池账号级冷却、两池模型级冷却均不在覆盖面，用户点「清除冷却」
-    // 后 429 冷却的账号×模型对依然生效（只能等 TTL 最长 7 天或重启网关）
-    // 429 账号×模型冷却：独立表全清（不过滤池/账号——按钮语义就是全清）
-    let model_count = {
-        let store = crate::store::db(&state.data_dir);
-        let n = crate::store::docs::account_model_cooldowns_load(&store).len();
-        crate::store::docs::account_model_cooldowns_clear(&store)?;
         n
     };
 
@@ -1874,10 +1889,29 @@ pub fn cooldown_clear_all(
         }
     };
 
-    // 「条数」口径：账号级取文件/内存两份副本的较大者，模型级取内存/库两份副本的
-    // 较大者，再相加。两类记录各清一次，不能互相 max，也不能无条件相加——同一
-    // (uid, model) 在内存和独立表各存一份，直接相加会显示成清除了两条。
-    Ok(file_count.max(mem_account_entries) + mem_model_entries.max(model_count))
+    // 429 账号×模型冷却：独立表全清（不过滤池/账号——按钮语义就是全清）。
+    // 审查修复（双审 Medium）：清库后移到清内存之后——原顺序（先库后内存）在
+    // 两步之间并发 note_model_error 会重新落库、其内存条目随后被 map.clear()
+    // 清掉，重启后 restore 把用户明确清掉的冷却复活（最长 7 天）；先内存后库
+    // 则中间落库行会被随后的全清删掉，不再有复活窗口
+    let model_count = {
+        let store = crate::store::db(&state.data_dir);
+        // 审查修复（口径）：只计未过期行——load 返回全表含过期行（过期行由
+        // 启动 delete_expired / 5min sweep 回收），混入会高估「清除条数」
+        let now = crate::api_server::pool::now_ts();
+        let n = crate::store::docs::account_model_cooldowns_load(&store)
+            .iter()
+            .filter(|r| r.until > now)
+            .count();
+        crate::store::docs::account_model_cooldowns_clear(&store)?;
+        n
+    };
+
+    // 「条数」口径：账号级 = 签到持久表（account_cooldowns）与网关内存池账号级
+    // 冷却是两套独立数据（后者不落该表，见 PoolStatusBadge 文档），相加不重复；
+    // 模型级 = 网关池内条目与独立持久表是同一逻辑条目的两份副本，取较大者防
+    // 双计（两表内存行恒 ≤ 库行窗口）。两类再相加。
+    Ok(file_count + mem_account_entries + mem_model_entries.max(model_count))
 }
 
 /// 使用 refresh_token 刷新 JWT（ExchangeToken）

@@ -949,6 +949,8 @@ export interface AccountModelCooldown {
   until: number;
   kind?: string;
   remaining_s?: number;
+  /** 记账时刻（Unix 秒，后端恒写；仅契约完整性，前端未消费） */
+  set_at?: number;
 }
 
 /** WB 池逐账号诊断（issue #278 P0-2）：wb_pool_diagnose 命令返回项 */

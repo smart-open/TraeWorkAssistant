@@ -1930,6 +1930,9 @@ impl ApiPool {
     /// （冷却期选不到号 → 成功清冷却永不触发，平铺 12h 会跨过重置点）。
     pub fn note_model_error(&self, uid: &str, model: &str, kind: ErrKind, unfreeze: Option<i64>) {
         let now = now_ts();
+        // 审查护栏（L）：下限 now+1s 与账号级 note_error_until 的 now+60s 口径不同
+        // 为有意差异——模型级冷却窗口直接来自上游 Retry-After，上游明确给短窗口
+        // （如 5s）应如实尊重新；账号级 60s 下限是防解析异常把账号级冷却钉成秒级
         let until = match unfreeze {
             Some(u) => u.clamp(now + 1, now + 7 * 24 * 3600),
             None => {
@@ -1968,12 +1971,18 @@ impl ApiPool {
                 .map(|cd| cd.until)
                 .unwrap_or(0)
                 .max(until);
+            // 审查修复：窗口未变化（重复记账）时保留原 kind/set_at——「何时被限/
+            // 错误类别」展示面不被后续（可能更轻的）记账漂移
+            let (kind_str, set_at) = match inner.get(model) {
+                Some(cd) if cd.until == till => (cd.kind.clone(), cd.set_at),
+                _ => (kind.as_str().to_string(), now),
+            };
             inner.insert(
                 model.to_string(),
                 ModelCooldown {
                     until: till,
-                    kind: kind.as_str().to_string(),
-                    set_at: now,
+                    kind: kind_str.clone(),
+                    set_at,
                 },
             );
             // 落库必须用上面 max 后的 till（不是本次计算值）：否则「先长后短」的
@@ -1984,8 +1993,8 @@ impl ApiPool {
                     uid: uid.to_string(),
                     model: model.to_string(),
                     until: till,
-                    kind: kind.as_str().to_string(),
-                    set_at: now,
+                    kind: kind_str,
+                    set_at,
                 };
                 if let Err(e) =
                     crate::store::docs::account_model_cooldown_upsert(&crate::store::db(dir), &row)
@@ -2187,6 +2196,9 @@ impl ApiPool {
             // 不应把剩余秒数报给客户端（真实原因是 NoHealthy，不是 429）。
             .filter(|(_, e)| {
                 allowed.map_or(true, |a| a.contains(&e.uid))
+                    // 审查护栏（L）：skip_credit_filters 恒 false 与全部调用点真实口径
+                    // 一致；未来若接入积分豁免（skip=true）路径，此处归因会漏算豁免
+                    // 账号——届时需参数化本方法而不是静默改语义
                     && selectable(e, &tried, now, reserve, false)
             })
             .filter_map(|(uid, _)| map.get(uid)?.get(model)?.remaining(now))
@@ -2974,7 +2986,8 @@ pub fn next_0400(now: i64) -> i64 {
     target - 8 * 3600
 }
 
-fn now_ts() -> i64 {
+/// 当前 UTC 秒（pub(crate)：commands 侧冷却清理也按同一时钟口径过滤过期行）
+pub(crate) fn now_ts() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

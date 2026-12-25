@@ -263,7 +263,9 @@ fn app_profile(target_app: Option<&str>) -> AppProfile {
         "workbuddy" => AppProfile {
             display: "WorkBuddy",
             reg_patterns: &["WorkBuddy", "CodeBuddy"],
-            reg_exe_names: &["WorkBuddy.exe"],
+            // 审查修复：5.13.2 装机 DisplayIcon 可能指向 versions\<版本>\ 主进程，
+            // 注册表兜底发现须双名并存（与 proc_names/exe_candidates 口径对齐）
+            reg_exe_names: &["WorkBuddy.exe", "WorkBuddy-app.exe"],
             // issue #310（2026-12-25 实测 5.13.2）：新安装目录 WorkBuddyCN（stub
             // 启动器 + versions\<版本>\WorkBuddy-app.exe），候选补 stub 路径
             exe_candidates: &[
@@ -284,7 +286,9 @@ fn app_profile(target_app: Option<&str>) -> AppProfile {
         "workbuddy_ai" => AppProfile {
             display: "WorkBuddy AI",
             reg_patterns: &["WorkBuddyAI", "WorkBuddy AI"],
-            reg_exe_names: &["WorkBuddyAI.exe", "WorkBuddy AI.exe"],
+            // 审查修复：5.12.5 起装机 DisplayIcon 可能指向 versions\<版本>\ 主进程
+            //（WorkBuddyAI-app.exe），注册表兜底发现同口径补 -app 名（与 CN 端对齐）
+            reg_exe_names: &["WorkBuddyAI.exe", "WorkBuddy AI.exe", "WorkBuddyAI-app.exe"],
             exe_candidates: &[
                 "%LOCALAPPDATA%\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe",
                 "%LOCALAPPDATA%\\Programs\\WorkBuddyAI\\WorkBuddy AI.exe",

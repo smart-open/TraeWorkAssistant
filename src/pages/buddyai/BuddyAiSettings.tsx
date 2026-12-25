@@ -3,7 +3,7 @@ import { ListChecks, RefreshCw, Save, Search, SlidersHorizontal } from 'lucide-r
 import { Badge, Spinner } from '../../components/ui';
 import PageHeader from '../../components/PageHeader';
 import { api } from '../../lib/tauri';
-import { useAppStore } from '../../store';
+import { SETTINGS_SAVE_REJECTED_MSG, useAppStore } from '../../store';
 import type { AppLocate } from '../../types';
 
 /**
@@ -218,7 +218,10 @@ export default function BuddyAiSettings() {
       await refreshSettings();
       pushToast('success', 'BuddyAI 环境配置已保存');
     } catch (err) {
-      pushToast('error', `保存失败：${String(err).slice(0, 120)}`);
+      // F3 守卫拒绝已由 store toast（此处不重复弹同义错误，防双 toast——审查修复）
+      if (String(err) !== SETTINGS_SAVE_REJECTED_MSG) {
+        pushToast('error', `保存失败：${String(err).slice(0, 120)}`);
+      }
     } finally {
       setSaving(false);
     }

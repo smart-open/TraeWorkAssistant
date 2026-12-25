@@ -362,7 +362,7 @@ pub(crate) fn ide_exe_candidates(state: &AppState) -> Vec<PathBuf> {
         // 国际版形态：.qoder-versions\<ver>\Qoder CN.exe（版本化目录枚举，最多 4 个）
         // 审查修复（issue #276）：字符串排序 0.6.11 < 0.6.9 错序，改数字段降序
         if let Ok(entries) = std::fs::read_dir(base.join(".qoder-versions")) {
-            let mut vers: Vec<(Vec<(u64, String)>, PathBuf)> = entries
+            let mut vers: Vec<(Vec<(u64, u8, String)>, PathBuf)> = entries
                 .into_iter()
                 .flatten()
                 .map(|e| e.path())
@@ -444,7 +444,7 @@ pub(crate) fn work_exe_candidates(state: &AppState) -> Vec<PathBuf> {
         // 版本化目录枚举（审查修复 issue #276：字符串排序 0.6.11 < 0.6.9 错序，
         // 改数字段降序取最新 4 个）
         if let Ok(entries) = std::fs::read_dir(base.join(".qoder-versions")) {
-            let mut vers: Vec<(Vec<(u64, String)>, PathBuf)> = entries
+            let mut vers: Vec<(Vec<(u64, u8, String)>, PathBuf)> = entries
                 .into_iter()
                 .flatten()
                 .map(|e| e.path())

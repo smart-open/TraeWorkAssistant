@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Snowflake } from 'lucide-react';
 import { Badge } from '../../components/ui';
+import { fmtModelName } from '../../components/api/PoolHealthBadges';
 
 const COOLDOWN_LABELS: Record<string, string> = {
   PlanLimit: '套餐限额',
@@ -44,7 +45,7 @@ export function CooldownBadge({
   /** 覆盖默认 title（模型级冷却需要列出全部受限模型） */
   title?: string;
 }) {
-  const label = model ?? COOLDOWN_LABELS[type] ?? type;
+  const label = model ? fmtModelName(model) : (COOLDOWN_LABELS[type] ?? type);
   // SessionDead=JWT 吊销（永久）；AuthRejected=服务端拒绝认证（issue #128，永久，需重走 OAuth）
   const isPermanent = type === 'SessionDead' || type === 'AuthRejected';
   const guide =

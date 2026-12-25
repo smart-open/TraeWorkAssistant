@@ -133,15 +133,17 @@ fn cb_storage_dir(appdata: &str, candidates: &[&str]) -> PathBuf {
 
 /// 版本目录名排序键（issue #276 审查修复）：字符串排序会把 `0.6.11` 排在
 /// `0.6.9` 之后（'1'<'9'），降序枚举反而先启动旧版——必须按数字段比较。
-/// 每段取前导 ASCII 数字解析（`0.6.11-beta` → 11），解析失败回退 0，
-/// 非数字目录名恒排在数字段之后无影响（段间元组序）
-pub(crate) fn version_sort_key(dir_name: &str) -> Vec<(u64, String)> {
+/// 每段取前导 ASCII 数字解析（`0.6.11-beta` → 11），解析失败回退 0；
+/// 数字段标 1、非数字段标 0——非数字目录名此前与 0.x 版本同为 (0, seg) 首段
+/// 比较，"abc" > "0" 反而排最前占掉降序 take(4) 名额（复审修复）
+pub(crate) fn version_sort_key(dir_name: &str) -> Vec<(u64, u8, String)> {
     dir_name
         .trim_start_matches('v')
         .split('.')
         .map(|seg| {
             let digits: &str = seg.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
-            (digits.parse::<u64>().unwrap_or(0), seg.to_string())
+            let rank = u8::from(!digits.is_empty());
+            (digits.parse::<u64>().unwrap_or(0), rank, seg.to_string())
         })
         .collect()
 }
@@ -469,7 +471,7 @@ pub fn profile_for(app: TargetApp, app_data_dir: &std::path::Path) -> AppProfile
                 {
                     // 审查修复：字符串排序会把 0.6.11 排在 0.6.9 之后（'1'<'9'），
                     // 必须按数字段比较（version_sort_key）后降序取最新 4 个
-                    let mut vers: Vec<(Vec<(u64, String)>, PathBuf)> = entries
+                    let mut vers: Vec<(Vec<(u64, u8, String)>, PathBuf)> = entries
                         .into_iter()
                         .flatten()
                         .map(|e| e.path())
@@ -671,9 +673,16 @@ mod tests {
         assert_eq!(version_sort_key("v0.6.11"), k11);
         assert_eq!(
             version_sort_key("0.6.11-beta"),
-            vec![(0, "0".to_string()), (6, "6".to_string()), (11, "11-beta".to_string())]
+            vec![
+                (0, 1, "0".to_string()),
+                (6, 1, "6".to_string()),
+                (11, 1, "11-beta".to_string())
+            ]
         );
         // 非数字段回退 0，不排在数字段之前
         assert!(version_sort_key("0.6") < version_sort_key("0.6.1"));
+        // 复审修复：非数字目录名（rank=0）恒小于数字目录（rank=1），
+        // 不再与 0.x 版本同首段比较反超占位（此前 "abc" > "0"）
+        assert!(version_sort_key("abc") < version_sort_key("0.6.9"));
     }
 }

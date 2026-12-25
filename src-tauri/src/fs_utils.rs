@@ -316,7 +316,9 @@ pub fn sanitize_upstream_body_for_log(body: &str) -> String {
             || key.contains("cookie")
             || key.contains("sid_guard")
             || key.contains("ttwid")
-            || key.starts_with("accesskey")
+            // contains 口径（审查修复：starts_with 漏掩 x-accesskey-id 等带前缀形态，
+            // 与其余谓词统一）
+            || key.contains("accesskey")
             || key.contains("api_key")
             || key.contains("apikey")
             || key.ends_with("key")

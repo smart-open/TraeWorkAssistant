@@ -384,6 +384,10 @@ function armCheckinWatchdog() {
   }, CHECKIN_WATCHDOG_MS);
 }
 
+/** F3 守卫拒绝保存的固定文案（调用方据此跳过重复 toast，防双弹——审查修复） */
+export const SETTINGS_SAVE_REJECTED_MSG =
+  '设置读取失败，为避免用默认值覆盖真实配置已拒绝保存；请重启应用恢复后重试';
+
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
   view: 'dashboard',
@@ -449,13 +453,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         // verify 超时（authfile 布局）：切换动作完成但登录身份未确认 → warn 而非 success，
         // 避免「切换成功」toast 掩盖客户端未登录的事实（switcher.log 实测 4/4 超时）
         const warnUnconfirmed = e.success && /未确认登录身份/.test(raw);
-        // issue #310 画像漂移归因：后端 done 原文的【漂移告警：…】段原样透出
-        //（stop 阶段探针命中「疑似客户端进程未入白名单」时后端追加；其余文案会被下方改写丢弃）
+        // issue #310 画像漂移归因：后端 done 原文的【漂移告警：…】段原样透出。
+        // 审查修复：漂移告警不只在超时分支出现（Reverted「已回退到其他账号」等
+        // 成功分支同样追加）——带告警的成功一律走 warn 通道，归因不再被丢弃
         const driftHint = raw.match(/【漂移告警：[\s\S]*?】/)?.[0] ?? '';
+        const warned = warnUnconfirmed || driftHint !== '';
         const doneLine = warnUnconfirmed
           ? `[警告] 已切换，但 30 秒内未确认登录身份，请打开客户端核实${driftHint}`
           : e.success
-            ? '[完成] 登录态切换成功'
+            ? `[完成] 登录态切换成功${driftHint}`
             : `[失败] ${reason ?? '登录态切换未完成，请查看日志'}`;
         // issue #126：续期流程（renewPending 命中本次切换）以 JWT 有效期对比结论
         // 替换通用成功 toast——捕获空手时诚实说明原因与出路，不再静默「没效果」；
@@ -478,29 +484,31 @@ export const useAppStore = create<AppState>((set, get) => ({
             // 新 JWT 寿命约 13 天（~312h）：剩余有效期较切换前显著增长才算捕获成功
             const renewed =
               expAfter != null && (before == null ? expAfter > 24 : expAfter > before + 24);
+            // 审查修复：续期分支同样透出漂移告警（原仅进度日志保留归因，toast 丢失）
+            const driftSuffix = driftHint ? ` ${driftHint}` : '';
             if (renewed) {
-              const line = `[完成] 续期成功：新 JWT 剩余 ${expAfter.toFixed(0)} 小时`;
+              const line = `[完成] 续期成功：新 JWT 剩余 ${expAfter.toFixed(0)} 小时${driftSuffix}`;
               set((s) => ({ switchProgress: [...s.switchProgress.slice(-49), line] }));
-              get().pushToast('success', `续期成功：新 JWT 剩余 ${expAfter.toFixed(0)} 小时`);
+              get().pushToast('success', `续期成功：新 JWT 剩余 ${expAfter.toFixed(0)} 小时${driftSuffix}`);
             } else {
               const guide = after?.has_refresh_token
                 ? '本账号有 refresh_token：请使用「刷新 JWT」按钮直接换发新凭证'
                 : '本账号无 refresh_token：请保持代理开启与 TRAE 运行，JWT 过期后 TRAE 会自动重新登录并自动捕获；或重新 OAuth 登录';
-              const line = `[警告] 未捕获到新 JWT（有效期未变化）。${guide}`;
+              const line = `[警告] 未捕获到新 JWT（有效期未变化）。${guide}${driftSuffix}`;
               set((s) => ({ switchProgress: [...s.switchProgress.slice(-49), line] }));
               get().pushToast(
                 'info',
-                `切换完成，但未捕获到新 JWT——TRAE 凭证仍有效时不会重新鉴权。${guide}`,
+                `切换完成，但未捕获到新 JWT——TRAE 凭证仍有效时不会重新鉴权。${guide}${driftSuffix}`,
               );
             }
           })();
         } else {
           get().pushToast(
-            warnUnconfirmed ? 'warn' : e.success ? 'success' : 'error',
+            warned ? 'warn' : e.success ? 'success' : 'error',
             warnUnconfirmed
               ? `已执行切换，但 30 秒内未确认登录身份——请打开客户端核实；若未登录，请重新登录后「保存当前登录态」${driftHint}`
               : e.success
-                ? '登录态切换完成'
+                ? `登录态切换完成${driftHint}`
                 : `切换失败：${reason ?? '请查看系统日志'}`,
           );
           void get().refreshAccounts();
@@ -1361,10 +1369,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     // F3：settings_get 失败时 store.settings 只是默认值兜底，此时保存会把默认值
     // 整表写回、覆盖服务端真实配置（数据丢失）——守卫拒绝写入并提示
     if (!get().settingsLoaded) {
-      const msg = '设置读取失败，为避免用默认值覆盖真实配置已拒绝保存；请重启应用恢复后重试';
-      get().pushToast('error', msg);
+      get().pushToast('error', SETTINGS_SAVE_REJECTED_MSG);
       // 以字符串抛出：调用方 String(err) 展示无 "Error: " 前缀
-      throw msg;
+      throw SETTINGS_SAVE_REJECTED_MSG;
     }
     const current = get().settings ?? defaultSettings();
     const next = { ...current, ...patch } as Settings;

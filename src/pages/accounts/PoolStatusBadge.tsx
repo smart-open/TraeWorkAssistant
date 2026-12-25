@@ -1,5 +1,6 @@
 import { Ban, BatteryLow } from 'lucide-react';
 import { Badge } from '../../components/ui';
+import { fmtUntilLabel } from '../../components/api/PoolHealthBadges';
 import { CooldownBadge } from './CooldownBadge';
 import type { PoolStatus } from '../../types';
 
@@ -37,7 +38,10 @@ export function PoolStatusBadge({ status }: { status: PoolStatus | undefined }) 
   // 账号级冷却优先（更严重）；无账号级冷却时展示账号×模型冷却。
   // PlanLimit（套餐限额）自 2026-11-11 起也归模型维度：账号本身健康，只挡该模型，
   // 若这里不显示，用户会误以为「徽标消失=没在限流」而找不到 429 的原因。
-  const modelCds = status.account_model_cooldowns ?? [];
+  // 审查修复：客户端过期过滤（对齐 PoolHealthBadges）——快照间隙内刚过期条目
+  // 不再渲染成无倒计时的冻结徽标（3s 轮询前生效）
+  const nowSec = Math.floor(Date.now() / 1000);
+  const modelCds = (status.account_model_cooldowns ?? []).filter((c) => c.until > nowSec);
   if (status.cooling && status.cooldown_until) {
     return (
       <CooldownBadge
@@ -57,7 +61,7 @@ export function PoolStatusBadge({ status }: { status: PoolStatus | undefined }) 
       model={first.model}
       extra={sorted.length > 1 ? `+${sorted.length - 1}` : undefined}
       title={`模型级冷却（只挡这些模型，账号本身可用）：${sorted
-        .map((m) => `${m.model}（到期 ${new Date(m.until * 1000).toLocaleTimeString()}）`)
+        .map((m) => `${m.model}（至 ${fmtUntilLabel(m.until, nowSec)}）`)
         .join('、')}`}
     />
   );

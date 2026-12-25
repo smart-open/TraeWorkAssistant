@@ -1557,6 +1557,20 @@ pub fn account_model_cooldowns_delete_expired(s: &Store, now: i64) -> Result<usi
     Ok(removed)
 }
 
+/// 删除指定账号的全部账号×模型冷却行（单账号「清除冷却」/账号删除场景）；
+/// 返回删除条数。表无 uid 索引，全表扫描后逐行删除。
+pub fn account_model_cooldowns_delete_account(s: &Store, uid: &str) -> Result<usize, String> {
+    let rows = s.rows_all("account_model_cooldowns")?;
+    let mut removed = 0usize;
+    for (pk, data) in rows {
+        if data.get("uid").and_then(Value::as_str) == Some(uid) {
+            s.row_delete("account_model_cooldowns", &pk)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 // ── 套餐身份（pay_status.json → pay_status 表）───────────────────────────────
 
 pub fn pay_status_load(s: &Store) -> crate::commands::trae_apps::PayStatusFile {

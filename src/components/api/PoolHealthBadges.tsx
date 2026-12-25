@@ -48,6 +48,11 @@ export function fmtRemaining(secs: number): string {
   return `${secs}s`;
 }
 
+/** 模型名展示截断（异常长名撑破 chip 布局；全名保留在 hover title） */
+export function fmtModelName(model: string): string {
+  return model.length > 24 ? `${model.slice(0, 24)}…` : model;
+}
+
 /**
  * 到期时刻 → 本地时间标签：当天只给 `HH:MM`，跨天补 `MM-DD HH:MM`。
  * 徽标直接展示「恢复时刻」而不是倒计时——用户关心的是几点恢复，
@@ -137,7 +142,7 @@ export function healthBadgePlan(
             // 单模型直接给「模型 + 恢复时刻」；多模型收成计数，明细全部放 hover
             text:
               modelCds.length === 1
-                ? `限流 ${first.model} · 至 ${fmtUntilLabel(first.until, nowSec)}`
+                ? `限流 ${fmtModelName(first.model)} · 至 ${fmtUntilLabel(first.until, nowSec)}`
                 : `限流 ${modelCds.length} 个模型`,
             title: detail,
           }

@@ -177,15 +177,20 @@ fn is_drift_stem(stem: &str, prof: &AppProfile, known: &[String], family_norms: 
     if known.iter().any(|n| *n == stem_l) {
         return false;
     }
-    const NOISE: [&str; 4] = ["update", "uninstall", "repair", "crashpad"];
+    const NOISE: [&str; 6] = ["update", "uninstall", "repair", "crashpad", "setup", "install"];
     if NOISE.iter().any(|n| stem_l.contains(n)) {
         return false;
     }
     let self_norm = norm_family(&prof.app_name);
-    if !stem_l.starts_with(&self_norm) {
+    // 家族前缀仲裁用去空白归一化的 stem（与 norm_family 同口径）：带空格映像名
+    //（沿用 "WorkBuddy AI.exe" 命名风格的未来改名形态）若用原 stem 比对，
+    // "workbuddy ai-app2".starts_with("workbuddyai") 恒 false，CN 档案 stop 阶段
+    // 会把国际端改名进程误归因为本端漂移（审查修复：仅观测告警面，不涉误杀）
+    let stem_norm = norm_family(stem);
+    if !stem_norm.starts_with(&self_norm) {
         return false;
     }
-    if family_norms.iter().any(|f| f.len() > self_norm.len() && stem_l.starts_with(f)) {
+    if family_norms.iter().any(|f| f.len() > self_norm.len() && stem_norm.starts_with(f)) {
         return false;
     }
     true

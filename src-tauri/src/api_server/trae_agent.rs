@@ -862,11 +862,10 @@ pub fn probe_key(
         return Err("key 无效（上游加密层拒绝，非 8000001 形态）".to_string());
     }
     // 审查修复（docker L 同源）：裸 contains("8000001") 子串判定可被响应中无关
-    // 数字串（如 …18000001…）误命中——改数字边界判定（"code":8000001 形态）；
-    // 字符串值形态（"code":"8000001"）一并兼容（上游序列化形态不定）
-    if super::retry::contains_code_value(&body_text, "8000001")
-        || body_text.contains("\"code\":\"8000001\"")
-    {
+    // 数字串（如 …18000001…）误命中——改数字边界判定（contains_code_value）；
+    // 字符串值形态（"code":"8000001"，含冒号后带空格）已并入 contains_code_value
+    //（上游序列化形态不定，审查修复：原先仅无空格紧凑形态命中）
+    if super::retry::contains_code_value(&body_text, "8000001") {
         return Ok(());
     }
     // 需求（2026-12-24）：探针返回非预期形态 = 响应未正确处理，详细信息落

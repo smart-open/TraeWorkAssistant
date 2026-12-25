@@ -102,23 +102,69 @@ fn locate_client_exe(global_region: bool) -> Option<String> {
     crate::commands::env::registry_app_path_for(app)
 }
 
+/// 版本化目录主进程枚举（审查修复）：新安装布局（stub 启动器 + versions\<版本>\
+/// 主进程）下根目录基座 exe 恒为首装旧版、不被增量更新替换（issue #276 同族
+/// 实证）——UA 指纹若仍取根目录基座会持续上报陈旧版本。枚举各安装根 versions\
+/// 目录，按版本数字段降序（version_sort_key，0.6.11 > 0.6.9 口径）返回候选。
+fn versioned_layout_candidates(install_roots: &[std::path::PathBuf], exe_names: &[&str]) -> Vec<String> {
+    let mut out: Vec<(Vec<(u64, u8, String)>, String)> = Vec::new();
+    for root in install_roots {
+        let Ok(entries) = std::fs::read_dir(root.join("versions")) else {
+            continue;
+        };
+        for v in entries.flatten() {
+            let name = v.file_name().to_string_lossy().to_string();
+            for exe in exe_names {
+                let p = v.path().join(exe);
+                if p.is_file() {
+                    out.push((
+                        crate::switcher::profile::version_sort_key(&name),
+                        p.to_string_lossy().to_string(),
+                    ));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, p)| p).collect()
+}
+
 /// 默认路径候选（LOCALAPPDATA Programs 布局 + Program Files 系统级安装兜底）
 fn default_exe_candidates(global_region: bool) -> Option<String> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    // 新安装布局 versions\<版本>\ 主进程优先（审查修复，防 stub 基座陈旧版本），
+    // 根目录基座/stub 依次兜底
     let mut cands: Vec<String> = if global_region {
-        vec![
+        versioned_layout_candidates(
+            &[
+                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddyAI")),
+                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddy")),
+            ],
+            &["WorkBuddyAI-app.exe", "WorkBuddyAI.exe", "WorkBuddy AI.exe"],
+        )
+    } else {
+        versioned_layout_candidates(
+            &[
+                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddy")),
+                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddyCN")),
+            ],
+            &["WorkBuddy-app.exe", "WorkBuddy.exe"],
+        )
+    };
+    if global_region {
+        cands.extend([
             format!(r"{}\Programs\WorkBuddyAI\WorkBuddyAI.exe", local),
             format!(r"{}\Programs\WorkBuddyAI\WorkBuddy AI.exe", local),
             format!(r"{}\Programs\WorkBuddy\WorkBuddyAI.exe", local),
-        ]
+        ]);
     } else {
-        vec![
+        cands.extend([
             format!(r"{}\Programs\WorkBuddy\WorkBuddy.exe", local),
             // issue #310（2026-12-25 实测 5.13.2）：新安装目录 WorkBuddyCN
             //（stub 启动器 + versions\<版本>\WorkBuddy-app.exe 布局）
             format!(r"{}\Programs\WorkBuddyCN\WorkBuddy.exe", local),
-        ]
-    };
+        ]);
+    }
     // Program Files 系统级安装兜底
     for pf in ["ProgramFiles", "ProgramFiles(x86)"]
         .into_iter()

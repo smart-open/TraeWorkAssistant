@@ -269,7 +269,14 @@ fn fetch_account_usage(
     // v2 段：按本地日逐日查询（跨天会话上游按天返回当天消耗），无需分块；
     // 截断观测已在 fetch_v2_chunk 内逐日落 app_log（docker A1）
     if let Some((s, e)) = v2_win {
-        fetch_v2_chunk(&agent, jwt, s, e, &mut agg, &mut sessions)?;
+        let truncated = fetch_v2_chunk(&agent, jwt, s, e, &mut agg, &mut sessions)?;
+        // 审查修复：截断标志接线（此前返回值被语句消费丢弃）——整段级汇总留痕，
+        // 逐日明细已在 fetch_v2_chunk 内落 app_log
+        if truncated {
+            crate::fs_utils::app_log_default(
+                "[usage_history] v2 段存在截断，尾部数据可能丢失（详见上方逐日记录）",
+            );
+        }
     }
     Ok((agg, sessions))
 }
