@@ -239,6 +239,10 @@ pub struct PoolEntry {
     /// refresh_token 已判定失效（F-78 批次 3）：同步自 RawAccount.refresh_token_invalid，
     /// 与 disabled 联动（重新 OAuth 登录后 sync 自动恢复）
     pub refresh_invalid: bool,
+    /// 账号级独立出站代理（11140 事故批 P0）：随 WB 形态装配（sync_from_wb），
+    /// 对话/生图经 PickedAccount 透传至 wb_upstream；None/空 = 直连。
+    /// SOLO（Trae）/Qoder/CodeArts 形态恒 None（各自代理机制不在此覆盖）
+    pub proxy_url: Option<String>,
 }
 
 impl PoolEntry {
@@ -837,6 +841,8 @@ impl ApiPool {
                         enterprise_id: String::new(),
                         global_region: false,
                         refresh_invalid,
+                        // SOLO（Trae）形态无账号级出站代理（wb 独有字段）
+                        proxy_url: None,
                     },
                 );
             }
@@ -964,6 +970,8 @@ impl ApiPool {
                     enterprise_id: a.enterprise_id.clone(),
                     global_region: a.global_region,
                     refresh_invalid: false,
+                    // 11140 事故批 P0：账号出站代理随装配入池
+                    proxy_url: a.proxy_url.clone(),
                 },
             );
         }
@@ -1023,6 +1031,8 @@ impl ApiPool {
                     enterprise_id: String::new(),
                     global_region: false,
                     refresh_invalid: false,
+                    // Qoder 形态无账号级出站代理（wb 独有字段）
+                    proxy_url: None,
                 },
             );
         }
@@ -1079,6 +1089,8 @@ impl ApiPool {
                     enterprise_id: String::new(),
                     global_region: false,
                     refresh_invalid: false,
+                    // CodeArts 形态无账号级出站代理（wb 独有字段）
+                    proxy_url: None,
                     reqs_since_snapshot: 0,
                     cost_per_req: 0.0,
                 },
@@ -1151,6 +1163,7 @@ impl ApiPool {
                 domain: e.domain.clone(),
                 enterprise_id: e.enterprise_id.clone(),
                 global_region: e.global_region,
+                proxy_url: e.proxy_url.clone(),
                 // 专一/粘性锁定：忽略 busy 过滤（语义即「锁定即用」），无条件绑定
                 over_limit: true,
             })
@@ -1348,6 +1361,7 @@ impl ApiPool {
             domain: picked.domain.clone(),
             enterprise_id: picked.enterprise_id.clone(),
             global_region: picked.global_region,
+            proxy_url: picked.proxy_url.clone(),
             // busy_fallback 降级（全候选 busy 取 in-flight 最小者）保留「不过载拒绝」
             // 既有语义 → 无条件绑定；正常路径交由路由侧 CAS 复核
             over_limit: busy_fallback,
@@ -1543,6 +1557,7 @@ impl ApiPool {
             domain: picked.domain.clone(),
             enterprise_id: picked.enterprise_id.clone(),
             global_region: picked.global_region,
+            proxy_url: picked.proxy_url.clone(),
             // 让位候选取自快照空闲集：绑定语义交路由侧 CAS 复核（TOCTOU 收紧）
             over_limit: false,
         };
@@ -1621,6 +1636,7 @@ impl ApiPool {
                     e.domain.clone(),
                     e.enterprise_id.clone(),
                     e.global_region,
+                    e.proxy_url.clone(),
                 )
             })?;
         // 让位成功 → 粘住账号本次不服务请求，不记账：与 busy 让位成功路径
@@ -1640,6 +1656,7 @@ impl ApiPool {
             domain: target.4,
             enterprise_id: target.5,
             global_region: target.6,
+            proxy_url: target.7,
             // 候选取自快照空闲集：绑定语义交路由侧 CAS 复核（TOCTOU 收紧）
             over_limit: false,
         };
@@ -2688,6 +2705,9 @@ pub struct PickedAccount {
     pub domain: String,
     pub enterprise_id: String,
     pub global_region: bool,
+    /// 账号级独立出站代理（11140 事故批 P0）：随 PoolEntry 透传至 wb_upstream
+    /// 构建带代理 agent；None/空 = 直连。SOLO 形态恒 None
+    pub proxy_url: Option<String>,
     /// 绑定语义标记（审查 P1-4 TOCTOU 收紧）：true = 按既有语义无条件绑定
     /// （专一/粘性锁定、busy_fallback 降级——拒绝会破坏其锁定/兜底语义）；
     /// false = 路由侧绑定时经 CAS 复核「在途 < 并发上限」，已满则换下一候选
@@ -2702,6 +2722,8 @@ pub struct WbSyncAccount {
     pub domain: String,
     pub enterprise_id: String,
     pub global_region: bool,
+    /// 账号级独立出站代理（11140 事故批 P0）：None/空 = 直连
+    pub proxy_url: Option<String>,
     pub credits: Option<f64>,
     /// 最早积分包到期（Unix 秒，Buddy 不分包类型，issue #28）；None = 无到期约束
     pub credits_expire_at: Option<i64>,
@@ -4069,7 +4091,7 @@ mod tests {
             device_id: String::new(), machine_id: String::new(),
             hard_until: 0, last_used: 1000, successes: 0, failures: 0, cb_trips: 0,
             domain: String::new(), enterprise_id: String::new(), global_region: false,
-            refresh_invalid: false,
+            refresh_invalid: false, proxy_url: None,
         };
         let e_b = crate::api_server::pool::PoolEntry {
             last_used: 1000 - 3 * 3600, // 闲置 3 小时
@@ -4082,7 +4104,7 @@ mod tests {
                 device_id: String::new(), machine_id: String::new(),
                 hard_until: 0, last_used: 0, successes: 0, failures: 0, cb_trips: 0,
                 domain: String::new(), enterprise_id: String::new(), global_region: false,
-                refresh_invalid: false,
+                refresh_invalid: false, proxy_url: None,
             }
         };
         let now = 1000 + 60;
@@ -4139,6 +4161,7 @@ mod tests {
             enterprise_id: String::new(),
             global_region: false,
             refresh_invalid: false,
+            proxy_url: None,
         }
     }
 
@@ -4573,6 +4596,7 @@ mod tests {
                 domain: "workbuddy.ai".into(),
                 enterprise_id: "e1".into(),
                 global_region: true,
+                proxy_url: None,
                 credits: Some(50.0),
                 credits_expire_at: None,
                 credits_fetched_at: None,
@@ -4593,13 +4617,40 @@ mod tests {
             &[crate::api_server::pool::WbSyncAccount {
                 uid: "wb-x".into(), name: String::new(), token: "tk".into(),
                 domain: String::new(), enterprise_id: String::new(),
-                global_region: false, credits: None, credits_expire_at: None,
+                global_region: false, proxy_url: None, credits: None, credits_expire_at: None,
                 credits_fetched_at: None, needs_relogin: true,
                 group_id: String::new(),
             }],
             &["wb-x".to_string()],
         );
         assert!(pool2.pick_excluding_constrained(&HashSet::new(), None, None).is_none());
+    }
+
+    /// 11140 事故批 P0：proxy_url 随 sync_from_wb 装配入池并经 pick 透传
+    /// 到 PickedAccount（对话/生图/刷新按账号构建带代理 agent 的数据面前提）
+    #[test]
+    fn wb_sync_and_pick_carries_proxy_url() {
+        let pool = ApiPool::new();
+        pool.sync_from_wb(
+            &[crate::api_server::pool::WbSyncAccount {
+                uid: "wb-p".into(),
+                name: "带代理".into(),
+                token: "tk".into(),
+                domain: "d".into(),
+                enterprise_id: String::new(),
+                global_region: false,
+                proxy_url: Some("http://127.0.0.1:7891".into()),
+                credits: None,
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            }],
+            &["wb-p".to_string()],
+        );
+        let picked = pool.pick_excluding_constrained(&HashSet::new(), None, None).unwrap();
+        assert_eq!(picked.uid, "wb-p");
+        assert_eq!(picked.proxy_url.as_deref(), Some("http://127.0.0.1:7891"));
     }
 
     #[test]
@@ -4784,6 +4835,7 @@ mod tests {
                 domain: "d".into(),
                 enterprise_id: String::new(),
                 global_region: false,
+                proxy_url: None,
                 credits: Some(10.0),
                 credits_expire_at: Some(1_234_567_890),
                 credits_fetched_at: None,

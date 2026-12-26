@@ -175,6 +175,12 @@ pub fn retry_plan(status: u16, body: &str, attempt: u32, retry_after: Option<u64
         // 502：同 Key 重试 1 次（错误三态 RETRY_SAME）；传输层连接重置
         // （issue #212：os error 10054）与账号无关，同号退避重试 2 次
         // （重试即新建连接，绕开池内 stale 连接），耗尽后换号兜底
+        // 11140 事故批审查修复 F1：账号出站代理失败不走同号重试——重试的
+        // 还是同一个坏代理（连接 reset 形态更会白打 RetrySame×2），直接换号
+        //（分类侧已判 ErrKind::None 不罚号，此处只管尽快转移）
+        502 if body.contains(super::wb_upstream::EGRESS_PROXY_FAIL_TAG) => {
+            RetryAction::SwitchKey
+        }
         502 => {
             if is_transport_reset_error(body) {
                 if attempt >= 2 {
@@ -219,6 +225,29 @@ mod tests {
         assert_eq!(
             retry_plan(500, "thinking.signature", 0, None),
             RetryAction::SwitchKey
+        );
+    }
+
+    /// 11140 事故批审查修复 F1：出站代理失败 502 直接换号——同号重试的
+    /// 还是同一个坏代理，且 connection reset 形态会命中
+    /// is_transport_reset_error 白打 RetrySame×2；无标记的正常传输错误
+    /// 保留既有 RetrySame→SwitchKey 语义
+    #[test]
+    fn egress_proxy_fail_switches_key_immediately() {
+        let tag = crate::api_server::wb_upstream::EGRESS_PROXY_FAIL_TAG;
+        let refused = format!("{tag}（http://127.0.0.1:7890）: connection refused");
+        let reset = format!("{tag}（http://127.0.0.1:7890）: connection reset by peer");
+        for body in [&refused, &reset] {
+            assert_eq!(retry_plan(502, body, 0, None), RetryAction::SwitchKey);
+        }
+        // 无标记：普通 502 首次同号重试、连接 reset 同号重试 2 次（既有行为）
+        assert_eq!(
+            retry_plan(502, "传输错误: connection refused", 0, None),
+            RetryAction::RetrySame { delay_ms: 500 }
+        );
+        assert_eq!(
+            retry_plan(502, "远程主机强迫关闭", 0, None),
+            RetryAction::RetrySame { delay_ms: 300 }
         );
     }
 

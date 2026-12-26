@@ -74,6 +74,8 @@ export default function BuddyAiAccounts() {
   const [editTarget, setEditTarget] = useState<BuddyAiAccountView | null>(null);
   const [editName, setEditName] = useState('');
   const [editNote, setEditNote] = useState('');
+  /** 出站代理编辑（11140 风控批）：与国内池同语义，''=清空回直连 */
+  const [editProxyUrl, setEditProxyUrl] = useState('');
   const [editBusy, setEditBusy] = useState(false);
   // 导出弹框（P8：默认脱敏；附带凭证副本需强确认——导出文件等同密码）
   const [exportOpen, setExportOpen] = useState(false);
@@ -332,13 +334,18 @@ export default function BuddyAiAccounts() {
     setEditTarget(a);
     setEditName(a.nickname);
     setEditNote(a.note);
+    setEditProxyUrl(a.proxy_url ?? '');
   };
 
   const confirmEdit = async () => {
     if (!editTarget) return;
     setEditBusy(true);
     try {
-      await api.buddyai.accountSave(editTarget.id, { name: editName.trim(), note: editNote.trim() });
+      await api.buddyai.accountSave(editTarget.id, {
+        name: editName.trim(),
+        note: editNote.trim(),
+        proxy_url: editProxyUrl.trim(),
+      });
       pushToast('success', '账号信息已保存');
       setEditTarget(null);
       await refresh();
@@ -1071,6 +1078,13 @@ export default function BuddyAiAccounts() {
             <div>
               <label className="label">备注</label>
               <input className="input" value={editNote} onChange={(e) => setEditNote(e.target.value)} placeholder="如：主力签到号" />
+            </div>
+            <div>
+              <label className="label">独立出口代理（防风控，留空 = 直连）</label>
+              <input className="input" value={editProxyUrl} onChange={(e) => setEditProxyUrl(e.target.value)} placeholder="http://127.0.0.1:7890" />
+              <p className="mt-1 text-xs text-slate-400">
+                该账号对话/生图/凭证刷新全部经此代理出网，与其他账号出口隔离；需以 http:// 或 https:// 开头
+              </p>
             </div>
             <div className="flex justify-end gap-2 pt-1">
               <button className="btn-secondary" disabled={editBusy} onClick={() => setEditTarget(null)}>

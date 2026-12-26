@@ -13,7 +13,7 @@ use std::io::Read;
 
 use serde_json::{json, Value};
 
-use super::wb_upstream::{build_chat_headers, wb_agent, WbCreds};
+use super::wb_upstream::{build_chat_headers, WbCreds};
 
 /// 上游生图端点（未在调研中实测验证——投影层按此路径请求，
 /// 上游 404/不支持时按 F-63 红线明示 501）
@@ -60,7 +60,11 @@ pub fn generate(c: &WbCreds, body: &Value) -> Result<Value, (u16, String)> {
         "image": body.get("image").cloned().unwrap_or(Value::Null),
         "stream": false,
     });
-    let mut req = wb_agent()
+    // 11140 事故批 P0：生图与对话同出口（按账号出站代理）；配置无效直接上抛
+    // 出站代理错误（不静默回退直连）
+    let agent = super::wb_upstream::wb_agent_with_proxy(c.proxy_url.as_deref())
+        .map_err(|e| (502u16, e))?;
+    let mut req = agent
         .post(&url)
         .timeout(std::time::Duration::from_secs(180));
     for (k, v) in build_chat_headers(c) {

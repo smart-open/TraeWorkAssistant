@@ -121,10 +121,19 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
     let mut refreshed = 0u32;
     let mut transient = 0u32;
     let mut permanent = 0u32;
+    let mut skipped_relogin = 0u32;
     for a in &accounts {
         let Some(id) = a.get("id").and_then(Value::as_str) else {
             continue;
         };
+        // issue #311：永久失效账号（needs_relogin 已置位）直接跳过——重登前
+        // 每轮续期必然失败，真发请求只会消耗上游调用并重复写库/打标；重新登录
+        // 置位清除徽标后自然重新参与续期。徽标与 relogin_reason 由
+        // mark_needs_relogin 落库，本任务只在状态变化时留痕（不再重复打标）。
+        if a.get("needs_relogin").and_then(Value::as_bool) == Some(true) {
+            skipped_relogin += 1;
+            continue;
+        }
         match renew_account(state, id) {
             RenewOutcome::Refreshed => refreshed += 1,
             RenewOutcome::Fresh => {}
@@ -147,6 +156,7 @@ pub fn run_task(state: &AppState) -> Result<Value, String> {
         "refreshed": refreshed,
         "failed": 0,
         "needs_relogin": permanent,
+        "skipped_relogin": skipped_relogin,
     }))
 }
 

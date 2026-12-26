@@ -66,12 +66,14 @@ fn custom_agent() -> ureq::Agent {
 }
 
 /// 发起自定义上游请求（Bearer 鉴权；agent 由调用方指定——主路径 custom_agent
-/// 快速失败参数，probe 独立短超时 agent，两池连接互不干扰）
+/// 快速失败参数，probe 独立短超时 agent，两池连接互不干扰）。
+/// 错误元组携带上游 `Retry-After`（秒，仅 429 时上游可能下发）——issue #305：
+/// 有值时调用方按其记账熔断窗（对齐账号池 #178 口径），不再忽略上游退避指令。
 fn send_request(
     agent: &ureq::Agent,
     cm: &CustomModel,
     body: &[u8],
-) -> Result<Box<dyn std::io::Read + Send>, (u16, String)> {
+) -> Result<Box<dyn std::io::Read + Send>, (u16, String, Option<u64>)> {
     let url = custom_models::chat_url(&cm.base_url);
     let mut req = agent.post(&url);
     req = req.set("content-type", "application/json");
@@ -82,15 +84,21 @@ fn send_request(
     match req.send_bytes(body) {
         Ok(r) => Ok(Box::new(r.into_reader())),
         Err(ureq::Error::Status(code, resp)) => {
+            let retry_after = resp
+                .header("retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok());
             let body_text = resp.into_string().unwrap_or_default();
-            Err((code, body_text))
+            Err((code, body_text, retry_after))
         }
-        Err(e) => Err((502, format!("自定义上游传输错误: {e}"))),
+        Err(e) => Err((502, format!("自定义上游传输错误: {e}"), None)),
     }
 }
 
 /// 主路径请求入口（custom 专用 agent）
-fn make_custom_request(cm: &CustomModel, body: &[u8]) -> Result<Box<dyn std::io::Read + Send>, (u16, String)> {
+fn make_custom_request(
+    cm: &CustomModel,
+    body: &[u8],
+) -> Result<Box<dyn std::io::Read + Send>, (u16, String, Option<u64>)> {
     send_request(&custom_agent(), cm, body)
 }
 
@@ -244,14 +252,15 @@ pub fn probe(cm: &CustomModel) -> Result<String, String> {
     })
     .to_string()
     .into_bytes();
-    let reader = send_request(&probe_agent(), cm, &body).map_err(|(status, resp_body)| {
-        let preview: String = resp_body.chars().take(200).collect();
-        if preview.is_empty() {
-            format!("上游返回 status {status}（无响应体；请检查 API 地址与 Key）")
-        } else {
-            format!("上游返回 status {status}：{preview}")
-        }
-    })?;
+    let reader =
+        send_request(&probe_agent(), cm, &body).map_err(|(status, resp_body, _retry_after)| {
+            let preview: String = resp_body.chars().take(200).collect();
+            if preview.is_empty() {
+                format!("上游返回 status {status}（无响应体；请检查 API 地址与 Key）")
+            } else {
+                format!("上游返回 status {status}：{preview}")
+            }
+        })?;
     let lines = wb_upstream::lines_with_first_byte_timeout(reader)
         .map_err(|_| "10 秒内未收到上游响应（首字超时）".to_string())?;
     let (resp, error_info) = wb_sse::aggregate(lines, &format!("probe-{}", now_ts()), None);
@@ -390,10 +399,19 @@ pub fn custom_stream_chat(
             let prepared = rebuild_body(&prepared_core, &cm);
 
             match make_custom_request(&cm, &prepared) {
-                Err((status, resp_body)) => {
+                Err((status, resp_body, retry_after)) => {
                     // HTTP 层失败（连接拒绝/3s 超时在 send_bytes 即返回）——
-                    // 未向客户端产出任何字节，可轮换
-                    custom_lb::note_circuit_failure(&cm.id, classify_failure(status));
+                    // 未向客户端产出任何字节，可轮换。
+                    // issue #305：429 + 上游 Retry-After 有值时按上游退避指令记账，
+                    // 其余维持 Server 类渐进窗
+                    if status == 429 {
+                        match retry_after {
+                            Some(secs) => custom_lb::note_circuit_failure_retry_after(&cm.id, secs),
+                            None => custom_lb::note_circuit_failure(&cm.id, FailKind::Server),
+                        }
+                    } else {
+                        custom_lb::note_circuit_failure(&cm.id, classify_failure(status));
+                    }
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
                     state.record_usage_custom(&model, &key_id, false, true, duration_ms, 0, 0, &session_ctx);
                     let preview: String = resp_body.chars().take(200).collect();
@@ -612,8 +630,17 @@ pub async fn custom_aggregate_chat(
 
             let reader = match make_custom_request(&cm, &prepared) {
                 Ok(r) => r,
-                Err((status, resp_body)) => {
-                    custom_lb::note_circuit_failure(&cm.id, classify_failure(status));
+                Err((status, resp_body, retry_after)) => {
+                    // issue #305：429 + 上游 Retry-After 有值时按上游退避指令记账
+                    //（对齐流式路径），其余维持 Server/Auth 渐进表口径
+                    if status == 429 {
+                        match retry_after {
+                            Some(secs) => custom_lb::note_circuit_failure_retry_after(&cm.id, secs),
+                            None => custom_lb::note_circuit_failure(&cm.id, FailKind::Server),
+                        }
+                    } else {
+                        custom_lb::note_circuit_failure(&cm.id, classify_failure(status));
+                    }
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
                     state.record_usage_custom(&model, &key_id, false, stream, duration_ms, 0, 0, &session_ctx);
                     let preview: String = resp_body.chars().take(200).collect();

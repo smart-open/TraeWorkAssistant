@@ -37,13 +37,22 @@ pub fn is_needs_relogin_err(e: &str) -> bool {
     e.starts_with(NEEDS_RELOGIN_TAG)
 }
 
-/// 标记账号需重新登录（回写池 needs_relogin 徽标 + 原因落库）。
+/// 标记账号需重新登录（回写池 needs_relogin 徽标 + 原因落库 + 状态跃迁告警）。
 ///
 /// 各任务（签到/用量/积分/目录/刷新）识别出 NEEDS_RELOGIN_TAG 时统一调用此函数：
 /// 修复前只有 codearts_refresh 一条链路回写徽标，其余任务命中后只写 message，
 /// 看板徽标与调度跳过最长滞后 6h 才生效。此处持有 codearts_pool_lock 与
 /// refresh 链路同一把锁，保证并发写不互相覆盖。
+///
+/// issue #311 修复两点：
+/// 1. 入口统一剥掉 NEEDS_RELOGIN_TAG 前缀——refresh 链路透传 ensure_fresh 的
+///    Err 原文（带前缀），其余链路传 trim 后版本，精确等值去重恒 miss，
+///    永久失效账号每轮刷新重复整池读写 + 重复日志（带/不带前缀交替出现）。
+/// 2. 置位/已置位补发 notify_account_state 告警（桌面 + 渠道，对照
+///    wb_common::mark_needs_relogin 同款；此前零通知，账号死后只能靠用户
+///    偶然打开面板发现）。同账号同事件 24h 冷却在 notify 内部，重复调用不刷屏。
 pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
+    let reason = reason.trim_start_matches(NEEDS_RELOGIN_TAG).trim_start();
     let _guard = state
         .codearts_pool_lock
         .lock()
@@ -52,6 +61,7 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
     let mut pool = crate::store::docs::codearts_pool_load_checked(&db)
         .unwrap_or_else(|_| crate::store::docs::codearts_pool_load(&db));
     let mut changed = false;
+    let mut already_marked = false;
     if let Some(accounts) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
         for a in accounts.iter_mut() {
             if a.get("id").and_then(Value::as_str) == Some(acct_id) {
@@ -61,6 +71,7 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
                 let already = a.get("needs_relogin").and_then(Value::as_bool) == Some(true);
                 let same_reason = a.get("relogin_reason").and_then(Value::as_str) == Some(reason);
                 if already && same_reason {
+                    already_marked = true;
                     continue;
                 }
                 a["needs_relogin"] = json!(true);
@@ -74,6 +85,19 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
         crate::fs_utils::app_log(
             &state.data_dir,
             &format!("[codearts] 账号 {acct_id} 已标记需重新登录（{reason}）"),
+        );
+    }
+    // 告警在 changed 与 already_marked 两分支都要发：冷却记忆在 notify 内部
+    // （kv 时刻戳），不在本函数的 changed 落库里——去重命中轮不再写库但仍要
+    // 保证至少推送过一次（推送失败不写冷却，下轮状态跃迁重试）。
+    if changed || already_marked {
+        crate::notify::notify_account_state(
+            crate::notify::global_app(),
+            &state.data_dir,
+            acct_id,
+            "needs_relogin",
+            "CodeArts 账号需重新登录",
+            &format!("账号 {acct_id}：{reason}。请重新登录，签到与网关取号已跳过该账号"),
         );
     }
 }
@@ -704,5 +728,61 @@ mod tests {
 
         assert!(oauth_account_id_of("", "").is_err(), "无稳定标识必须报错");
         assert!(oauth_account_id_of("  ", "").is_err(), "空白 user_id 视为缺失");
+    }
+
+    fn temp_state(tag: &str) -> AppState {
+        let dir = std::env::temp_dir().join(format!("aiwork_cacommon_{tag}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("data"));
+        AppState {
+            data_dir: dir,
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+
+    /// issue #311 修复 1：reason 入口归一 NEEDS_RELOGIN_TAG 前缀——refresh 链路
+    /// 透传 ensure_fresh 的 Err 原文（带前缀），其余链路传 trim 后版本，精确等值
+    /// 去重恒 miss，永久失效账号每轮刷新重复整池读写 + 重复日志（带/不带前缀
+    /// 交替出现）。归一后两种形态必须等值去重，且落库 reason 不带内部标签。
+    #[test]
+    fn mark_needs_relogin_normalizes_tag_prefix_and_dedups() {
+        let st = temp_state("relogin_dedup");
+        let store = crate::store::db(&st.data_dir);
+        let _ = crate::store::docs::codearts_pool_save(
+            &store,
+            &serde_json::json!({"accounts": [{"id": "ca-dedup-1", "needs_relogin": false}]}),
+        );
+        let detail = "CodeArts 续期失败（HTTP 400）：{\"error_code\":\"STS5.1806\"}";
+        let body = format!("{detail}；请重新登录 CodeArts 账号");
+        // refresh 链路形态：ensure_fresh Err 原文带前缀
+        mark_needs_relogin(&st, "ca-dedup-1", &format!("{NEEDS_RELOGIN_TAG} {body}"));
+        let pool = crate::store::docs::codearts_pool_load(&store);
+        assert_eq!(pool["accounts"][0]["needs_relogin"], serde_json::json!(true));
+        let first = pool["accounts"][0]["relogin_reason"].as_str().unwrap().to_string();
+        assert!(!first.starts_with(NEEDS_RELOGIN_TAG), "落库 reason 不得带内部标签前缀");
+
+        // 其余链路形态：trim 后无前缀（调用点未 trim_start 的残留空格也要归一）
+        mark_needs_relogin(&st, "ca-dedup-1", &format!(" {body}"));
+        let pool = crate::store::docs::codearts_pool_load(&store);
+        assert_eq!(
+            pool["accounts"][0]["relogin_reason"].as_str().unwrap(),
+            first,
+            "归一后同文必须去重命中，不得覆盖首次 reason 重复落库"
+        );
+
+        // 原因变化：正常重置
+        mark_needs_relogin(&st, "ca-dedup-1", "凭据缺少续期材料（refresh_token/verifier/DPoP key）");
+        let pool = crate::store::docs::codearts_pool_load(&store);
+        assert_eq!(
+            pool["accounts"][0]["relogin_reason"],
+            serde_json::json!("凭据缺少续期材料（refresh_token/verifier/DPoP key）"),
+            "reason 变化应正常重置"
+        );
+        let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 }

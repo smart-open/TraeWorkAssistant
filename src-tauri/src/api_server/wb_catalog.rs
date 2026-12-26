@@ -870,6 +870,9 @@ pub fn fetch_and_replace(
         domain: domain.to_string(),
         enterprise_id: enterprise_id.to_string(),
         global_region,
+        // 目录拉取为低频共享基建（启动/巡检），暂不走账号出站代理——
+        // 对话/生图/刷新三个风控敏感高频路径已同出口（11140 事故批 P0）
+        proxy_url: None,
     };
     let url = format!("{}/console/enterprises/personal/models", creds.chat_base());
     let mut req = wb_agent().get(&url).timeout(std::time::Duration::from_secs(20));

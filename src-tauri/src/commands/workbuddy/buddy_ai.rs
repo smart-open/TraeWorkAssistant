@@ -306,6 +306,8 @@ pub(crate) fn buddy_ai_upstream_accounts(state: &AppState) -> Vec<crate::api_ser
             domain,
             enterprise_id: eid,
             global_region: true,
+            // 11140 事故批 P0：账号出站代理随装配入池（对话/生图/刷新全链路同出口）
+            proxy_url: a.proxy_url.clone().filter(|s| !s.trim().is_empty()),
             credits: a.credits_balance,
             credits_expire_at: a.credits_expire_at,
             credits_fetched_at: a
@@ -521,6 +523,8 @@ fn buddy_ai_account_view(a: &WorkBuddyAccount, rec: Option<&Value>, ctx: &BuddyA
         "needs_relogin": a.needs_relogin,
         "relogin_reason": a.relogin_reason,
         "disabled": a.disabled,
+        // 账号级独立出口代理（11140 事故批 P0）：null = 直连，账号页编辑弹窗展示/配置
+        "proxy_url": a.proxy_url,
         "credits_packages": a.credits_packages,
         "credits_balance": a.credits_balance,
         "credits_expire_at": a.credits_expire_at,
@@ -1443,6 +1447,10 @@ pub fn buddy_ai_account_save(
     name: Option<String>,
     note: Option<String>,
     group_id: Option<String>,
+    // 账号级独立出口代理（11140 事故批 P0 国际池入口）：None = 不变；Some("") =
+    // 清空回直连；Some(url) = 设置（仅接受 http(s)://，与 workbuddy_account_save
+    // 同口径先拦——非法 URL 会让 wb_agent_with_proxy 在请求期才报错）
+    proxy_url: Option<String>,
 ) -> Result<(), String> {
     let _guard = state.buddy_ai_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut pool = load_buddy_pool(&state);
@@ -1459,6 +1467,17 @@ pub fn buddy_ai_account_save(
     }
     if let Some(g) = group_id {
         acct.group_id = g;
+    }
+    if let Some(p) = proxy_url {
+        let p = p.trim().to_string();
+        if p.is_empty() {
+            acct.proxy_url = None;
+        } else {
+            if !(p.starts_with("http://") || p.starts_with("https://")) {
+                return Err("代理地址需以 http:// 或 https:// 开头（如 http://127.0.0.1:7890）".to_string());
+            }
+            acct.proxy_url = Some(p);
+        }
     }
     let result = save_buddy_pool(&state, &pool);
     // 成员/分组变更影响网关池装配 → 热重载（先释放池锁，锁序纪律）

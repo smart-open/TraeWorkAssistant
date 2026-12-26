@@ -118,6 +118,31 @@ describe('healthBadgePlan 展示优先级', () => {
     expect(p.model?.text).toContain('glm-5');
   });
 
+  it('账号级 cooling 带 until：徽标后缀带剩余秒数（issue #305）', () => {
+    const p = healthBadgePlan(
+      state({ cooling: true, cooldown_reason: 'SoftRate', cooldown_until: NOW + 90 }),
+      NOW,
+      true,
+    );
+    expect(p.showCooling).toBe(true);
+    expect(p.coolingSuffix).toBe(' · 1m');
+  });
+
+  it('cooling 无 until / 已过期：后缀为空（旧后端兼容）', () => {
+    const p1 = healthBadgePlan(
+      state({ cooling: true, cooldown_reason: 'SoftRate' }),
+      NOW,
+      true,
+    );
+    expect(p1.coolingSuffix).toBe('');
+    const p2 = healthBadgePlan(
+      state({ cooling: true, cooldown_reason: 'SoftRate', cooldown_until: NOW - 5 }),
+      NOW,
+      true,
+    );
+    expect(p2.coolingSuffix).toBe('');
+  });
+
   it('fmtUntilLabel：当天只给 HH:MM，跨天补 MM-DD', () => {
     expect(fmtUntilLabel(NOW + 125, NOW)).toBe('12:02');
     const tomorrow = Math.floor(new Date(2026, 10, 3, 1, 5, 0).getTime() / 1000);

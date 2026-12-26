@@ -1254,6 +1254,7 @@ fn race_first_byte(
             domain: picked2.domain.clone(),
             enterprise_id: picked2.enterprise_id.clone(),
             global_region: picked2.global_region,
+            proxy_url: picked2.proxy_url.clone(),
         };
         let reader2 = wb_upstream::make_wb_request(&creds2, &conv_id2, &body).ok()?;
         *hedge_uid_slot.borrow_mut() = Some(picked2.uid.clone());
@@ -1969,6 +1970,7 @@ pub(crate) fn run_wb_stream(
             domain: picked.domain.clone(),
             enterprise_id: picked.enterprise_id.clone(),
             global_region: picked.global_region,
+            proxy_url: picked.proxy_url.clone(),
         };
 
         let mut same_attempt: u32 = 0;
@@ -2767,6 +2769,7 @@ pub(crate) fn run_wb_aggregate_inner(
                 domain: picked.domain.clone(),
                 enterprise_id: picked.enterprise_id.clone(),
                 global_region: picked.global_region,
+                proxy_url: picked.proxy_url.clone(),
             };
 
             let mut same_attempt: u32 = 0;
@@ -3839,6 +3842,7 @@ pub async fn wb_tool_exec_chat(
                 domain: picked.domain.clone(),
                 enterprise_id: picked.enterprise_id.clone(),
                 global_region: picked.global_region,
+                proxy_url: picked.proxy_url.clone(),
             };
             let mut same_attempt: u32 = 0;
 
@@ -5372,6 +5376,7 @@ mod tests {
                 domain: "d".into(),
                 enterprise_id: String::new(),
                 global_region: false,
+                proxy_url: None,
                 credits: Some(10.0),
                 credits_expire_at: None,
                 credits_fetched_at: None,

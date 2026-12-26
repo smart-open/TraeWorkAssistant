@@ -1564,6 +1564,8 @@ export interface BuddyAiAccountView {
   relogin_reason: string;
   /** 启停（P3）：true = 已停用——不参与打卡花名册与网关取号 */
   disabled: boolean;
+  /** 账号级独立出口代理 URL（11140 风控批；null/空 = 直连，老后端缺省 undefined） */
+  proxy_url?: string | null;
   /** 积分包明细（P9：get-user-resource Accounts[] 分包解析；null = 未取数） */
   credits_packages: Array<{
     name: string;

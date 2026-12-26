@@ -951,6 +951,13 @@ pub fn is_agent_v3_request_level_error(body: &str) -> bool {
 /// 级错误命中短语会被误判 ErrKind::None 不冷却、坏账号持续调度。Trae
 /// cloud_agent 通道错误分类走 `classify_trae_error`（显式前置 agent-v3 检查）
 pub fn classify_error(status: u16, body: &str) -> ErrKind {
+    // 账号出站代理失败（11140 事故批 P1）：出口传输问题非账号质量问题——
+    // ErrKind::None = 换号不冷却不计失败（BlockedError 语义，对齐
+    // workbuddy2api-panel「代理不通不罚号」）；标记由 wb_upstream 生成，
+    // 仅账号配置了 proxy_url 时出现
+    if body.contains(wb_upstream::EGRESS_PROXY_FAIL_TAG) {
+        return ErrKind::None;
+    }
     // 4001：模型问题非账号问题，不冷却账号
     if is_model_config_mismatch(body) {
         return ErrKind::None;
@@ -1438,6 +1445,22 @@ mod classify_tests {
         assert_eq!(
             classify_error(400, "该模型仅限付费账号使用"),
             ErrKind::PaidRestricted
+        );
+    }
+
+    /// 11140 事故批 P1：账号出站代理失败标记 → ErrKind::None（换号不罚号，
+    /// BlockedError 语义）——即使 502 形态也不得落入 Server 熔断计数；
+    /// 无标记的正常传输错误仍按状态码兜底
+    #[test]
+    fn t02b_egress_proxy_fail_tag_classifies_none() {
+        let msg = format!(
+            "{}（http://127.0.0.1:7890）: connection refused",
+            wb_upstream::EGRESS_PROXY_FAIL_TAG
+        );
+        assert_eq!(classify_error(502, &msg), ErrKind::None);
+        assert_eq!(
+            classify_error(502, "传输错误: connection refused"),
+            ErrKind::Server
         );
     }
 

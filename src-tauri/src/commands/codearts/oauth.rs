@@ -152,6 +152,23 @@ fn callback_gate<'a>(
     }
 }
 
+/// STS 4xx 错误码翻译（issue #311：1805/1806/1807 直接透出原始 JSON，用户无从
+/// 判断处置动作——1805 要重新取码，1806/1807 要重新登录，两者动作完全不同）。
+/// 错误码 → 提示映射统一在 tasks 层 sts_error_hint（登录换取链路与本处共用），
+/// 命中已知码前置人话提示并附上游原文；未命中原样透出。
+fn translate_sts_error(http_status: u16, body: &str) -> String {
+    let raw = format!(
+        "STS token 请求失败（HTTP {http_status}）：{}",
+        body.chars().take(300).collect::<String>()
+    );
+    match crate::tasks::codearts_oauth::sts_error_hint(body) {
+        Some(hint) => format!(
+            "STS token 请求失败（HTTP {http_status}）：{hint}；上游: {raw}"
+        ),
+        None => raw,
+    }
+}
+
 /// STS 换取凭据 → 入池。返回 (id, name)。
 fn exchange_and_store(
     state: &AppState,
@@ -182,7 +199,7 @@ fn exchange_and_store(
         .map_err(|e| match e {
             ureq::Error::Status(code, r) => {
                 let text = r.into_string().unwrap_or_default();
-                format!("STS token 请求失败（HTTP {code}）：{}", text.chars().take(300).collect::<String>())
+                translate_sts_error(code, &text)
             }
             other => format!("STS token 请求网络错误：{other}"),
         })?;

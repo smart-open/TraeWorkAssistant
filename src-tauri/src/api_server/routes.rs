@@ -699,9 +699,47 @@ pub(crate) fn no_healthy_detail_with_model(
         TargetPool::BuddyAi => &state.buddy_ai_pool,
         TargetPool::Qoder => &state.qoder_pool,
         TargetPool::CodeArts => &state.codearts_pool,
-        // custom 池无账号列表，无 healthier 账号枚举——直接按错误矩阵基准文案返回
-        // （v3：组内全熔断 → NoHealthy(Custom) 走此处；前缀锁池即 503 单池语义）
-        TargetPool::Custom => return "no healthy account available".to_string(),
+        // custom 池无账号列表，无 healthier 账号枚举——基准文案 + 熔断快照展开
+        // （issue #305：组内全熔断时客户端只见裸文案，无从判断「上游真限流」还是
+        // 「网关误判」；逐条目附剩余冷却秒，cm.id 经 custom_models 映射为用户可读名）
+        TargetPool::Custom => {
+            let mut msg = "no healthy account available".to_string();
+            // 快照按请求模型的组内条目过滤：熔断表全局共享，不过滤会把其他模型组
+            // 的冷却条目混入计数（"all N upstream(s)" 虚高误导）；model=None 时
+            // 退回全量快照。白名单排除全组（条目未熔断）场景过滤后为空 → 基准文案
+            let group_ids: Option<std::collections::HashSet<String>> = model.map(|m| {
+                super::custom_models::find_enabled_all(&state.data_dir, m)
+                    .into_iter()
+                    .map(|cm| cm.id)
+                    .collect()
+            });
+            let snap: Vec<_> = super::custom_lb::circuit_snapshot()
+                .into_iter()
+                .filter(|(id, _, _)| group_ids.as_ref().map_or(true, |g| g.contains(id)))
+                .collect();
+            if !snap.is_empty() {
+                // 装载一次复用：闭包内逐条目 load 会对每个熔断条目重复读盘
+                let models = super::custom_models::load(&state.data_dir);
+                let name_of = |id: &str| -> String {
+                    models
+                        .iter()
+                        .find(|m| m.id == id)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| id.to_string())
+                };
+                let detail = snap
+                    .iter()
+                    .map(|(id, fails, left)| format!("{} (fails={} retry in ~{}s)", name_of(id), fails, left))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                msg.push_str(&format!(
+                    ": all {} custom upstream(s) of this model group in circuit cooldown — {}",
+                    snap.len(),
+                    detail
+                ));
+            }
+            return msg;
+        }
     };
     let (healthy_total, _) = pool_ref.selectable_stats_in(None, false);
     // issue #156：积分耗尽（硬冷却到次日 04:00）账号数 >0 时在诊断消息中携带
@@ -2255,6 +2293,8 @@ async fn images_entry(
         domain: picked.domain.clone(),
         enterprise_id: picked.enterprise_id.clone(),
         global_region: picked.global_region,
+        // 11140 事故批 P0：生图与对话同出口
+        proxy_url: picked.proxy_url.clone(),
     };
 
     let result = tokio::task::spawn_blocking(move || super::wb_images::generate(&creds, &peek))

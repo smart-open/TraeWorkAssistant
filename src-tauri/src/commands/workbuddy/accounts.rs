@@ -949,6 +949,8 @@ pub(crate) fn wb_upstream_accounts(state: &AppState) -> Vec<crate::api_server::p
             domain: domain.clone(),
             enterprise_id: eid,
             global_region: domain.contains(".workbuddy.ai"),
+            // 11140 事故批 P0：账号出站代理随装配入池（对话/生图/刷新全链路同出口）
+            proxy_url: a.proxy_url.clone().filter(|s| !s.trim().is_empty()),
             credits: a.credits_balance,
             credits_expire_at: a.credits_expire_at,
             // 条目级快照采集时间（issue #91 缓存保鲜）：宽容解析 → unix 秒（B1），

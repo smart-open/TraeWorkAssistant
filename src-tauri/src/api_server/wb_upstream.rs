@@ -194,6 +194,10 @@ pub struct WbCreds {
     pub enterprise_id: String,
     /// Global 区：domain 含 `.workbuddy.ai`（F-36 域名路由 §5.2）
     pub global_region: bool,
+    /// 账号级独立出口代理（P4 防风控，11140 事故批）：None/空 = 直连。
+    /// 对话/生图/刷 RT 全部走同一出口——「号的全部请求同出口」纪律，防同
+    /// 服务器出口多账号被成批风控（workbuddy2api-panel 按号固定出口同款语义）
+    pub proxy_url: Option<String>,
 }
 
 impl WbCreds {
@@ -216,6 +220,37 @@ pub fn wb_agent() -> ureq::Agent {
         .max_idle_connections(20)
         .max_idle_connections_per_host(20)
         .build()
+}
+
+/// 账号级出站代理错误标记（11140 事故批 P1「代理失败不罚号」）：分类侧
+/// （mod.rs classify_error）按此标记判 ErrKind::None——出口传输问题非账号
+/// 质量问题，换号不冷却不计失败（对齐 workbuddy2api-panel BlockedError 语义）
+pub const EGRESS_PROXY_FAIL_TAG: &str = "出站代理不可用";
+
+/// WB SSE Agent（按账号出站代理，11140 事故批 P0）：超时参数与 [`wb_agent`]
+/// 完全一致；proxy_url None/空 = 直连。代理 URL 解析失败返回 Err（调用方按
+/// 出站代理错误上抛，不静默回退直连——回退直连会让「配了代理的账号」突然
+/// 换出口，正是要避免的风控面）。
+pub fn wb_agent_with_proxy(proxy_url: Option<&str>) -> Result<ureq::Agent, String> {
+    let builder = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(300))
+        .timeout_write(Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(10))
+        .max_idle_connections(20)
+        .max_idle_connections_per_host(20);
+    let p = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+    match p {
+        None => Ok(builder.build()),
+        Some(url) => {
+            let proxy = ureq::Proxy::new(url).map_err(|e| {
+                format!(
+                    "{EGRESS_PROXY_FAIL_TAG}（配置无效 {}）: {e}",
+                    crate::tasks::sanitize_proxy_url_for_log(url)
+                )
+            })?;
+            Ok(builder.proxy(proxy).build())
+        }
+    }
 }
 
 /// 构建对话请求头（返回 (header, value) 列表便于断言与复用）
@@ -336,7 +371,14 @@ pub fn make_wb_request(
     body: &[u8],
 ) -> Result<Box<dyn Read + Send>, UpstreamErr> {
     let url = format!("{}{}", c.chat_base(), WB_CHAT_PATH);
-    let mut req = wb_agent().post(&url);
+    // P0（11140 事故批）：按账号出站代理构建 agent——配置无效直接上抛
+    // 出站代理错误（不静默回退直连，防出口漂移）
+    let agent = wb_agent_with_proxy(c.proxy_url.as_deref())
+        .map_err(|e| {
+            crate::fs_utils::log_upstream_response_detail("wb_chat", 502, &e);
+            (502u16, e, None)
+        })?;
+    let mut req = agent.post(&url);
     for (k, v) in build_chat_headers(c) {
         req = req.set(k, &v);
     }
@@ -365,7 +407,18 @@ pub fn make_wb_request(
         }
         Err(e) => {
             let s = format!("{}", e);
-            let detail = if s.contains("dns") || s.contains("resolve") || s.contains("name resolution") {
+            // P1（11140 事故批）：账号配置了出站代理时，连接期失败优先按
+            // 「代理不可用」归因（带 EGRESS_PROXY_FAIL_TAG 标记，分类侧据此
+            // 判 ErrKind::None 换号不罚号）；DNS/TLS 文案仍在代理不可达形态下
+            // 保留原语义（代理返回什么就报什么）
+            let detail = if c.proxy_url.is_some() {
+                format!(
+                    "{EGRESS_PROXY_FAIL_TAG}（{}）: {e}",
+                    crate::tasks::sanitize_proxy_url_for_log(
+                        c.proxy_url.as_deref().unwrap_or_default()
+                    )
+                )
+            } else if s.contains("dns") || s.contains("resolve") || s.contains("name resolution") {
                 format!("DNS解析失败（{}），请检查网络: {}", c.chat_base(), e)
             } else if s.contains("timed out") || s.contains("timeout") {
                 format!("连接超时（{} 10秒内未响应）: {}", c.chat_base(), e)
@@ -837,6 +890,70 @@ pub fn lines_with_first_byte_hedged<T>(
 /// 请求经持锁双检/stale 对比直接复用新凭证。
 pub const ERR_PEER_REFRESHING: &str = "他方进程正在刷新该账号，本轮跳过";
 
+/// 按账号 id 从账号池表解析出站代理（11140 事故批 P0）：CN 池走 wb_accounts
+/// 表，buddy-ai 国际池走 buddy_ai_accounts 表。None/空 = 直连。
+/// 读失败回退 None（直连）不阻断刷新链路，但**必须落 app_log 留证**——回退直连
+/// 会让「配了代理的账号」本轮刷新出口偏离对话链路（正是本批次要避免的风控面），
+/// 无日志则该漂移完全不可见（审查修复）。
+fn account_proxy_url(data_dir: &std::path::Path, account_id: &str, intl: bool) -> Option<String> {
+    let db = crate::store::db(data_dir);
+    let v = if intl {
+        crate::store::docs::buddy_ai_pool_load_checked(&db).unwrap_or_else(|e| {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!("wb 刷新链路解析账号代理读池失败（已回退直连，出口将偏离对话链路）: intl={intl} err={e}"),
+            );
+            crate::store::docs::buddy_ai_pool_load(&db)
+        })
+    } else {
+        crate::store::docs::wb_pool_load_checked(&db).unwrap_or_else(|e| {
+            crate::fs_utils::app_log(
+                data_dir,
+                &format!("wb 刷新链路解析账号代理读池失败（已回退直连，出口将偏离对话链路）: intl={intl} err={e}"),
+            );
+            crate::store::docs::wb_pool_load(&db)
+        })
+    };
+    v.get("accounts")?
+        .as_array()?
+        .iter()
+        .find(|a| a.get("id").and_then(serde_json::Value::as_str) == Some(account_id))
+        .and_then(|a| a.get("proxy_url").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// 刷新端点 Agent（按账号出站代理）：连接 10s / 总超时 30s，与既有裸 agent
+/// 超时一致；代理解析失败回退直连——刷新失败会触发账号禁用链路，配置错误
+/// 禁用账号代价过高；出口分歧风险（刷新直连、对话走代理）经 app_log 留证
+/// （审查修复：原 eprintln! 在 release 构建 windows_subsystem="windows" 下
+/// stderr 不可见，留证意图落空——与 account_proxy_url 读池失败同口径落盘；
+/// dev 构建 stderr 同步输出便于调试），配置正确性由 chat 主链路承担
+///（make_wb_request 上抛 Err，配置错误在对话路径必然暴露）
+fn refresh_agent_with_proxy(proxy_url: Option<&str>, data_dir: &std::path::Path) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        None => builder.build(),
+        Some(url) => match ureq::Proxy::new(url) {
+            Ok(p) => builder.proxy(p).build(),
+            Err(e) => {
+                // 审查修复 F2：解析失败静默回退直连违反「号的全部请求同出口」，
+                // 留告警（URL 脱敏后输出，内嵌 user:pass 不泄）
+                let msg = format!(
+                    "wb 刷新链路代理 URL 解析失败（已回退直连，出口将偏离对话链路）: {} — {e}",
+                    crate::tasks::sanitize_proxy_url_for_log(url)
+                );
+                eprintln!("{msg}");
+                crate::fs_utils::app_log(data_dir, &msg);
+                builder.build()
+            }
+        },
+    }
+}
+
 /// 网关侧刷新（T2.6）：读 token store → POST refresh → 原子回写工具侧副本。
 /// 与 commands::workbuddy::workbuddy_refresh_token 同一端点/红线；此处面向
 /// API 网关 401 自动续期（无 Tauri State 依赖，仅 data_dir）。
@@ -853,6 +970,7 @@ pub fn refresh_access_token(
     data_dir: &std::path::Path,
     account_id: &str,
     stale_access: Option<&str>,
+    proxy: Option<&str>,
 ) -> Result<String, String> {
     // C1 ①：进程内每账号刷新锁串行化；②跨进程命名互斥体（GUI/CLI 双进程）
     let lock = wb_common::refresh_lock_for(account_id);
@@ -897,10 +1015,8 @@ pub fn refresh_access_token(
     }
 
     // 红线：X-Refresh-Token 仅出现在 refresh 端点
-    let resp = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
+    // P0（11140 事故批）：刷新流量走账号出站代理——「号的全部请求同出口」
+    let resp = refresh_agent_with_proxy(proxy, data_dir)
         .post(WB_REFRESH_URL)
         .set("Authorization", "Bearer")
         .set("User-Agent", wb_common::WB_DESKTOP_UA)
@@ -1032,10 +1148,12 @@ pub fn refresh_access_token_for(
     stale_access: Option<&str>,
     intl: bool,
 ) -> Result<String, String> {
+    // P0（11140 事故批）：刷新流量与对话同出口——按账号解析池表 proxy_url
+    let proxy = account_proxy_url(data_dir, account_id, intl);
     if intl {
-        refresh_access_token_intl(data_dir, account_id, stale_access)
+        refresh_access_token_intl(data_dir, account_id, stale_access, proxy.as_deref())
     } else {
-        refresh_access_token(data_dir, account_id, stale_access)
+        refresh_access_token(data_dir, account_id, stale_access, proxy.as_deref())
     }
 }
 
@@ -1046,6 +1164,7 @@ fn refresh_access_token_intl(
     data_dir: &std::path::Path,
     account_id: &str,
     stale_access: Option<&str>,
+    proxy: Option<&str>,
 ) -> Result<String, String> {
     use crate::tasks::wb_common::{buddy_ai_token_store_load, buddy_ai_token_store_upsert};
     // 与 CN 版同款：进程内每账号刷新锁 → 跨进程命名互斥体（GUI/CLI 双进程）
@@ -1082,10 +1201,8 @@ fn refresh_access_token_intl(
         }
     }
     // 红线：X-Refresh-Token 仅出现在 refresh 端点；国际端点经 region_refresh_url 解析
-    let resp = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
+    // P0（11140 事故批）：刷新流量走账号出站代理（与对话同出口）
+    let resp = refresh_agent_with_proxy(proxy, data_dir)
         .post(wb_common::region_refresh_url(wb_common::REGION_GLOBAL.chat_base))
         .set("Authorization", "Bearer")
         .set("User-Agent", wb_common::REGION_GLOBAL.ua)
@@ -1202,7 +1319,26 @@ mod tests {
             domain: domain.into(),
             enterprise_id: eid.into(),
             global_region: global,
+            proxy_url: None,
         }
+    }
+
+    /// 11140 事故批 P0：按账号出站代理 agent 构建——None/空 = 直连、有效 URL
+    /// 可构建、不支持 scheme 返回 Err 且携带不罚号标记 + 凭证脱敏（user:pass
+    /// 不泄）。注意 ureq 对 host 解析宽松（空格主机名也接受）——配置了坏主机
+    /// 的真实失败发生在连接期，走 make_wb_request 的 EGRESS_PROXY_FAIL_TAG
+    /// 错误路径（P1 分类不罚号）
+    #[test]
+    fn wb_agent_with_proxy_semantics() {
+        assert!(wb_agent_with_proxy(None).is_ok());
+        assert!(wb_agent_with_proxy(Some("   ")).is_ok());
+        assert!(wb_agent_with_proxy(Some("http://127.0.0.1:7890")).is_ok());
+        let err = wb_agent_with_proxy(Some("ftp://proxy.example.com")).unwrap_err();
+        assert!(err.contains(EGRESS_PROXY_FAIL_TAG), "{err}");
+        let err =
+            wb_agent_with_proxy(Some("ftp://alice:s3cret@proxy.example.com")).unwrap_err();
+        assert!(err.contains(EGRESS_PROXY_FAIL_TAG), "{err}");
+        assert!(!err.contains("alice") && !err.contains("s3cret"), "{err}");
     }
 
     #[test]
@@ -1389,7 +1525,7 @@ mod tests {
         // 空 store → 无 refreshToken → 明确报错（不静默）
         let dir = std::env::temp_dir().join(format!("wb_up_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let r = refresh_access_token(&dir, "wb-none", None);
+        let r = refresh_access_token(&dir, "wb-none", None, None);
         assert!(r.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

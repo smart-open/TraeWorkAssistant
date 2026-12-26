@@ -7,8 +7,9 @@
 //! - 会话粘性：同会话粘同上游（保护上游侧 prompt cache），键 = wb_sticky
 //!   SessionKey cache_key，值 = cm.id，TTL 60s，内存态不落盘（与池粘性同口径）。
 //! - 熔断：完全镜像 `qoder_route.rs::QODER_MODEL_COOLDOWNS` 模式——键从 model
-//!   换成 cm.id（同名多上游各自独立熔断），渐进冷却 30s×2ⁿ 封顶 480s，
-//!   成功即清，重启清零；401/403/402 落 600s 长窗（配置/账户错误恢复慢）。
+//!   换成 cm.id（同名多上游各自独立熔断），渐进冷却 30s×2ⁿ 封顶 480s（附
+//!   0~15s 随机抖动防整组共振，issue #305），成功即清，重启清零；
+//!   401/403/402 落 600s 长窗（配置/账户错误恢复慢）。
 //!
 //! TOCTOU 说明：选路时未熔断、执行时刚过期的竞态无碍——熔断表是优化而非
 //! 正确性保证，多打一次故障上游由组内轮换兜底；不做加锁串行化。
@@ -29,6 +30,29 @@ const CIRCUIT_BASE_SECS: u64 = 30;
 const CIRCUIT_MAX_SECS: u64 = 480;
 /// 401/403/402 长窗（Key 失效 / 欠费 / 额度耗尽——恢复慢，不吃渐进表）
 const AUTH_LONG_WINDOW_SECS: u64 = 600;
+
+/// Server 类冷却抖动上限（issue #305）：实际窗口 = 渐进窗 + rand(0..16s)。
+/// 无第三方依赖——系统时钟亚秒纳秒取模；目的仅是打散「整组同步冷却/同步解冻」
+/// 的共振相位（issue #305 实证：全部上游同时熔断、同时恢复、再同时被打挂），
+/// 非密码学随机
+const JITTER_SECS: u64 = 16;
+
+fn jitter_secs() -> u64 {
+    // 纯时间源在「同一请求轮换内连续记账」场景纳秒值高度相近，取模后可能落入
+    // 同一桶 → 抖动失效、共振依旧；混入进程级调用序号（黄金比例散列）彻底去相关
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)) % JITTER_SECS
+}
+
+/// Server 类渐进窗口纯函数（便于测试锚定基础值）：min(30s × 2ⁿ⁻¹, 480s) + 抖动
+fn circuit_window(fails: u32, jitter: u64) -> u64 {
+    (CIRCUIT_BASE_SECS << fails.saturating_sub(1).min(4)).min(CIRCUIT_MAX_SECS) + jitter
+}
 
 /// 失败类别（熔断记账 + 轮换判定共用口径）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,11 +202,14 @@ pub fn circuit_remaining_secs(cm_id: &str) -> Option<u64> {
 }
 
 /// 熔断记账（按类）：
-/// - Server 类：渐进冷却 min(30s × 2ⁿ, 480s)，n = 失败片段数。**递增条件是
-///   既有窗口已过期**而非调用次数——一次请求内组内轮换会对同一上游记账多次，
-///   按调用次数递增会把「跨片段渐进」放大成「单请求轮换放大」（Qoder 审查
-///   修复同款语义：同片段内换号不递增）。半开 = 窗口到期后下一请求自然放行，
-///   放行请求失败 → 新片段重新记账（此处 `Instant::now() >= *until` 分支）。
+/// - Server 类：渐进冷却 circuit_window(n)（基础 30s×2ⁿ 封顶 480s + 0~15s 抖动），
+///   n = 失败片段数。**递增条件是既有窗口已过期**而非调用次数——一次请求内组内
+///   轮换会对同一上游记账多次，按调用次数递增会把「跨片段渐进」放大成「单请求
+///   轮换放大」（Qoder 审查修复同款语义：同片段内换号不递增）。半开 = 窗口到期
+///   后下一请求自然放行，放行请求失败 → 新片段重新记账（此处
+///   `Instant::now() >= *until` 分支）。抖动（issue #305）：打散「整组同步冷却/
+///   同步解冻」共振相位——上游侧持续限流时全部条目同时进窗、同时恢复、再同时
+///   被打挂，组内永远无可用条目；错峰后半开探测自然错开。
 /// - Auth 类（401/403/402）：直接落 600s 长窗，不吃渐进表；参与组内轮换。
 pub fn note_circuit_failure(cm_id: &str, kind: FailKind) {
     circuit_map()
@@ -191,7 +218,7 @@ pub fn note_circuit_failure(cm_id: &str, kind: FailKind) {
         .entry(cm_id.to_string())
         .and_modify(|(until, fails)| match kind {
             FailKind::Auth => {
-                // 长窗取较大者：既有渐进窗（理论上 ≤480s）不得被缩短
+                // 长窗取较大者：既有渐进窗（理论上 ≤480s+抖动）不得被缩短
                 let candidate = Instant::now() + Duration::from_secs(AUTH_LONG_WINDOW_SECS);
                 if candidate > *until {
                     *until = candidate;
@@ -202,11 +229,9 @@ pub fn note_circuit_failure(cm_id: &str, kind: FailKind) {
                     // 既有窗口已过期 = 新一次失败片段 → 递增并重设窗口；
                     // 未过期 = 同片段内的换号/并发失败，窗口维持原截止不后延
                     *fails = fails.saturating_add(1);
-                    let delay = (CIRCUIT_BASE_SECS << (*fails).saturating_sub(1).min(4))
-                        .min(CIRCUIT_MAX_SECS);
-                    *until = Instant::now() + Duration::from_secs(delay);
+                    *until = Instant::now() + Duration::from_secs(circuit_window(*fails, jitter_secs()));
                 } else if *fails == 0 {
-                    let cand = Instant::now() + Duration::from_secs(CIRCUIT_BASE_SECS);
+                    let cand = Instant::now() + Duration::from_secs(CIRCUIT_BASE_SECS + jitter_secs());
                     if cand > *until {
                         *until = cand;
                     }
@@ -219,10 +244,37 @@ pub fn note_circuit_failure(cm_id: &str, kind: FailKind) {
                 1,
             ),
             FailKind::Server => (
-                Instant::now() + Duration::from_secs(CIRCUIT_BASE_SECS),
+                Instant::now() + Duration::from_secs(CIRCUIT_BASE_SECS + jitter_secs()),
                 1,
             ),
         });
+}
+
+/// 429 + 上游 Retry-After 秒的记账通道（issue #305，对齐账号池 #178 口径）：
+/// 上游明确给出恢复窗口时尊重之——窗口 = now + clamp(retry_after, 1s, 600s)。
+/// 片段递增与 [`note_circuit_failure`] 同口径：**仅既有窗口已过期时 +1**——单请求
+/// 轮换会对同一上游连续记账，按调用次数递增会把「跨片段渐进」放大成「单请求
+/// 轮换放大」；窗口未过期时仅允许被更大的 Retry-After 后延（上游明示的恢复
+/// 时刻，尊重之）。上限 600s 对齐 Auth 长窗：上游若给畸形大值不得把条目钉死
+/// 超过既有最长口径。
+pub fn note_circuit_failure_retry_after(cm_id: &str, retry_after_secs: u64) {
+    let delay = retry_after_secs.clamp(1, AUTH_LONG_WINDOW_SECS);
+    circuit_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(cm_id.to_string())
+        .and_modify(|(until, fails)| {
+            if Instant::now() >= *until {
+                // 既有窗口已过期 = 新一次失败片段 → 递增；未过期 = 同片段内
+                // 的换号/并发失败，计数不涨（防单请求轮换放大）
+                *fails = fails.saturating_add(1);
+            }
+            let cand = Instant::now() + Duration::from_secs(delay);
+            if cand > *until {
+                *until = cand;
+            }
+        })
+        .or_insert_with(|| (Instant::now() + Duration::from_secs(delay), 1));
 }
 
 /// 请求成功后清除该上游熔断（连续失败计数随条目一并清除——恢复后渐进冷却
@@ -351,10 +403,10 @@ mod tests {
     #[test]
     fn t04_circuit_progressive_and_skip() {
         let (id, idb) = (uid(4), uid(4));
-        // 首次失败 → 基准窗 30s
+        // 首次失败 → 基准窗 30s + 抖动（issue #305：0..16s，断言放宽下沿不变）
         note_circuit_failure(&id, FailKind::Server);
         let r1 = circuit_remaining_secs(&id).unwrap();
-        assert!(r1 > 28 && r1 <= 30, "基准窗 30s，实际 {r1}");
+        assert!(r1 > 28 && r1 <= 46, "基准窗 30s+抖动≤16s，实际 {r1}");
         // 同片段内（窗口未过期）多次记账不递增：窗口不后延、计数不涨
         let until_before = {
             let map = circuit_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -408,14 +460,14 @@ mod tests {
             let e = map.get_mut(&id).unwrap();
             e.0 = Instant::now() - Duration::from_secs(1);
         }
-        // 过期后再失败 → 片段 +1，窗口 = 30s << 1 = 60s（翻倍）
+        // 过期后再失败 → 片段 +1，窗口 = 30s << 1 = 60s（翻倍）+ 抖动
         note_circuit_failure(&id, FailKind::Server);
         {
             let map = circuit_map().lock().unwrap_or_else(|e| e.into_inner());
             let e = map.get(&id).unwrap();
             assert_eq!(e.1, 2, "窗口过期后失败 → 片段 +1");
             let left = e.0.saturating_duration_since(Instant::now()).as_secs();
-            assert!(left > 55 && left <= 60, "窗口翻倍至 60s，实际 {left}");
+            assert!(left > 55 && left <= 76, "窗口翻倍至 60s+抖动≤16s，实际 {left}");
         }
         // 再次过期 → 第三片段 120s
         {
@@ -429,9 +481,51 @@ mod tests {
             let e = map.get(&id).unwrap();
             assert_eq!(e.1, 3);
             let left = e.0.saturating_duration_since(Instant::now()).as_secs();
-            assert!(left > 110 && left <= 120, "第三次片段窗口 120s，实际 {left}");
+            assert!(left > 110 && left <= 136, "第三次片段窗口 120s+抖动≤16s，实际 {left}");
         }
         clear_circuit(&id);
+    }
+
+    /// 429 + 上游 Retry-After 记账通道（issue #305）：窗口 = now + clamp(retry_after,
+    /// 1s, 600s)；片段递增与 Server 记账同口径（仅既有窗口过期时 +1，同片段内
+    /// 不递增防单请求轮换放大）；畸形大值被钳到 600s
+    #[test]
+    fn t09_retry_after_channel() {
+        let id = uid(10);
+        // 正常值 7s → 窗口 [now+7, now+7]，片段数 = 1
+        note_circuit_failure_retry_after(&id, 7);
+        let r = circuit_remaining_secs(&id).unwrap();
+        assert!(r >= 6 && r <= 7, "Retry-After 7s 窗口，实际 {r}");
+        // 同片段内（窗口未过期）再记账：片段数不涨（防单请求轮换放大）；
+        // 仅允许窗口被新一轮 Retry-After 后延（尊重上游明示恢复时刻）
+        note_circuit_failure_retry_after(&id, 7);
+        {
+            let map = circuit_map().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(map.get(&id).unwrap().1, 1, "同片段内计数不递增（防放大）");
+        }
+        let r2 = circuit_remaining_secs(&id).unwrap();
+        assert!(r2 >= 6 && r2 <= 7, "同片段内窗口仅被新一轮 Retry-After 后延（仍在 7s 桶内），实际 {r2}");
+        clear_circuit(&id);
+        // 畸形大值钳到 600s（对齐 Auth 长窗上限）
+        note_circuit_failure_retry_after(&id, 99_999);
+        let r3 = circuit_remaining_secs(&id).unwrap();
+        assert!(r3 > 590 && r3 <= 600, "畸形大值钳到 600s，实际 {r3}");
+        clear_circuit(&id);
+        // 0/极小值下限钳到 1s（放行探测节奏不受 0 值破坏）
+        note_circuit_failure_retry_after(&id, 0);
+        assert!(circuit_open(&id), "0 值仍落 ≥1s 窗口");
+        clear_circuit(&id);
+    }
+
+    /// 抖动窗口纯函数：基础值锚定 + 抖动上界（issue #305）
+    #[test]
+    fn t10_circuit_window_pure_fn() {
+        assert_eq!(circuit_window(1, 0), 30);
+        assert_eq!(circuit_window(2, 0), 60);
+        assert_eq!(circuit_window(3, 0), 120);
+        assert_eq!(circuit_window(9, 0), 480, "封顶 480s");
+        assert_eq!(circuit_window(1, 15), 45, "叠加抖动");
+        assert_eq!(circuit_window(9, 15), 495);
     }
 
     /// 粘性：同 session 粘同上游；粘住的上游熔断后失效重选

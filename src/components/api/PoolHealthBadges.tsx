@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { Badge } from '../ui';
 import type { PoolStatus } from '../../types';
 
@@ -78,6 +79,8 @@ export interface HealthBadgePlan {
   showDisabled: boolean;
   showHardCredit: boolean;
   showCooling: boolean;
+  /** 账号级软冷却倒计时后缀（issue #305，如 ' · 42s'；无 until / 已过期 = ''） */
+  coolingSuffix: string;
   /** 模型级限流徽标（账号级状态存在时恒为 null，明细改走 hover） */
   model: { text: string; title: string } | null;
   /** 账号级徽标的 hover 明细（无模型冷却时为 undefined） */
@@ -132,10 +135,16 @@ export function healthBadgePlan(
     )
     .join('\n');
   const inflight = s.inflight ?? 0;
+  // 账号级软冷却倒计时后缀（issue #305）：429 限流默认 60s，静态徽标停在
+  // 「冷却中·上游限流(429)」误导用户；带 until 时补剩余秒数，组件内秒级跳字
+  const coolingLeft =
+    s.cooling && s.cooldown_until != null ? Math.max(0, s.cooldown_until - nowSec) : 0;
+  const coolingSuffix = coolingLeft > 0 ? ` · ${fmtRemaining(coolingLeft)}` : '';
   return {
     showDisabled: s.disabled && !tokenInvalid,
     showHardCredit: !!s.hard_credit,
     showCooling: s.cooling,
+    coolingSuffix,
     model:
       !accountLevel && first
         ? {
@@ -180,6 +189,17 @@ export function PoolHealthBadges({
    *  缺失/未传 = 快照未知 → fail-open 不判死（与后端 None 口径一致） */
   creditsFetchedAt?: number | null;
 }) {
+  // 秒级跳字（复用 CooldownBadge 的既定模式）：429 限流默认仅 60s，静态徽标
+  // 会停在初始剩余值误导用户；有账号级软冷却在倒计时时每秒重渲染刷新后缀。
+  // hooks 必须在提前 return 之前无条件调用（React hooks 规则）
+  const [, setTick] = useState(0);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ticking = !!s && s.cooling && s.cooldown_until != null && s.cooldown_until > nowSec;
+  useEffect(() => {
+    if (!ticking) return;
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [ticking]);
   if (!s) return null;
   const plan = healthBadgePlan(
     s,
@@ -199,6 +219,7 @@ export function PoolHealthBadges({
       {plan.showCooling && (
         <Badge tone="amber" title={plan.modelDetailTitle}>
           冷却中·{cooldownReasonLabel(s.cooldown_reason)}
+          {plan.coolingSuffix}
         </Badge>
       )}
       {plan.model && (

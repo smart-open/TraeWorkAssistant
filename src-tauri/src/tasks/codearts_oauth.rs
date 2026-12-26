@@ -246,6 +246,39 @@ pub fn credential_from_token(token: &Value, verifier: &str, dpop_key_pem: &str) 
     })
 }
 
+/// STS 4xx 错误码 → 处置提示（issue #311：1805 要重新取码，1806/1807 要重新
+/// 登录，动作完全不同；此前两链路都直接透出上游原始 JSON，用户无从判断）。
+/// 登录换取链路（commands/codearts/oauth.rs）与本续期链路共用。
+/// 未命中已知码返回 None（调用方原样透出上游文本）。
+pub fn sts_error_hint(body: &str) -> Option<&'static str> {
+    let code = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("error_code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            // body 非纯 JSON（网关包装/截断）时退化子串匹配
+            ["STS5.1805", "STS5.1806", "STS5.1807"]
+                .into_iter()
+                .find(|c| body.contains(*c))
+                .map(str::to_string)
+        });
+    match code.as_deref() {
+        Some("STS5.1805") => Some(
+            "授权码无效或已被使用（一次性授权码不能重复提交）——请重新发起登录，并把新的回调链接只粘贴提交一次",
+        ),
+        Some("STS5.1806") => Some(
+            "refresh token 已被上游判定重用（同一华为云账号在官方 IDE/网页端并发登录，或多副本同时刷同一账号会触发轮换冲突）——请在本应用中重新登录该账号",
+        ),
+        Some("STS5.1807") => Some(
+            "refresh token 无效或已过期——请在本应用中重新登录该账号",
+        ),
+        _ => None,
+    }
+}
+
 /// 静默续期：用 refresh_token + 原 code_verifier / DPoP key 换一组新凭据。
 /// 复用同一 verifier 与 DPoP 私钥（STS 要求与首次登录一致）。
 pub fn refresh_credential(creds: &CodeartsCreds) -> Result<CodeartsCreds, String> {
@@ -279,7 +312,16 @@ pub fn refresh_credential(creds: &CodeartsCreds) -> Result<CodeartsCreds, String
                         text.chars().take(200).collect::<String>()
                     )
                 } else {
-                    format!("CodeArts 续期失败（HTTP {code}）：{}", text.chars().take(200).collect::<String>())
+                    // issue #311：命中已知 STS 错误码（1805/1806/1807）时前置处置提示，
+                    // 上游原始 JSON 附后（徽标 reason/通知正文不再是一整串裸 JSON）
+                    let raw = format!(
+                        "CodeArts 续期失败（HTTP {code}）：{}",
+                        text.chars().take(200).collect::<String>()
+                    );
+                    match sts_error_hint(&text) {
+                        Some(hint) => format!("CodeArts 续期失败（HTTP {code}）：{hint}；上游: {raw}"),
+                        None => raw,
+                    }
                 }
             }
             // 网络抖动（断网/DNS/超时）：必须打暂态标记——否则旧凭据恰好已过期时
@@ -323,6 +365,30 @@ fn parse_expiration(v: Option<&Value>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// issue #311：STS 错误码 → 处置提示（JSON 形态与截断/包装非 JSON 形态都要命中）
+    #[test]
+    fn sts_error_hint_maps_known_codes() {
+        let body = r#"{"error_code":"STS5.1806","error_msg":"invalid refresh token: 'the refresh token has been used'"}"#;
+        let h = sts_error_hint(body).unwrap();
+        assert!(h.contains("重新登录"), "1806 提示应引导重新登录");
+        assert!(h.contains("轮换冲突"), "1806 提示应说明成因");
+
+        // 非 JSON（网关包装/截断）：退化子串匹配
+        let wrapped = "<html>error STS5.1805 invalid authorization code</html>";
+        assert!(sts_error_hint(wrapped).unwrap().contains("一次性授权码"));
+
+        assert!(sts_error_hint(
+            r#"{"error_code":"STS5.1807","error_msg":"invalid refresh token"}"#
+        )
+        .unwrap()
+        .contains("重新登录"));
+
+        // 未知码/无码：None（调用方原样透出）
+        assert!(sts_error_hint(r#"{"error_code":"STS5.9999"}"#).is_none());
+        assert!(sts_error_hint("plain network error").is_none());
+        assert!(sts_error_hint("").is_none());
+    }
 
     #[test]
     fn pkce_is_s256_shape() {

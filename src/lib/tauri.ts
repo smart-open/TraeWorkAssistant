@@ -541,13 +541,18 @@ export const api = {
     /** 打卡结果按日查询（近 N 天，默认 30；概述趋势/签到日历共用） */
     checkinResults: (days?: number) =>
       invoke<WbCheckinRecord[]>('buddy_ai_checkin_results', { days: days ?? null }),
-    /** 编辑账号（昵称/备注/分组；P3 对齐 workbuddy_account_save） */
-    accountSave: (userId: string, patch: { name?: string; note?: string; group_id?: string }) =>
+    /** 编辑账号（昵称/备注/分组/出站代理；11140 风控批对齐 workbuddy_account_save） */
+    accountSave: (
+      userId: string,
+      patch: { name?: string; note?: string; group_id?: string; proxy_url?: string },
+    ) =>
       invoke<void>('buddy_ai_account_save', {
         userId,
         name: patch.name ?? null,
         note: patch.note ?? null,
         groupId: patch.group_id ?? null,
+        // proxy_url：undefined=不变，''=清空回直连（与国内池同语义）
+        proxyUrl: patch.proxy_url ?? null,
       }),
     /** 账号启停（停用即退出打卡花名册与网关取号） */
     accountToggle: (userId: string, disabled: boolean) =>
