@@ -106,9 +106,100 @@ const SERVER_COOLDOWN_BASE_SECS: u64 = 30;
 const SERVER_COOLDOWN_MAX_SECS: u64 = 480;
 
 /// issue #289：归因摘要截断——上游 msg 可能很长（多行/含信封细节），进冷却表/
-/// 429 响应体/快照前统一截到 160 字符，防止响应体膨胀与长尾内存驻留
+/// 429 响应体/快照前统一截断，防止响应体膨胀与长尾内存驻留。320 字符：给
+/// 10605 定性字段（serviceAvailable/queueCount/queueType）与风控标注留足空间
 fn trunc_attr_detail(s: &str) -> String {
-    s.chars().take(160).collect()
+    s.chars().take(320).collect()
+}
+
+// ─── 10605 定性自动采集 ─────────────────────────────────────────────
+// 社区定性判据（qoder2api-hub #71 / dsh-connect-qoder TROUBLESHOOTING / 官方论坛
+// #13844/#14008）：同一个 10605 信封有三种本质——A 真排队（serviceAvailable:true
+// 且 queueCount 推进）、B 风控降级（serviceAvailable:false / queueCount 恒定不
+// 推进 / 多窗口不放行）、C 内容指纹拒绝（特定整句 system prompt 稳定触发，信封
+// 与 B 逐字相同，字段层面无法区分）。此前归因只透出 code/msg 摘要，三个定性
+// 字段从未落盘，A/B/C 无法判别。本节把信封原始字段透出到归因 detail（随之进
+// 429 文案与资源总览），并维护「排队持续时长」：持续 ≥5 分钟自动标注疑似 B/C
+//（换号无效），探测节奏与字段序列落 app.log（[qoder-queue-probe] 前缀，可
+// grep 离线判读 queueCount 是否推进）。
+
+/// 排队一幕（episode）：两次排队命中间隔超过 GAP 视为状态曾恢复、开启新一幕
+struct QueueEpisode {
+    first: Instant,
+    last: Instant,
+    hits: u32,
+    /// 持续时长越过 RISK 阈值的 app.log 已落标记（每幕一次，防刷屏）
+    logged: bool,
+}
+const QUEUE_EPISODE_GAP_SECS: u64 = 120;
+const QUEUE_RISK_SUSTAIN_SECS: u64 = 300;
+/// 两次排队命中间隔 ≥15s 才落 app_log：滤掉同请求内 5s 级退避重试刷屏，
+/// 保留真实探测节奏（冷却窗口到期再探测）的 queueCount 序列
+const QUEUE_PROBE_LOG_GAP_SECS: u64 = 15;
+
+static QODER_QUEUE_EPISODES: OnceLock<Mutex<HashMap<String, QueueEpisode>>> = OnceLock::new();
+
+fn queue_episodes() -> &'static Mutex<HashMap<String, QueueEpisode>> {
+    QODER_QUEUE_EPISODES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 记录一次 10605 排队命中的定性证据，返回拼入归因 detail 的后缀
+///（信封字段 + 持续不放行风控标注）。恢复服务随 clear_model_cooldown 清幕。
+fn note_queue_evidence(model: &str, queue: Option<&qoder_upstream::QueueInfo>) -> String {
+    let fields = match queue {
+        Some(q) => format!(
+            "serviceAvailable={} queueCount={} queueType={}",
+            q.service_available
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "?".into()),
+            q.queue_count
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "?".into()),
+            q.queue_type.clone().unwrap_or_else(|| "?".into()),
+        ),
+        // 信封形态变动（字段缺失）也要可读：问号占位，不阻断定性采集
+        None => "serviceAvailable=? queueCount=? queueType=?".to_string(),
+    };
+    let now = Instant::now();
+    let mut sustained = 0u64;
+    let mut risk_log: Option<String> = None;
+    {
+        let mut map = queue_episodes().lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(model) {
+            Some(e) if now.duration_since(e.last).as_secs() <= QUEUE_EPISODE_GAP_SECS => {
+                let gap = now.duration_since(e.last).as_secs();
+                e.last = now;
+                e.hits += 1;
+                sustained = now.duration_since(e.first).as_secs();
+                if gap >= QUEUE_PROBE_LOG_GAP_SECS {
+                    crate::fs_utils::app_log_default(&format!(
+                        "[qoder-queue-probe] model={model} 持续排队 {sustained}s 第 {} 次（{fields}）",
+                        e.hits
+                    ));
+                }
+                if sustained >= QUEUE_RISK_SUSTAIN_SECS && !e.logged {
+                    e.logged = true;
+                    risk_log = Some(format!(
+                        "[qoder-queue-probe] model={model} 排队持续 ≥{QUEUE_RISK_SUSTAIN_SECS}s 未放行（{fields}），疑似风控降级或内容指纹拒绝（换号无效）：建议为该模型配置备用上游池，或对照排查请求 system prompt 是否命中指纹句"
+                    ));
+                }
+            }
+            _ => {
+                map.insert(
+                    model.to_string(),
+                    QueueEpisode { first: now, last: now, hits: 1, logged: false },
+                );
+            }
+        }
+    }
+    if let Some(line) = risk_log {
+        crate::fs_utils::app_log_default(&line);
+    }
+    if sustained >= QUEUE_RISK_SUSTAIN_SECS {
+        format!("；{fields}；排队已持续 ≥{QUEUE_RISK_SUSTAIN_SECS}s 未放行，疑似风控降级或内容指纹拒绝（换号无效）")
+    } else {
+        format!("；{fields}")
+    }
 }
 
 /// 记录模型级冷却：按本次排队退避时长（已钳制）设定截止时刻，保留既有连续
@@ -259,9 +350,14 @@ pub fn model_cooldown_snapshots() -> Vec<ModelCooldownSnapshot> {
 }
 
 /// 请求成功后清除该模型冷却（同 wb_route::clear_model_failure 语义）；连续
-/// 失败计数随条目一并清除（成功 = 该模型恢复服务，渐进冷却重新从基准值起步）
+/// 失败计数随条目一并清除（成功 = 该模型恢复服务，渐进冷却重新从基准值起步）。
+/// 10605 定性采集的同幕计数随冷却一并清零（恢复后重新开幕计时）
 fn clear_model_cooldown(model: &str) {
     cooldown_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(model);
+    queue_episodes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(model);
@@ -277,6 +373,96 @@ fn now_cn_timestamp() -> String {
         .with_timezone(&cn)
         .format("%Y-%m-%d %H:%M:%S")
         .to_string()
+}
+
+// ─── 排队租约协议（qoder2api-hub v1.10.10 对齐桌面端 0.6.12）──────────
+// 10605 排队带租约：等待期内轮询 ask/queue/status（isQueued=false 才重发），
+// 放弃等待时调 ask/finish 释放——不释放会让账号长期挂在低优先级队列
+//（p2/p4 永不放行的机制性成因之一）。
+
+/// 排队租约等待：上游建议时长内按 ~6 轮节奏轮询租约状态，isQueued=false 且
+/// serviceAvailable≠false 即提前放行重发；无 request_set_id / 探测失败 /
+/// 仍排队 → 等满建议时长（对齐既有退避语义）。返回 false = 客户端断连。
+fn wait_queue_lease(
+    creds: &QoderCreds,
+    model_key: &str,
+    request_set_id: &str,
+    queue_type: Option<&str>,
+    secs: u64,
+    tx: Option<&tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>>,
+) -> bool {
+    if request_set_id.is_empty() {
+        return sleep_interruptible(Duration::from_secs(secs), tx);
+    }
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    // 探测节奏：整段等待约 6 轮，间隔钳制 [5s, 15s]——官方客户端轮询量级，
+    // 不给上游额外压力面
+    let poll_every = Duration::from_secs((secs / 6).clamp(5, 15));
+    let mut probe_failed = false;
+    let mut queued_logged = false;
+    loop {
+        if !probe_failed {
+            match qoder_upstream::probe_queue_status(creds, model_key, request_set_id, queue_type)
+            {
+                Ok(st) => {
+                    if !st.is_queued && st.service_available != Some(false) {
+                        return true;
+                    }
+                    // 幕内首探仍排队：落租约观测行（queueType/queueCount 序列
+                    // 供离线判读「真排队 vs 风控降级」，与 qoder-queue-probe 互补）
+                    if !queued_logged {
+                        queued_logged = true;
+                        crate::fs_utils::app_log_default(&format!(
+                            "[qoder-lease] model={model_key} 租约探测仍排队: queueType={} queueCount={} retryAfterSeconds={} serviceAvailable={}",
+                            st.queue_type.as_deref().unwrap_or("?"),
+                            st.queue_count.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                            st.retry_after_secs.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+                            st.service_available.map(|b| b.to_string()).unwrap_or_else(|| "?".into()),
+                        ));
+                    }
+                }
+                Err(_) => {
+                    // 探测不可用（签名/网络/端点变动）：退回纯等待，不再空转探测
+                    probe_failed = true;
+                }
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let step = (deadline - now).min(poll_every);
+        if !sleep_interruptible(step, tx) {
+            return false;
+        }
+    }
+}
+
+/// 释放排队租约（放弃等待路径调用，best-effort：失败落 app.log 不影响主链路）
+fn release_queue_lease_logged(
+    uid: &str,
+    creds: &QoderCreds,
+    model_key: &str,
+    request_set_id: &str,
+    waited_secs: u64,
+) {
+    if request_set_id.is_empty() {
+        return;
+    }
+    match qoder_upstream::release_queue_lease(creds, model_key, request_set_id, waited_secs) {
+        Ok(()) => crate::fs_utils::app_log_default(&format!(
+            "[qoder-lease] uid={uid} model={model_key} 已释放排队租约（等待 {waited_secs}s）"
+        )),
+        Err(e) => crate::fs_utils::app_log_default(&format!(
+            "[qoder-lease] uid={uid} model={model_key} 释放排队租约失败: {e}"
+        )),
+    }
+}
+
+/// 信封三元组里的 request_set_id（build_upstream_body：request_set_id 与
+/// chat_record_id 同源同值）
+fn lease_request_set_id(ids: Option<&(String, String, String)>) -> String {
+    ids.map(|ids| ids.2.clone()).unwrap_or_default()
 }
 
 /// 排队/退避分段等待（审查修复）：长 sleep 切成 ≤500ms 片段逐段睡，每段后
@@ -1450,6 +1636,10 @@ pub(crate) fn run_qoder_stream(
                                                 &state.qoder_pool.name_of(&win_uid),
                                                 Some("模型冷却中，终止轮换"),
                                             );
+                                            release_queue_lease_logged(
+                                                &win_uid, &creds, &model_key,
+                                                &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                            );
                                             send_stream_error(
                                                 tx, proto, 429,
                                                 &format!("model {model} cooling down, retry later"),
@@ -1462,14 +1652,25 @@ pub(crate) fn run_qoder_stream(
                                             CooldownAttribution {
                                                 kind: "queued",
                                                 detail: trunc_attr_detail(&format!(
-                                                    "上游排队/限流（code={code} msg={msg}）"
+                                                    "上游排队/限流（code={code} msg={msg}）{}",
+                                                    note_queue_evidence(
+                                                        model,
+                                                        meta.as_ref().and_then(|m| m.queue.as_ref()),
+                                                    )
                                                 )),
                                                 at: now_cn_timestamp(),
                                             },
                                         );
                                         queue_same += 1;
-                                        if !sleep_interruptible(Duration::from_secs(secs), Some(tx)) {
-                                            // 审查 M5：断连为请求终局，补记失败终态用量
+                                        let rsid = lease_request_set_id(envelope_ids.as_ref());
+                                        let qt = meta
+                                            .as_ref()
+                                            .and_then(|m| m.queue.as_ref())
+                                            .and_then(|q| q.queue_type.as_deref());
+                                        if !wait_queue_lease(&creds, &model_key, &rsid, qt, secs, Some(tx)) {
+                                            // 审查 M5：断连为请求终局，补记失败终态用量；
+                                            // 放弃等待须释放排队租约（不释放账号长期挂 p2/p4）
+                                            release_queue_lease_logged(&win_uid, &creds, &model_key, &rsid, secs);
                                             state.record_usage_qoder(
                                                 model, &win_uid, key_id, false, true,
                                                 start_ts.elapsed().as_millis() as u64, 0, 0,
@@ -1479,12 +1680,30 @@ pub(crate) fn run_qoder_stream(
                                         }
                                         continue;
                                     }
-                                    // 超限/sent_any：不再 break 硬换号——内容已流出
+                                    // 超限/sent_any：放弃本排队租约（换号新信封新租约）；
+                                    // 不再 break 硬换号——内容已流出
                                     // （sent_any=true）时换号重发会向同一 SSE 流拼接
                                     // 第二份完整响应；交下方公共收尾（!sent_any→换号，
                                     // sent_any→就地收尾），与其他错误分支口径一致
+                                    release_queue_lease_logged(
+                                        &win_uid, &creds, &model_key,
+                                        &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                    );
                                 }
                                 Some(kind) => {
+                                    // 失败分类观测（2026-12-27）：换号中间态失败此前
+                                    // 只进内存 last_error 不落盘——「A 号正常 B 号异常」
+                                    // 类问题（nick vs hi31740199）无法归因；逐条落
+                                    // app.log 带分类枚举 + 上游原文摘要
+                                    crate::fs_utils::app_log_default(&format!(
+                                        "[qoder-fail] uid={} model={} kind={:?} code={} msg={} at {}",
+                                        win_uid,
+                                        model,
+                                        kind,
+                                        code,
+                                        trunc_attr_detail(&msg),
+                                        now_cn_timestamp()
+                                    ));
                                     let ek = kind.to_err_kind();
                                     if ek != ErrKind::None {
                                         state.qoder_pool.note_error(&win_uid, ek);
@@ -1670,6 +1889,10 @@ pub(crate) fn run_qoder_stream(
                                         &state.qoder_pool.name_of(&picked.uid),
                                         Some("模型冷却中，终止轮换"),
                                     );
+                                    release_queue_lease_logged(
+                                        &picked.uid, &creds, &model_key,
+                                        &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                    );
                                     send_stream_error(
                                         tx, proto, 429,
                                         &format!("model {model} cooling down, retry later"),
@@ -1682,15 +1905,28 @@ pub(crate) fn run_qoder_stream(
                                     CooldownAttribution {
                                         kind: "queued",
                                         detail: trunc_attr_detail(&format!(
-                                            "上游排队/限流（status={status} msg={}）",
-                                            classified.message
+                                            "上游排队/限流（status={status} msg={}）{}",
+                                            classified.message,
+                                            note_queue_evidence(
+                                                model,
+                                                classified.queue.as_ref(),
+                                            )
                                         )),
                                         at: now_cn_timestamp(),
                                     },
                                 );
                                 queue_same += 1;
-                                if !sleep_interruptible(Duration::from_secs(secs), Some(tx)) {
-                                    // 审查 M5：断连为请求终局，补记失败终态用量
+                                let rsid = lease_request_set_id(envelope_ids.as_ref());
+                                let qt = classified
+                                    .queue
+                                    .as_ref()
+                                    .and_then(|q| q.queue_type.as_deref());
+                                // 租约协议：等待期内轮询 ask/queue/status，isQueued=false
+                                // 且 serviceAvailable≠false 即提前放行重发
+                                if !wait_queue_lease(&creds, &model_key, &rsid, qt, secs, Some(tx)) {
+                                    // 审查 M5：断连为请求终局，补记失败终态用量；
+                                    // 放弃等待须释放排队租约（不释放账号长期挂 p2/p4）
+                                    release_queue_lease_logged(&picked.uid, &creds, &model_key, &rsid, secs);
                                     state.record_usage_qoder(
                                         model, &picked.uid, key_id, false, true,
                                         start_ts.elapsed().as_millis() as u64, 0, 0,
@@ -1699,6 +1935,14 @@ pub(crate) fn run_qoder_stream(
                                     return; // 客户端断连：提前退出
                                 }
                                 continue;
+                            }
+                            if classified.kind == UpstreamKind::Queued {
+                                // 排队轮次耗尽：放弃本排队租约（换号新信封新租约，
+                                // 不释放会让账号长期挂 p2/p4）
+                                release_queue_lease_logged(
+                                    &picked.uid, &creds, &model_key,
+                                    &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                );
                             }
                             let kind = classified.kind.to_err_kind();
                             if kind != ErrKind::None {
@@ -2273,6 +2517,10 @@ pub async fn qoder_aggregate_chat(
                                                     &state.qoder_pool.name_of(&win_uid),
                                                     Some("模型冷却中，终止轮换"),
                                                 );
+                                                release_queue_lease_logged(
+                                                    &win_uid, &creds, &model_key,
+                                                    &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                                );
                                                 return Err(format!(
                                                     "upstream 429 error: model {model} cooling down, retry later"
                                                 ));
@@ -2283,21 +2531,45 @@ pub async fn qoder_aggregate_chat(
                                                 CooldownAttribution {
                                                     kind: "queued",
                                                     detail: trunc_attr_detail(&format!(
-                                                        "上游排队/限流（code={code} msg={msg}）"
+                                                        "上游排队/限流（code={code} msg={msg}）{}",
+                                                        note_queue_evidence(
+                                                            &model,
+                                                            meta.as_ref().and_then(|m| m.queue.as_ref()),
+                                                        )
                                                     )),
                                                     at: now_cn_timestamp(),
                                                 },
                                             );
                                             queue_same += 1;
-                                            // 统一走 sleep_interruptible(None)：分段等待，
-                                            // 与流式实现口径一致（非流式无下行通道传 None，
-                                            // 语义等同整段 sleep，仅封装统一）
-                                            sleep_interruptible(Duration::from_secs(secs), None);
+                                            let rsid = lease_request_set_id(envelope_ids.as_ref());
+                                            let qt = meta
+                                                .as_ref()
+                                                .and_then(|m| m.queue.as_ref())
+                                                .and_then(|q| q.queue_type.as_deref());
+                                            // 租约协议：等待期内轮询 ask/queue/status，放行即重发；
+                                            // 聚合路径无下行通道传 None（语义等同整段等待，仅封装统一）
+                                            wait_queue_lease(&creds, &model_key, &rsid, qt, secs, None);
                                             continue;
                                         }
+                                        // 超限：放弃本排队租约（换号新信封新租约）
+                                        release_queue_lease_logged(
+                                            &win_uid, &creds, &model_key,
+                                            &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                        );
                                         break; // 超限换号
                                     }
                                     Some(kind) => {
+                                        // 失败分类观测（同流式分支）：换号中间态失败
+                                        // 逐条落 app.log（kind 枚举 + 上游原文摘要）
+                                        crate::fs_utils::app_log_default(&format!(
+                                            "[qoder-fail] uid={} model={} kind={:?} code={} msg={} at {}",
+                                            win_uid,
+                                            model,
+                                            kind,
+                                            code,
+                                            trunc_attr_detail(&msg),
+                                            now_cn_timestamp()
+                                        ));
                                         let ek = kind.to_err_kind();
                                         if ek != ErrKind::None {
                                             state.qoder_pool.note_error(&win_uid, ek);
@@ -2381,6 +2653,10 @@ pub async fn qoder_aggregate_chat(
                                             &state.qoder_pool.name_of(&picked.uid),
                                             Some("模型冷却中，终止轮换"),
                                         );
+                                        release_queue_lease_logged(
+                                            &picked.uid, &creds, &model_key,
+                                            &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                        );
                                         return Err(format!(
                                             "upstream 429 error: model {model} cooling down, retry later"
                                         ));
@@ -2391,18 +2667,33 @@ pub async fn qoder_aggregate_chat(
                                         CooldownAttribution {
                                             kind: "queued",
                                             detail: trunc_attr_detail(&format!(
-                                                "上游排队/限流（status={status} msg={}）",
-                                                classified.message
+                                                "上游排队/限流（status={status} msg={}）{}",
+                                                classified.message,
+                                                note_queue_evidence(
+                                                    &model,
+                                                    classified.queue.as_ref(),
+                                                )
                                             )),
                                             at: now_cn_timestamp(),
                                         },
                                     );
                                     queue_same += 1;
-                                    // 审查 Low：对齐同函数其余非流式退避点，统一走
-                                    // sleep_interruptible(None)（分段等待，非流式无
-                                    // 下行通道传 None，语义等同整段 sleep，仅封装统一）
-                                    sleep_interruptible(Duration::from_secs(secs), None);
+                                    let rsid = lease_request_set_id(envelope_ids.as_ref());
+                                    let qt = classified
+                                        .queue
+                                        .as_ref()
+                                        .and_then(|q| q.queue_type.as_deref());
+                                    // 租约协议：等待期内轮询 ask/queue/status，放行即重发
+                                    wait_queue_lease(&creds, &model_key, &rsid, qt, secs, None);
                                     continue;
+                                }
+                                if classified.kind == UpstreamKind::Queued {
+                                    // 排队轮次耗尽：放弃本排队租约（换号新信封新租约，
+                                    // 不释放会让账号长期挂 p2/p4）
+                                    release_queue_lease_logged(
+                                        &picked.uid, &creds, &model_key,
+                                        &lease_request_set_id(envelope_ids.as_ref()), 0,
+                                    );
                                 }
                                 let kind = classified.kind.to_err_kind();
                                 if kind != ErrKind::None {
@@ -2791,6 +3082,103 @@ mod tests {
         );
         assert!(model_cooling_attribution(&model).is_none(), "过期后归因不可见");
         clear_model_cooldown(&model);
+    }
+
+    /// 10605 定性自动采集：信封字段透出到归因 detail（serviceAvailable/queueCount/
+    /// queueType 原样保留，问号占位缺失字段）；持续不放行 ≥300s 时 detail 追加
+    /// 疑似风控降级标注
+    #[test]
+    fn queue_evidence_fields_surfaced_in_detail() {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let model = format!(
+            "t10605-fields-{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let q = qoder_upstream::QueueInfo {
+            retry_after_secs: Some(60),
+            queue_type: Some("p4".to_string()),
+            service_available: Some(false),
+            queue_count: Some(1),
+        };
+        let suffix = note_queue_evidence(&model, Some(&q));
+        assert!(suffix.contains("serviceAvailable=false"), "{suffix}");
+        assert!(suffix.contains("queueCount=1"), "{suffix}");
+        assert!(suffix.contains("queueType=p4"), "{suffix}");
+        // 首幕未达持续阈值：不带风控标注
+        assert!(!suffix.contains("风控"), "{suffix}");
+        // 字段缺失形态：问号占位可读
+        let suffix2 = note_queue_evidence(&format!("{}-b", model), None);
+        assert!(suffix2.contains("serviceAvailable=?"), "{suffix2}");
+        queue_episodes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&model);
+        queue_episodes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&format!("{}-b", model));
+    }
+
+    /// 10605 定性自动采集：持续 ≥300s 未放行 → detail 标注疑似风控降级，
+    /// 幕内只标一次（logged 哨兵）；幕间隔超 120s 视为恢复、重新开幕
+    #[test]
+    fn queue_evidence_sustained_marks_risk_and_resets_on_gap() {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let model = format!(
+            "t10605-sustain-{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        // 预置一幕：已持续 400s（远超 300s 阈值）、尚未标注
+        queue_episodes().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            model.clone(),
+            QueueEpisode {
+                first: Instant::now() - Duration::from_secs(400),
+                last: Instant::now(),
+                hits: 5,
+                logged: false,
+            },
+        );
+        let suffix = note_queue_evidence(&model, None);
+        assert!(suffix.contains("疑似风控降级"), "{suffix}");
+        assert!(suffix.contains("持续 ≥300s"), "{suffix}");
+        // 同幕第二次：detail 标注保留（每条 429 均带解释，有益可观测）——
+        // logged 哨兵只抑制 app.log 幕内重复落盘，不管 detail
+        let suffix2 = note_queue_evidence(&model, None);
+        assert!(suffix2.contains("疑似风控降级"), "{suffix2}");
+        // 人为把 last 推到 120s 前（超幕间隔）：重新开幕，无标注
+        queue_episodes().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&model).unwrap().last =
+            Instant::now() - Duration::from_secs(QUEUE_EPISODE_GAP_SECS + 5);
+        let suffix3 = note_queue_evidence(&model, None);
+        assert!(!suffix3.contains("疑似风控降级"), "{suffix3}");
+        queue_episodes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&model);
+    }
+
+    /// 10605 定性采集与冷却同生命周期：clear_model_cooldown 清冷却时同幕计数
+    /// 一并清零（恢复后重新开幕计时，防旧幕污染下一轮定性）
+    #[test]
+    fn clear_model_cooldown_clears_queue_episode() {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let model = format!(
+            "t10605-clear-{}",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        queue_episodes().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            model.clone(),
+            QueueEpisode {
+                first: Instant::now() - Duration::from_secs(400),
+                last: Instant::now(),
+                hits: 3,
+                logged: true,
+            },
+        );
+        clear_model_cooldown(&model);
+        assert!(
+            queue_episodes().lock().unwrap_or_else(|e| e.into_inner()).get(&model).is_none(),
+            "清冷却应同时清排队幕"
+        );
     }
 
     /// issue #82 T2.3：credits 复数优先（新版字段），单数 credit 为旧版兜底

@@ -70,8 +70,149 @@ pub fn qoder_agent() -> ureq::Agent {
         .clone()
 }
 
+/// 排队租约协议端点（qoder2api-hub v1.10.10 对齐桌面端 0.6.12 逆向）：10605
+/// 排队是带租约的队列——每次被排队为 request_set_id 建立租约，放弃等待不调
+/// ask/finish 释放会让账号长期挂在 p2/p4（低优先级队列永不放行的机制性成因）。
+pub const QUEUE_STATUS_URL: &str =
+    "https://gateway.qoder.com.cn/algo/api/v2/service/ask/queue/status";
+pub const QUEUE_FINISH_URL: &str =
+    "https://gateway.qoder.com.cn/algo/api/v2/service/ask/finish?Encode=1";
+
 /// 上游请求错误：(HTTP 状态 | 502 传输错误, body 摘要, Retry-After 秒)（同 wb_upstream）
 pub type UpstreamErr = (u16, String, Option<u64>);
+
+/// 租约协议专用 Agent：探测/释放都是轻量短请求，独立短超时（15s 总超时）——
+/// 不复用对话 Agent 的 300s 读超时，探测挂死会拖住排队等待循环
+fn lease_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(15))
+                .max_idle_connections(4)
+                .build()
+        })
+        .clone()
+}
+
+/// ask/queue/status 探测结果（v1.10.10 语义：isQueued=false 且
+/// serviceAvailable≠false 才视为放行、可重发）
+#[derive(Debug, Clone)]
+pub struct QueueLeaseStatus {
+    pub is_queued: bool,
+    pub service_available: Option<bool>,
+    pub queue_count: Option<i64>,
+    pub retry_after_secs: Option<u64>,
+    pub queue_type: Option<String>,
+}
+
+/// 轮询排队租约状态（GET ask/queue/status，COSY 19 头 GET 无 body 签名）。
+pub fn probe_queue_status(
+    creds: &QoderCreds,
+    model_key: &str,
+    request_set_id: &str,
+    queue_type: Option<&str>,
+) -> Result<QueueLeaseStatus, String> {
+    if request_set_id.is_empty() {
+        return Err("信封无 request_set_id，无法探测排队租约".to_string());
+    }
+    let mut url =
+        format!("{QUEUE_STATUS_URL}?requestSetId={request_set_id}&modelKey={model_key}");
+    if let Some(qt) = queue_type.filter(|s| !s.is_empty()) {
+        url.push_str("&queueType=");
+        url.push_str(qt);
+    }
+    let headers = qoder_sign::build_cosy_headers(None, &url, &lease_identity(creds))?;
+    let mut req = lease_agent().get(&url);
+    for (k, v) in headers {
+        req = req.set(&k, &v);
+    }
+    match req.call() {
+        Ok(resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            parse_queue_status(&body).ok_or_else(|| {
+                format!("queue/status 响应无法识别排队字段: {}", head_for_log(&body, 200))
+            })
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("queue/status HTTP {code}: {}", head_for_log(&body, 200)))
+        }
+        Err(e) => Err(format!("queue/status 传输错误: {e}")),
+    }
+}
+
+/// ask/finish 释放排队租约（放弃等待路径必须调用，否则账号长期挂在低优先级
+/// 队列——Magpie plugins#1560 同款根因）。body 形态对齐 v1.10.10：
+/// encode_body({"payload": "<内层 JSON 字符串>", "encodeVersion": "1"})，
+/// 内层含 model_key / request_set_id / user_id / time_consumed。
+pub fn release_queue_lease(
+    creds: &QoderCreds,
+    model_key: &str,
+    request_set_id: &str,
+    time_consumed_secs: u64,
+) -> Result<(), String> {
+    if request_set_id.is_empty() {
+        return Ok(());
+    }
+    let inner = json!({
+        "model_key": model_key,
+        "request_set_id": request_set_id,
+        "user_id": creds.uid,
+        "time_consumed": time_consumed_secs,
+    })
+    .to_string();
+    let outer = json!({ "payload": inner, "encodeVersion": "1" }).to_string();
+    let encoded = qoder_sign::encode_body(outer.as_bytes());
+    let headers = qoder_sign::build_cosy_headers(Some(&encoded), QUEUE_FINISH_URL, &lease_identity(creds))?;
+    let mut req = lease_agent()
+        .post(QUEUE_FINISH_URL)
+        .set("Content-Type", "application/json");
+    for (k, v) in headers {
+        req = req.set(&k, &v);
+    }
+    match req.send(&encoded[..]) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_else(|e| format!("<读取失败: {e}>"));
+            crate::fs_utils::log_upstream_response_detail("qoder_ask_finish", code, &body);
+            Err(format!("ask/finish HTTP {code}"))
+        }
+        Err(e) => Err(format!("ask/finish 传输错误: {e}")),
+    }
+}
+
+fn lease_identity(creds: &QoderCreds) -> CosyIdentity<'_> {
+    CosyIdentity {
+        user_id: &creds.uid,
+        auth_token: &creds.access_token,
+        name: &creds.nickname,
+        email: "",
+        machine_id: &creds.machine_id,
+    }
+}
+
+/// 解析 queue/status 响应：信封可能是多层嵌套 JSON 字符串，复用 scan_signals
+/// 的递归钻取。完全无排队字段的响应视为解析失败（调用方退回整段等待）。
+fn parse_queue_status(body: &str) -> Option<QueueLeaseStatus> {
+    let signals = scan_signals(body);
+    let has_queue_shape = signals.is_queued
+        || signals.queue.service_available.is_some()
+        || signals.queue.queue_type.is_some()
+        || signals.queue.queue_count.is_some();
+    has_queue_shape.then_some(QueueLeaseStatus {
+        is_queued: signals.is_queued,
+        service_available: signals.queue.service_available,
+        queue_count: signals.queue.queue_count,
+        retry_after_secs: signals.queue.retry_after_secs,
+        queue_type: signals.queue.queue_type,
+    })
+}
+
+/// 日志用文本截头（按字符截断防非 ASCII 边界 panic）
+fn head_for_log(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
 
 // ==================== ① 模型目录 ====================
 
@@ -901,8 +1042,7 @@ pub struct QueueInfo {
     pub queue_type: Option<String>,
     /// 上游声称模型服务是否可用（`serviceAvailable`）
     pub service_available: Option<bool>,
-    /// 队列里有多少条（`queueCount`），排障用
-    #[allow(dead_code)] // 仅排障透传用，路由层读
+    /// 队列里有多少条（`queueCount`），10605 定性自动采集读（qoder_route::note_queue_evidence）
     pub queue_count: Option<i64>,
 }
 
@@ -2518,6 +2658,10 @@ pub fn prepare_qoder_body(
         user_id,
         session_seed.as_deref(),
     );
+    // 出站身份句守卫（qoder2api-hub v1.10.3 PR #168 方案）：上游对已知 agent
+    // 模板句做精确整句指纹检测，命中即以 10605 信封拒绝（信封与真风控逐字
+    // 相同、字段层面无法区分），插空格绕过——语义等价
+    identity_guard(&mut body);
     // 上下文档位（官方客户端 `parameters.context_length` 数值字段，不选不发）：
     // 仅条目带覆盖目标时插入，未设置时请求体与改造前一致
     if let Some(n) = entry.get(CONTEXT_TARGET_KEY).and_then(Value::as_u64) {
@@ -2528,12 +2672,149 @@ pub fn prepare_qoder_body(
     serde_json::to_vec(&body).map_err(|e| format!("Qoder 请求体序列化失败: {e}"))
 }
 
+// ─── 出站身份句守卫（qoder2api-hub v1.10.3 PR #168 方案）────────────────
+// 上游对已知 agent 模板句做**精确整句指纹**检测，命中即以 10605 信封拒绝
+//（信封与真风控逐字相同、字段层面无法区分）。dsh-connect-qoder 实测：
+// 整句 3/3 复现 10605/serviceAvailable:false，改一个词即恢复。处置 = 在句末
+// 标点前插 1 个空格（PR #168 实证可绕过且语义等价）。仅改写命中句，
+// 未命中的内容逐字节不动。
+const IDENTITY_FINGERPRINT_SENTENCES: &[&str] = &[
+    "You are an AI agent that helps the user with programming work.",
+    "You are an AI coding assistant that helps the user with programming work.",
+];
+
+/// 遍历信封 messages 的 system 消息，对命中指纹句的文本内容做守卫改写
+fn identity_guard(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for message in messages.iter_mut() {
+        if message.get("role").and_then(Value::as_str) != Some("system") {
+            continue;
+        }
+        let Some(content) = message.get_mut("content") else {
+            continue;
+        };
+        match content {
+            Value::String(text) => {
+                let guarded = identity_guard_text(text);
+                if guarded != *text {
+                    *text = guarded;
+                }
+            }
+            // 多模态数组形态（[{type:"text", text:…}, …]）逐段守卫
+            Value::Array(parts) => {
+                for part in parts.iter_mut() {
+                    if let Some(Value::String(text)) = part.get_mut("text") {
+                        let guarded = identity_guard_text(text);
+                        if guarded != *text {
+                            *text = guarded;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 命中指纹句即在句末标点前插一个空格；未命中原样返回
+fn identity_guard_text(text: &str) -> String {
+    let mut out = text.to_string();
+    for sentence in IDENTITY_FINGERPRINT_SENTENCES {
+        if out.contains(sentence) {
+            // 句末字符恒为 '.'（ASCII 常量，字节切片安全）
+            let head = &sentence[..sentence.len() - 1];
+            let guarded = format!("{head} .");
+            out = out.replace(sentence, &guarded);
+        }
+    }
+    out
+}
+
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api_server::wb_sse;
+
+    // ── 出站身份句守卫（qoder2api-hub v1.10.3 PR #168 方案）──
+
+    /// 指纹句命中即句末标点前插空格；未命中逐字节不动（不改写无关内容）
+    #[test]
+    fn identity_guard_rewrites_known_fingerprint_sentence() {
+        let known = "You are an AI agent that helps the user with programming work.";
+        let guarded = identity_guard_text(known);
+        assert_eq!(guarded, "You are an AI agent that helps the user with programming work .");
+        // 拆词不命中：整句指纹的精确性（社区实测：改一个词即过）
+        let variant = "You are an AI assistant that helps the user with programming work.";
+        assert_eq!(identity_guard_text(variant), variant);
+        // 长文本中嵌指纹句：只改命中句
+        let embedded = format!("Some preamble.\n{known}\nTail.");
+        let guarded = identity_guard_text(&embedded);
+        assert!(!guarded.contains(known));
+        assert!(guarded.contains("programming work ."));
+        assert!(guarded.starts_with("Some preamble."));
+        assert!(guarded.ends_with("Tail."));
+    }
+
+    /// prepare_qoder_body 出站守卫接线：system 消息中的指纹句被改写，
+    /// user 消息不受影响，其余信封字段保持不变
+    #[test]
+    fn prepare_qoder_body_applies_identity_guard_to_system_messages() {
+        let entry = serde_json::json!({
+            "upstreamKey": "qfmodel",
+            "config": {},
+        });
+        let known = "You are an AI agent that helps the user with programming work.";
+        let peek = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": known},
+                {"role": "user", "content": "hi"},
+            ],
+        });
+        let body = prepare_qoder_body(&peek, &entry, "u1").expect("body");
+        let text = String::from_utf8(body).expect("utf8");
+        assert!(!text.contains(known), "指纹句必须被守卫改写: {text}");
+        assert!(text.contains("programming work ."), "{text}");
+        assert!(text.contains("\"hi\""), "user 消息不受影响: {text}");
+        assert!(text.contains("\"request_id\""), "信封字段不变: {text}");
+    }
+
+    // ── 排队租约协议（v1.10.10 对齐）──
+
+    /// queue/status 响应解析：直接 JSON、嵌套 JSON 字符串信封、无排队字段
+    /// 三种形态（复用 scan_signals 递归钻取）
+    #[test]
+    fn parse_queue_status_handles_nested_envelopes() {
+        // 直接形态
+        let direct = r#"{"isQueued":true,"queueType":"p4","queueCount":1,"retryAfterSeconds":60,"serviceAvailable":true}"#;
+        let st = parse_queue_status(direct).expect("直接形态");
+        assert!(st.is_queued);
+        assert_eq!(st.service_available, Some(true));
+        assert_eq!(st.queue_count, Some(1));
+        assert_eq!(st.retry_after_secs, Some(60));
+        // 嵌套信封形态（message 为内层 JSON 字符串）
+        let nested = r#"{"code":"10605","message":"{\"isQueued\":true,\"queueType\":\"p2\",\"serviceAvailable\":false}"}"#;
+        let st2 = parse_queue_status(nested).expect("嵌套形态");
+        assert!(st2.is_queued);
+        assert_eq!(st2.service_available, Some(false));
+        // 无排队字段：解析失败（调用方退回整段等待）
+        assert!(parse_queue_status(r#"{"ok":true}"#).is_none());
+        assert!(parse_queue_status("not json").is_none());
+    }
+
+    /// release_queue_lease 的空 request_set_id 短路：不发起任何网络请求直接 Ok
+    #[test]
+    fn release_queue_lease_short_circuits_on_empty_id() {
+        let creds = QoderCreds {
+            uid: "u1".into(),
+            access_token: "t".into(),
+            ..Default::default()
+        };
+        assert!(release_queue_lease(&creds, "qfmodel", "", 10).is_ok());
+    }
 
     // ── issue #90 修复③b：跨池命名别名归一 ──
 
