@@ -20,21 +20,10 @@ use crate::state::AppState;
 // （SQLite 化 P3：pool/token store/checkin results 均改走 store，文件路径函数已删除）
 
 /// 桌面 auth 文件读取路径：settings.wb_auth_file_path 人工指定优先（与
-/// commands/workbuddy/common.rs auth_file_path_of 同语义），否则默认布局。
+/// commands/workbuddy/common.rs auth_file_path_of 同语义），否则默认布局
+///（WorkBuddy 5.13.2+ 新布局 `~/.workbuddy/auth/` 由 workbuddy_paths 统一解析）。
 fn auth_file_path(state: &AppState) -> PathBuf {
-    if let Some(p) = state.settings().wb_auth_file_path.as_deref() {
-        let p = p.trim();
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    PathBuf::from(local)
-        .join("CodeBuddyExtension")
-        .join("Data")
-        .join("Public")
-        .join("auth")
-        .join("workbuddy-desktop.info")
+    crate::workbuddy_paths::resolve_auth_override(state.settings().wb_auth_file_path.as_deref())
 }
 
 // ── 凭证结构（对齐 python creds_of 返回 dict）───────────────────────────────

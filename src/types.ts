@@ -457,7 +457,7 @@ export interface Settings {
   workbuddy_path: string | null;
   /** CodeBuddy 桌面版 exe 手动路径（环境配置页） */
   codebuddy_path: string | null;
-  /** WorkBuddy auth 文件人工路径（默认 %LOCALAPPDATA%\CodeBuddyExtension\...\workbuddy-desktop.info） */
+  /** WorkBuddy auth 文件人工路径（默认自动解析：5.13.2+ ~/.workbuddy/auth/workbuddy-desktop.info，旧版 %LOCALAPPDATA%\CodeBuddyExtension\...\workbuddy-desktop.info） */
   wb_auth_file_path: string | null;
   data_dir: string | null;
   log_retention_days: number;

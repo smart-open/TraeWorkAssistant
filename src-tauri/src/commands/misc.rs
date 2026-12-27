@@ -789,7 +789,14 @@ pub fn traework_migration_guide_dismiss(state: State<AppState>) -> Result<(), St
 
 #[tauri::command]
 pub fn settings_get(state: State<AppState>) -> Settings {
-    state.settings()
+    let mut s = state.settings();
+    // WorkBuddy 5.13.2 auth 迁址：旧版环境配置页会把自动探测到的旧默认路径保存进
+    // wb_auth_file_path，成为“人工覆盖”引脚；客户端已迁到新布局时该旧值已失效。
+    // 此处返回与 auth_file_path_of 同源的生效路径（仅内存归一，不写库），UI 展示/回存
+    // /其它 settings_get 消费方都与实际读取路径一致。
+    s.wb_auth_file_path =
+        crate::workbuddy_paths::effective_auth_setting(s.wb_auth_file_path.as_deref());
+    s
 }
 
 /// 通知渠道「发送测试」（F-19）：按当前已保存配置经全部已配置渠道推送一条测试消息。

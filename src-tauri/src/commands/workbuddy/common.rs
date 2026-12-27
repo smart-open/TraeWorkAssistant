@@ -10,28 +10,15 @@ use tauri::{AppHandle, State};
 use crate::fs_utils;
 use crate::state::AppState;
 
-// ── 路径常量（与 wb_common.py / trae-switch-bridge.ps1 保持一致）────────────
-
-pub(super) fn auth_file_path() -> PathBuf {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    PathBuf::from(local)
-        .join("CodeBuddyExtension")
-        .join("Data")
-        .join("Public")
-        .join("auth")
-        .join("workbuddy-desktop.info")
-}
+// ── 路径（默认布局统一走 crate::workbuddy_paths）─────────────────────────────
 
 /// auth 文件读取路径：settings.wb_auth_file_path 人工指定优先（环境配置页），否则默认布局。
-/// 仅作用于读取类路径（检测/列表/导入/续期/用量）；环境重置等清理动作仍针对客户端真实落盘位置。
+/// 默认布局支持 WorkBuddy 5.13.2+ 迁址后的 `~/.workbuddy/auth/`（按客户端迁移标记判定），
+/// 历史环境配置页自动回填的旧默认路径引脚此时自动跟随新布局；其它自定义路径原样尊重。
+/// 仅作用于读取类路径（检测/列表/导入/续期/用量）；环境重置等清理动作另走
+/// `workbuddy_paths::all_default_auth_files()` 覆盖新旧两处客户端真实落盘位置。
 pub(super) fn auth_file_path_of(state: &AppState) -> PathBuf {
-    if let Some(p) = state.settings().wb_auth_file_path.as_deref() {
-        let p = p.trim();
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    auth_file_path()
+    crate::workbuddy_paths::resolve_auth_override(state.settings().wb_auth_file_path.as_deref())
 }
 
 pub(super) fn wb_data_dir() -> PathBuf {

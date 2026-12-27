@@ -20,6 +20,7 @@ mod vault;
 mod api_server;
 mod workbuddy_atrest;
 mod workbuddy_cli;
+mod workbuddy_paths;
 
 use state::AppState;
 use std::sync::Mutex;

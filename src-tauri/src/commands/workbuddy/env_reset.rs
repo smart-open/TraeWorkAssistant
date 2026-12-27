@@ -12,7 +12,7 @@ use tauri::{AppHandle, State};
 use crate::fs_utils;
 use crate::state::AppState;
 
-use super::common::{as_str, auth_file_path, auth_file_path_of, push_notify, wb_data_dir};
+use super::common::{as_str, auth_file_path_of, push_notify, wb_data_dir};
 use super::oauth::{jwt_claims, open_in_browser};
 
 const WB_ACCESS_TOKEN_SECRET_KEY: &str =
@@ -29,7 +29,7 @@ fn wb_state_vscdb() -> PathBuf {
 /// 16 项清单（id, label, detail）——存在性检查在命令层动态计算
 fn wb_reset_catalog() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
-        ("auth_files", "认证文件", "删除 workbuddy-desktop.info（新版登录文件）与 .neodata_token（旧版 JWT）"),
+        ("auth_files", "认证文件", "删除 workbuddy-desktop.info（含 5.13.2+ 的 ~/.workbuddy/auth/ 新布局与旧布局残留）与 .neodata_token（旧版 JWT）"),
         ("vscdb_access_token", "vscdb AccessToken", "删除 state.vscdb 中加密账号凭证 secret://…accessTokencn"),
         ("storage_json_uid", "storage.json 用户标识", "清除 globalStorage/storage.json 的 genie.userId"),
         ("local_storage", "local_storage 目录", "删除 ~/.workbuddy/local_storage/（userId 与 agent 配置）"),
@@ -153,10 +153,14 @@ fn run_reset_item(id: &str) -> Result<String, String> {
     match id {
         "auth_files" => {
             let mut removed = 0;
-            let f1 = auth_file_path();
-            if f1.exists() {
-                std::fs::remove_file(&f1).map_err(|e| e.to_string())?;
-                removed += 1;
+            // 新旧两处默认 auth 文件都清：迁移后旧文件是残留，新布局尚未建立时旧文件
+            // 才是客户端真实落盘位置（清理动作不走 wb_auth_file_path 人工覆盖）。
+            for f in crate::workbuddy_paths::all_default_auth_files() {
+                if f.exists() {
+                    std::fs::remove_file(&f)
+                        .map_err(|e| format!("删除 {} 失败: {e}", f.display()))?;
+                    removed += 1;
+                }
             }
             let f2 = home.join(".neodata_token");
             if f2.exists() {
@@ -298,7 +302,12 @@ pub fn workbuddy_env_reset_items() -> Vec<WbResetItem> {
         .iter()
         .map(|(id, label, detail)| {
             let exists = match *id {
-                "auth_files" => auth_file_path().exists() || home.join(".neodata_token").exists(),
+                "auth_files" => {
+                    crate::workbuddy_paths::all_default_auth_files()
+                        .iter()
+                        .any(|p| p.exists())
+                        || home.join(".neodata_token").exists()
+                }
                 "vscdb_access_token" | "vscdb_copilot" | "vscdb_secrets" | "vscdb_marker" => state_vscdb.exists(),
                 "storage_json_uid" => roaming.join("User").join("globalStorage").join("storage.json").exists(),
                 "local_storage" => home.join("local_storage").exists(),
