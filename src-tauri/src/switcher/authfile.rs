@@ -1570,7 +1570,33 @@ fn confirm_switch_inner(
                     raw.trim_start_matches('\u{feff}'),
                 ) {
                     if verify_snapshot_uid(&j).as_deref() == Some(expect_uid.as_str()) {
-                        return confirm_ok(sess, slot, &expect_uid, sink);
+                        // 2026-12-28 真机实测：恢复失效登录态时，客户端会先写一份目标 uid 的
+                        // skeleton（07:17:17.381），约 0.3 秒后收到 401 自行登出，删除该快照
+                        // 并写 .logged-out。若轮询恰好落在这段窗口内，直接返回成功就是
+                        // 「假成功」。此处留一个轮询周期的稳定期再复核一次。
+                        std::thread::sleep(Duration::from_secs(2));
+                        if check_auth && logout_marker_path(&auth_file).exists() {
+                            sink.step(
+                                "verify",
+                                StepStatus::Warn,
+                                "客户端已登出（检测到 .logged-out 标记）：恢复的登录态被拒绝，通常意味着服务端会话已被注销，需要重新登录该账号",
+                            );
+                            return VerifyResult::Reverted;
+                        }
+                        let still_target = std::fs::read_to_string(&snap_file)
+                            .ok()
+                            .and_then(|raw| {
+                                serde_json::from_str::<serde_json::Value>(
+                                    raw.trim_start_matches('\u{feff}'),
+                                )
+                                .ok()
+                            })
+                            .and_then(|j| verify_snapshot_uid(&j))
+                            .as_deref()
+                            == Some(expect_uid.as_str());
+                        if still_target {
+                            return confirm_ok(sess, slot, &expect_uid, sink);
+                        }
                     }
                 }
             }
@@ -2679,6 +2705,53 @@ mod tests {
             t0.elapsed().as_secs() < 10,
             "应在第一个轮询周期内确认，实际 {:?}",
             t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&sess.data_dir);
+    }
+
+    /// 2026-12-28 真机回归：恢复失效登录态时客户端会先写出目标 uid 的 skeleton，约 0.3 秒后
+    /// 收到 401 才删快照并写 .logged-out。确认逻辑不得在这段窗口内报告成功。
+    #[test]
+    fn 确认信号一_skeleton随后被登出不得假成功() {
+        let _guard = test_io_lock();
+        let sess = session(TargetApp::WorkBuddy, "confirm-race");
+        let sink = QuietSink;
+        let target = "a5e7e8f5-0000-4000-8000-000000000003";
+        let slot = "wb-target";
+        let slot_dir = sess.prof.profiles_dir.join(slot);
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::write(slot_dir.join("meta.json"), format!(r#"{{"uid":"{target}"}}"#)).unwrap();
+        std::fs::create_dir_all(&sess.auth_dir).unwrap();
+        std::fs::write(
+            &sess.auth_file,
+            format!(r#"{{"account":{{"uid":"{target}"}}}}"#),
+        )
+        .unwrap();
+        let snap = sess
+            .prof
+            .data_dir
+            .join("storage")
+            .join("skeleton")
+            .join("account-snapshot.json");
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap,
+            format!(r#"{{"primary":{{"uid":"{target}","savedAt":1793303935381}}}}"#),
+        )
+        .unwrap();
+        // 轮询在 2 秒处先看到 skeleton；客户端 3 秒（=401 之后）才删快照并落登出标记
+        let marker = logout_marker_path(&sess.auth_file);
+        let snap_for_thread = snap.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            let _ = std::fs::write(&marker, "{}");
+            let _ = std::fs::remove_file(&snap_for_thread);
+        });
+        let r = confirm_switch(&sess, slot, &sink, std::time::SystemTime::now());
+        worker.join().unwrap();
+        assert!(
+            matches!(r, VerifyResult::Reverted),
+            "skeleton 短暂出现后被客户端登出删除，必须判 Reverted 而不是 Ok：{r:?}"
         );
         let _ = std::fs::remove_dir_all(&sess.data_dir);
     }
