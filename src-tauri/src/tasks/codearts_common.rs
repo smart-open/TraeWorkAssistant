@@ -6,11 +6,13 @@
 //!   （PKCE+DPoP 换取，到期前静默续期，见 ensure_fresh_creds）；
 //! - 凭证双源：「DB token store 占位行」× 「vault(ns=codearts) 明文」；
 //! - 零明文红线：DB 的 token store 中 ak/sk/token/refresh 恒为空串，明文唯一驻留 vault；
-//!   vault 写入失败时 DB 保持原状（凭据仅留内存，重新录入可恢复）；
+//!   vault 写入失败时 DB 保持原状；续期新凭据暂存进程内缓存保本进程可用，
+//!   下次续期落库成功即收敛（issue #316）；
 //! - CrossProcLock 为 Windows 命名互斥体（单段点分名 + data_dir 短哈希），
 //!   用于 CLI 计划任务与 GUI 进程同刻触发签到/积分时的幂等互斥；
 //! - 本模块只依赖 store / vault / fs_utils / sha2，不引用任何 api_server 类型。
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
@@ -57,6 +59,10 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
         .codearts_pool_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // 进程级全局写锁（与 clear_relogin_badge 共用，issue #316）：实例级
+    // codearts_pool_lock 在调度器/CLI 各建独立 AppState 时互不互斥，
+    // 整池读改写补一把进程内全局锁防互相覆盖。
+    let _global = pool_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let db = crate::store::db(&state.data_dir);
     let mut pool = crate::store::docs::codearts_pool_load_checked(&db)
         .unwrap_or_else(|_| crate::store::docs::codearts_pool_load(&db));
@@ -97,7 +103,7 @@ pub fn mark_needs_relogin(state: &AppState, acct_id: &str, reason: &str) {
             acct_id,
             "needs_relogin",
             "CodeArts 账号需重新登录",
-            &format!("账号 {acct_id}：{reason}。请重新登录，签到与网关取号已跳过该账号"),
+            &format!("账号 {acct_id}：{reason}。请重新登录，签到已跳过该账号（网关请求对其会报错；重新登录或续期恢复后徽标自动清除）"),
         );
     }
 }
@@ -311,6 +317,12 @@ pub fn effective_creds(
     if creds.credential_source.is_empty() {
         creds.credential_source = legacy.credential_source;
     }
+    // P1（issue #316）：vault 落库失败期间，进程内缓存持有更新的凭据
+    //（vault 残存旧 refresh_token 已被上游一次性消耗）——优先返回缓存新值，
+    // 消除「内存新/磁盘旧」分叉引发的下一轮 1806 误标。纯内存判定，热路径零 I/O。
+    if let Some(pending) = pending_creds_newer(data_dir, account_id, creds.expires_at) {
+        return Ok(pending);
+    }
     Ok(creds)
 }
 
@@ -377,15 +389,28 @@ pub fn ensure_fresh_creds_with_lead(
     // 用户侧表现为「CodeArts 反代突然全挂」，而真实原因只是 refresh_token
     // 被别处用过一次（STS5.1806）。
     match crate::tasks::codearts_oauth::refresh_credential(&creds) {
-        Ok(next) => match save_token(data_dir, account_id, &next) {
-            Ok(()) => Ok(next),
+        Ok(next) => match save_token_with_retry(data_dir, account_id, &next) {
+            Ok(()) => {
+                // P1 收敛 + P3 清徽标（issue #316）：落库成功即清 pending 缓存；
+                // 续期成功清除「需重新登录」徽标——徽标此前只有人工重登路径清除，
+                // 误标（如落库分叉引发的下轮 1806）后会永久滞留 true。
+                clear_pending_creds(data_dir, account_id);
+                clear_relogin_badge(data_dir, account_id);
+                Ok(next)
+            }
             Err(e) => {
-                // 旧 refresh_token 已被上游一次性消耗，vault 里残存的是作废旧值：
-                // 沿用旧凭据下次续期必败。新凭据至少本进程内存可用（本进程后续
-                // 请求可跑），vault 故障告警交由用户排查（重新录入可恢复）。
+                // P1（issue #316）：落库失败不再静默分叉。旧 refresh_token 已被
+                // 上游一次性消耗，vault 残存旧值下一轮续期必 1806 误标需重登。
+                // 新凭据暂存进程内缓存：effective_creds 优先返回缓存新值（本进程
+                // 请求不断、且不会拿旧 token 去续期），下次续期落库成功即清除收敛。
+                // 跨进程残余（审查 M2）：他进程无本缓存，仍可能读 vault 旧值续期
+                // →1806 误标；自愈路径真实存在——误标不影响 checkin/usage/credits
+                // 每日路径的 ensure_fresh 调用，本进程（持 pending）续期成功落库后
+                // clear_relogin_badge 清除徽标，最长 1 天闭环，无死路。
+                stash_pending_creds(data_dir, account_id, next.clone());
                 crate::fs_utils::app_log(
                     data_dir,
-                    &format!("CodeArts 续期凭据写入 vault 失败（本轮内存沿用新凭据，请检查加密存储）: {e}"),
+                    &format!("CodeArts 续期凭据写入 vault 失败（重试耗尽，新凭据已暂存内存缓存保本进程可用，请检查加密存储）: {e}"),
                 );
                 Ok(next)
             }
@@ -422,6 +447,135 @@ fn refresh_lock_for(account_id: &str) -> std::sync::Arc<Mutex<()>> {
     map.entry(account_id.to_string())
         .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
         .clone()
+}
+
+/// 池徽标写入的进程级全局互斥（issue #316）：`mark_needs_relogin` 与
+/// `clear_relogin_badge` 都是整池读改写。`AppState.codearts_pool_lock` 是实例级
+/// 锁，调度器/CLI 各建独立 AppState 时互不互斥——补一把进程内全局锁防互相覆盖。
+fn pool_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 清除账号「需重新登录」徽标（issue #316 P3）：续期成功落库后调用。
+///
+/// 此前徽标只有人工路径会清（OAuth 重登 / AK-SK 重录），续期成功不清——
+/// 一旦徽标被误标（如 vault 落库分叉引发的下一轮 STS5.1806），即使续期已
+/// 自愈也永久滞留 true：账号被调度跳过、看板持续告警，只能人工重录清除。
+/// 幂等：徽标本为 false 时不写库（续期成功是常态路径，避免写放大）。
+pub fn clear_relogin_badge(data_dir: &std::path::Path, acct_id: &str) {
+    let _guard = pool_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let db = crate::store::db(data_dir);
+    let mut pool = crate::store::docs::codearts_pool_load_checked(&db)
+        .unwrap_or_else(|_| crate::store::docs::codearts_pool_load(&db));
+    let mut changed = false;
+    if let Some(accounts) = pool.get_mut("accounts").and_then(Value::as_array_mut) {
+        for a in accounts.iter_mut() {
+            if a.get("id").and_then(Value::as_str) == Some(acct_id)
+                && a.get("needs_relogin").and_then(Value::as_bool) == Some(true)
+            {
+                a["needs_relogin"] = json!(false);
+                a["relogin_reason"] = json!("");
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = crate::store::docs::codearts_pool_save(&db, &pool);
+        crate::fs_utils::app_log(
+            data_dir,
+            &format!("[codearts] 账号 {acct_id} 续期成功落库，已清除「需重新登录」徽标"),
+        );
+    }
+}
+
+/// pending 凭据缓存（issue #316 P1）：续期成功但 vault 落库失败时，新凭据
+///（refresh_token 已轮转，vault 残存旧值必被上游拒绝）暂存于此。键：
+/// data_dir → account_id（测试临时目录互不串扰；仅内存，进程重启丢失后
+/// 由「重新录入可恢复」的人工路径兜底）。
+fn pending_creds_map() -> &'static Mutex<HashMap<String, HashMap<String, CodeartsCreds>>> {
+    static PENDING: OnceLock<Mutex<HashMap<String, HashMap<String, CodeartsCreds>>>> =
+        OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stash_pending_creds(data_dir: &std::path::Path, account_id: &str, creds: CodeartsCreds) {
+    let mut map = pending_creds_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(data_dir.to_string_lossy().to_string())
+        .or_default()
+        .insert(account_id.to_string(), creds);
+}
+
+/// 取 pending 缓存中比 `vault_expires_at` 新的凭据；缓存值已陈旧（vault 已有
+/// 更新凭据，如用户重新登录）时顺手清除。纯内存无 I/O——读路径不在此处补
+/// 落库（vault 写锁竞争时会阻塞请求），收敛统一走下一轮续期落库成功路径。
+/// 账号删除由 remove_token 同步清缓存（防「已删账号幽灵凭据」命中）。
+fn pending_creds_newer(
+    data_dir: &std::path::Path,
+    account_id: &str,
+    vault_expires_at: i64,
+) -> Option<CodeartsCreds> {
+    let mut map = pending_creds_map().lock().unwrap_or_else(|e| e.into_inner());
+    let key = data_dir.to_string_lossy().to_string();
+    let inner = map.get_mut(&key)?;
+    let stale = match inner.get(account_id) {
+        Some(c) if c.expires_at > vault_expires_at => return Some(c.clone()),
+        // 陈旧 / vault 同样新：缓存失去意义，清除（防账号删除后残留）
+        Some(_) => true,
+        None => false,
+    };
+    if stale {
+        inner.remove(account_id);
+    }
+    None
+}
+
+fn clear_pending_creds(data_dir: &std::path::Path, account_id: &str) {
+    let mut map = pending_creds_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(inner) = map.get_mut(&data_dir.to_string_lossy().to_string()) {
+        inner.remove(account_id);
+    }
+}
+
+/// `save_token` 带退避重试（issue #316 P1）：vault 写锁是全局单锁（四池共用，
+/// 高频池长期占锁时单次等待也可能超时）。退避 1s/2s/4s 共 4 次尝试覆盖锁
+/// 竞争消退窗口；全部失败返回最后一次错误。仅在续期路径调用（低频），
+/// 不在请求热路径。
+///
+/// 最坏持锁时长（审查 M1）：重试期间持有 per-account refresh 锁与跨进程
+/// renew 锁可达 ~2min（4 次 × 30s vault 等待 + 7s sleep），本进程该账号的
+/// 后续请求会在 refresh 锁上排队。他进程 renew 抢锁失败走「重读 vault 沿用/
+/// 暂态上报」分支，不会误判永久失效——残余影响仅延迟放大。vault 系统性
+/// 故障（非锁竞争）时每次尝试快速失败，总耗时 ≈ 7s。
+fn save_token_with_retry(
+    data_dir: &std::path::Path,
+    id: &str,
+    creds: &CodeartsCreds,
+) -> Result<(), String> {
+    const RETRY_DELAYS_MS: [u64; 4] = [0, 1_000, 2_000, 4_000];
+    let mut last = String::new();
+    for (attempt, delay_ms) in RETRY_DELAYS_MS.iter().enumerate() {
+        if *delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
+        }
+        match save_token(data_dir, id, creds) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e;
+                if attempt + 1 < RETRY_DELAYS_MS.len() {
+                    crate::fs_utils::app_log(
+                        data_dir,
+                        &format!(
+                            "CodeArts 续期凭据写入 vault 失败（第 {}/{} 次尝试，退避重试）: {last}",
+                            attempt + 1,
+                            RETRY_DELAYS_MS.len()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 /// 写凭证：敏感字段进 vault（ns=codearts），DB token store 落占位行(ak/sk="")。
@@ -480,6 +634,10 @@ pub fn save_token(
 /// 删除凭证：先落 DB 摘行（成功才清 vault），避免「库里还在、密钥已删」悬挂态。
 pub fn remove_token(data_dir: &std::path::Path, id: &str) -> Result<(), String> {
     let _guard = TOKEN_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // pending 缓存同步清除（issue #316 审查 L1）：vault/DB 已删而缓存仍持有
+    // 该账号凭据时，effective_creds 会因缓存 expires_at > 0 优先命中「已删
+    // 账号」的幽灵凭据（仅内存残留、无调用方，但语义上应随删除立即消失）
+    clear_pending_creds(data_dir, id);
     // 必须读 DB 原始占位表，不可走 vault 回填后的整表（会把其他账号明文重新落库）
     let db = crate::store::db(data_dir);
     let mut store = crate::store::docs::codearts_token_store_load(&db);
@@ -783,6 +941,71 @@ mod tests {
             serde_json::json!("凭据缺少续期材料（refresh_token/verifier/DPoP key）"),
             "reason 变化应正常重置"
         );
+        let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    /// issue #316 P1：pending 缓存取值语义——比 vault 新则返回（读路径幂等
+    /// 不消费）；vault 更新（用户重登）后回落 None 且陈旧缓存被顺手清除；
+    /// 显式清除（续期落库成功路径）后不再命中。
+    #[test]
+    fn pending_creds_newer_semantics() {
+        // 键仅参与缓存分桶，无需真实存在的目录
+        let dir = std::path::Path::new("aiwork_cacommon_pending_test_key");
+        let now = chrono::Utc::now().timestamp();
+        let old = oauth_creds(now + 600);
+        let new = oauth_creds(now + 3600);
+
+        stash_pending_creds(dir, "ca-p1", new.clone());
+        assert_eq!(
+            pending_creds_newer(dir, "ca-p1", old.expires_at).unwrap().expires_at,
+            new.expires_at,
+            "落库失败期间必须优先返回缓存新凭据"
+        );
+        assert!(
+            pending_creds_newer(dir, "ca-p1", old.expires_at).is_some(),
+            "取值不得消费缓存（读路径幂等，可重复命中）"
+        );
+
+        // vault 侧更新：缓存陈旧，回落 None 且被顺手清除
+        assert!(pending_creds_newer(dir, "ca-p1", new.expires_at + 1).is_none());
+        assert!(
+            pending_creds_newer(dir, "ca-p1", old.expires_at).is_none(),
+            "陈旧缓存必须已被清除，不得再次命中"
+        );
+
+        // 续期落库成功的收敛路径：显式清除后不再命中
+        stash_pending_creds(dir, "ca-p1", new);
+        clear_pending_creds(dir, "ca-p1");
+        assert!(pending_creds_newer(dir, "ca-p1", 0).is_none());
+    }
+
+    /// issue #316 P3：续期成功清徽标——needs_relogin=true 的账号被置回 false
+    /// 并清空 reason；无关账号不受影响；幂等重复调用安全。
+    #[test]
+    fn clear_relogin_badge_clears_only_marked_account() {
+        let st = temp_state("clear_badge");
+        let store = crate::store::db(&st.data_dir);
+        let _ = crate::store::docs::codearts_pool_save(
+            &store,
+            &serde_json::json!({"accounts": [
+                {"id": "ca-b1", "needs_relogin": true, "relogin_reason": "STS5.1806"},
+                {"id": "ca-b2", "needs_relogin": false}
+            ]}),
+        );
+        clear_relogin_badge(&st.data_dir, "ca-b1");
+        let pool = crate::store::docs::codearts_pool_load(&store);
+        assert_eq!(pool["accounts"][0]["needs_relogin"], serde_json::json!(false));
+        assert_eq!(pool["accounts"][0]["relogin_reason"], serde_json::json!(""));
+        assert_eq!(
+            pool["accounts"][1]["needs_relogin"],
+            serde_json::json!(false),
+            "无关账号不得被波及"
+        );
+
+        // 幂等：重复调用（徽标本为 false）安全，整池不变
+        clear_relogin_badge(&st.data_dir, "ca-b1");
+        let pool = crate::store::docs::codearts_pool_load(&store);
+        assert_eq!(pool["accounts"][0]["needs_relogin"], serde_json::json!(false));
         let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 }

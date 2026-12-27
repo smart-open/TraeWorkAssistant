@@ -464,6 +464,14 @@ fn retry_decision(status: u16, body: &str, attempt: u32) -> RetryAction {
             }
         };
     }
+    // 请求级错误（issue #317 审查 Low-1）：护栏拒答等 request_level 族可能以
+    // 真实 400/403 状态码出现在 HTTP 层。若不前置，401/403 分支会判 SwitchKey
+    // 烧完整池轮换后仍以同码收尾（归因侧正确、不记账，纯浪费预算）。换号
+    // 对请求级错误必然重演同一拒绝 → Fatal 即刻终局，Fatal 分支经
+    // codearts_failure 归 request_level 透传真实码与原文。
+    if request_level_status(body).is_some() {
+        return RetryAction::Fatal;
+    }
     if status == 401 || status == 403 {
         return RetryAction::SwitchKey;
     }
@@ -545,6 +553,11 @@ fn rate_limit_cooldown_secs(text: &str) -> i64 {
 /// （参数错 400 / 模型不可用 404），未命中返回 None。
 fn request_level_status(text: &str) -> Option<u16> {
     let lower = text.to_ascii_lowercase();
+    // 编程助手护栏拒答（issue #317）：模型以错误帧形式礼貌拒绝非编程提问，
+    // 本质是模型的回答——请求级 400，不冷却账号/模型，拒答原文透传客户端
+    if is_guardrail_refusal(text) {
+        return Some(400);
+    }
     // 模型侧不可用（名字不对 / 未注册 / 账号无该模型权益）
     if lower.contains("002002009")
         || lower.contains("model is not registered")
@@ -630,21 +643,41 @@ fn queue_backoff_secs(suggested: Option<u64>) -> u64 {
 /// 为什么必须前置：这两个码若落到 `codearts_failure` 的流内兜底（HTTP 200 无
 /// 已知码 → `(502, Server)`），会经 `note_failure` 触发账号 30 分钟指数熔断
 /// （`pool.rs` 的 Server 分支）——一个纯排队信号把健康账号打死 3 次即不可用。
-fn is_queue_code(text: &str) -> bool {
-    // 整码匹配（不是裸 contains）：`TM.00001045` 与并发码 `TM.00001041` 前缀相近，
-    // 且 `TM.00001045x` 这类更长的串不得被误命中。码后一位不能是数字/字母。
-    fn matches_code(text: &str, code: &str) -> bool {
-        let mut rest = text;
-        while let Some(pos) = rest.find(code) {
-            let after = &rest[pos + code.len()..];
-            if !after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
-                return true;
-            }
-            rest = after;
+/// 整码匹配（不是裸 contains）：码后一位不能是数字/字母。
+/// `TM.00001045` 与并发码 `TM.00001041` 前缀相近，且 `TM.00001045x` 这类
+/// 更长的串不得被误命中；同理 `ModelArts.81011` 不得被 `810110` 等更长码误命中。
+fn matches_code_token(text: &str, code: &str) -> bool {
+    let mut rest = text;
+    while let Some(pos) = rest.find(code) {
+        let after = &rest[pos + code.len()..];
+        if !after.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return true;
         }
-        false
+        rest = after;
     }
-    matches_code(text, "TM.00001045") || matches_code(text, "TM.000010051")
+    false
+}
+
+fn is_queue_code(text: &str) -> bool {
+    matches_code_token(text, "TM.00001045") || matches_code_token(text, "TM.000010051")
+}
+
+/// 编程助手护栏拒答族（`InferHub.ModelArts.81011.403`）。
+///
+/// 模型对不像编程问题的提示词以**错误帧**形式礼貌拒绝（HTTP 200、流内 `code=1`，
+/// 文案是「抱歉，我无法提供……作为 AI 编程助手……」）——语义上是模型的回答，
+/// 不是服务故障：账号没坏、模型没忙（issue #317）。
+///
+/// 此前落到 `codearts_failure` 的流内兜底 `(502, Server)` → `note_failure`
+/// 双杀：账号 30 分钟指数熔断 + 模型 10→20→40s 冷却；下一轮撞模型冷却早退
+/// 回 429。Agent 类负载（经 New API 的各种 Agent）提示词容易触发护栏，一次
+/// 拒答连锁打掉健康账号——表现为「账号全可用、大部分请求报错」。
+///
+/// 归为请求级 400（`ErrKind::None`）：不熔断账号、不冻结模型，拒答原文透传
+/// 客户端（它本质是模型的回答，客户端自行决定如何处理）。整码边界匹配，
+/// 与限流族 `ModelArts.811` 天然区分（`81011` 不含 `811` 子串）。
+fn is_guardrail_refusal(text: &str) -> bool {
+    matches_code_token(text, "ModelArts.81011")
 }
 
 /// 本机网络故障（断网 / 换网 / DNS 抖动 / 连接被重置）识别。
@@ -1621,6 +1654,21 @@ pub(crate) fn run_codearts_stream(
                     rate_limited_hits = rate_limited_hits.saturating_add(1);
                 }
                 note_failure(state, model, &win_uid, kind, Some(&detail));
+                // 请求级错误即刻终局（issue #317）：走到这里的 ErrKind::None 只剩
+                // request_level_status 命中族（参数/模型权益/护栏拒答）——同一模型
+                // 同一护栏，换号必然重演同一拒绝。此前 break 交外层换号，全池每个
+                // 账号各真实打一遍（~2s/个）后仍以同码收尾；Agent 类负载高频触发
+                // 拒答时每请求白等十余秒。终局时拒答原文随 upstream 前缀透传客户端。
+                if kind == ErrKind::None {
+                    let text = format!("upstream {client_status} error: {msg}");
+                    state.record_usage_codearts(model, &win_uid, key_id, false, true,
+                        duration_ms, 0, 0, None, &session_ctx);
+                    state.logger.log_request("codearts", "POST", proto.log_path(), model, true,
+                        client_status, &win_uid, duration_ms, &key_name,
+                        &state.codearts_pool.name_of(&win_uid), Some(&text));
+                    send_stream_error(tx, proto, client_status as i64, &text);
+                    return;
+                }
                 attempted.push(state.codearts_pool.name_of(&win_uid));
                 set_last_error(state, format!("codearts uid={} model={} code={} msg={}",
                     win_uid, model, code, msg));
@@ -1922,6 +1970,18 @@ pub async fn codearts_aggregate_chat(
                                 rate_limited_hits = rate_limited_hits.saturating_add(1);
                             }
                             note_failure(&state, &model, &picked.uid, kind, Some(&detail));
+                            // 请求级错误即刻终局（同流式口径，issue #317）：
+                            // ErrKind::None 只剩 request_level_status 命中族，
+                            // 换号必然重演同一拒绝，不再烧剩余账号的重试预算
+                            if kind == ErrKind::None {
+                                let text = format!("upstream {client_status} error: {detail}");
+                                state.record_usage_codearts(&model, &picked.uid, &key_id, false, stream,
+                                    duration_ms, 0, 0, None, &session_ctx);
+                                state.logger.log_request("codearts", "POST", proto.log_path(), &model,
+                                    stream, client_status, &picked.uid, duration_ms, &key_name,
+                                    &state.codearts_pool.name_of(&picked.uid), Some(&text));
+                                return Err(text);
+                            }
                             attempted.push(state.codearts_pool.name_of(&picked.uid));
                             state.record_usage_codearts(&model, &picked.uid, &key_id, false, stream,
                                 duration_ms, 0, 0, None, &session_ctx);
@@ -2591,6 +2651,65 @@ mod tests {
             ErrKind::Server,
             "上游后端超时必须仍熔断，不能当成网络抖动"
         );
+    }
+
+    /// 护栏拒答（ModelArts.81011 族）必须归为请求级 400，不得打冷账号与模型。
+    ///
+    /// 回归背景（issue #317）：模型对非编程提示词以 HTTP 200 流内错误帧礼貌
+    /// 拒绝（`code=1 msg=InferHub.ModelArts.81011.403 抱歉，我无法提供…`）。
+    /// 此前落到流内兜底 `(502, Server)` → 账号 30 分钟指数熔断 + 模型
+    /// 10→20→40s 冷却，一次拒答连锁打掉健康账号（Agent 类负载高发）。
+    #[test]
+    fn guardrail_refusal_is_request_level_not_server() {
+        // 真实拒答帧形态（流内 code=1，detail = "{code} {msg}"）与 HTTP 层形态
+        for text in [
+            "1 InferHub.ModelArts.81011.403 抱歉，我无法提供关于您提问内容的建议。作为 AI 编程助手，我更擅长协助您处理代码编写、代码调试、架构设计或技术实现",
+            "InferHub.ModelArts.81011.403 抱歉，我无法提供关于您提问内容的建议。",
+            r#"{"error_code":"InferHub.ModelArts.81011.403","error_msg":"抱歉，我无法提供关于您提问内容的建议。"}"#,
+        ] {
+            assert!(is_guardrail_refusal(text), "应识别为护栏拒答：{text}");
+            assert_eq!(
+                codearts_failure(0, text),
+                (400, ErrKind::None),
+                "护栏拒答必须归为请求级 400，不得熔断账号/冻结模型：{text}"
+            );
+            assert_eq!(
+                codearts_failure(200, text).1,
+                ErrKind::None,
+                "HTTP 200 流内形态同样不得归 Server：{text}"
+            );
+        }
+
+        // 边界：更长的码不得被误命中（810110 ≠ 81011）；限流族 811 不受影响
+        assert!(!is_guardrail_refusal("InferHub.ModelArts.810110.403 oops"));
+        assert!(!is_guardrail_refusal("InferHub.ModelArts.81114.429 Too many requests"));
+        assert_eq!(
+            codearts_failure(0, "InferHub.ModelArts.81114.429 Too many requests"),
+            (429, ErrKind::SoftRate),
+            "限流族口径不得被拒答识别改变"
+        );
+        assert_eq!(
+            codearts_failure(0, "InferHub.ModelArts.81003.401 unauthorized"),
+            (502, ErrKind::Server),
+            "其他 ModelArts 码口径不变"
+        );
+
+        // HTTP 层形态（审查 Low-1）：拒答可能带真实 400/403 状态码——
+        // retry_decision 必须前置请求级判定即刻 Fatal 终局，不得先被
+        // 401/403 分支判 SwitchKey 烧完整池轮换（归因侧 (400, None) 不记账，
+        // 纯浪费预算）
+        let refusal_body = "InferHub.ModelArts.81011.403 抱歉，我无法提供关于您提问内容的建议。";
+        assert_eq!(
+            retry_decision(403, refusal_body, 0),
+            RetryAction::Fatal,
+            "HTTP 403 + 拒答 body 必须即刻终局，不得换号烧池"
+        );
+        assert_eq!(
+            retry_decision(400, refusal_body, 0),
+            RetryAction::Fatal
+        );
+        // 401/403 的既有 SwitchKey 口径不受影响（非请求级码）
+        assert_eq!(retry_decision(403, "APIG.0301 verify ak sk signature fail", 0), RetryAction::SwitchKey);
     }
 
     /// 网络故障必须同号重试，不得立刻换号。

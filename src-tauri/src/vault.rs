@@ -399,9 +399,13 @@ fn with_open<T>(
     f: impl FnOnce(&Stronghold) -> Result<T, String>,
 ) -> Result<T, String> {
     // 写路径先拿跨进程互斥再进 VAULTS 临界区（锁序：vaultsave → VAULTS，
-    // 无反向获取路径，不成环）
+    // 无反向获取路径，不成环）。
+    // 等待 30s（issue #316 P2）：写互斥是四池共用的全局单锁，高频池（Trae）
+    // 密集续期/落库时 10s 等待实测不够——CodeArts 每小时一次的续期 7/7 全部
+    // 抢锁失败，引发「内存新/磁盘旧」分叉 → 下一轮 1806 误标。提到 30s 覆盖
+    // 一次全量保存的竞争窗口；续期链路另配退避重试兜底（save_token_with_retry）。
     let _write_guard = if write {
-        Some(VaultWriteGuard::acquire(data_dir, 10_000)?)
+        Some(VaultWriteGuard::acquire(data_dir, 30_000)?)
     } else {
         None
     };
