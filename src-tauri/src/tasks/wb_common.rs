@@ -508,6 +508,18 @@ pub fn derive_device_fingerprint(uid: &str, kind: &str) -> Option<String> {
     Some(d[..16].iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// refresh token 指纹（P2，issue #312）：sha256 前 12 位十六进制，用于刷新链
+/// 日志的「RT 轮换挤兑」诊断——对照 fp 序列可判定 RT 是否被非本工具一方轮换
+/// （官方桌面端/他机/其他工具同号登录会各自刷新，先刷新者落库后其余持旧 RT
+/// 一刷新即整族吊销）。绝不落 RT 明文。
+pub fn rt_fp12(rt: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(rt.as_bytes());
+    let d = h.finalize();
+    d[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // ── 统一请求头（§5.3）───────────────────────────────────────────────────────
 
 /// Bearer + X-User-Id（缺省 X-No-* 占位）+ 客户端指纹（issue #48：UA 带版本、
@@ -848,6 +860,11 @@ pub fn refresh_fail_hint(detail: &str) -> &'static str {
         || d.contains("blocked")
     {
         "疑似账号被禁用/限制，请到官方平台确认"
+    } else if d.contains("revoked") || d.contains("rotated") {
+        // issue #312：revoked 整族吊销 ≠ 普通会话过期——最常见根因是 RT 轮换挤兑
+        //（多持有方）或 CN 设备校验拦截；先断开其他刷新源再重登，否则重登后很快
+        // 再次被吊销
+        "refresh token 已被服务端吊销（多见于 RT 轮换挤兑或设备校验拦截）：先确认该账号没有同时在官方客户端/其他机器/其他工具中登录刷新，断开其他刷新源后再重新登录"
     } else if d.contains("invalid_grant") || d.contains("session") || d.contains("token is not active") {
         "服务端会话已失效（被迫下线，非账号封禁），重新登录即可恢复"
     } else {
@@ -909,11 +926,24 @@ fn classify_refresh_status(status: u16) -> RefreshFail {
     }
 }
 
-/// refresh_token_once 的带失败原因版本（审查 P1-4）。
+/// 任务链刷新（签到/定时续期/401 自愈）的带失败原因版本（审查 P1-4），同时
+/// 带 RT 指纹诊断（issue #312 P2）：与网关 `wb_upstream::refresh_access_token`
+/// 同口径落 `rt_fp12` 序列，补齐「仅网关刷新有 fp、任务链刷新断档」的诊断缺口；
+/// 不落 RT 明文、不改返回值语义。
 /// 第三元为真凭证级 4xx（401/403 等）时的上游错误细节（issue #118，如 invalid_grant
 /// 及其描述；见 refresh_fail_detail）；429/408 归 Network 瞬态，detail 为 None
 ///（调用方走「稍后自动重试」干净文案，不渲染「需重新登录」类措辞）。
-pub fn refresh_token_once_ex(
+pub(crate) fn refresh_token_once_ex_logged(
+    data_dir: &std::path::Path,
+    acct_id: &str,
+    agent: &ureq::Agent,
+    creds: &Creds,
+) -> (Option<Creds>, RefreshFail, Option<String>) {
+    refresh_token_once_ex_impl(Some((data_dir, acct_id)), agent, creds)
+}
+
+fn refresh_token_once_ex_impl(
+    log_ctx: Option<(&std::path::Path, &str)>,
     agent: &ureq::Agent,
     creds: &Creds,
 ) -> (Option<Creds>, RefreshFail, Option<String>) {
@@ -935,6 +965,15 @@ pub fn refresh_token_once_ex(
         // 5xx 服务端故障归 Network——分类集中走 classify_refresh_status（对齐 qoder 口径）
         let fail = classify_refresh_status(status);
         let detail = if matches!(fail, RefreshFail::Auth) {
+            if let Some((dir, aid)) = log_ctx {
+                fs_utils::app_log(
+                    dir,
+                    &format!(
+                        "wb: 账号 {aid} 任务链刷新被拒（HTTP {status}），提交 RT fp={}——若刚轮换即失效，排查官方桌面端/他机/其他工具同号登录",
+                        rt_fp12(&creds.refresh_token)
+                    ),
+                );
+            }
             refresh_fail_detail(parsed.as_ref(), &raw)
         } else {
             None // 瞬态结论不携带上游细节，调用方文案不出现「需重新登录」类措辞
@@ -952,7 +991,19 @@ pub fn refresh_token_once_ex(
     let mut out = creds.clone();
     out.access_token = acc;
     let ref_tok = s_of(fs_utils::dig(&body, &["refreshToken"]));
-    if !ref_tok.is_empty() {
+    if !ref_tok.is_empty() && ref_tok != creds.refresh_token {
+        if let Some((dir, aid)) = log_ctx {
+            fs_utils::app_log(
+                dir,
+                &format!(
+                    "wb: 账号 {aid} 任务链刷新成功，RT 已轮换 fp {}→{}",
+                    rt_fp12(&creds.refresh_token),
+                    rt_fp12(&ref_tok)
+                ),
+            );
+        }
+        out.refresh_token = ref_tok;
+    } else if !ref_tok.is_empty() {
         out.refresh_token = ref_tok;
     }
     // 审查修复（第五/六轮收敛）：expires_in_secs 过滤 0/负值/数字串漂移——
@@ -1331,7 +1382,7 @@ pub fn ensure_fresh(
     // 刷新段时并无 401 证据，若置位会把还有 ≤24h 生命且仅缺 RT 副本的健康账号
     // 永久误杀（AT 仍可用）；只返回 refresh_failed 保留重试。瞬态失败
     //（Network/BadResponse/Busy）一律不误标
-    let (new, fail, detail) = refresh_token_once_ex(agent, &creds);
+    let (new, fail, detail) = refresh_token_once_ex_logged(&state.data_dir, acct_id, agent, &creds);
     if let Some(new) = new {
         clear_wb_401(acct_id);
         // 审查修复（M，2026-12-24）：落库失败显式留痕（对齐换源自愈分支口径）——
@@ -1360,6 +1411,12 @@ pub fn ensure_fresh(
         };
         if let Some(d) = detail.as_deref() {
             reason.push_str(&format!("；上游: {d}（{}）", refresh_fail_hint(d)));
+        }
+        // P2（issue #312）：提交的 RT 指纹落原因——挤兑诊断锚点（对照网关刷新
+        // 成功轮换日志的 fp 序列，可判定 RT 是否被非本工具一方轮换，不落明文）。
+        // 无 RT（NoRefreshToken 分支）不落空串哈希噪声（审查修复 R5）
+        if !creds.refresh_token.is_empty() {
+            reason.push_str(&format!("；提交 RT fp={}", rt_fp12(&creds.refresh_token)));
         }
         mark_needs_relogin(state, acct_id, &reason);
     }
@@ -1394,7 +1451,7 @@ pub fn refresh_token_once_locked(
     if !store_cur.access_token.is_empty() && store_cur.access_token != stale.access_token {
         return (Some(store_cur), None, None);
     }
-    let (new, fail, detail) = refresh_token_once_ex(agent, stale);
+    let (new, fail, detail) = refresh_token_once_ex_logged(&state.data_dir, acct_id, agent, stale);
     // issue #271：RT 被服务端吊销（invalid_grant/revoked）≠ 双源皆死——上游 RT
     // 轮换挤兑场景下，桌面客户端可能刚在 auth 文件留下更新的一代凭证（旧一代
     // 已被轮换吊销，新一代仍有效）。判死前换 auth 文件源重试一次（与 stale 的
@@ -1439,7 +1496,7 @@ pub fn refresh_token_once_locked(
             && alt.refresh_token != stale.refresh_token
             && (alt.uid.is_empty() || alt.uid == acct_uid);
         if alt_usable {
-            let (new2, fail2, _d2) = refresh_token_once_ex(agent, &alt);
+            let (new2, fail2, _d2) = refresh_token_once_ex_logged(&state.data_dir, acct_id, agent, &alt);
             if let Some(n2) = &new2 {
                 // 自愈成功后补 uid 后检（2026-12 审查 c）：新凭证 uid（缺失时以
                 // access_token JWT 解析复核）与归属不一致即拒绝落库并留痕——
@@ -1676,6 +1733,25 @@ mod tests {
         assert!(refresh_fail_hint("user is banned").contains("禁用"));
         // 通用拒绝 → 重新登录/导入凭证
         assert!(refresh_fail_hint("invalid_client").contains("重新登录或重新导入"));
+        // issue #312：revoked/rotated 整族吊销分支——先断其他刷新源再重登
+        assert!(refresh_fail_hint("12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)").contains("吊销"));
+        assert!(refresh_fail_hint("invalid_grant: refresh token revoked").contains("轮换挤兑"));
+        assert!(refresh_fail_hint("token has been rotated").contains("轮换挤兑"));
+        // 12153 实测原文（issue #312 日志）不得落入「重登即可恢复」的普通会话分支
+        assert!(!refresh_fail_hint("12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)").contains("重登即可恢复"));
+    }
+
+    #[test]
+    fn rt_fp12_stable_and_distinct() {
+        // P2（issue #312）：指纹恒定、12 位 hex、不同输入不同指纹、空串可计算
+        let a = rt_fp12("eyJhbGciOi.example.refresh.token.a");
+        let a2 = rt_fp12("eyJhbGciOi.example.refresh.token.a");
+        let b = rt_fp12("eyJhbGciOi.example.refresh.token.b");
+        assert_eq!(a, a2);
+        assert_eq!(a.len(), 12);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert_eq!(rt_fp12("").len(), 12);
     }
 
     // ==================== 本地 quota 探测闸门（审查第 5 项） ====================

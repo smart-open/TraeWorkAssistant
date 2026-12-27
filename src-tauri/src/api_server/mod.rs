@@ -26,6 +26,7 @@ pub mod trae_reconcile;
 pub mod unified_catalog;
 pub mod usage;
 pub mod wb_catalog;
+pub mod wb_device_token;
 pub mod wb_images;
 pub mod wb_model_route;
 pub mod wb_payload;

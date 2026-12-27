@@ -1188,6 +1188,21 @@ pub enum VerifyResult {
     Reverted,
 }
 
+/// WorkBuddy 系慢启动适配（2026-12-27 实测）：5.13.x 为 stub 启动器布局
+///（WorkBuddyCN\WorkBuddy.exe → versions\<版本>\WorkBuddy-app.exe），从 spawn 到
+/// 联网接受恢复的登录态并重写 skeleton 实测 60~120 秒——固定 30 秒确认窗口结构性
+/// 超时（switcher.log 三次切换全超时，客户端最终均自行登入目标账号，无需人工重登）。
+/// 对策：确认窗口对 WorkBuddy 系延长至 120 秒（覆盖慢启动 + 30 秒人工登录窗口），
+/// 并加进程门控——90 秒仍无客户端进程则提前退出并归因「未启动」，避免启动失败空等。
+const WB_SLOW_BOOT_CONFIRM_SECS: u64 = 120;
+const WB_PROCESS_GATE_SECS: u64 = 90;
+
+/// WorkBuddy 系（含国际 AI 端，同为 stub 启动器布局）慢启动判定：
+/// 确认窗口延长 + 进程门控仅对这两端启用，CodeBuddy 系维持 30 秒不变
+fn wb_slow_boot(app_name: &str) -> bool {
+    matches!(app_name, "WorkBuddy" | "WorkBuddy AI")
+}
+
 /// authfile 切换后轮询确认（F-02 验收项，超时 30s / 2s 间隔，PS 1156-1243 对译）。
 /// 三信号，命中任一即确认：
 ///   ①数据目录 skeleton 登录快照 uid（仅 WorkBuddy 有，CodeBuddy 无）；
@@ -1204,6 +1219,9 @@ pub enum VerifyResult {
 /// 30 秒窗口是**故意保留**的：切换失败需要人工登录时，用户有 30 秒在客户端里登录，
 /// 一旦登录成功信号①（快照 uid）立刻命中即确认。做得快的前提是「成功能立刻看见」，
 /// 不是把窗口缩短——缩短会让「需要人工登录」的场景来不及确认。
+/// **2026-12-27 慢启动适配**：WorkBuddy 系 stub 布局实测 60~120 秒才重写 skeleton，
+/// 固定 30 秒结构性超时——确认窗口延长至 [`WB_SLOW_BOOT_CONFIRM_SECS`] 并加
+/// [`WB_PROCESS_GATE_SECS`] 进程门控（见常量注释）；CodeBuddy 系维持 30 秒不变。
 /// skeleton 登录快照 → 当前登录 uid。
 /// 现版本客户端结构：`{"primary":{"uid":"…","nickname":"…","savedAt":…}}`；
 /// 旧结构把 uid 放顶层 / `account.uid` / `accountId`。
@@ -1413,6 +1431,15 @@ fn confirm_switch_inner(
         .and_then(|f| std::fs::metadata(f).ok())
         .and_then(|m| m.modified().ok());
 
+    // 慢启动适配（2026-12-27）：WorkBuddy 系 stub 启动链实测 60~120 秒才重写
+    // skeleton，确认窗口延长至 WB_SLOW_BOOT_CONFIRM_SECS；CodeBuddy 系维持 30 秒
+    let slow_boot = wb_slow_boot(sess.prof.app_name);
+    let window_secs = if slow_boot {
+        WB_SLOW_BOOT_CONFIRM_SECS
+    } else {
+        30
+    };
+
     if !has_snap_dir {
         sink.step(
             "verify",
@@ -1426,15 +1453,28 @@ fn confirm_switch_inner(
         sink.step(
             "verify",
             StepStatus::Running,
-            "等待客户端刷新登录快照（最长 30 秒）…",
+            &format!("等待客户端刷新登录快照（最长 {window_secs} 秒）…"),
         );
     }
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(window_secs);
     let mut auth_hits = 0usize;
     let mut revert_warned = false;
+    // 进程门控（慢启动适配）：stub 启动链失败（主进程始终未出现）时提前退出归因，
+    // 避免空等满窗口；主进程一旦出现过即视为启动链走通，后续只认登录信号
+    let mut proc_ever_seen = !slow_boot;
+    let mut proc_gate_failed = false;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(2));
+        if slow_boot && !proc_ever_seen {
+            if !super::proc::list_procs(&sess.prof).is_empty() {
+                proc_ever_seen = true;
+            } else if started.elapsed() >= Duration::from_secs(WB_PROCESS_GATE_SECS) {
+                proc_gate_failed = true;
+                break;
+            }
+        }
         // 会话已死优先于一切「已重写」信号（2026-10-30 实测）：客户端启动后若因 401
         // 自行登出，同样会写 vscdb / auth 文件——不先判死，登出就会被当成切换成功
         //（橡皮3 槽位因此被回写成未登录态）。
@@ -1536,7 +1576,20 @@ fn confirm_switch_inner(
             }
         }
     }
-    if !has_snap_dir {
+    // 进程门控失败归因（慢启动适配）：90 秒内 stub→主进程链始终未出现，多为客户端
+    // 未安装/启动失败——如实归因，不再按「未确认登录身份」误导用户重登
+    if proc_gate_failed {
+        sink.step(
+            "verify",
+            StepStatus::Warn,
+            &format!(
+                "{} 秒内未检测到 {} 客户端进程（stub 启动链可能未走通）：请确认客户端能否手动启动；\
+                 本次恢复的登录态已落盘，客户端启动并联网后会自动登入",
+                WB_PROCESS_GATE_SECS,
+                sess.prof.app_name
+            ),
+        );
+    } else if !has_snap_dir {
         // 快照含 vscdb（登录真源已恢复）时以"客户端是否重写登录数据"为判据；
         // 旧快照（无 vscdb）登录真源未变，超时则大概率未生效。
         if slot_has_vscdb {
@@ -1544,7 +1597,7 @@ fn confirm_switch_inner(
                 "verify",
                 StepStatus::Warn,
                 &format!(
-                    "30 秒内未观察到 {} 客户端重写登录数据（auth 文件与 vscdb 均无更新——客户端可能未启动或未接受恢复的登录态），请打开客户端核实登录身份",
+                    "{window_secs} 秒内未观察到 {} 客户端重写登录数据（auth 文件与 vscdb 均无更新——客户端可能未启动或未接受恢复的登录态），请打开客户端核实登录身份",
                     sess.prof.app_name
                 ),
             );
@@ -1553,16 +1606,25 @@ fn confirm_switch_inner(
                 "verify",
                 StepStatus::Warn,
                 &format!(
-                    "30 秒内未观察到 {} 客户端重写 auth 文件为目标账号——切换很可能未生效（该客户端登录态不由 auth 文件驱动），请打开客户端核实；若未登录，请手动登录后「保存当前登录态」升级快照",
+                    "{window_secs} 秒内未观察到 {} 客户端重写 auth 文件为目标账号——切换很可能未生效（该客户端登录态不由 auth 文件驱动），请打开客户端核实；若未登录，请手动登录后「保存当前登录态」升级快照",
                     sess.prof.app_name
                 ),
             );
         }
+    } else if slow_boot {
+        sink.step(
+            "verify",
+            StepStatus::Warn,
+            &format!(
+                "{window_secs} 秒内未确认到目标 uid（客户端已启动，但新版客户端启动链较慢，登录可能在确认结束后才完成）：\
+                 请先核实客户端当前账号——若客户端已登入目标账号即切换成功，通常无需重新登录"
+            ),
+        );
     } else {
         sink.step(
             "verify",
             StepStatus::Warn,
-            "30 秒内未确认到目标 uid（客户端可能未启动/未联网），请打开客户端核实",
+            &format!("{window_secs} 秒内未确认到目标 uid（客户端可能未启动/未联网），请打开客户端核实"),
         );
     }
     // 超时归因证据（issue #267）：如实落盘本轮轮询观测到的信号状态——一次运行即可
@@ -2489,6 +2551,17 @@ mod tests {
             "只认最新一次启动的日志，旧会话的登出记录不得跨会话误判"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-27 慢启动适配回归：wb_slow_boot 仅命中 WorkBuddy 系两端（同为 stub
+    /// 启动器布局），CodeBuddy 系维持 30 秒窗口口径不变。
+    #[test]
+    fn wb_slow_boot_仅命中workbuddy系() {
+        assert!(wb_slow_boot("WorkBuddy"));
+        assert!(wb_slow_boot("WorkBuddy AI"));
+        assert!(!wb_slow_boot("CodeBuddy"));
+        assert!(!wb_slow_boot("CodeBuddy AI"));
+        assert!(!wb_slow_boot("Trae"));
     }
 
     /// 2026-10-30 回归：现版本客户端只重写 skeleton 快照（primary.uid），不回写 auth 文件。

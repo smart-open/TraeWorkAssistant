@@ -1303,10 +1303,14 @@ fn switch_flow(
         let drift_hint = drift_hint(sess);
         match authfile::confirm_switch(sess, uid, sink, launched_at) {
             authfile::VerifyResult::Timeout => {
+                // 2026-12-27 慢启动适配：WorkBuddy 5.13.x stub 启动链实测 60~120 秒，
+                // 客户端最终均自行登入目标账号（无需人工重登）——文案不再引导重登，
+                // 改为先核实客户端当前账号（确认窗口已按端延长至 120 秒）
                 return done(
                     sink,
                     &format!(
-                        "已切换至账号 {uid}（警告：30 秒内未确认登录身份，请打开客户端核实；若客户端未登录，请重新登录后「保存当前登录态」）{drift_hint}"
+                        "已切换至账号 {uid}（警告：确认窗口内未确认登录身份，请先核实客户端当前账号——\
+                         若客户端已登入该账号即切换成功，通常无需重新登录；若未登录，请重新登录后「保存当前登录态」）{drift_hint}"
                     ),
                 );
             }

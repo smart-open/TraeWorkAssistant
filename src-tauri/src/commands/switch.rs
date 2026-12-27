@@ -608,6 +608,23 @@ pub fn save_current_login(
         }
     }
 
+    // 2026-12-27 慢启动适配附带修复（保存守卫盲区）：authfile 布局的保存守卫以
+    // auth 文件 uid 为真源，而 auth 文件刚被切换恢复写成目标账号 → 守卫必然放行；
+    // 客户端未运行时「保存当前登录态」存的是磁盘残留（上次切换恢复的内容）而非
+    // 实时现场，形成循环自证。fail-open 仅告警，不阻断（本机 09:52/09:54 两次
+    // 「未运行」静默保存实测形态）。
+    if matches!(target_app.as_deref(), Some("WorkBuddy"))
+        && !crate::switcher::proc::any_running(&["WorkBuddy", "WorkBuddy-app"])
+    {
+        let warn_line = serde_json::json!({
+            "stage": "save",
+            "status": "warn",
+            "message": "WorkBuddy 客户端当前未运行：本次保存的是磁盘上的既有登录态（上次切换恢复的内容），而非客户端实时现场；如需保存实时登录态请先启动客户端",
+        })
+        .to_string();
+        emit_or_log(&app, "save-login-progress", serde_json::Value::String(warn_line), &state.data_dir);
+    }
+
     // L1 保存守卫（icube 布局，Trae）：与 F2-5 同型。数据源改为
     // live_cloud_uid（issue #55 审查修复：客户端日志探测优先，hybrid 回退）——
     // hybrid 在手动重登后会被桥标记/快照冻结旧证据带偏，误拦合法保存，且拦截发生在

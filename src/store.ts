@@ -458,8 +458,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         // 成功分支同样追加）——带告警的成功一律走 warn 通道，归因不再被丢弃
         const driftHint = raw.match(/【漂移告警：[\s\S]*?】/)?.[0] ?? '';
         const warned = warnUnconfirmed || driftHint !== '';
+        // 2026-12-27 慢启动适配对齐：后端确认窗口已按端延长（WorkBuddy 120 秒），
+        // 文案不再写死「30 秒」、不再引导重登（客户端多会自行登入目标账号）
         const doneLine = warnUnconfirmed
-          ? `[警告] 已切换，但 30 秒内未确认登录身份，请打开客户端核实${driftHint}`
+          ? `[警告] 已切换，但确认窗口内未确认登录身份，请先核实客户端当前账号——若已登入目标账号即切换成功${driftHint}`
           : e.success
             ? `[完成] 登录态切换成功${driftHint}`
             : `[失败] ${reason ?? '登录态切换未完成，请查看日志'}`;
@@ -506,7 +508,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           get().pushToast(
             warned ? 'warn' : e.success ? 'success' : 'error',
             warnUnconfirmed
-              ? `已执行切换，但 30 秒内未确认登录身份——请打开客户端核实；若未登录，请重新登录后「保存当前登录态」${driftHint}`
+              ? `已执行切换，但确认窗口内未确认登录身份——请先核实客户端当前账号，若已登入目标账号即切换成功，通常无需重新登录${driftHint}`
               : e.success
                 ? `登录态切换完成${driftHint}`
                 : `切换失败：${reason ?? '请查看系统日志'}`,

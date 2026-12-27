@@ -808,13 +808,25 @@ pub fn probe_key(
             })
             .to_string(),
         },
-        "available_tool_list": [],
+        // issue #314：空名册触发 U002 前置拒绝，探针补占位槽以命中 8000001 判定形态
+        "available_tool_list": super::payload::padded_tool_slots(),
         "mcp_tool_list": [],
         "mcp_tool_name": {},
     });
     let plaintext = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let enc = encrypt_body(key, &plaintext)?;
     let url = format!("{}{}", super::AGENT_HOST, EP_AGENT_TASK);
+    // 准入头（issue #314）：与 routes.rs agent_request_builder 同派生口径，缺任一
+    // 头即 403 4011 U002——探针会在加密判定前被 U002 前置拒绝，key 校验误判。
+    // 探针历史上不带 x-custom-trace-id / x-flow-traceparent，保持不动
+    let request_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+    // 与主链路 make_upstream_request 同形态（00-<32hex>-<32hex>-01），并显式带
+    // x-tt-trace-id，保证 x-helios 派生口径与关联头一致（审查修复）
+    let trace_id = format!(
+        "00-{}-{}-01",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
     let (probe_status, probe_result): (u16, Result<String, String>) = match super::probe_agent()
         .post(&url)
         .set("content-type", "application/json")
@@ -825,7 +837,10 @@ pub fn probe_key(
         .set("x-device-id", device_id)
         .set("x-machine-id", machine_id)
         .set("x-device-type", "windows")
-        .set("x-request-id", &format!("req_{}", uuid::Uuid::new_v4().simple()))
+        .set("x-tt-trace-id", &trace_id)
+        .set("x-request-id", &request_id)
+        .set("x-helios", &super::routes::helios_header_value(&trace_id))
+        .set("x-medusa", &super::routes::medusa_header_value(&request_id))
         .set("x-request-pin", &enc.pin)
         .set("x-requested-at", &enc.requested_at)
         .set("x-requested-at-ms", &enc.requested_at_ms)

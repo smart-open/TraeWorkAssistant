@@ -28,6 +28,9 @@ pub const WB_CHAT_PATH: &str = "/v2/chat/completions";
 pub const WB_UA: &str = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0";
 /// CLI 客户端版本（与 WB_UA 版本一致；X-IDE-Version 指纹头用，issue #48）
 pub const WB_CLI_VERSION: &str = "5.8.3";
+/// UA 第三段 `CLI/<v>` 的编译期兜底（issue #312 P1-2）：本机客户端 bundle 解析
+/// 失败时使用的旧形态实证值——不得回落 WB_CLI_VERSION（5.8.3，X-IDE-Version 口径）
+pub const WB_CLI_FALLBACK: &str = "2.161.0";
 /// 刷新端点（红线：唯一允许携带 X-Refresh-Token 的地方）
 pub const WB_REFRESH_URL: &str = "https://www.codebuddy.cn/v2/plugin/auth/token/refresh";
 /// 首字超时（F-34）：上游建连后 10s 内未产出任何字节 → 故障转移
@@ -49,6 +52,11 @@ pub fn set_fingerprint_data_dir(dir: &std::path::Path) {
     let _ = FP_DATA_DIR.set(dir.to_path_buf());
 }
 
+/// 指纹/设备令牌模块共用的 app_log 落盘目录（api_server 启动时注册；未注册返回 None）
+pub(crate) fn fp_data_dir() -> Option<&'static std::path::Path> {
+    fingerprint_data_dir()
+}
+
 fn fingerprint_data_dir() -> Option<&'static std::path::Path> {
     FP_DATA_DIR.get().map(|p| p.as_path())
 }
@@ -61,26 +69,34 @@ pub fn wb_client_fingerprint(global_region: bool) -> &'static WbClientFingerprin
 fn resolve_client_fingerprint(global_region: bool) -> WbClientFingerprint {
     let resolved = locate_client_exe(global_region)
         .and_then(|exe| crate::pe_version::product_or_file_version(&exe));
+    // UA 第三段 CLI/<v>（issue #312 P1-2）：从本机客户端 bundle 的
+    // cli/package.json 解析实际内置 CLI 版本（官方 5.13.2 实发 CLI/2.185.0，
+    // 旧硬编码 CLI/2.161.0 是可识别指纹差）；解析失败回落编译期常量。
+    // Intl 模板无 CLI 段，同样传值由模板忽略
+    let cli = crate::api_server::wb_device_token::resolve_cli_version()
+        .unwrap_or_else(|| WB_CLI_FALLBACK.to_string());
     match resolved {
         Some(v) if !v.is_empty() => WbClientFingerprint {
-            // Intl 实证格式（issue #123 BuddySwitch 对照）：
-            //   WorkBuddy/5.8.4 WorkBuddy AI/5.8.4
-            // CN 沿用既有常量模板仅换版本：CLI/5.8.4 CodeBuddy/5.8.4
-            ua: ua_template(global_region, &v),
+            ua: ua_template(global_region, &v, &cli),
             version: v,
         },
-        _ => WbClientFingerprint { ua: WB_UA.into(), version: WB_CLI_VERSION.into() },
+        _ => WbClientFingerprint {
+            ua: ua_template(global_region, WB_CLI_VERSION, &cli),
+            version: WB_CLI_VERSION.into(),
+        },
     }
 }
 
-/// 区域 UA 模板（纯函数，测试用独立字面量锁定格式，防 Intl/CN 模板拼错）
-fn ua_template(global_region: bool, v: &str) -> String {
+/// 区域 UA 模板（纯函数，测试用独立字面量锁定格式，防 Intl/CN 模板拼错）。
+/// `cli` 为客户端内置 agent CLI 版本（仅 CN 模板使用第三段）
+fn ua_template(global_region: bool, v: &str, cli: &str) -> String {
     if global_region {
         format!("WorkBuddy/{v} WorkBuddy AI/{v}", v = v)
     } else {
-        // 官方桌面端实证（2026-11 WorkBuddy 5.8.3 日志）：
-        //   user-agent: WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0
-        format!("WorkBuddy/{v} WorkBuddy/{v} CLI/2.161.0", v = v)
+        // 官方桌面端三段式（2026-11 WorkBuddy 5.8.3 日志实证）：
+        //   user-agent: WorkBuddy/{v} WorkBuddy/{v} CLI/{cli}
+        // CLI 段自 issue #312 起跟随客户端 bundle 实际版本（不再硬编码）
+        format!("WorkBuddy/{v} WorkBuddy/{v} CLI/{cli}", v = v, cli = cli)
     }
 }
 
@@ -129,8 +145,10 @@ fn versioned_layout_candidates(install_roots: &[std::path::PathBuf], exe_names: 
     out.into_iter().map(|(_, p)| p).collect()
 }
 
-/// 默认路径候选（LOCALAPPDATA Programs 布局 + Program Files 系统级安装兜底）
-fn default_exe_candidates(global_region: bool) -> Option<String> {
+/// 默认路径候选全量列表（LOCALAPPDATA Programs 布局 + Program Files 系统级安装
+/// 兜底）。本机可并存 WorkBuddy/WorkBuddyCN 双安装根，SDK 搜索经
+/// [`exe_candidates_all`] 遍历全部候选，不得只试首个命中
+fn default_exe_candidates_all(global_region: bool) -> Vec<String> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     // 新安装布局 versions\<版本>\ 主进程优先（审查修复，防 stub 基座陈旧版本），
     // 根目录基座/stub 依次兜底
@@ -176,7 +194,33 @@ fn default_exe_candidates(global_region: bool) -> Option<String> {
             cands.push(format!(r"{}\WorkBuddy\WorkBuddy.exe", pf));
         }
     }
-    cands.into_iter().find(|p| std::path::Path::new(p).is_file())
+    cands
+}
+
+/// 全量 exe 候选链（issue #312 批 R12）：settings 自定义路径 → 默认路径候选 →
+/// 注册表卸载键兜底——与 [`locate_client_exe`] 同口径。wb_device_token 定位
+/// 客户端 bundle（turing-sdk / CLI 版本）必须走此全链：自定义安装与注册表安装
+/// 的用户同样需要能取设备令牌，只扫默认路径会让该人群永远回落「缺头」形态
+pub(crate) fn exe_candidates_all(global_region: bool) -> Vec<String> {
+    let app = if global_region { "workbuddy_ai" } else { "workbuddy" };
+    let mut out = Vec::new();
+    if let Some(dir) = fingerprint_data_dir() {
+        if let Some(p) = crate::commands::env::custom_path_kv(dir, app) {
+            out.push(p);
+        }
+    }
+    out.extend(default_exe_candidates_all(global_region));
+    if let Some(p) = crate::commands::env::registry_app_path_for(app) {
+        out.push(p);
+    }
+    out
+}
+
+/// 默认路径候选（按优先级取首个真实存在的 exe）
+fn default_exe_candidates(global_region: bool) -> Option<String> {
+    default_exe_candidates_all(global_region)
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -256,17 +300,35 @@ pub fn wb_agent_with_proxy(proxy_url: Option<&str>) -> Result<ureq::Agent, Strin
 /// 构建对话请求头（返回 (header, value) 列表便于断言与复用）
 ///
 /// 两个区域的请求形态不同，必须分开处理（2026-12 实测）：
-/// - **CN 区**：对齐官方 WorkBuddy 桌面端（5.8.3 日志实证）的 chat 请求形态——
+/// - **CN 区**：对齐官方 WorkBuddy 桌面端 chat 请求形态——
 ///   host `https://www.workbuddy.cn/v2/chat/completions`，UA
-///   `WorkBuddy/{ver} WorkBuddy/{ver} CLI/2.161.0`，头集合只有
+///   `WorkBuddy/{ver} WorkBuddy/{ver} CLI/{cli}`（CLI 段自 issue #312 起从客户端
+///   bundle 解析实际版本），头集合
 ///   `authorization / user-agent / x-domain / x-product / x-request-id / x-user-id`
-///   （外加 content-type/accept）。多带官方不发的 `X-IDE-*`/`X-Machine-ID`/
-///   `X-Session-ID`/`X-Device-Token`/`Origin`/`Referer` 等头会被上游判为「非真实
-///   客户端」：首次请求 200 后整个会话被吊销（`www-authenticate: invalid_token,
-///   error_description="Session has been revoked"`）。
+///   （外加 content-type/accept），以及 `x-device-token`（官方 5.13.2 起必发，
+///   仅在本机客户端 turing-sdk 取得真实令牌时附带，见 [`wb_device_token`]）。
+///   仍不得多带官方不发的 `X-IDE-*`/`X-Machine-ID`/`X-Session-ID`/`Origin`/
+///   `Referer` 等头——旧注释「CN 绝不发 X-Device-Token」基于 5.8.3 形态，已被
+///   2026-12 的 5.13.2 抓包推翻（workbuddy-to-dsh Discussions #42）：缺失该头
+///   恰是「先放行一次、随后整条会话吊销（401/12153 revoked）」的风控面（issue #312）。
 /// - **Global 区（buddy-ai）**：沿用既有头集合（`workbuddy.ai` 网关另有一套校验，
 ///   如 `X-Conversation-*` 三头、`X-IDE-*` 身份头等）。
 pub fn build_chat_headers(c: &WbCreds) -> Vec<(&'static str, String)> {
+    // CN 区设备令牌：官方 5.13.2 起必发；获取失败回落 None = 不附带（既有形态，
+    // 零行为回归）。仅 CN 区取数——Global 区头集合不消费该令牌，避免无谓触发
+    // Node 子进程取数（同步取数首请求最长约 19s：15s 看门狗 + 2×2s 汇合窗口）。
+    // 测试经 build_chat_headers_with 注入确定值断言
+    let device_token = (!c.global_region)
+        .then(crate::api_server::wb_device_token::current_token)
+        .flatten();
+    build_chat_headers_with(c, device_token.as_deref())
+}
+
+/// 可注入设备令牌的构建主体（测试用）；`device_token` 仅 CN 区消费
+pub(crate) fn build_chat_headers_with(
+    c: &WbCreds,
+    device_token: Option<&str>,
+) -> Vec<(&'static str, String)> {
     let fp = wb_client_fingerprint(c.global_region);
     let mut h: Vec<(&'static str, String)> = Vec::new();
 
@@ -282,6 +344,12 @@ pub fn build_chat_headers(c: &WbCreds) -> Vec<(&'static str, String)> {
         h.push(("x-request-id", uuid::Uuid::new_v4().simple().to_string()));
         if !c.uid.is_empty() {
             h.push(("x-user-id", c.uid.clone()));
+        }
+        // issue #312：官方 5.13.2 起 CN 模型请求必发 x-device-token（turing-sdk
+        // 服务端签发，~5min 轮换）——缺失会被上游「先放行一次、随后吊销整条会话」。
+        // 仅附带本机客户端 turing-sdk 取得的真实令牌，任何失败回落「不附带」
+        if let Some(tok) = device_token {
+            h.push(("x-device-token", tok.to_string()));
         }
         debug_assert!(
             !h.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-refresh-token")),
@@ -1032,11 +1100,20 @@ pub fn refresh_access_token(
             .map_err(|e| format!("刷新响应读取失败: {e}"))?,
         Err(ureq::Error::Status(code, r)) => {
             // issue #118：读错误响应体透传上游 error/error_description，便于区分会话失效与账号封禁
-            return Err(wb_common::refresh_fail_msg(
+            let msg = wb_common::refresh_fail_msg(
                 code,
                 r,
                 &format!("刷新失败（HTTP {code}）：refresh token 可能已失效，需重新登录"),
-            ));
+            );
+            // P2（issue #312）：提交的 RT 指纹落盘——RT 轮换挤兑诊断锚点（不落明文）
+            fs_utils::app_log(
+                data_dir,
+                &format!(
+                    "wb: 账号 {account_id} 网关刷新被拒（HTTP {code}），提交 RT fp={}——若刚轮换即失效，排查官方桌面端/他机/其他工具同号登录",
+                    wb_common::rt_fp12(&refresh)
+                ),
+            );
+            return Err(msg);
         }
         Err(e) => return Err(format!("刷新请求失败: {e}")),
     };
@@ -1126,12 +1203,30 @@ pub fn refresh_access_token(
                 .is_some_and(|nr| !nr.is_empty() && nr != refresh);
             let msg = format!("wb 网关刷新回写失败（重试 3 次后）: {e}");
             if rt_rotated {
-                let fatal =
-                    format!("{msg}；refresh token 已被服务端轮换且无法持久化，账号需重新登录");
+                // P2（issue #312）：fatal 分支同样落 fp——「已轮换且无法持久化」恰是
+                // 最需要挤兑诊断锚点的场景，原实现先 return，锁块末尾的轮换日志
+                // 在此路径不可达（审查修复）
+                let fatal = format!(
+                    "{msg}；refresh token 已被服务端轮换且无法持久化（fp {}→{}），账号需重新登录",
+                    wb_common::rt_fp12(&refresh),
+                    wb_common::rt_fp12(new_refresh.as_deref().unwrap_or(""))
+                );
                 fs_utils::app_log(data_dir, &fatal);
                 return Err(fatal);
             }
             fs_utils::app_log(data_dir, &msg);
+        }
+        // P2（issue #312）：RT 轮换指纹序列落盘——挤兑诊断锚点（他方持有旧 RT
+        // 刷新会整族吊销；对照本序列可判定 RT 是否被非本工具一方轮换，不落明文）
+        if new_refresh.as_deref().is_some_and(|nr| !nr.is_empty() && nr != refresh) {
+            fs_utils::app_log(
+                data_dir,
+                &format!(
+                    "wb: 账号 {account_id} 网关刷新成功，RT 已轮换 fp {}→{}",
+                    wb_common::rt_fp12(&refresh),
+                    wb_common::rt_fp12(new_refresh.as_deref().unwrap_or(""))
+                ),
+            );
         }
     }
     Ok(new_access)
@@ -1217,11 +1312,20 @@ fn refresh_access_token_intl(
             .map_err(|e| format!("刷新响应读取失败: {e}"))?,
         Err(ureq::Error::Status(code, r)) => {
             // issue #118：读错误响应体透传上游 error/error_description，便于区分会话失效与账号封禁
-            return Err(wb_common::refresh_fail_msg(
+            let msg = wb_common::refresh_fail_msg(
                 code,
                 r,
                 &format!("刷新失败（HTTP {code}）：refresh token 可能已失效，需重新登录"),
-            ));
+            );
+            // P2（issue #312）：提交的 RT 指纹落盘（同 CN 版挤兑诊断口径）
+            fs_utils::app_log(
+                data_dir,
+                &format!(
+                    "buddy-ai: 账号 {account_id} 网关刷新被拒（HTTP {code}），提交 RT fp={}",
+                    wb_common::rt_fp12(&refresh)
+                ),
+            );
+            return Err(msg);
         }
         Err(e) => return Err(format!("刷新请求失败: {e}")),
     };
@@ -1294,12 +1398,29 @@ fn refresh_access_token_intl(
                 .is_some_and(|nr| !nr.is_empty() && nr != refresh);
             let msg = format!("buddy-ai 网关刷新回写失败（重试 3 次后）: {e}");
             if rt_rotated {
-                let fatal =
-                    format!("{msg}；refresh token 已被服务端轮换且无法持久化，账号需重新登录");
+                // P2（issue #312）：fatal 分支同样落 fp——「已轮换且无法持久化」恰是
+                // 最需要挤兑诊断锚点的场景，原实现先 return，锁块末尾的轮换日志
+                // 在此路径不可达（审查修复）
+                let fatal = format!(
+                    "{msg}；refresh token 已被服务端轮换且无法持久化（fp {}→{}），账号需重新登录",
+                    wb_common::rt_fp12(&refresh),
+                    wb_common::rt_fp12(new_refresh.as_deref().unwrap_or(""))
+                );
                 fs_utils::app_log(data_dir, &fatal);
                 return Err(fatal);
             }
             fs_utils::app_log(data_dir, &msg);
+        }
+        // P2（issue #312）：RT 轮换指纹序列落盘（同 CN 版挤兑诊断口径）
+        if new_refresh.as_deref().is_some_and(|nr| !nr.is_empty() && nr != refresh) {
+            fs_utils::app_log(
+                data_dir,
+                &format!(
+                    "buddy-ai: 账号 {account_id} 网关刷新成功，RT 已轮换 fp {}→{}",
+                    wb_common::rt_fp12(&refresh),
+                    wb_common::rt_fp12(new_refresh.as_deref().unwrap_or(""))
+                ),
+            );
         }
     }
     Ok(new_access)
@@ -1371,8 +1492,9 @@ mod tests {
         assert!(get("x-request-id").is_some());
         assert!(get("user-agent").unwrap().starts_with("WorkBuddy/"));
         assert!(get("user-agent").unwrap().contains("CLI/2.161.0"));
-        // 官方不发的指纹/身份头一律不得出现
-        for k in ["x-ide-type", "x-ide-name", "x-ide-version", "x-machine-id", "x-session-id", "x-device-token", "x-agent-purpose", "origin", "referer", "x-requested-with"] {
+        // 官方不发的指纹/身份头一律不得出现（x-device-token 已移出禁带清单：
+        // 官方 5.13.2 起必发，issue #312——但仅在 turing-sdk 取得真实令牌时附带）
+        for k in ["x-ide-type", "x-ide-name", "x-ide-version", "x-machine-id", "x-session-id", "x-agent-purpose", "origin", "referer", "x-requested-with"] {
             assert!(get(k).is_none(), "CN chat 不应携带 {k}");
         }
         // 红线：绝不带 refresh token
@@ -1380,6 +1502,23 @@ mod tests {
         // 官方 chat host
         let wc = creds(false, "u", "", "www.workbuddy.cn");
         assert_eq!(wc.chat_base(), "https://www.workbuddy.cn");
+    }
+
+    /// issue #312 P1-1：CN 区取得设备令牌时附带 x-device-token；Global 区不受影响
+    #[test]
+    fn cn_headers_attach_device_token_when_available() {
+        let c = creds(false, "u", "", "www.workbuddy.cn");
+        let h = build_chat_headers_with(&c, Some("v3:test-token"));
+        let get = |k: &str| {
+            h.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("x-device-token").as_deref(), Some("v3:test-token"));
+        // Global 区不附带（设备校验仅 CN 档实证）
+        let g = build_chat_headers_with(&creds(true, "u", "", ""), Some("v3:test-token"));
+        assert!(!g.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-device-token")));
+        // None = 不附带（turing-sdk 不可用回落既有形态）
+        let none = build_chat_headers_with(&c, None);
+        assert!(!none.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-device-token")));
     }
 
     #[test]
@@ -1434,14 +1573,22 @@ mod tests {
     #[test]
     fn fingerprint_ua_template_invariants() {
         // 模板格式不变量（独立字面量断言，防 Intl/CN 模板拼错，issue #123）
-        assert_eq!(ua_template(false, "5.8.4"), "WorkBuddy/5.8.4 WorkBuddy/5.8.4 CLI/2.161.0");
-        assert_eq!(ua_template(true, "5.8.4"), "WorkBuddy/5.8.4 WorkBuddy AI/5.8.4");
-        // 回落常量必须 = CN 模板 + 编译期版本（模板与常量不同步即爆）
-        assert_eq!(ua_template(false, WB_CLI_VERSION), WB_UA);
+        assert_eq!(
+            ua_template(false, "5.8.4", "2.161.0"),
+            "WorkBuddy/5.8.4 WorkBuddy/5.8.4 CLI/2.161.0"
+        );
+        assert_eq!(ua_template(true, "5.8.4", "2.161.0"), "WorkBuddy/5.8.4 WorkBuddy AI/5.8.4");
+        // issue #312 P1-2：CLI 段跟随客户端 bundle 解析值，不再锁死 2.161.0
+        assert_eq!(
+            ua_template(false, "5.13.2", "2.185.0"),
+            "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"
+        );
+        // 编译期兜底常量与模板一致性：解析失败回落 = CN 模板 + 编译期版本 + CLI 兜底
+        assert_eq!(ua_template(false, WB_CLI_VERSION, WB_CLI_FALLBACK), WB_UA);
         // 任意版本：ua 必含版本串（X-IDE-Version 与 UA 一致性的前提）
         for v in ["2.63.2", "5.8.4", "9.9.9"] {
             for g in [false, true] {
-                assert!(ua_template(g, v).contains(v));
+                assert!(ua_template(g, v, WB_CLI_FALLBACK).contains(v));
             }
         }
     }
@@ -1453,12 +1600,16 @@ mod tests {
         let get_ua = |h: &[(&'static str, String)]| {
             h.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()).unwrap()
         };
+        // 测试构建下 resolve_cli_version 恒 None → CLI 段回落编译期兜底（确定性）
+        let cli = crate::api_server::wb_device_token::resolve_cli_version()
+            .unwrap_or_else(|| WB_CLI_FALLBACK.to_string());
+        assert_eq!(cli, WB_CLI_FALLBACK);
         for g in [false, true] {
             let expect = match locate_client_exe(g)
                 .and_then(|exe| crate::pe_version::product_or_file_version(&exe))
             {
-                Some(v) if !v.is_empty() => ua_template(g, &v),
-                _ => WB_UA.to_string(),
+                Some(v) if !v.is_empty() => ua_template(g, &v, &cli),
+                _ => ua_template(g, WB_CLI_VERSION, &cli),
             };
             let h = build_chat_headers(&creds(g, "u", "", ""));
             assert_eq!(get_ua(&h), expect, "区域 {} UA 接线不一致", g);
