@@ -428,8 +428,10 @@ pub struct Settings {
     /// CodeBuddy AI 国际客户端 exe 手动路径（app_locate codebuddy_ai 档案 settings_key）
     #[serde(default)]
     pub codebuddy_ai_path: Option<String>,
-    /// WorkBuddy auth 文件人工路径（默认 %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info；
-    /// 非默认安装布局时在环境配置页指定）
+    /// WorkBuddy auth 文件人工路径（默认按客户端布局自动解析：5.13.2+ 为
+    /// ~/.workbuddy/auth/workbuddy-desktop.info，旧版为
+    /// %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info；
+    /// 非默认安装布局时可在环境配置页指定）
     #[serde(default)]
     pub wb_auth_file_path: Option<String>,
     #[serde(default)]

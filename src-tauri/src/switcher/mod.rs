@@ -182,6 +182,17 @@ pub struct Session {
 
 impl Session {
     pub fn new(args: &RunArgs) -> Session {
+        // authfile 布局路径：国内 WorkBuddy 按 5.13.2 迁址证据解析（新旧布局）。
+        // 国内 CodeBuddy 不参与迁址，其身份/确认走自身 vscdb（恢复跳过 L1、确认不查
+        // auth）；这里的国内 `_` 分支仅让其环境展示与可选共享 auth 备份跟随 WorkBuddy
+        // 的布局。国际版 WorkBuddy AI / CodeBuddy AI 仍用旧目录 + 各自独立文件名。
+        // 注意：在构造 Session 时解析一次并缓存；若一次运行中途客户端才完成迁址，
+        // 本次运行仍使用旧路径，重新发起一次切换才会重新解析。
+        let (auth_dir, auth_file) = match args.target_app {
+            TargetApp::WorkBuddyAI => (authfile::wb_legacy_auth_dir(), authfile::wb_ai_auth_file()),
+            TargetApp::CodeBuddyAI => (authfile::wb_legacy_auth_dir(), authfile::cb_ai_auth_file()),
+            _ => authfile::wb_auth_location(),
+        };
         Session {
             target: args.target_app,
             prof: profile::profile_for(args.target_app, &args.data_dir),
@@ -192,16 +203,8 @@ impl Session {
             include_indexeddb: args.include_indexeddb,
             machine_id_override: args.machine_id_override.clone(),
             device_id_override: args.device_id_override.clone(),
-            auth_dir: authfile::wb_auth_dir(),
-            // 国际版 WorkBuddy AI：同目录异名 auth 文件（workbuddy-desktop-ai.info），
-            // 与国内 WorkBuddy 的 workbuddy-desktop.info 共存互不干扰
-            auth_file: match args.target_app {
-                TargetApp::WorkBuddyAI => authfile::wb_ai_auth_file(),
-                // 审查修复（M7）：国际版 CodeBuddy AI 用独立 auth 文件，避免把
-                // 国内 WorkBuddy auth 备份进国际槽位造成语义污染
-                TargetApp::CodeBuddyAI => authfile::cb_ai_auth_file(),
-                _ => authfile::wb_auth_file(),
-            },
+            auth_dir,
+            auth_file,
             detected_live_uid: None,
             expected_current_uid: args.expected_current_uid.clone(),
             bootstrap_done: false,

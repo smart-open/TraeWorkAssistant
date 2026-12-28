@@ -2,8 +2,10 @@
 //! Wait-AuthFileQuiet、Get-AuthFileUid、Confirm-AuthFileSwitch 924-1243 对译）。
 //!
 //! 依据 workbuddy-product-design.md §3.3（M2 账号切换 authfile 布局）：
-//!   L1 必选  %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
-//!           （登录态明文 JSON；客户端启动时会重写并生成历史快照
+//!   L1 必选  WorkBuddy 5.13.2+：~/.workbuddy/auth/workbuddy-desktop.info；
+//!           5.13.1 及更早：%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info
+//!           （路径解析/布局判定统一走 crate::workbuddy_paths，镜像客户端的迁移标记）
+//!           （登录态 JSON；客户端启动时会重写并生成历史快照
 //!             workbuddy-desktop.<ts>.<pid>.<uuid>.info，作交叉校验，不入快照槽）
 //!           注意：该文件为 **WorkBuddy 专属登录驱动源**（F2-4）——恢复仅对 WorkBuddy
 //!           回写；CodeBuddy 登录真源在自身 vscdb（L3），回写共享 auth 会连带切换
@@ -24,33 +26,31 @@ use super::copy;
 use super::{ProgressSink, Session, StepStatus};
 use crate::tasks::wb_common::Creds;
 
-// 路径常量（与 commands/workbuddy/common.rs::auth_file_path 同值，注释互指；
-// CodeBuddyExtension 宿主目录 + workbuddy 产品线文件名，实测确认）
-const WB_AUTH_DIR_REL: &str = "CodeBuddyExtension\\Data\\Public\\auth";
-const WB_AUTH_FILE_NAME: &str = "workbuddy-desktop.info";
+// 路径统一经 crate::workbuddy_paths 解析（WorkBuddy 5.13.2 把 auth 从
+// CodeBuddyExtension\Data\Public\auth 迁到 ~/.workbuddy/auth；旧布局由迁移证据兜底）。
+// WB_AUTH_FILE_NAME 与命令层/任务层共用同一常量，避免多处各写一套文件名。
+use crate::workbuddy_paths::WB_AUTH_FILE_NAME;
 
-pub(crate) fn wb_auth_dir() -> PathBuf {
-    std::env::var("LOCALAPPDATA")
-        .map(|l| PathBuf::from(l).join(WB_AUTH_DIR_REL))
-        // 审查修复（L14）：LOCALAPPDATA 缺失（如计划任务上下文）时原实现退化为
-        // 随进程 CWD 漂移的相对路径——改从 USERPROFILE 推导绝对路径兜底，
-        // 两者皆缺失才保留相对路径作最后回退
-        .or_else(|_| {
-            std::env::var("USERPROFILE")
-                .map(|u| PathBuf::from(u).join("AppData").join("Local").join(WB_AUTH_DIR_REL))
-        })
-        .unwrap_or_else(|_| PathBuf::from(WB_AUTH_DIR_REL))
+/// 旧布局 auth 目录：仅不参与 5.13.2 迁址的 WorkBuddy AI / CodeBuddy AI 使用。
+pub(crate) fn wb_legacy_auth_dir() -> PathBuf {
+    crate::workbuddy_paths::legacy_auth_dir()
 }
 
+/// WorkBuddy 国内版当前生效的 auth（目录, 文件）——每次运行按客户端迁址证据解析。
+pub(crate) fn wb_auth_location() -> (PathBuf, PathBuf) {
+    crate::workbuddy_paths::auth_location()
+}
+
+/// WorkBuddy 国内版当前生效的 auth 文件。
 pub(crate) fn wb_auth_file() -> PathBuf {
-    wb_auth_dir().join(WB_AUTH_FILE_NAME)
+    crate::workbuddy_paths::resolved_auth_file()
 }
 
-/// 国际版 WorkBuddy AI auth 文件（同目录异名：workbuddy-desktop-ai.info，
-/// 与国内 workbuddy-desktop.info 共存互不干扰；2026-10-16 本机实测确认）。
-/// 由 Session::new 按 TargetApp::WorkBuddyAI 注入 sess.auth_file。
+/// 国际版 WorkBuddy AI auth 文件（旧目录同目录异名：workbuddy-desktop-ai.info；
+/// 国际版不在 5.13.2 迁址范围，仍用旧布局；与国内 workbuddy-desktop.info 共存互不干扰；
+/// 2026-10-16 本机实测确认）。由 Session::new 按 TargetApp::WorkBuddyAI 注入 sess.auth_file。
 pub(crate) fn wb_ai_auth_file() -> PathBuf {
-    wb_auth_dir().join("workbuddy-desktop-ai.info")
+    wb_legacy_auth_dir().join("workbuddy-desktop-ai.info")
 }
 
 /// 国际版 CodeBuddy AI auth 文件（同目录异名推定：codebuddy-desktop-ai.info，
@@ -59,7 +59,7 @@ pub(crate) fn wb_ai_auth_file() -> PathBuf {
 /// 可选化——auth 文件缺失时跳过 L1、登录真源走 L3 vscdb，行为仍正确）。
 /// 由 Session::new 按 TargetApp::CodeBuddyAI 注入 sess.auth_file。
 pub(crate) fn cb_ai_auth_file() -> PathBuf {
-    wb_auth_dir().join("codebuddy-desktop-ai.info")
+    wb_legacy_auth_dir().join("codebuddy-desktop-ai.info")
 }
 
 /// 快照槽内 auth 文件名（随会话目标而异：国内 / 国际异名共存，
@@ -1570,7 +1570,33 @@ fn confirm_switch_inner(
                     raw.trim_start_matches('\u{feff}'),
                 ) {
                     if verify_snapshot_uid(&j).as_deref() == Some(expect_uid.as_str()) {
-                        return confirm_ok(sess, slot, &expect_uid, sink);
+                        // 2026-12-28 真机实测：恢复失效登录态时，客户端会先写一份目标 uid 的
+                        // skeleton（07:17:17.381），约 0.3 秒后收到 401 自行登出，删除该快照
+                        // 并写 .logged-out。若轮询恰好落在这段窗口内，直接返回成功就是
+                        // 「假成功」。此处留一个轮询周期的稳定期再复核一次。
+                        std::thread::sleep(Duration::from_secs(2));
+                        if check_auth && logout_marker_path(&auth_file).exists() {
+                            sink.step(
+                                "verify",
+                                StepStatus::Warn,
+                                "客户端已登出（检测到 .logged-out 标记）：恢复的登录态被拒绝，通常意味着服务端会话已被注销，需要重新登录该账号",
+                            );
+                            return VerifyResult::Reverted;
+                        }
+                        let still_target = std::fs::read_to_string(&snap_file)
+                            .ok()
+                            .and_then(|raw| {
+                                serde_json::from_str::<serde_json::Value>(
+                                    raw.trim_start_matches('\u{feff}'),
+                                )
+                                .ok()
+                            })
+                            .and_then(|j| verify_snapshot_uid(&j))
+                            .as_deref()
+                            == Some(expect_uid.as_str());
+                        if still_target {
+                            return confirm_ok(sess, slot, &expect_uid, sink);
+                        }
                     }
                 }
             }
@@ -2340,6 +2366,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sess.data_dir);
     }
 
+    /// WorkBuddy 5.13.2 迁址回归（issue #310）：客户端把 auth 搬到 ~/.workbuddy/auth 后，
+    /// 切换链路必须按新布局写/读/清登出标记；旧路径原地残留的陈旧文件不得参与。
+    #[test]
+    fn workbuddy_5_13_2新布局_恢复与备份走新路径() {
+        let _guard = test_io_lock();
+        let mut sess = session(TargetApp::WorkBuddy, "wb5132-layout");
+        let sink = QuietSink;
+        let base = sess.data_dir.clone();
+        let legacy_dir = base.join("legacy-auth");
+        let shared_dir = base.join(".workbuddy").join("auth");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        // 旧路径残留旧账号；新布局只有迁移标记（客户端已迁址，当前处于登出态）
+        std::fs::write(
+            legacy_dir.join(WB_AUTH_FILE_NAME),
+            r#"{"account":{"uid":"uid-old"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shared_dir.join(format!("{WB_AUTH_FILE_NAME}.migrated")),
+            r#"{"version":1,"result":"none"}"#,
+        )
+        .unwrap();
+        let (dir, file) =
+            crate::workbuddy_paths::resolve_auth_location(&legacy_dir, &shared_dir);
+        assert_eq!(dir, shared_dir, "5.13.2 迁移标记应选中新布局");
+        assert_eq!(file, shared_dir.join(WB_AUTH_FILE_NAME));
+        sess.auth_dir = dir;
+        sess.auth_file = file;
+
+        // 目标账号快照槽
+        let slot_dir = sess.prof.profiles_dir.join("200");
+        std::fs::create_dir_all(slot_dir.join("auth")).unwrap();
+        let target = r#"{"account":{"uid":"uid-new"},"auth":{"accessToken":"t"}}"#;
+        std::fs::write(slot_dir.join("auth").join(WB_AUTH_FILE_NAME), target).unwrap();
+        std::fs::write(slot_dir.join("meta.json"), r#"{"uid":"uid-new"}"#).unwrap();
+
+        // 新旧布局各有一个登出标记：恢复只应清掉新布局的，旧布局残留不参与
+        let marker = format!("{WB_AUTH_FILE_NAME}.logged-out");
+        std::fs::write(shared_dir.join(&marker), "now").unwrap();
+        std::fs::write(legacy_dir.join(&marker), "old").unwrap();
+
+        restore_authfile(&sess, "200", &sink).unwrap();
+        assert_eq!(auth_file_uid(&sess.auth_file).as_deref(), Some("uid-new"));
+        assert!(
+            !shared_dir.join(&marker).exists(),
+            "恢复后必须清除新布局的 .logged-out 登出标记"
+        );
+        assert_eq!(
+            std::fs::read_to_string(legacy_dir.join(WB_AUTH_FILE_NAME)).unwrap(),
+            r#"{"account":{"uid":"uid-old"}}"#,
+            "旧布局残留文件不应被回写"
+        );
+
+        // 再把新路径现场保存到另一个槽：备份源必须是新文件（uid-new），不是旧残留
+        backup_authfile(&sess, "300", &sink).unwrap();
+        let backed = sess
+            .prof
+            .profiles_dir
+            .join("300")
+            .join("auth")
+            .join(WB_AUTH_FILE_NAME);
+        assert_eq!(auth_file_uid(&backed).as_deref(), Some("uid-new"));
+        assert_eq!(std::fs::read_to_string(&backed).unwrap(), target);
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(sess.prof.profiles_dir.join("300").join("meta.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["uid"], "uid-new");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // ── synthesize_auth_snapshot（issue #78 方案 A）────────────────────────────
 
     fn test_creds() -> Creds {
@@ -2606,6 +2705,53 @@ mod tests {
             t0.elapsed().as_secs() < 10,
             "应在第一个轮询周期内确认，实际 {:?}",
             t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&sess.data_dir);
+    }
+
+    /// 2026-12-28 真机回归：恢复失效登录态时客户端会先写出目标 uid 的 skeleton，约 0.3 秒后
+    /// 收到 401 才删快照并写 .logged-out。确认逻辑不得在这段窗口内报告成功。
+    #[test]
+    fn 确认信号一_skeleton随后被登出不得假成功() {
+        let _guard = test_io_lock();
+        let sess = session(TargetApp::WorkBuddy, "confirm-race");
+        let sink = QuietSink;
+        let target = "a5e7e8f5-0000-4000-8000-000000000003";
+        let slot = "wb-target";
+        let slot_dir = sess.prof.profiles_dir.join(slot);
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        std::fs::write(slot_dir.join("meta.json"), format!(r#"{{"uid":"{target}"}}"#)).unwrap();
+        std::fs::create_dir_all(&sess.auth_dir).unwrap();
+        std::fs::write(
+            &sess.auth_file,
+            format!(r#"{{"account":{{"uid":"{target}"}}}}"#),
+        )
+        .unwrap();
+        let snap = sess
+            .prof
+            .data_dir
+            .join("storage")
+            .join("skeleton")
+            .join("account-snapshot.json");
+        std::fs::create_dir_all(snap.parent().unwrap()).unwrap();
+        std::fs::write(
+            &snap,
+            format!(r#"{{"primary":{{"uid":"{target}","savedAt":1793303935381}}}}"#),
+        )
+        .unwrap();
+        // 轮询在 2 秒处先看到 skeleton；客户端 3 秒（=401 之后）才删快照并落登出标记
+        let marker = logout_marker_path(&sess.auth_file);
+        let snap_for_thread = snap.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(3000));
+            let _ = std::fs::write(&marker, "{}");
+            let _ = std::fs::remove_file(&snap_for_thread);
+        });
+        let r = confirm_switch(&sess, slot, &sink, std::time::SystemTime::now());
+        worker.join().unwrap();
+        assert!(
+            matches!(r, VerifyResult::Reverted),
+            "skeleton 短暂出现后被客户端登出删除，必须判 Reverted 而不是 Ok：{r:?}"
         );
         let _ = std::fs::remove_dir_all(&sess.data_dir);
     }

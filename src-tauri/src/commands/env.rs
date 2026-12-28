@@ -495,9 +495,14 @@ pub struct CodeBuddyEnvCheck {
 }
 
 /// CodeBuddy 桌面环境检测：exe/版本走 app_locate codebuddy 档案；uid/昵称复用
-/// workbuddy_scan_auth_file 的 auth 文件解析（CodeBuddy 与 WorkBuddy 共享同一 auth 文件
-/// %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info，本机实测）。
-/// 环境检查不抛错：auth 文件不存在/解析失败时 uid/nickname 置 None。
+/// workbuddy_scan_auth_file 读取的 WorkBuddy 共享账号身份（历史实测两端曾共用同一
+/// auth 文件，路径由 workbuddy_paths 统一按 WorkBuddy 布局解析：5.13.2+ 为
+/// ~/.workbuddy/auth/workbuddy-desktop.info，旧版为
+/// %LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth\workbuddy-desktop.info）。
+/// CodeBuddy 本身不参与迁址：其登录真源/身份在自身 vscdb，不写也不以该 auth 文件为
+/// 登录驱动，恢复跳过 L1、确认不检查 auth；此处跟随 WorkBuddy 布局只是为了让环境
+/// 检测展示的共享账号身份与 WorkBuddy 当前登录一致。环境检查不抛错：auth 文件不存在/
+/// 解析失败时 uid/nickname 置 None。
 #[tauri::command(async)]
 pub fn codebuddy_env_check(state: State<AppState>) -> CodeBuddyEnvCheck {
     let loc = app_locate_inner(&state, "codebuddy");

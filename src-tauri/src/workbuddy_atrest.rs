@@ -1352,12 +1352,8 @@ const b = process._linkedBinding('electron_browser_native_bindings');
     #[test]
     #[ignore]
     fn 真机_本机auth文件端到端解密() {
-        let path = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default())
-            .join("CodeBuddyExtension")
-            .join("Data")
-            .join("Public")
-            .join("auth")
-            .join("workbuddy-desktop.info");
+        // 5.13.2+ 新布局 ~/.workbuddy/auth/ 与旧布局由 workbuddy_paths 统一解析
+        let path = crate::workbuddy_paths::resolved_auth_file();
         let raw_text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
             Err(e) => {
