@@ -94,17 +94,24 @@ pub fn trae_declared_unified(canonical: &str) -> Vec<String> {
 /// glm-5.3-flash（issue #176，2026-11-03 实证补入）：官方客户端提供 Max 开关
 /// （用户截图，开启后 1M）+ 官网同步声明 `context_window_tokens.max = 1M`
 /// + 注入形态与 glm-5.3 同款（issue #38 矩阵 200），三证据闭环入表。
-pub const TRAE_MAX_MODE_REF: [&str; 12] = [
+///
+/// glm-5.3-flashx / deepseek-v4.1-flash-1214 / minimax-m3.1-flash（2026-12-28 实证补入）：
+/// 模型目录声明 `context_length_max = 1M`，注入 `is_max_mode:true` 后上游正常返回
+/// （HTTP 200，AI Work 日志 `max_mode_injected=true ctx_max=true`）。
+pub const TRAE_MAX_MODE_REF: [&str; 15] = [
     "doubao-seed-evolving",
     "glm-5.3",
     "glm-5.3-flash",
     "glm-5.2",
+    "glm-5.3-flashx",
     "deepseek-v4-pro",
     "deepseek-v4-pro-official",
     "deepseek-v4-flash",
     "deepseek-v4-flash-official",
+    "deepseek-v4.1-flash-1214",
     "kimi-k3",
     "minimax-m3",
+    "minimax-m3.1-flash",
     "qwen3.8-max",
     "qwen-3.7-plus",
 ];
@@ -286,7 +293,9 @@ mod tests {
         assert!(trae_max_mode_supported("qwen3.8-max"));
         assert!(trae_max_mode_supported("doubao-seed-evolving"));
         assert!(!trae_max_mode_supported("doubao-seed-code"));
-        assert!(!trae_max_mode_supported("glm-5.3-flashx"));
+        assert!(trae_max_mode_supported("glm-5.3-flashx"));
+        assert!(trae_max_mode_supported("deepseek-v4.1-flash-1214"));
+        assert!(trae_max_mode_supported("minimax-m3.1-flash"));
         assert!(!trae_max_mode_supported(""));
     }
 }
