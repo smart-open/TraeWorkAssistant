@@ -60,6 +60,16 @@ pub fn is_transport_reset_error(body: &str) -> bool {
         || m.contains("connection reset")
 }
 
+/// 本地网络/传输层故障（DNS 解析失败 / TLS 握手失败 / 连接超时）：
+/// 由本机网络或代理抖动引起，与 Trae 账号质量无关。按 `Server` 冷却账号会把
+/// 唯一健康账号误熔断 30 分钟，网络恢复后仍持续 503。
+/// 正确处理：同号短退避重试后 Fatal 透传，不冷却、不换号。
+pub fn is_local_transport_error(body: &str) -> bool {
+    body.contains("DNS解析失败")
+        || body.contains("TLS证书验证失败")
+        || body.contains("连接超时（")
+}
+
 /// Trae 上游「access_rejected」（issue #277 评论，2026-12-24）：HTTP 403 +
 /// JSON 报文 `{"code":4011,"message":"access_rejected [U002]"}` = Trae 上游
 /// 端点/通道策略级拒绝（同批账号直连 create_agent_task 正常），与账号质量
@@ -149,6 +159,16 @@ pub fn retry_plan(status: u16, body: &str, attempt: u32, retry_after: Option<u64
             RetryAction::RetrySame { delay_ms: 500 }
         } else {
             RetryAction::SwitchKey
+        };
+    }
+    // 本地网络/传输故障：同号短退避重试 2 次后终止，不进入换号/账号冷却
+    if status == 502 && is_local_transport_error(body) {
+        return if attempt >= 2 {
+            RetryAction::Fatal
+        } else {
+            RetryAction::RetrySame {
+                delay_ms: 500u64 << attempt.min(1),
+            }
         };
     }
     match status {
@@ -458,5 +478,28 @@ mod tests {
         // routes.rs 两处 Trae 调用点的前置判别）
         assert_eq!(retry_plan(403, body, 0, None), RetryAction::SwitchKey);
         assert_eq!(retry_plan(401, body, 0, None), RetryAction::SwitchKey);
+    }
+
+    /// 本地 DNS/TLS/连接超时失败（2026-12-28）：属本机网络问题，不应按
+    /// Server 冷却账号；Trae 路由同号短退避重试后 Fatal，不换号不落池。
+    #[test]
+    fn local_transport_502_retries_same_then_fatal() {
+        for body in [
+            "DNS解析失败（trae-api-cn.mchost.guru 无法解析），请检查网络或代理设置",
+            "TLS证书验证失败: handshake failed",
+            "连接超时（trae-api-cn.mchost.guru 10秒内未响应），请检查网络连通性",
+        ] {
+            assert!(is_local_transport_error(body));
+            assert_eq!(
+                retry_plan(502, body, 0, None),
+                RetryAction::RetrySame { delay_ms: 500 }
+            );
+            assert_eq!(
+                retry_plan(502, body, 1, None),
+                RetryAction::RetrySame { delay_ms: 1000 }
+            );
+            assert_eq!(retry_plan(502, body, 2, None), RetryAction::Fatal);
+        }
+        assert!(!is_local_transport_error("connection reset"));
     }
 }

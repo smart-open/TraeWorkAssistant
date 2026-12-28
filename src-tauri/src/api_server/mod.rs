@@ -1012,6 +1012,10 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
 /// ErrKind::None 不冷却、坏账号持续调度——现仅 Trae 池错误分类点调用本函数
 /// （routes.rs 流式/聚合两处 SwitchKey 分支）
 pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
+    // 本地 DNS/TLS/超时等传输故障非账号问题：不得落池冷却账号
+    if retry::is_local_transport_error(body) {
+        return ErrKind::None;
+    }
     if is_agent_v3_request_level_error(body) {
         return ErrKind::None;
     }
