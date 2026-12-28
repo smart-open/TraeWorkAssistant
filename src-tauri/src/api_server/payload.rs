@@ -176,6 +176,12 @@ pub fn prepare_llm_chat_body(
     )
 }
 
+/// 上游 agent-v3 模板实际从 `render_context.variables.user_input` 取正文；
+/// `user_input.messages[0].text_content` 再带一份完整 prompt 会让出站请求体约翻倍。
+/// 扁平化 prompt 超过该字节数时，messages 侧只保留非空占位，正文仍完整放在
+/// variables.user_input；避免大上下文触发 Trae 网关 403 access_rejected [U002] / 超限。
+const MESSAGES_PROMPT_DEDUPE_THRESHOLD_BYTES: usize = 400_000;
+
 /// 图片接入版（PR #302 移植）：`image_ids` = trae_images::prepare_images_for_account
 /// 产出的 url_hash → image_id（仅成功上传项）。已上传图片以
 /// user_input.messages 的 `{type:"image",image_id}` 分片承载，正文不再重复；
@@ -357,7 +363,12 @@ pub fn prepare_llm_chat_body_with_images(
     // 至少含一个 text 分片，需在此处补最小占位文本分片
     let mut input_messages: Vec<Value> = Vec::new();
     if !prompt.is_empty() {
-        input_messages.push(json!({ "type": "text", "text_content": prompt }));
+        let text_content = if prompt.len() > MESSAGES_PROMPT_DEDUPE_THRESHOLD_BYTES {
+            "prompt".to_string()
+        } else {
+            prompt
+        };
+        input_messages.push(json!({ "type": "text", "text_content": text_content }));
     }
     for (hash, _) in &image_refs {
         if let Some(id) = image_ids.get(hash) {
@@ -2450,4 +2461,43 @@ mod tests {
         let out2 = sanitize_openai_body(&bare, &templates, 0, false);
         assert!(out2.get("tools").is_none());
     }
+    /// 大提示词去重：完整 prompt 仅保留在 render_context.variables.user_input，
+    /// user_input.messages[0] 用非空占位，避免出站请求体翻倍触发上游 U002；
+    /// 小提示词维持双写，不改变既有行为。
+    #[test]
+    fn large_prompt_dedupes_messages_copy_but_small_stays_same() {
+        let big = "x".repeat(MESSAGES_PROMPT_DEDUPE_THRESHOLD_BYTES + 1);
+        let src = json!({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": big.clone()}],
+        });
+        let out: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out["user_input"]["messages"][0]["text_content"], "prompt");
+        let vars: Value = serde_json::from_str(
+            out["render_context"]["variables"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vars["user_input"].as_str().unwrap(), big.as_str());
+
+        let small = json!({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let out2: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&small).unwrap().as_slice(),
+            "DeepSeek-V4-Flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(out2["user_input"]["messages"][0]["text_content"], "hi");
+        let vars2: Value = serde_json::from_str(
+            out2["render_context"]["variables"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(vars2["user_input"], "hi");
+    }
+
 }
