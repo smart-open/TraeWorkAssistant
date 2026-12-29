@@ -488,6 +488,7 @@ pub fn profile_restore(
     } else {
         (None, None)
     };
+    let user_id_for_restore = user_id.clone();
     let args = RunArgs {
         action: Action::RestoreOnly,
         target_app: TargetApp::parse(target)?,
@@ -501,12 +502,50 @@ pub fn profile_restore(
     };
     let app2 = app.clone();
     let data_dir = state.data_dir.clone();
+    let state_sync = state.inner().clone();
+    let target_is_wb = target == "WorkBuddy";
+    let user_id_for_sync = user_id_for_restore;
     std::thread::spawn(move || {
         // issue #44：与切换管线对齐——panic 时 profile-done 仍会发射，前端不会永久锁在恢复中
+        // WorkBuddy 恢复会覆盖 live auth：先把当前 live 现场的新 token 采纳回所属账号库
+        if target_is_wb {
+            if let Err(e) = crate::commands::workbuddy::sync_wb_live_auth_if_newer(
+                &state_sync,
+                Some(&app2),
+                None,
+            ) {
+                fs_utils::app_log(
+                    &state_sync.data_dir,
+                    &format!("[wb-token-sync] 恢复前现场回写跳过: {e}"),
+                );
+            }
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let sink = TauriSink::new(&app2, "profile-progress", &data_dir);
             crate::switcher::run_action(args, &sink)
         }));
+        // WorkBuddy 恢复成功后：即时采纳（带单调防倒退）+ 延迟追平监听客户端后续刷新。
+        if target_is_wb && matches!(&result, Ok(Ok(_))) {
+            let expected_sync_uid = crate::commands::workbuddy::pool_account_uid_by_id(
+                &state_sync,
+                &user_id_for_sync,
+            );
+            if let Err(e) = crate::commands::workbuddy::sync_wb_live_auth_if_newer(
+                &state_sync,
+                Some(&app2),
+                expected_sync_uid.as_deref(),
+            ) {
+                fs_utils::app_log(
+                    &state_sync.data_dir,
+                    &format!("[wb-token-sync] 快照恢复后回写跳过: {e}"),
+                );
+            }
+            crate::commands::workbuddy::spawn_wb_post_switch_token_watch(
+                &state_sync,
+                &app2,
+                expected_sync_uid,
+            );
+        }
         super::switch::finish_action_thread(
             &app2,
             "profile-done",

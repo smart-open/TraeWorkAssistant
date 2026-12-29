@@ -914,12 +914,11 @@ fn usage_official_fetch(
             "pageNum": page,
             "pageSize": 3000,
         });
-        let resp = agent
-            .post(&url)
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("X-Client-Platform", "web")
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+        let mut req = agent.post(&url);
+        for (k, v) in cn_billing_headers(&url, token, domain.contains(".workbuddy.ai")) {
+            req = req.set(&k, &v);
+        }
+        let resp = req.send_string(&body.to_string());
         let v: serde_json::Value = match resp {
             Ok(r) => r.into_json().unwrap_or_default(),
             Err(ureq::Error::Status(code, _)) => {
@@ -1585,14 +1584,58 @@ fn fetch_activity_banners(agent: &ureq::Agent, base: &str) -> Vec<Value> {
         .collect()
 }
 
-/// billing POST（Bearer + web 平台头，脱敏红线：不携带 X-Refresh-Token）
+/// 官方 billing 域头族（5.12+/5.13 真机抓包 BillingHeaders 口径）：billing RestOperations
+/// 走 axios 实例，UA 恒为 `axios/1.16.1`（非 WorkBuddy 桌面 UA），带 `X-Client-*`、
+/// `X-Request-ID`、`X-Domain`、`x-device-token`；summary/paid/free 三包附 `Accept-Language: zh`。
+/// 脱敏红线：不携带 X-Refresh-Token。
+fn cn_billing_headers(url: &str, token: &str, global_region: bool) -> Vec<(String, String)> {
+    let mut h = vec![
+        ("Authorization".to_string(), format!("Bearer {token}")),
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("User-Agent".to_string(), "axios/1.16.1".to_string()),
+        (
+            "X-Request-ID".to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        ),
+        (
+            "X-Client-Version".to_string(),
+            crate::tasks::wb_common::desktop_version(),
+        ),
+        ("X-Client-Platform".to_string(), "windows".to_string()),
+        ("X-Client-Product".to_string(), "WorkBuddy".to_string()),
+        (
+            "X-Domain".to_string(),
+            if global_region { "www.workbuddy.ai" } else { "www.workbuddy.cn" }.to_string(),
+        ),
+    ];
+    if let Some(uid) = super::oauth::jwt_claims(token)
+        .and_then(|v| v.get("sub").and_then(|s| s.as_str()).map(String::from))
+        .filter(|s| !s.is_empty())
+    {
+        h.push(("X-User-Id".to_string(), uid));
+    }
+    if !global_region {
+        if let Some(tok) = crate::api_server::wb_device_token::current_token() {
+            h.push(("x-device-token".to_string(), tok));
+        }
+        if url.ends_with("/billing/meter/get-user-resource-summary")
+            || url.ends_with("/billing/meter/get-user-resource-paid-packages")
+            || url.ends_with("/billing/meter/get-user-resource-free-packages")
+        {
+            h.push(("Accept-Language".to_string(), "zh".to_string()));
+        }
+    }
+    h
+}
+
 fn billing_post_json(agent: &ureq::Agent, url: &str, token: &str) -> Result<Value, String> {
-    let resp = agent
-        .post(url)
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("X-Client-Platform", "web")
-        .set("Content-Type", "application/json")
-        .send_string("{}");
+    let global_region = url.contains("workbuddy.ai");
+    let mut req = agent.post(url);
+    for (k, v) in cn_billing_headers(url, token, global_region) {
+        req = req.set(&k, &v);
+    }
+    let resp = req.send_string("{}");
     match resp {
         Ok(r) => r.into_json().map_err(|e| format!("响应解析失败: {e}")),
         Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),

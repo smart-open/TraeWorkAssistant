@@ -14,6 +14,7 @@
 //! 上游只回 SSE：非流式由 wb_sse::aggregate 本地聚合（payload 层强制 stream:true）。
 
 use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ pub const WB_CLI_VERSION: &str = "5.8.3";
 /// 失败时使用的旧形态实证值——不得回落 WB_CLI_VERSION（5.8.3，X-IDE-Version 口径）
 pub const WB_CLI_FALLBACK: &str = "2.161.0";
 /// 刷新端点（红线：唯一允许携带 X-Refresh-Token 的地方）
-pub const WB_REFRESH_URL: &str = "https://www.codebuddy.cn/v2/plugin/auth/token/refresh";
+pub const WB_REFRESH_URL: &str = "https://www.workbuddy.cn/v2/plugin/auth/token/refresh";
 /// 首字超时（F-34）：上游建连后 10s 内未产出任何字节 → 故障转移
 pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -66,9 +67,21 @@ pub fn wb_client_fingerprint(global_region: bool) -> &'static WbClientFingerprin
     cell.get_or_init(|| resolve_client_fingerprint(global_region))
 }
 
+/// 客户端版本串归一（4 段式去末尾冗余 `.0`，对齐官方 UA 的 `WorkBuddy/5.13.2` 形态；
+/// PE ProductVersion 常带四段 `5.13.2.0`，直接塞进 UA 会与官方不一致）
+fn normalize_client_version(v: String) -> String {
+    let s = v.trim().to_string();
+    if s.matches('.').count() == 3 && s.ends_with(".0") {
+        s[..s.len() - 2].to_string()
+    } else {
+        s
+    }
+}
+
 fn resolve_client_fingerprint(global_region: bool) -> WbClientFingerprint {
     let resolved = locate_client_exe(global_region)
-        .and_then(|exe| crate::pe_version::product_or_file_version(&exe));
+        .and_then(|exe| crate::pe_version::product_or_file_version(&exe))
+        .map(normalize_client_version);
     // UA 第三段 CLI/<v>（issue #312 P1-2）：从本机客户端 bundle 的
     // cli/package.json 解析实际内置 CLI 版本（官方 5.13.2 实发 CLI/2.185.0，
     // 旧硬编码 CLI/2.161.0 是可识别指纹差）；解析失败回落编译期常量。
@@ -104,18 +117,63 @@ fn ua_template(global_region: bool, v: &str, cli: &str) -> String {
 /// → 默认路径候选 → 注册表卸载键兜底；process 探测对指纹场景无意义不复制）
 fn locate_client_exe(global_region: bool) -> Option<String> {
     let app = if global_region { "workbuddy_ai" } else { "workbuddy" };
+    let exe_names = versioned_exe_names(global_region);
     // 1) settings 自定义路径（用户在设置页手动指定的 exe）
     if let Some(dir) = fingerprint_data_dir() {
         if let Some(p) = crate::commands::env::custom_path_kv(dir, app) {
-            return Some(p);
+            // 自定义路径常指向根目录 stub 启动器：优先同安装根 versions\<版本>\ 真实主进程
+            return Some(prefer_versioned_exe(p, exe_names));
         }
     }
-    // 2) 默认路径候选
+    // 2) 默认路径候选（版本化布局优先，旧 root 布局兜底）
     if let Some(p) = default_exe_candidates(global_region) {
         return Some(p);
     }
-    // 3) 注册表卸载键兜底
+    // 3) 注册表卸载键兜底（同样反推版本化目录，避免拿到根目录 stub）
     crate::commands::env::registry_app_path_for(app)
+        .map(|p| prefer_versioned_exe(p, exe_names))
+}
+
+/// 版本化布局（stub 启动器 + `versions\<版本>\` 真实主进程）的 exe 名候选
+fn versioned_exe_names(global_region: bool) -> &'static [&'static str] {
+    if global_region {
+        &["WorkBuddyAI-app.exe", "WorkBuddyAI.exe", "WorkBuddy AI.exe"]
+    } else {
+        &["WorkBuddy-app.exe", "WorkBuddy.exe"]
+    }
+}
+
+/// 候选 exe → 安装根目录：兼容根目录布局（`<root>\WorkBuddy.exe`）与版本化布局
+/// （`<root>\versions\<版本>\WorkBuddy-app.exe` → 上推两级到 `<root>`）。自定义
+/// 路径与注册表卸载键通常只给出根目录 stub 启动器，必须反推才能看到版本目录。
+fn install_root_of_exe(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("versions"))
+        .unwrap_or(false)
+    {
+        return dir.parent().and_then(|p| p.parent()).map(Path::to_path_buf);
+    }
+    Some(dir.to_path_buf())
+}
+
+/// 从单个候选 exe 补全其安装根下 `versions\<版本>\` 的主进程候选（版本降序）。
+/// 空列表 = 该安装根无版本化目录（旧版 root 布局或目录不存在），调用方回落原 exe。
+fn versioned_siblings_of_exe(exe: &str, exe_names: &[&str]) -> Vec<String> {
+    let Some(root) = install_root_of_exe(Path::new(exe)) else {
+        return Vec::new();
+    };
+    versioned_layout_candidates(&[root], exe_names)
+}
+
+/// 优先返回同安装根下版本化目录的最新主进程，找不到回退原 exe
+fn prefer_versioned_exe(exe: String, exe_names: &[&str]) -> String {
+    versioned_siblings_of_exe(&exe, exe_names)
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .unwrap_or(exe)
 }
 
 /// 版本化目录主进程枚举（审查修复）：新安装布局（stub 启动器 + versions\<版本>\
@@ -151,24 +209,29 @@ fn versioned_layout_candidates(install_roots: &[std::path::PathBuf], exe_names: 
 fn default_exe_candidates_all(global_region: bool) -> Vec<String> {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     // 新安装布局 versions\<版本>\ 主进程优先（审查修复，防 stub 基座陈旧版本），
-    // 根目录基座/stub 依次兜底
-    let mut cands: Vec<String> = if global_region {
-        versioned_layout_candidates(
-            &[
-                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddyAI")),
-                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddy")),
-            ],
-            &["WorkBuddyAI-app.exe", "WorkBuddyAI.exe", "WorkBuddy AI.exe"],
-        )
+    // 根目录基座/stub 依次兜底。安装根覆盖 LOCALAPPDATA 与 Program Files（系统级
+    // 安装同样可能是 stub + versions\<版本>\ 布局，不能只扫 LOCALAPPDATA）
+    let pf_roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .collect();
+    let mut install_roots: Vec<PathBuf> = Vec::new();
+    if global_region {
+        install_roots.push(PathBuf::from(format!(r"{local}\Programs\WorkBuddyAI")));
+        install_roots.push(PathBuf::from(format!(r"{local}\Programs\WorkBuddy")));
+        for pf in &pf_roots {
+            install_roots.push(pf.join("WorkBuddyAI"));
+        }
     } else {
-        versioned_layout_candidates(
-            &[
-                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddy")),
-                std::path::PathBuf::from(format!(r"{local}\Programs\WorkBuddyCN")),
-            ],
-            &["WorkBuddy-app.exe", "WorkBuddy.exe"],
-        )
-    };
+        install_roots.push(PathBuf::from(format!(r"{local}\Programs\WorkBuddy")));
+        install_roots.push(PathBuf::from(format!(r"{local}\Programs\WorkBuddyCN")));
+        for pf in &pf_roots {
+            install_roots.push(pf.join("WorkBuddy"));
+        }
+    }
+    let mut cands = versioned_layout_candidates(&install_roots, versioned_exe_names(global_region));
     if global_region {
         cands.extend([
             format!(r"{}\Programs\WorkBuddyAI\WorkBuddyAI.exe", local),
@@ -203,24 +266,69 @@ fn default_exe_candidates_all(global_region: bool) -> Vec<String> {
 /// 的用户同样需要能取设备令牌，只扫默认路径会让该人群永远回落「缺头」形态
 pub(crate) fn exe_candidates_all(global_region: bool) -> Vec<String> {
     let app = if global_region { "workbuddy_ai" } else { "workbuddy" };
+    let exe_names = versioned_exe_names(global_region);
     let mut out = Vec::new();
     if let Some(dir) = fingerprint_data_dir() {
         if let Some(p) = crate::commands::env::custom_path_kv(dir, app) {
-            out.push(p);
+            out.push(p.clone());
+            // 自定义路径若为根目录 stub，补全同安装根 versions\<版本>\ 主进程候选
+            out.extend(versioned_siblings_of_exe(&p, exe_names));
         }
     }
     out.extend(default_exe_candidates_all(global_region));
     if let Some(p) = crate::commands::env::registry_app_path_for(app) {
-        out.push(p);
+        out.push(p.clone());
+        // 注册表 DisplayIcon 同样常指向根目录 stub：补全版本化主进程候选
+        out.extend(versioned_siblings_of_exe(&p, exe_names));
     }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
     out
 }
 
-/// 默认路径候选（按优先级取首个真实存在的 exe）
+/// 默认路径候选（跨 LOCALAPPDATA / ProgramFiles / 注册表全部命中中，按 PE 版本号最高者
+/// 选真实客户端 exe；同版本优先 `versions\<v>\` 主进程而非根目录 stub）。
+///
+/// 不能按目录顺序取「首个存在」：用户机器可能残留 `LOCALAPPDATA\Programs\WorkBuddy\WorkBuddy.exe`
+/// 旧版（如 4.22.16），而新版装在非系统盘（如 `D:\Program Files\WorkBuddy\versions\5.13.2`），
+/// 若只扫默认根取首个，会把淘汰旧版版本号写进 UA / X-Client-Version 造成自相矛盾指纹。
 fn default_exe_candidates(global_region: bool) -> Option<String> {
-    default_exe_candidates_all(global_region)
+    let mut paths = default_exe_candidates_all(global_region);
+    let app = if global_region { "workbuddy_ai" } else { "workbuddy" };
+    if let Some(reg) = crate::commands::env::registry_app_path_for(app) {
+        paths.push(reg);
+    }
+    // 根目录 stub 全部展开其 versions\<v>\ 主进程加入竞争（覆盖非系统盘安装）
+    let stubs: Vec<String> = paths.clone();
+    for s in &stubs {
+        paths.extend(versioned_siblings_of_exe(s, versioned_exe_names(global_region)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<(String, Option<String>)> = paths
         .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
+        .filter(|p| Path::new(p).is_file() && seen.insert(p.clone()))
+        .map(|p| {
+            let v = crate::pe_version::product_or_file_version(&p);
+            (p, v)
+        })
+        .collect();
+    choose_newest_versioned_entry(&entries)
+}
+
+/// 纯函数：从 `(exe 路径, PE 版本)` 列表选版本最高项（版本不可读的排最后；同版本优先
+/// `versions` 版本目录下的主进程而非根目录 stub）
+fn choose_newest_versioned_entry(entries: &[(String, Option<String>)]) -> Option<String> {
+    entries
+        .iter()
+        .max_by_key(|(p, v)| {
+            let key = crate::switcher::profile::version_sort_key(
+                v.as_deref().unwrap_or("0.0.0"),
+            );
+            let norm = p.replace('/', "\\").to_ascii_lowercase();
+            let in_versions_dir = norm.contains("\\versions\\");
+            (key, in_versions_dir)
+        })
+        .map(|(p, _)| p.clone())
 }
 
 #[derive(Debug, Clone, Default)]
@@ -333,21 +441,49 @@ pub(crate) fn build_chat_headers_with(
     let mut h: Vec<(&'static str, String)> = Vec::new();
 
     if !c.global_region {
-        // ===== CN 区：对齐官方 WorkBuddy 桌面端 chat 请求 =====
+        // ===== CN 区：对齐官方 WorkBuddy 桌面端 5.13.2 真机 chat（47 头夹具口径）=====
+        // 真机 chat 走 openai-node SDK（axios）+ ModelProvider，**不发** X-Requested-With
+        // （5.9.x 曾发，5.13.x 已移除）、Origin/Referer、X-Machine-ID；accept 为
+        // `application/json` 而非 `text/event-stream`。
         h.push(("content-type", "application/json".into()));
-        h.push(("accept", "text/event-stream".into()));
+        h.push(("accept", "application/json".into()));
         h.push(("user-agent", fp.ua.clone()));
         h.push(("authorization", format!("Bearer {}", c.token)));
-        // x-domain：官方固定为 www.workbuddy.cn（与 chat host 一致）
         h.push(("x-domain", "www.workbuddy.cn".into()));
         h.push(("x-product", "SaaS".into()));
-        h.push(("x-request-id", uuid::Uuid::new_v4().simple().to_string()));
         if !c.uid.is_empty() {
             h.push(("x-user-id", c.uid.clone()));
         }
-        // issue #312：官方 5.13.2 起 CN 模型请求必发 x-device-token（turing-sdk
-        // 服务端签发，~5min 轮换）——缺失会被上游「先放行一次、随后吊销整条会话」。
-        // 仅附带本机客户端 turing-sdk 取得的真实令牌，任何失败回落「不附带」
+        h.push(("x-ide-type", "WorkBuddy".into()));
+        h.push(("x-ide-name", "WorkBuddy".into()));
+        h.push(("x-ide-version", fp.version.clone()));
+        h.push(("x-client-version", fp.version.clone()));
+        h.push(("x-client-platform", "windows".into()));
+        h.push(("x-client-product", "WorkBuddy".into()));
+        h.push(("x-private-data", "false".into()));
+        if !c.uid.is_empty() {
+            use base64::Engine;
+            let uin = serde_json::json!({"uin": c.uid, "token_source": "bearer"}).to_string();
+            h.push(("x-auth-method", "bearer".into()));
+            h.push((
+                "x-userinfo",
+                base64::engine::general_purpose::STANDARD.encode(uin.as_bytes()),
+            ));
+        }
+        h.push(("x-agent-purpose", "conversation".into()));
+        h.push(("x-agent-intent", "craft".into()));
+        h.push(("x-agent-runtime", "local-agent".into()));
+        h.push(("x-agent-type", "main".into()));
+        h.push(("x-agent-core", "agent-cli".into()));
+        h.push(("x-feature-module", "local-task".into()));
+        // openai-node SDK 自报的 stainless 运行时指纹（5.13.2 真机值）
+        h.push(("x-stainless-arch", "x64".into()));
+        h.push(("x-stainless-lang", "js".into()));
+        h.push(("x-stainless-os", "Windows".into()));
+        h.push(("x-stainless-package-version", "7.39.0".into()));
+        h.push(("x-stainless-retry-count", "0".into()));
+        h.push(("x-stainless-runtime", "node".into()));
+        h.push(("x-stainless-runtime-version", "v22.21.1".into()));
         if let Some(tok) = device_token {
             h.push(("x-device-token", tok.to_string()));
         }
@@ -428,6 +564,108 @@ fn conversation_headers(conv_id: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// 生成 UUIDv7 的 16 字节（前 6 字节 epoch 毫秒，版本 7 + RFC 变体位）：
+/// 官方会话/消息 ID 为时间有序 UUID（hex 或连字符形态均以 `01a…` 时间前缀开头）
+fn uuid_v7_bytes() -> [u8; 16] {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut b: [u8; 16] = uuid::Uuid::new_v4().into_bytes();
+    b[0] = ((ms >> 40) & 0xff) as u8;
+    b[1] = ((ms >> 32) & 0xff) as u8;
+    b[2] = ((ms >> 24) & 0xff) as u8;
+    b[3] = ((ms >> 16) & 0xff) as u8;
+    b[4] = ((ms >> 8) & 0xff) as u8;
+    b[5] = (ms & 0xff) as u8;
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    b
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 由会话键派生稳定 UUIDv7 形态的 X-Conversation-ID（同 conv_id 恒定、36 字符带横线）
+fn cn_conversation_id(conv_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let seed = if conv_id.trim().is_empty() {
+        hex_lower(&uuid_v7_bytes())
+    } else {
+        conv_id.trim().to_string()
+    };
+    let mut b: [u8; 16] = Sha256::digest(format!("wb-cn-conv7:{seed}").as_bytes())[..16]
+        .try_into()
+        .unwrap_or([0u8; 16]);
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex_lower(&b[0..4]),
+        hex_lower(&b[4..6]),
+        hex_lower(&b[6..8]),
+        hex_lower(&b[8..10]),
+        hex_lower(&b[10..16])
+    )
+}
+
+/// CN 5.13.2 真机 chat 会话/链路/追踪头族（official_chat_head.txt 口径）：
+/// - X-Request-ID == X-Conversation-Message-ID（32 hex 时间有序，每次调用新值）；
+/// - X-Conversation-Request-ID == X-Root-Request-ID（轮级主键）；
+/// - X-Trace-ID == X-B3-TraceId，且 ParentSpanId 按会话稳定、SpanId 每请求新值；
+/// - baggage 8 成员与上述头值一致（自造不一致或随机拆链属可判别特征）。
+fn cn_chat_session_headers(conv_id: &str) -> Vec<(&'static str, String)> {
+    use sha2::{Digest, Sha256};
+    let cid = cn_conversation_id(conv_id);
+    let msg_id = hex_lower(&uuid_v7_bytes());
+    let conv_req_id = hex_lower(&uuid_v7_bytes());
+    let seed = if conv_id.trim().is_empty() {
+        hex_lower(&uuid_v7_bytes())
+    } else {
+        conv_id.trim().to_string()
+    };
+    let trace_bytes: [u8; 16] = Sha256::digest(format!("wb-cn-trace:{seed}").as_bytes())[..16]
+        .try_into()
+        .unwrap_or([1u8; 16]);
+    let trace_id = hex_lower(&trace_bytes);
+    let span_id = hex_lower(&uuid_v7_bytes()[0..8]);
+    let parent_span: [u8; 8] = Sha256::digest(format!("wb-cn-pspan:{seed}").as_bytes())[..8]
+        .try_into()
+        .unwrap_or([2u8; 8]);
+    let parent_span_hex = hex_lower(&parent_span);
+    let now_ms = chrono::Local::now().timestamp_millis();
+    let baggage = format!(
+        "buddyId=,buddyName=,workbuddy.prompt_request_id={trace_id},workbuddy.client_send_time={now_ms},codebuddy.session_id={cid},workbuddy.client_platform=pc,codebuddy.conversation_request_id={conv_req_id},x-agent-intent=craft"
+    );
+    vec![
+        ("X-Conversation-ID", cid),
+        ("X-Request-ID", msg_id.clone()),
+        ("X-Conversation-Message-ID", msg_id),
+        ("X-Conversation-Request-ID", conv_req_id.clone()),
+        ("X-Root-Request-ID", conv_req_id),
+        ("X-Trace-ID", trace_id.clone()),
+        ("X-B3-TraceId", trace_id.clone()),
+        ("X-B3-ParentSpanId", parent_span_hex.clone()),
+        ("X-B3-SpanId", span_id.clone()),
+        ("X-B3-Sampled", "1".into()),
+        ("b3", format!("{trace_id}-{span_id}-1-{parent_span_hex}")),
+        ("traceparent", format!("00-{trace_id}-{span_id}-01")),
+        ("baggage", baggage),
+    ]
+}
+
+/// chat body ≥1KB 时 gzip 压缩（官方真机 chat body 走 Content-Encoding: gzip）
+fn maybe_gzip_cn_body(body: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if body.len() < 1024 {
+        return None;
+    }
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(body).ok()?;
+    enc.finish().ok()
+}
+
 /// 上游请求错误：(HTTP 状态 | 502 传输错误, body 摘要, Retry-After 秒)
 pub type UpstreamErr = (u16, String, Option<u64>);
 
@@ -447,23 +685,72 @@ pub fn make_wb_request(
             (502u16, e, None)
         })?;
     let mut req = agent.post(&url);
-    for (k, v) in build_chat_headers(c) {
+    let headers = build_chat_headers(c);
+    // 诊断摘要（不含敏感值）：失败路径落 app.log，用于核对设备令牌/UA/代理态头
+    // 是否实际送达，以及上游 www-authenticate 给出的吊销原因。
+    let header_diag = headers
+        .iter()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            if lower == "authorization" {
+                "authorization=<redacted>".to_string()
+            } else if lower == "x-device-token" {
+                format!("x-device-token=<len {}>", v.len())
+            } else if lower == "user-agent" {
+                format!("user-agent={v}")
+            } else {
+                format!("{k}=<len {}>", v.len())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    for (k, v) in &headers {
+        req = req.set(*k, v);
+    }
+    // CN 区追加完整会话/trace/baggage 头族；Global 区维持既有会话三头
+    let session_headers = if c.global_region {
+        conversation_headers(conv_id)
+    } else {
+        cn_chat_session_headers(conv_id)
+    };
+    for (k, v) in session_headers {
         req = req.set(k, &v);
     }
-    // dsh-xdpool#58：X-Conversation 三头缺一即 11128（**国际版**网关硬校验）。
-    // CN 区不附带——官方 CN 桌面端 chat 形态（PR #279 实证）头集合只有 6 头，
-    // 多带官方不发的头正是「被判非真实客户端 → 会话吊销」（#278）的风控面之一
-    if c.global_region {
-        for (k, v) in conversation_headers(conv_id) {
-            req = req.set(k, &v);
+    if !c.global_region {
+        if let Some(gz) = maybe_gzip_cn_body(body) {
+            req = req.set("Content-Encoding", "gzip");
+            return send_chat_body(req, &gz, &header_diag, c.chat_base(), c.proxy_url.as_deref());
         }
     }
+    send_chat_body(req, body, &header_diag, c.chat_base(), c.proxy_url.as_deref())
+}
+
+fn send_chat_body(
+    req: ureq::Request,
+    body: &[u8],
+    header_diag: &str,
+    chat_base: &str,
+    proxy_url: Option<&str>,
+) -> Result<Box<dyn Read + Send>, UpstreamErr> {
     match req.send_bytes(body) {
         Ok(r) => Ok(Box::new(r.into_reader())),
         Err(ureq::Error::Status(code, resp)) => {
             let retry_after = resp
                 .header("retry-after")
                 .and_then(|v| v.trim().parse::<u64>().ok());
+            let www_auth = resp
+                .header("www-authenticate")
+                .map(str::to_string)
+                .unwrap_or_default();
+            if let Some(dir) = fp_data_dir() {
+                fs_utils::app_log(
+                    dir,
+                    &format!(
+                        "[wb_chat-diag] HTTP {code} www-authenticate=[{}] headers=[{header_diag}]",
+                        fs_utils::sanitize_upstream_body_for_log(&www_auth)
+                    ),
+                );
+            }
             // 响应体读取失败须带错误标记（对齐 qoder_upstream 红线#7 同款修复）：
             // 吞为空串会让错误分类无特征可判，排障信息全失
             let body_text = resp
@@ -479,17 +766,15 @@ pub fn make_wb_request(
             // 「代理不可用」归因（带 EGRESS_PROXY_FAIL_TAG 标记，分类侧据此
             // 判 ErrKind::None 换号不罚号）；DNS/TLS 文案仍在代理不可达形态下
             // 保留原语义（代理返回什么就报什么）
-            let detail = if c.proxy_url.is_some() {
+            let detail = if proxy_url.is_some() {
                 format!(
                     "{EGRESS_PROXY_FAIL_TAG}（{}）: {e}",
-                    crate::tasks::sanitize_proxy_url_for_log(
-                        c.proxy_url.as_deref().unwrap_or_default()
-                    )
+                    crate::tasks::sanitize_proxy_url_for_log(proxy_url.unwrap_or_default())
                 )
             } else if s.contains("dns") || s.contains("resolve") || s.contains("name resolution") {
-                format!("DNS解析失败（{}），请检查网络: {}", c.chat_base(), e)
+                format!("DNS解析失败（{}），请检查网络: {}", chat_base, e)
             } else if s.contains("timed out") || s.contains("timeout") {
-                format!("连接超时（{} 10秒内未响应）: {}", c.chat_base(), e)
+                format!("连接超时（{} 10秒内未响应）: {}", chat_base, e)
             } else if s.contains("tls") || s.contains("certificate") || s.contains("ssl") {
                 format!("TLS证书验证失败: {}", e)
             } else {
@@ -1051,7 +1336,7 @@ pub fn refresh_access_token(
     // （正牌在 data/ 子目录，此分叉使网关 401 刷新永远读写错位文件），现统一走 store wb_tokens 表
     // C2（审查）：表锁与 tasks 侧统一为 WB_TOKEN_STORE_LOCK（原独立 TOKEN_STORE_LOCK
     // 废除——两把锁互不相干时同账号读-改-写互相覆盖丢更新）
-    let (store_access, refresh) = {
+    let (store_access, refresh, store_uid) = {
         let _guard =
             wb_common::WB_TOKEN_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 凭证收敛（P0-1）：secure 回填（DB 占位 + vault 明文内存态）
@@ -1073,7 +1358,12 @@ pub fn refresh_access_token(
             .filter(|s| !s.is_empty())
             .ok_or("该账号无 refreshToken（不可刷新，需重新登录）")?
             .to_string();
-        (access, refresh)
+        let uid = rec
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        (access, refresh, uid)
     };
     // C1 持锁二次检查：他人已刷新落库（store access ≠ 调用方失效凭证）→ 直接复用
     if let Some(stale) = stale_access {
@@ -1084,14 +1374,11 @@ pub fn refresh_access_token(
 
     // 红线：X-Refresh-Token 仅出现在 refresh 端点
     // P0（11140 事故批）：刷新流量走账号出站代理——「号的全部请求同出口」
-    let resp = refresh_agent_with_proxy(proxy, data_dir)
-        .post(WB_REFRESH_URL)
-        .set("Authorization", "Bearer")
-        .set("User-Agent", wb_common::WB_DESKTOP_UA)
-        .set("X-Refresh-Token", &refresh)
-        .set("X-Auth-Refresh-Source", "workbuddy")
-        .set("Content-Type", "application/json")
-        .send_string("{}");
+    let mut req = refresh_agent_with_proxy(proxy, data_dir).post(WB_REFRESH_URL);
+    for (k, v) in wb_common::cn_refresh_headers(&store_uid, &store_access, &refresh) {
+        req = req.set(&k, &v);
+    }
+    let resp = req.send_string("{}");
     let body: serde_json::Value = match resp {
         // 传输层故障如实上抛：unwrap_or_default 会把解码失败落 Value::Null，
         // 最终误报「刷新响应中无 accessToken」伪装成凭证缺失，误导用户重新登录
@@ -1175,6 +1462,7 @@ pub fn refresh_access_token(
             if let Some(s) = refresh_expires_in {
                 rm.insert("refresh_expires_at_ms".into(), serde_json::json!(now_ms + s * 1000));
             }
+            rm.insert("last_refresh_ms".into(), serde_json::json!(now_ms));
             rm.insert("updated_at".into(), serde_json::json!(fs_utils::now_iso()));
         }
         // 凭证收敛（P0-1）：secure upsert（敏感字段进 vault、DB 占位）。
@@ -1373,6 +1661,7 @@ fn refresh_access_token_intl(
             if let Some(s) = refresh_expires_in {
                 rm.insert("refresh_expires_at_ms".into(), serde_json::json!(now_ms + s * 1000));
             }
+            rm.insert("last_refresh_ms".into(), serde_json::json!(now_ms));
             rm.insert("updated_at".into(), serde_json::json!(fs_utils::now_iso()));
         }
         // secure upsert（敏感字段进 buddy-ai vault 命名空间、DB 占位）。
@@ -1489,12 +1778,30 @@ mod tests {
         assert_eq!(get("x-user-id").as_deref(), Some("fe60f27f-8db8-4e6b-a01f-915a680937f6"));
         assert_eq!(get("x-domain").as_deref(), Some("www.workbuddy.cn"));
         assert_eq!(get("x-product").as_deref(), Some("SaaS"));
-        assert!(get("x-request-id").is_some());
+        assert_eq!(get("accept").as_deref(), Some("application/json"));
         assert!(get("user-agent").unwrap().starts_with("WorkBuddy/"));
-        assert!(get("user-agent").unwrap().contains("CLI/2.161.0"));
-        // 官方不发的指纹/身份头一律不得出现（x-device-token 已移出禁带清单：
-        // 官方 5.13.2 起必发，issue #312——但仅在 turing-sdk 取得真实令牌时附带）
-        for k in ["x-ide-type", "x-ide-name", "x-ide-version", "x-machine-id", "x-session-id", "x-agent-purpose", "origin", "referer", "x-requested-with"] {
+        assert!(get("user-agent").unwrap().contains("CLI/"));
+        // 官方 5.13.2 真机身份/代理态/SDK 头
+        assert_eq!(get("x-ide-type").as_deref(), Some("WorkBuddy"));
+        assert_eq!(get("x-ide-name").as_deref(), Some("WorkBuddy"));
+        assert!(get("x-ide-version").is_some());
+        assert_eq!(get("x-client-platform").as_deref(), Some("windows"));
+        assert_eq!(get("x-client-product").as_deref(), Some("WorkBuddy"));
+        assert_eq!(get("x-private-data").as_deref(), Some("false"));
+        assert_eq!(get("x-auth-method").as_deref(), Some("bearer"));
+        assert!(get("x-userinfo").is_some());
+        assert_eq!(get("x-agent-purpose").as_deref(), Some("conversation"));
+        assert_eq!(get("x-agent-intent").as_deref(), Some("craft"));
+        assert_eq!(get("x-agent-runtime").as_deref(), Some("local-agent"));
+        assert_eq!(get("x-agent-type").as_deref(), Some("main"));
+        assert_eq!(get("x-agent-core").as_deref(), Some("agent-cli"));
+        assert_eq!(get("x-feature-module").as_deref(), Some("local-task"));
+        assert_eq!(get("x-stainless-lang").as_deref(), Some("js"));
+        assert_eq!(get("x-stainless-package-version").as_deref(), Some("7.39.0"));
+        // 5.13.x 真机 chat 已不发 X-Requested-With
+        assert!(get("x-requested-with").is_none());
+        // 非官方/伪造指纹头不得出现
+        for k in ["x-machine-id", "x-session-id", "origin", "referer"] {
             assert!(get(k).is_none(), "CN chat 不应携带 {k}");
         }
         // 红线：绝不带 refresh token
@@ -1594,6 +1901,80 @@ mod tests {
     }
 
     #[test]
+    fn client_version_normalized_to_official_three_segments() {
+        // PE ProductVersion 常带四段 `.0`：UA 必须对齐官方 `WorkBuddy/5.13.2` 形态
+        assert_eq!(normalize_client_version("5.13.2.0".into()), "5.13.2");
+        assert_eq!(normalize_client_version("5.13.2".into()), "5.13.2");
+        assert_eq!(normalize_client_version(" 5.13.2.0 ".into()), "5.13.2");
+        // 非四段尾 .0 不动（防误裁）
+        assert_eq!(normalize_client_version("5.13.2.1".into()), "5.13.2.1");
+        assert_eq!(normalize_client_version("5.13".into()), "5.13");
+        assert_eq!(normalize_client_version("".into()), "");
+    }
+
+    #[test]
+    fn install_root_resolves_versioned_and_root_layouts() {
+        // 根目录 stub 布局：父目录即安装根
+        assert_eq!(
+            install_root_of_exe(Path::new(r"D:\Program Files\WorkBuddy\WorkBuddy.exe")),
+            Some(PathBuf::from(r"D:\Program Files\WorkBuddy"))
+        );
+        // 版本化布局：<root>\versions\<ver>\WorkBuddy-app.exe → 上推两级到 <root>
+        assert_eq!(
+            install_root_of_exe(Path::new(
+                r"D:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe"
+            )),
+            Some(PathBuf::from(r"D:\Program Files\WorkBuddy"))
+        );
+        // versions 大小写不敏感
+        assert_eq!(
+            install_root_of_exe(Path::new(
+                r"D:\Program Files\WorkBuddy\Versions\5.13.2\WorkBuddy-app.exe"
+            )),
+            Some(PathBuf::from(r"D:\Program Files\WorkBuddy"))
+        );
+    }
+
+    #[test]
+    fn versioned_siblings_fill_from_stub_exe() {
+        // 回归（2026-12-29）：自定义路径/注册表只给根目录 stub 时，必须补全
+        // versions\<版本>\ 真实主进程候选（设备令牌 SDK 只在版本目录内）
+        let root = std::env::temp_dir().join(format!(
+            "wb_up_ver_siblings_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let v1 = root.join("versions").join("5.13.1");
+        let v2 = root.join("versions").join("5.13.2");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(root.join("WorkBuddy.exe"), b"stub").unwrap();
+        std::fs::write(v1.join("WorkBuddy-app.exe"), b"v1").unwrap();
+        std::fs::write(v2.join("WorkBuddy-app.exe"), b"v2").unwrap();
+        let stub = root.join("WorkBuddy.exe").to_string_lossy().to_string();
+        let got = versioned_siblings_of_exe(&stub, versioned_exe_names(false));
+        assert_eq!(
+            got,
+            vec![
+                v2.join("WorkBuddy-app.exe").to_string_lossy().to_string(),
+                v1.join("WorkBuddy-app.exe").to_string_lossy().to_string(),
+            ]
+        );
+        // 传入版本化 exe 自身也按同一安装根枚举（不重复嵌套）
+        let ver_exe = v2.join("WorkBuddy-app.exe").to_string_lossy().to_string();
+        assert_eq!(versioned_siblings_of_exe(&ver_exe, versioned_exe_names(false)), got);
+        // 无 versions 目录的旧布局：返回空，调用方回落原 exe
+        let plain = root.join("legacy");
+        std::fs::create_dir_all(&plain).unwrap();
+        let plain_exe = plain.join("WorkBuddy.exe").to_string_lossy().to_string();
+        assert!(versioned_siblings_of_exe(&plain_exe, versioned_exe_names(false)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn fingerprint_wiring_consistent() {
         // 接线不变量：build_chat_headers 的 UA 必须来自动态解析链且区域模板
         // 正确（复刻解析链推断期望分支，防接线回归；模板格式由上一测试锁定）
@@ -1607,6 +1988,7 @@ mod tests {
         for g in [false, true] {
             let expect = match locate_client_exe(g)
                 .and_then(|exe| crate::pe_version::product_or_file_version(&exe))
+                .map(normalize_client_version)
             {
                 Some(v) if !v.is_empty() => ua_template(g, &v, &cli),
                 _ => ua_template(g, WB_CLI_VERSION, &cli),
@@ -1621,17 +2003,50 @@ mod tests {
     }
 
     #[test]
+    fn choose_newest_exe_beats_legacy_leftover() {
+        let entries = vec![
+            (
+                r"C:\Users\me\AppData\Local\Programs\WorkBuddy\WorkBuddy.exe".to_string(),
+                Some("4.22.16.0".to_string()),
+            ),
+            (
+                r"D:\Program Files\WorkBuddy\WorkBuddy.exe".to_string(),
+                Some("5.12.1.0".to_string()),
+            ),
+            (
+                r"D:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe".to_string(),
+                Some("5.13.2.0".to_string()),
+            ),
+        ];
+        assert_eq!(
+            choose_newest_versioned_entry(&entries).as_deref(),
+            Some(r"D:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe")
+        );
+        // 同版本时优先 versions\<v> 主进程而非根 stub
+        let same = vec![
+            (r"D:\Program Files\WorkBuddy\WorkBuddy.exe".to_string(), Some("5.13.2.0".to_string())),
+            (
+                r"D:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe".to_string(),
+                Some("5.13.2.0".to_string()),
+            ),
+        ];
+        assert_eq!(
+            choose_newest_versioned_entry(&same).as_deref(),
+            Some(r"D:\Program Files\WorkBuddy\versions\5.13.2\WorkBuddy-app.exe")
+        );
+    }
+
+    #[test]
     fn request_id_varies_per_call() {
-        // X-Request-ID 每次请求随机（uuid4 hex，32 位）
-        let c = creds(false, "u", "", "");
+        // X-Request-ID 每次请求新生成（UUIDv7 simple 32 hex）
         let rid = |h: &[(&'static str, String)]| {
             h.iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("X-Request-ID"))
                 .map(|(_, v)| v.clone())
                 .unwrap()
         };
-        let a = rid(&build_chat_headers(&c));
-        let b = rid(&build_chat_headers(&c));
+        let a = rid(&cn_chat_session_headers("conv-x"));
+        let b = rid(&cn_chat_session_headers("conv-x"));
         assert_ne!(a, b);
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1660,6 +2075,32 @@ mod tests {
         let id = get(&fb, "X-Conversation-ID");
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn cn_session_headers_and_gzip_consistent() {
+        use std::io::Read as _;
+        let h = cn_chat_session_headers("conv-test-123");
+        let get = |k: &str| h.iter().find(|(hk, _)| *hk == k).map(|(_, v)| v.as_str()).unwrap();
+        assert_eq!(get("X-Request-ID"), get("X-Conversation-Message-ID"));
+        assert_eq!(get("X-Conversation-Request-ID"), get("X-Root-Request-ID"));
+        assert_eq!(get("X-Trace-ID"), get("X-B3-TraceId"));
+        let cid = get("X-Conversation-ID");
+        assert_eq!(cid.len(), 36);
+        assert_eq!(cid, cn_conversation_id("conv-test-123"), "同会话 Conversation-ID 恒定");
+        assert!(get("baggage").contains(&format!("codebuddy.session_id={cid}")));
+        assert!(get("baggage").contains(&format!("workbuddy.prompt_request_id={}", get("X-Trace-ID"))));
+        assert!(get("traceparent").starts_with(&format!("00-{}-", get("X-Trace-ID"))));
+        assert!(get("X-Request-ID").chars().all(|c| c.is_ascii_hexdigit()) && get("X-Request-ID").len() == 32);
+
+        // gzip 往返可解；小 body 不压缩
+        assert!(maybe_gzip_cn_body(b"{}").is_none());
+        let raw = "a".repeat(4096);
+        let gz = maybe_gzip_cn_body(raw.as_bytes()).expect("大 body 压缩");
+        let mut dec = flate2::read::GzDecoder::new(&gz[..]);
+        let mut back = String::new();
+        dec.read_to_string(&mut back).unwrap();
+        assert_eq!(back, raw);
     }
 
     #[test]

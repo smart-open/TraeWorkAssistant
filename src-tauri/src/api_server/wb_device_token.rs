@@ -87,13 +87,15 @@ const WORKER_ENV_ALLOW: &[&str] = &[
 /// stdout 仅输出一行 JSON `{"ok":true,"token":"v3:…"}`；退出码 0 成功 /
 /// 1 SDK 不可用 / 2 取令牌失败 / 3 看门狗超时。任何情况下 token 不进 stderr。
 const WORKER_SCRIPT: &str = r#"(function(){
+const fs=require('fs'),path=require('path');
 const s=(process.env.TURING_SDK_DIR||'').trim();
 const t=Number.parseInt(process.env.TURING_TIMEOUT_MS||'',10)||15000;
 let done=false,wd=null;
 function fin(c,o){if(done)return;done=true;if(wd)clearTimeout(wd);try{process.stdout.write(JSON.stringify(o)+'\n',function(){process.exit(c);});}catch(e){process.exit(c);}}
 wd=setTimeout(function(){fin(3,{ok:false,reason:'timeout'});},t);
 try{
- const sdk=require(s);
+ const entry=fs.existsSync(path.join(s,'index.cjs'))?s:path.join(s,'build','Release','turing_sdk.node');
+ const sdk=require(entry);
  const sup=(typeof sdk.isSupported==='function')?sdk.isSupported():true;
  if(!sup){fin(1,{ok:false,reason:'unsupported'});return;}
  const ch=Number.parseInt(process.env.TURING_CHANNEL_ID||'109144',10);
@@ -257,7 +259,7 @@ fn node_exe() -> String {
 /// 管道 drain 上限（字节）：正常令牌 ~1.1~1.3KB，留足余量（含 SDK 向 stdout
 /// 打杂讯的形态）同时防异常输出占满内存；达到上限即停止读取，截断发生在
 /// JSON 行中间会导致该次取数判瞬态失败重试（可接受）
-const PIPE_DRAIN_MAX_BYTES: u64 = 64 * 1024;
+const PIPE_DRAIN_MAX_BYTES: u64 = 128 * 1024;
 /// 子进程退出后汇合 reader 线程的最长等待（防孙进程继承句柄导致 EOF 永不到达）
 const PIPE_JOIN_TIMEOUT_SECS: u64 = 2;
 
@@ -277,13 +279,46 @@ fn recv_pipe(tx: &std::sync::mpsc::Receiver<String>, deadline: Instant) -> Strin
     tx.recv_timeout(wait).unwrap_or_default()
 }
 
+/// 定位同安装目录下的官方 Electron 主进程（`WorkBuddy-app.exe` / `WorkBuddy.exe`）：
+/// 用 `ELECTRON_RUN_AS_NODE=1` 以 Node 模式跑官方 Electron，既能避开对系统 PATH node 的
+/// 依赖（GUI 子系统二进制本身不分配控制台），又能保证 Node 运行时版本与官方 SDK 宿主一致。
+fn electron_exe_for_sdk(sdk_dir: &Path) -> Option<PathBuf> {
+    let res = resources_dir_of(sdk_dir)?;
+    let ver_dir = res.parent()?;
+    for name in ["WorkBuddy-app.exe", "WorkBuddy.exe"] {
+        let p = ver_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn spawn_token_fetch(sdk_dir: &Path, product_version: &str, channel_id: i64) -> Result<String, FetchErr> {
-    let node = node_exe();
-    let mut cmd = std::process::Command::new(node);
+    // 显式 AIWORK_WB_NODE_PATH 优先；未指定时优先用官方客户端 Electron 宿主，回落 PATH node
+    let explicit_node = std::env::var("AIWORK_WB_NODE_PATH")
+        .ok()
+        .map(|p| PathBuf::from(p.trim()))
+        .filter(|p| p.is_file());
+    let (runtime_exe, is_electron) = if let Some(p) = explicit_node {
+        (p, false)
+    } else if let Some(p) = electron_exe_for_sdk(sdk_dir) {
+        (p, true)
+    } else {
+        (PathBuf::from(node_exe()), false)
+    };
+    let mut cmd = std::process::Command::new(&runtime_exe);
     cmd.arg("-e").arg(WORKER_SCRIPT);
     // 固定 CWD 到受信任的客户端 SDK 目录（Windows DLL 搜索顺序中 CWD 优先于 PATH，
     // 避免从网关进程继承的任意工作目录加载同名 TuringShieldSDK.dll）
     cmd.current_dir(sdk_dir);
+    // CREATE_NO_WINDOW（0x08000000）：GUI 宿主内拉起 console 子系统 node.exe 若不显式声明，
+    // 每 4 分钟令牌过期重取都会弹出黑色控制台窗口（全项目此前唯独此处漏加该标志）。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     // 环境白名单（不含 NODE_OPTIONS / 业务密钥）
     cmd.env_clear();
     for k in WORKER_ENV_ALLOW {
@@ -291,6 +326,12 @@ fn spawn_token_fetch(sdk_dir: &Path, product_version: &str, channel_id: i64) -> 
             cmd.env(k, v);
         }
     }
+    if is_electron {
+        cmd.env("ELECTRON_RUN_AS_NODE", "1");
+        cmd.env("ELECTRON_NO_ATTACH_CONSOLE", "1");
+    }
+    // 不写入系统钥匙串，避免代理侧 SDK 调用改动桌面端凭据存储
+    cmd.env("TURING_KEYCHAIN_STORAGE", "0");
     cmd.env("TURING_SDK_DIR", sdk_dir.as_os_str());
     cmd.env("TURING_CHANNEL_ID", channel_id.to_string());
     cmd.env("TURING_PRODUCT_NAME", "WorkBuddy");
@@ -423,8 +464,9 @@ fn worker_failure_structural(timed_out: bool, reason: &str) -> bool {
 
 /// 令牌形态 sanity：`v3:` 前缀、长度合理、仅 ASCII 可打印字符（防 HTTP 头注入）
 fn is_plausible_token(tok: &str) -> bool {
+    // 真机 v3 令牌随软件清单体量在 ~1.2KB–30KB 间波动，上限对齐社区 64KiB 口径
     tok.starts_with("v3:")
-        && (100..=8192).contains(&tok.len())
+        && (100..=65_536).contains(&tok.len())
         && tok.chars().all(|c| c.is_ascii_graphic())
 }
 
@@ -442,18 +484,12 @@ fn locate_sdk_dir() -> Option<PathBuf> {
         if !p.as_os_str().is_empty() {
             // 显式覆盖同样要求原生 .node 存在（与自动发现统一口径，防指向残缺目录
             // 后每 60s 反复 load-failed）
-            if p.join("index.cjs").is_file()
-                && p.join("build/Release/turing_sdk.node").is_file()
-                && sdk_variant_allows(&p)
-            {
+            if sdk_binding_present(&p) && sdk_variant_allows(&p) {
                 return Some(p);
             }
             let nested =
                 p.join("resources").join("app.asar.unpacked").join("native").join("turing-sdk");
-            if nested.join("index.cjs").is_file()
-                && nested.join("build/Release/turing_sdk.node").is_file()
-                && sdk_variant_allows(&nested)
-            {
+            if sdk_binding_present(&nested) && sdk_variant_allows(&nested) {
                 return Some(nested);
             }
         }
@@ -472,10 +508,7 @@ fn locate_sdk_dir() -> Option<PathBuf> {
                 .join("app.asar.unpacked")
                 .join("native")
                 .join("turing-sdk");
-            if cand.join("index.cjs").is_file()
-                && cand.join("build/Release/turing_sdk.node").is_file()
-                && sdk_variant_allows(&cand)
-            {
+            if sdk_binding_present(&cand) && sdk_variant_allows(&cand) {
                 return Some(cand);
             }
             dir = d.parent().map(Path::to_path_buf);
@@ -488,9 +521,20 @@ fn locate_sdk_dir() -> Option<PathBuf> {
 /// bundle 实证 `{"variant":"overseas"}`，oversea SDK 的 tmf 端点/产品族与 CN 不匹配。
 /// variant 文件缺失或不可解析 → 放行（兼容无 variant 文件的旧版 SDK）；明确标注
 /// 非 domestic → 拒（fail-closed，宁缺头不附带跨 variant 令牌）
+/// 原生绑定存在性：部分国内分发包只有 `build/Release/turing_sdk.node` 而无 `index.cjs`
+/// 垫片，二者满足其一即可直接加载
+fn sdk_binding_present(sdk_dir: &Path) -> bool {
+    sdk_dir.join("build/Release/turing_sdk.node").is_file()
+}
+
 fn sdk_variant_allows(sdk_dir: &Path) -> bool {
-    let s = std::fs::read_to_string(sdk_dir.join("build/Release/turing-sdk-variant.json")).ok();
-    variant_allows(s.as_deref())
+    for rel in ["turing-sdk-variant.json", "build/Release/turing-sdk-variant.json"] {
+        let s = std::fs::read_to_string(sdk_dir.join(rel)).ok();
+        if !variant_allows(s.as_deref()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// variant 判定（纯函数便于单测）
@@ -613,7 +657,7 @@ fn log_state(ok: bool, token_len: usize, err: Option<&str>) {
         return;
     };
     let msg = if ok {
-        format!("wb 设备令牌：获取成功（len={token_len}，5min 后台刷新，仅内存）")
+        format!("wb 设备令牌：获取成功（len={token_len}，4min 缓存到期自动刷新，仅内存）")
     } else {
         format!(
             "wb 设备令牌：不可用（{}）——CN chat 不附带 x-device-token（回落既有形态），稍后自动重试",
@@ -662,7 +706,8 @@ mod tests {
         assert!(is_plausible_token(&tok));
         assert!(!is_plausible_token("v3:short"));
         assert!(!is_plausible_token(&format!("v3:{} extra", "a".repeat(1100))));
-        assert!(!is_plausible_token(&format!("v3:{}", "a".repeat(9000))));
+        assert!(is_plausible_token(&format!("v3:{}", "a".repeat(25_000))));
+        assert!(!is_plausible_token(&format!("v3:{}", "a".repeat(70_000))));
         // 非 ASCII 可见字符不得进入 HTTP 头值
         assert!(!is_plausible_token(&format!("v3:{}é", "a".repeat(1100))));
     }
@@ -697,7 +742,7 @@ mod tests {
     #[test]
     fn worker_script_shape() {
         // 子进程脚本自检：CJS 包装（require 可用）、只在 stdout 出一行 JSON、看门狗可清理
-        assert!(WORKER_SCRIPT.contains("require(s)"));
+        assert!(WORKER_SCRIPT.contains("require(entry)"));
         assert!(WORKER_SCRIPT.contains("fetchDeviceToken"));
         assert!(WORKER_SCRIPT.contains("clearTimeout(wd)"));
         assert!(WORKER_SCRIPT.contains("TURING_PRODUCT_NAME"));

@@ -443,26 +443,35 @@ pub fn workbuddy_settings_set(state: State<AppState>, patch: WorkBuddySettings) 
 // ── 工具侧凭证副本写入（F-10 双源化）───────────────────────────────────────
 
 pub(super) fn upsert_token_store(state: &AppState, id: &str, creds: &serde_json::Value) -> Result<(), String> {
-    // H-1：表级读改写互斥（与 tasks 侧 save_token_store 共用 WB_TOKEN_STORE_LOCK，
-    // 导入/OAuth 与签到/积分刷新并发写不互相覆盖）
+    upsert_token_store_if(state, id, creds, |_| true).map(|_| ())
+}
+
+/// 在 WB_TOKEN_STORE_LOCK 同一临界区内执行「读最新记录 → 条件判定 → 合并落库」：
+/// 消除先读旧 rec 做单调判定、再落库之间的并发窗口（与网关/任务链刷新、手动续期并发时不互相旧盖新）。
+/// 返回 Ok(true)=已写入，Ok(false)=条件不满足未改动。
+pub(super) fn upsert_token_store_if<F>(
+    state: &AppState,
+    id: &str,
+    creds: &serde_json::Value,
+    should_write: F,
+) -> Result<bool, String>
+where
+    F: FnOnce(&serde_json::Value) -> bool,
+{
     let _table =
         crate::tasks::wb_common::WB_TOKEN_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // 凭证收敛（P0-1）：读走 secure 回填，写走 secure 占位（敏感字段进 vault，DB 不落明文）
     let existing = crate::tasks::wb_common::token_store_load_secure(&state.data_dir);
-    let mut rec = existing
+    let existing_rec = existing
         .get("tokens")
         .and_then(|t| t.get(id))
         .cloned()
         .unwrap_or(serde_json::json!({}));
-    if let Some(rm) = rec.as_object_mut() {
-        for (k, v) in creds.as_object().unwrap_or(&serde_json::Map::new()) {
-            if !v.is_null() {
-                rm.insert(k.clone(), v.clone());
-            }
-        }
-        rm.insert("updated_at".into(), serde_json::json!(fs_utils::now_iso()));
+    if !should_write(&existing_rec) {
+        return Ok(false);
     }
-    crate::tasks::wb_common::token_store_upsert_secure(&state.data_dir, id, &rec)
+    let rec = crate::tasks::wb_common::merge_token_store_rec(&existing_rec, creds);
+    crate::tasks::wb_common::token_store_upsert_secure(&state.data_dir, id, &rec)?;
+    Ok(true)
 }
 
 // ── M3 凭证续期互斥（F-09，Rust 侧手动触发；schtasks 每周兜底走 python --renew-only）──

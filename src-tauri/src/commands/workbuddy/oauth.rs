@@ -166,6 +166,89 @@ fn resolve_auth_url(
     Ok(complete)
 }
 
+/// 设备码三端点公共头（CN 5.13.2 真机：Accept + 三段式 UA + X-Product: SaaS + 32 hex X-Request-ID）。
+/// **不发** Origin / Referer / X-Requested-With / X-IDE-*——桌面端这三条走 node RPC fetch，
+/// 发浏览器三件套或渲染器 XRW 反而暴露「非桌面主进程」痕迹。
+fn cn_oauth_base_headers() -> Vec<(String, String)> {
+    vec![
+        ("User-Agent".to_string(), crate::api_server::wb_upstream::wb_client_fingerprint(false).ua.clone()),
+        ("Accept".to_string(), "application/json, text/plain, */*".to_string()),
+        ("X-Product".to_string(), "SaaS".to_string()),
+        (
+            "X-Request-ID".to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        ),
+    ]
+}
+
+fn cn_sentinel_no(no_auth: bool) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("X-No-User-Id".to_string(), "true".to_string()),
+        ("X-No-Enterprise-Id".to_string(), "true".to_string()),
+        ("X-No-Department-Info".to_string(), "true".to_string()),
+    ];
+    if no_auth {
+        v.push(("X-No-Authorization".to_string(), "true".to_string()));
+    }
+    v
+}
+
+/// POST /v2/plugin/auth/state（真机：公共头 + Content-Type + x-domain: www.workbuddy.cn
+/// + 四个 x-no-* + x-custom-channel-id: unknown + x-device-token）
+fn cn_oauth_state_headers(device_token: Option<&str>) -> Vec<(String, String)> {
+    let mut h = cn_oauth_base_headers();
+    h.push(("Content-Type".to_string(), "application/json".to_string()));
+    h.push(("X-Domain".to_string(), "www.workbuddy.cn".to_string()));
+    h.push(("X-Custom-Channel-Id".to_string(), "unknown".to_string()));
+    h.extend(cn_sentinel_no(true));
+    if let Some(t) = device_token.filter(|s| !s.trim().is_empty()) {
+        h.push(("x-device-token".to_string(), t.to_string()));
+    }
+    h
+}
+
+/// GET /v2/plugin/auth/token（真机唯一**不带** x-domain 的端点；带四个 x-no-*；
+/// 按 issue #438 补上 x-device-token 让签发的 session 自始携带设备证明）
+fn cn_oauth_token_headers(device_token: Option<&str>) -> Vec<(String, String)> {
+    let mut h = cn_oauth_base_headers();
+    h.extend(cn_sentinel_no(true));
+    if let Some(t) = device_token.filter(|s| !s.trim().is_empty()) {
+        h.push(("x-device-token".to_string(), t.to_string()));
+    }
+    h
+}
+
+/// GET /v2/plugin/login/account（真机：公共头 + x-domain + Bearer + 三个 x-no-*，
+/// **无** X-No-Authorization / 无 Content-Type / 无 Origin/Referer）
+fn cn_oauth_account_headers(access_token: &str) -> Vec<(String, String)> {
+    let mut h = cn_oauth_base_headers();
+    h.push(("X-Domain".to_string(), "www.workbuddy.cn".to_string()));
+    h.extend(cn_sentinel_no(false));
+    h.push(("Authorization".to_string(), format!("Bearer {access_token}")));
+    h
+}
+
+/// 补齐官方授权链接参数：`version=<包版本>`（授权页转交 risk-context 读取）与
+/// `loginSessionId=<uuid v4>`（仅 CN platform=workbuddy 追加）。已存在的参数不覆盖。
+fn decorate_cn_auth_url(raw: &str, version: &str, session_id: &str) -> String {
+    let Ok(mut u) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let has = |key: &str, u: &url::Url| u.query_pairs().any(|(k, _)| k == key);
+    let need_ver = !version.trim().is_empty() && !has("version", &u);
+    let need_sid = !session_id.trim().is_empty() && !has("loginSessionId", &u);
+    if need_ver || need_sid {
+        let mut qp = u.query_pairs_mut();
+        if need_ver {
+            qp.append_pair("version", version.trim());
+        }
+        if need_sid {
+            qp.append_pair("loginSessionId", session_id.trim());
+        }
+    }
+    u.to_string()
+}
+
 fn mask_phone(p: &str) -> String {
     let c: Vec<char> = p.chars().collect();
     if c.len() >= 7 {
@@ -260,11 +343,15 @@ pub(super) fn oauth_flow(
     // www.codebuddy.cn 会拿到与 CLI 登录流程不匹配的裸登录链接）；Intl = www.workbuddy.ai（R-1）
     let base = ep.auth_base;
     let web_origin = ep.web_origin;
-    // UA/头模拟官方客户端（CN/Intl 均为 WorkBuddy 桌面端身份——CN 5.8.3 / Intl 5.7.6，
-    // 2026-10-18 实测 CN 需 platform=workbuddy + 桌面 UA 双满足才返回新登录页）；
-    // 自造 UA 可能被服务端降级处理
-    let client_ua = ep.ua;
+    // UA/头模拟官方客户端（CN 需 platform=workbuddy + 桌面 UA 双满足才返回新登录页）：
+    // CN 侧动态跟随本机已安装客户端（5.13.2 三段式 UA），并附带官方客户端身份头与
+    // 真设备令牌（x-device-token）——登录/换票链缺少这些头会让新会话被上游风控
+    // 判为非官方客户端，随后异步吊销整条会话。Intl 维持既有静态 UA（区域独立）。
     let intl = ep.platform == "workbuddy-ai";
+    let cn_ua = crate::api_server::wb_upstream::wb_client_fingerprint(false)
+        .ua
+        .clone();
+    let client_ua = if intl { ep.ua } else { cn_ua.as_str() };
     let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build();
     let mut jar = std::collections::HashMap::new();
     let progress_event = format!("{}-oauth-progress", sink.event_prefix());
@@ -277,21 +364,28 @@ pub(super) fn oauth_flow(
 
     // ① 发起：auth/state?platform=<区域 platform>
     emit("init", "正在请求登录 state…", None);
-    let mut req = agent
-        .post(&format!("{base}/v2/plugin/auth/state?platform={}", ep.platform))
-        .set("User-Agent", client_ua)
-        .set("Accept", "application/json, text/plain, */*")
-        .set("X-Requested-With", "XMLHttpRequest")
-        .set("Origin", web_origin)
-        .set("Referer", &format!("{web_origin}/"))
-        .set("Content-Type", "application/json");
+    let dt_state = if !intl {
+        crate::api_server::wb_device_token::current_token()
+    } else {
+        None
+    };
+    let mut req = agent.post(&format!("{base}/v2/plugin/auth/state?platform={}", ep.platform));
     if intl {
-        // 附录 B：state 端点匿名四连头（agent2api 同款；与既有 X-No-* 占位机制同源）
         req = req
+            .set("User-Agent", client_ua)
+            .set("Accept", "application/json, text/plain, */*")
+            .set("X-Requested-With", "XMLHttpRequest")
+            .set("Origin", web_origin)
+            .set("Referer", &format!("{web_origin}/"))
+            .set("Content-Type", "application/json")
             .set("X-No-Authorization", "true")
             .set("X-No-User-Id", "true")
             .set("X-No-Enterprise-Id", "true")
             .set("X-No-Department-Info", "true");
+    } else {
+        for (k, v) in cn_oauth_state_headers(dt_state.as_deref()) {
+            req = req.set(&k, &v);
+        }
     }
     if let Some(c) = oauth_cookie_header(&jar) {
         req = req.set("Cookie", &c);
@@ -303,7 +397,15 @@ pub(super) fn oauth_flow(
     let state_id = find_state_credential(&body)
         .map(|(_, v)| v)
         .ok_or("auth/state 响应中未找到 state")?;
-    let auth_url = resolve_auth_url(&body, &state_id, ep)?;
+    let raw_auth_url = resolve_auth_url(&body, &state_id, ep)?;
+    let auth_url = if intl {
+        raw_auth_url
+    } else {
+        let ver = crate::api_server::wb_upstream::wb_client_fingerprint(false)
+            .version
+            .clone();
+        decorate_cn_auth_url(&raw_auth_url, &ver, &uuid::Uuid::new_v4().to_string())
+    };
 
     // ② 浏览器打开登录页
     open_in_browser(&auth_url)?;
@@ -341,13 +443,21 @@ pub(super) fn oauth_flow(
         if polls % 10 == 1 {
             emit("polling", "等待登录完成…（最长 300 秒）", None);
         }
-        let mut req = agent
-            .get(&format!("{base}/v2/plugin/auth/token?state={state_id}"))
-            .set("User-Agent", client_ua)
-            .set("Accept", "application/json, text/plain, */*")
-            .set("X-Requested-With", "XMLHttpRequest")
-            .set("Origin", web_origin)
-            .set("Referer", &format!("{web_origin}/"));
+        let mut req = agent.get(&format!("{base}/v2/plugin/auth/token?state={state_id}"));
+        if intl {
+            req = req
+                .set("User-Agent", client_ua)
+                .set("Accept", "application/json, text/plain, */*")
+                .set("X-Requested-With", "XMLHttpRequest")
+                .set("Origin", web_origin)
+                .set("Referer", &format!("{web_origin}/"));
+        } else {
+            // auth/token 轮询附带当前缓存令牌（state 已取过，4min 内命中内存缓存零等待）
+            let dt_tok = crate::api_server::wb_device_token::current_token();
+            for (k, v) in cn_oauth_token_headers(dt_tok.as_deref()) {
+                req = req.set(&k, &v);
+            }
+        }
         if let Some(c) = oauth_cookie_header(&jar) {
             req = req.set("Cookie", &c);
         }
@@ -381,14 +491,20 @@ pub(super) fn oauth_flow(
     // ④ 取账号资料：CN = /v2/plugin/login/account（带 Bearer，workbuddy2api 同款）；
     // Intl = /v2/plugin/auth/account（R-1 实测国际域单数端点 404 → 静默容错，
     // uid 走 JWT sub 兜底、账号标识落 billing 侧，与端点矩阵口径一致）
-    let mut req = agent
-        .get(&format!("{base}{}?state={state_id}", ep.account_path))
-        .set("User-Agent", client_ua)
-        .set("Accept", "application/json, text/plain, */*")
-        .set("X-Requested-With", "XMLHttpRequest")
-        .set("Origin", web_origin)
-        .set("Referer", &format!("{web_origin}/"))
-        .set("Authorization", &format!("Bearer {token}"));
+    let mut req = agent.get(&format!("{base}{}?state={state_id}", ep.account_path));
+    if intl {
+        req = req
+            .set("User-Agent", client_ua)
+            .set("Accept", "application/json, text/plain, */*")
+            .set("X-Requested-With", "XMLHttpRequest")
+            .set("Origin", web_origin)
+            .set("Referer", &format!("{web_origin}/"))
+            .set("Authorization", &format!("Bearer {token}"));
+    } else {
+        for (k, v) in cn_oauth_account_headers(&token) {
+            req = req.set(&k, &v);
+        }
+    }
     if let Some(c) = oauth_cookie_header(&jar) {
         req = req.set("Cookie", &c);
     }
@@ -458,6 +574,8 @@ pub(super) fn oauth_flow(
         "access_token": token,
         "refresh_token": if refresh_token.is_empty() { None } else { Some(refresh_token) },
         "expires_at_ms": exp_s.map(|s| s * 1000),
+        "last_refresh_ms": now_s * 1000,
+        "uid": uid,
     });
     // 重扫码合并写回（BuddyAi sink）：upsert 是整行 REPLACE，从零构造会抹掉
     // last_daily_chat（当日打卡幂等失效→重复跑六步链）/uid/domain 等既有键——
@@ -649,6 +767,61 @@ mod oauth_tests {
             "https://www.workbuddy.cn/login?platform=workbuddy&state=AB-9&version=5.8.3"
         );
         assert_eq!(find_state_credential(&wrapped).map(|(_, v)| v), Some("AB-9".to_string()));
+    }
+
+    #[test]
+    fn cn_oauth_headers_match_official_rpc_shape() {
+        fn has(h: &[(String, String)], k: &str) -> bool {
+            h.iter().any(|(hk, _)| hk.eq_ignore_ascii_case(k))
+        }
+        fn val<'a>(h: &'a [(String, String)], k: &str) -> Option<&'a str> {
+            h.iter().find(|(hk, _)| hk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+        }
+        let s = cn_oauth_state_headers(Some("v3:tok"));
+        assert!(has(&s, "X-Domain") && val(&s, "X-Domain") == Some("www.workbuddy.cn"));
+        assert_eq!(val(&s, "X-Custom-Channel-Id"), Some("unknown"));
+        assert_eq!(val(&s, "X-No-Authorization"), Some("true"));
+        assert_eq!(val(&s, "X-Device-Token"), Some("v3:tok"));
+        assert!(has(&s, "Content-Type"));
+
+        let t = cn_oauth_token_headers(Some("v3:tok"));
+        assert!(!has(&t, "X-Domain"), "auth/token 真机唯一不带 x-domain");
+        assert!(!has(&t, "Content-Type"), "GET auth/token 不带 Content-Type");
+        assert!(!has(&t, "X-Custom-Channel-Id"));
+        assert_eq!(val(&t, "X-No-Authorization"), Some("true"));
+        assert_eq!(val(&t, "x-device-token"), Some("v3:tok"));
+
+        let a = cn_oauth_account_headers("at-1");
+        assert_eq!(val(&a, "X-Domain"), Some("www.workbuddy.cn"));
+        assert_eq!(val(&a, "Authorization"), Some("Bearer at-1"));
+        assert_eq!(val(&a, "X-No-User-Id"), Some("true"));
+        assert!(!has(&a, "X-No-Authorization"), "已带 Bearer 不发 X-No-Authorization");
+
+        for h in [&s, &t, &a] {
+            for bad in ["Origin", "Referer", "X-Requested-With", "X-IDE-Type", "X-Machine-ID"] {
+                assert!(!has(h, bad), "OAuth RPC 端点不应携带 {bad}");
+            }
+            assert!(val(h, "User-Agent").unwrap_or("").contains("WorkBuddy/"));
+        }
+    }
+
+    #[test]
+    fn cn_auth_url_decoration_adds_version_and_login_session_id() {
+        let out = decorate_cn_auth_url(
+            "https://www.workbuddy.cn/login?platform=workbuddy&state=st1",
+            "5.13.2",
+            "11111111-2222-4333-8444-555555555555",
+        );
+        assert!(out.contains("version=5.13.2"), "{out}");
+        assert!(out.contains("loginSessionId=11111111-2222-4333-8444-555555555555"), "{out}");
+        // 已存在的参数不覆盖
+        let out2 = decorate_cn_auth_url(
+            "https://www.workbuddy.cn/login?platform=workbuddy&state=st1&version=5.9.9",
+            "5.13.2",
+            "sid",
+        );
+        assert!(out2.contains("version=5.9.9") && !out2.contains("version=5.13.2"), "{out2}");
+        assert!(out2.contains("loginSessionId=sid"), "{out2}");
     }
 
     /// ③ URL 字段缺失 / 非 http(s) → 用 state 构造 REGION_CN 回退链接；

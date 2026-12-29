@@ -3,7 +3,7 @@
 //! 函数逻辑零改动，仅将跨子模块引用项提升为 `pub(super)`。
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 use crate::fs_utils;
 use crate::state::AppState;
@@ -680,6 +680,12 @@ pub fn workbuddy_account_import_auth(state: State<AppState>, name: Option<String
             &["expiresAtMs", "expires_at_ms", "expiresAt", "expires_in_ms", "accessTokenExpiresAtMs"],
         ))
         .map(|s| s * 1000),
+        "refresh_expires_at_ms": as_ts_seconds(fs_utils::dig(
+            &raw,
+            &["refreshExpiresAtMs", "refresh_expires_at_ms", "refreshExpiresAt", "refresh_expires_at"],
+        ))
+        .map(|s| s * 1000),
+        "last_refresh_ms": ts_ms_loose(fs_utils::dig(&raw, &["lastRefreshTime", "last_refresh_time"])),
         "uid": uid,
         "domain": as_str(fs_utils::dig(&raw, &["domain"])),
     });
@@ -693,6 +699,525 @@ pub fn workbuddy_account_import_auth(state: State<AppState>, name: Option<String
         .ok_or_else(|| "导入后回读失败".into())
 }
 
+fn ts_ms_loose(v: Option<&serde_json::Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(n) = v.as_i64() {
+        return Some(if n > 0 && n < 100_000_000_000 { n * 1000 } else { n });
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if let Ok(n) = t.parse::<i64>() {
+            return Some(if n > 0 && n < 100_000_000_000 { n * 1000 } else { n });
+        }
+        return chrono::DateTime::parse_from_rfc3339(t)
+            .ok()
+            .map(|d| d.timestamp_millis());
+    }
+    None
+}
+
+/// 从 auth 文件（已解密）明文 `expiresAt` / `lastRefreshTime` 提取毫秒时间戳（免探针预检用）
+fn plain_auth_exp_and_last_ref(raw: &serde_json::Value) -> (Option<i64>, Option<i64>) {
+    let exp_ms = as_ts_seconds(fs_utils::dig(
+        raw,
+        &["expiresAtMs", "expires_at_ms", "expiresAt", "expires_in_ms", "accessTokenExpiresAtMs"],
+    ))
+    .map(|s| s * 1000);
+    let last_ref = ts_ms_loose(fs_utils::dig(raw, &["lastRefreshTime", "last_refresh_time"]));
+    (exp_ms, last_ref)
+}
+
+fn store_rec_exp_ms(rec: &serde_json::Value) -> Option<i64> {
+    as_ts_seconds(fs_utils::dig(
+        rec,
+        &["expires_at_ms", "expiresAtMs", "expiresAt", "access_token_expires_at"],
+    ))
+    .map(|s| s * 1000)
+}
+
+fn store_rec_last_ref_ms(rec: &serde_json::Value) -> Option<i64> {
+    rec.get("last_refresh_ms")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+/// 免解密预检：源 auth 的到期/刷新时间是否比 token store 记录更新。
+/// 用途：切换后/定时预检先读明文时间戳，只有确有更新才触发 $wbEncrypted 探针解密，
+/// 避免每次切号无意义解密旧快照并把旧 RT 回写覆盖新 RT（2026-12-29 橡皮2 事故根因）。
+fn precheck_auth_newer(
+    store_rec: &serde_json::Value,
+    exp_ms: Option<i64>,
+    last_ref_ms: Option<i64>,
+) -> bool {
+    let store_at = as_str(fs_utils::dig(store_rec, &["access_token", "accessToken"]))
+        .unwrap_or_default();
+    if store_at.is_empty() {
+        return true;
+    }
+    let se = store_rec_exp_ms(store_rec);
+    if let (Some(e), Some(s)) = (exp_ms, se) {
+        if e + 60_000 < s {
+            return false;
+        }
+    }
+    let exp_newer = match (exp_ms, se) {
+        (Some(e), Some(s)) => e > s,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let lref_newer = match (last_ref_ms, store_rec_last_ref_ms(store_rec)) {
+        (Some(l), Some(s)) => l > s + 1_000,
+        _ => false,
+    };
+    exp_newer || lref_newer || (exp_ms.is_none() && se.is_none())
+}
+
+/// 已解密后的采纳判定（纯函数）：
+/// - access 与 refresh 与 store 完全相同 → 不重复写、不清红标（防死快照把 needs_relogin 洗掉）；
+/// - 到期时间回退超过 60s 或已知刷新代次（lastRefreshTime）更老 → 拒绝旧盖新；
+/// - store 尚无凭证 → 允许补齐。
+fn should_adopt_tokens(
+    store_rec: &serde_json::Value,
+    access: &str,
+    refresh: &str,
+    exp_ms: Option<i64>,
+    last_ref_ms: Option<i64>,
+) -> bool {
+    let old_at = as_str(fs_utils::dig(store_rec, &["access_token", "accessToken"])).unwrap_or_default();
+    let old_rt = as_str(fs_utils::dig(store_rec, &["refresh_token", "refreshToken"])).unwrap_or_default();
+    if old_at == access && old_rt == refresh {
+        return false;
+    }
+    if old_at.is_empty() {
+        return true;
+    }
+    if let (Some(e), Some(s)) = (exp_ms, store_rec_exp_ms(store_rec)) {
+        if e + 60_000 < s {
+            return false;
+        }
+    }
+    if let (Some(l), Some(s)) = (last_ref_ms, store_rec_last_ref_ms(store_rec)) {
+        if l + 1_000 < s {
+            return false;
+        }
+    }
+    true
+}
+
+struct AuthTokenFields {
+    uid: String,
+    access: String,
+    refresh: String,
+    exp_sec: Option<i64>,
+    rexp_sec: Option<i64>,
+    last_ref_ms: Option<i64>,
+    domain: Option<String>,
+}
+
+fn auth_token_fields(
+    raw: &serde_json::Value,
+    decrypt_hint: Option<&str>,
+) -> Result<AuthTokenFields, String> {
+    let uid = as_str(fs_utils::dig(raw, &["uid"]))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if uid.is_empty() {
+        return Err("auth 文件缺少 uid".into());
+    }
+    let access = extract_access_token_with_hint(raw, decrypt_hint)?;
+    let refresh = as_str(fs_utils::dig(raw, &["refreshToken", "refresh_token"]))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "auth 文件 refreshToken 缺失或解密失败——拒绝只回写 AT 而保留库内旧 RT（防跨代次拼装凭证）"
+                .to_string()
+        })?;
+    let exp_sec = as_ts_seconds(fs_utils::dig(
+        raw,
+        &["expiresAtMs", "expires_at_ms", "expiresAt", "expires_in_ms", "accessTokenExpiresAtMs"],
+    ))
+    .or_else(|| {
+        super::oauth::jwt_claims(&access)
+            .and_then(|c| c.get("exp").and_then(|v| v.as_i64()))
+    });
+    let rexp_sec = as_ts_seconds(fs_utils::dig(
+        raw,
+        &["refreshExpiresAtMs", "refresh_expires_at_ms", "refreshExpiresAt", "refresh_expires_at"],
+    ))
+    .or_else(|| {
+        super::oauth::jwt_claims(&refresh)
+            .and_then(|c| c.get("exp").and_then(|v| v.as_i64()))
+    });
+    let last_ref_ms = ts_ms_loose(fs_utils::dig(raw, &["lastRefreshTime", "last_refresh_time"]));
+    Ok(AuthTokenFields {
+        uid,
+        access,
+        refresh,
+        exp_sec,
+        rexp_sec,
+        last_ref_ms,
+        domain: as_str(fs_utils::dig(raw, &["domain"])).filter(|s| !s.trim().is_empty()),
+    })
+}
+
+/// 按池键反查账号 uid（切换/恢复后按槽位 user_id 锁定本次同步的 expected_uid）
+pub(crate) fn pool_account_uid_by_id(state: &AppState, id: &str) -> Option<String> {
+    let uid = load_pool(state)
+        .accounts
+        .into_iter()
+        .find(|a| a.id == id)
+        .map(|a| a.uid)
+        .unwrap_or_default();
+    if uid.trim().is_empty() { None } else { Some(uid) }
+}
+
+fn reload_wb_gateway_if_running(app: Option<&AppHandle>, state: &AppState) {
+    let Some(app) = app else { return };
+    if let Some(runtime_state) =
+        app.try_state::<std::sync::Mutex<Option<crate::commands::api_server::ApiServerRuntime>>>()
+    {
+        crate::commands::api_server::reload_pools_if_running(state, &runtime_state);
+    }
+}
+
+fn sync_token_store_from_auth_path(
+    state: &AppState,
+    path: &std::path::Path,
+    expected_uid: Option<&str>,
+    source_label: &str,
+    allow_clear_red_when_unchanged: bool,
+) -> Result<(String, bool), String> {
+    if !path.exists() {
+        return Err(format!("{source_label}文件不存在（客户端当前未登录）"));
+    }
+    let mut raw = fs_utils::read_json::<serde_json::Value>(&path);
+    if !raw.is_object() {
+        return Err(format!("{source_label}内容不是合法 JSON 对象"));
+    }
+    let atrest = crate::workbuddy_atrest::decrypt_auth_file_fields(&mut raw);
+    log_atrest_if_imperfect(state, &atrest);
+    let f_hint = atrest.last_error.clone();
+    // adopt 内部先做单调判定，再重新取字段（带解密 hint 报错）；为避免二次提取，
+    // 这里把 hint 传入提取——直接用包装后的内联实现：
+    sync_decrypted_with_hint(state, &raw, expected_uid, source_label, allow_clear_red_when_unchanged, f_hint.as_deref())
+}
+
+fn sync_decrypted_with_hint(
+    state: &AppState,
+    raw: &serde_json::Value,
+    expected_uid: Option<&str>,
+    source_label: &str,
+    allow_clear_red_when_unchanged: bool,
+    decrypt_hint: Option<&str>,
+) -> Result<(String, bool), String> {
+    let uid = as_str(fs_utils::dig(raw, &["uid"])).unwrap_or_default();
+    if uid.trim().is_empty() {
+        return Err(format!("{source_label}缺少 uid"));
+    }
+    if let Some(expected) = expected_uid.map(str::trim).filter(|s| !s.is_empty()) {
+        if uid != expected {
+            return Err(format!(
+                "{source_label} uid={uid} 与本次目标账号 uid={expected} 不一致，跳过回写（避免把别的账号凭证写进该账号）"
+            ));
+        }
+    }
+    let acct = {
+        let pool = load_pool(state);
+        pool.accounts.iter().find(|a| a.uid == uid).cloned()
+    };
+    let Some(acct) = acct else {
+        return Err(format!("{source_label} uid {uid} 不在账号池内"));
+    };
+    let refresh_lock = crate::tasks::wb_common::refresh_lock_for(&acct.id);
+    let _refresh_guard = refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let f = auth_token_fields(raw, decrypt_hint)?;
+    let exp_ms = f.exp_sec.map(|s| s * 1000);
+    if let Some(exp) = f.exp_sec {
+        if exp <= chrono::Utc::now().timestamp() {
+            return Err(format!("{source_label} access token 已过期（expiresAt={exp}），拒绝回写"));
+        }
+    }
+    let creds = serde_json::json!({
+        "access_token": f.access,
+        "refresh_token": f.refresh,
+        "expires_at_ms": exp_ms,
+        "refresh_expires_at_ms": f.rexp_sec.map(|s| s * 1000),
+        "last_refresh_ms": f.last_ref_ms,
+        "uid": f.uid,
+        "domain": f.domain,
+    });
+    // 在表锁临界区内基于最新记录做单调判定并落库，杜绝并发刷新落库后被本回写旧盖新
+    let adopt = super::common::upsert_token_store_if(
+        state,
+        &acct.id,
+        &creds,
+        |latest| should_adopt_tokens(latest, &f.access, &f.refresh, exp_ms, f.last_ref_ms),
+    )?;
+    if adopt {
+        crate::tasks::wb_common::clear_wb_401(&acct.id);
+    }
+    let cur_store_rec = crate::tasks::wb_common::load_token_store(state)
+        .get("tokens")
+        .and_then(|t| t.get(&acct.id))
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+
+    let mut red_cleared = false;
+    {
+        let _guard = state.wb_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = load_pool(state);
+        let mut pool_dirty = false;
+        if let Some(a) = pool.accounts.iter_mut().find(|a| a.id == acct.id) {
+            if adopt {
+                if let Some(exp) = f.exp_sec {
+                    a.access_token_expires_at = Some(a.access_token_expires_at.map_or(exp, |old| old.max(exp)));
+                }
+                if let Some(rexp) = f.rexp_sec {
+                    a.refresh_token_expires_at = Some(a.refresh_token_expires_at.map_or(rexp, |old| old.max(rexp)));
+                }
+                a.auth_saved_at = Some(chrono::Utc::now().timestamp());
+                pool_dirty = true;
+            }
+            let tokens_identical = {
+                let old_at = as_str(fs_utils::dig(&cur_store_rec, &["access_token", "accessToken"]))
+                    .unwrap_or_default();
+                let old_rt = as_str(fs_utils::dig(&cur_store_rec, &["refresh_token", "refreshToken"]))
+                    .unwrap_or_default();
+                old_at == f.access && old_rt == f.refresh
+            };
+            // 被单调防倒退拒绝的旧源绝不清红标；仅「新源已采纳」或「源与库内完全一致」可清
+            if adopt || (allow_clear_red_when_unchanged && tokens_identical) {
+                if a.needs_relogin || !a.relogin_reason.is_empty() {
+                    a.needs_relogin = false;
+                    a.relogin_reason.clear();
+                    red_cleared = true;
+                    pool_dirty = true;
+                }
+            }
+        }
+        if pool_dirty {
+            save_pool(state, &pool)?;
+        }
+    }
+    if adopt {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!(
+                "[wb-token-sync] 已从{source_label}采纳新凭证: {}（{}），新 RT fp={}，expires_at_ms={}，lastRefreshTime={:?}",
+                acct.id,
+                acct.nickname,
+                crate::tasks::wb_common::rt_fp12(&f.refresh),
+                exp_ms.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                f.last_ref_ms,
+            ),
+        );
+    } else if !red_cleared {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!(
+                "[wb-token-sync] {source_label}凭证不比 token store 新（或与库内一致），跳过旧盖新: {}（{}）",
+                acct.id, acct.nickname
+            ),
+        );
+    }
+    Ok((acct.id, adopt || red_cleared))
+}
+
+pub(crate) fn sync_token_store_from_live_auth_ex(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    expected_uid: Option<&str>,
+    allow_clear_red_when_unchanged: bool,
+) -> Result<(String, bool), String> {
+    let path = auth_file_path_of(state);
+    let (id, changed) = sync_token_store_from_auth_path(
+        state,
+        &path,
+        expected_uid,
+        "live auth 文件",
+        allow_clear_red_when_unchanged,
+    )?;
+    if changed {
+        reload_wb_gateway_if_running(app, state);
+    }
+    Ok((id, changed))
+}
+
+/// 免解密预检版同步：明文时间戳显示源不比 store 新时不触发解密探针，直接跳过。
+/// 切走前捕获 live 现场、切后追平均走此入口；`expected_uid` 为 None 时按文件内 uid 匹配池账号。
+pub(crate) fn sync_wb_live_auth_if_newer(
+    state: &AppState,
+    app: Option<&AppHandle>,
+    expected_uid: Option<&str>,
+) -> Result<Option<bool>, String> {
+    let path = auth_file_path_of(state);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs_utils::read_json::<serde_json::Value>(&path);
+    let uid = as_str(fs_utils::dig(&raw, &["uid"])).unwrap_or_default();
+    if uid.is_empty() {
+        return Ok(None);
+    }
+    if let Some(expected) = expected_uid.map(str::trim).filter(|s| !s.is_empty()) {
+        if uid != expected {
+            return Ok(None);
+        }
+    }
+    let acct = {
+        let pool = load_pool(state);
+        pool.accounts.iter().find(|a| a.uid == uid).cloned()
+    };
+    let Some(acct) = acct else { return Ok(None) };
+    let store_rec = crate::tasks::wb_common::load_token_store(state)
+        .get("tokens")
+        .and_then(|t| t.get(&acct.id))
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let (exp_ms, last_ref) = plain_auth_exp_and_last_ref(&raw);
+    if !precheck_auth_newer(&store_rec, exp_ms, last_ref) {
+        return Ok(Some(false));
+    }
+    let (_id, changed) = sync_token_store_from_live_auth_ex(state, app, Some(&acct.uid), false)?;
+    Ok(Some(changed))
+}
+
+/// 启动自愈：对「快照 auth 比 token store 新」的池账号（典型：切走回写进了快照但漏同步 token store），
+/// 解密快照 auth 并把新一代 AT/RT 采纳回 token store、清除误置的 needs_relogin、热重载网关池。
+/// 预检用明文 expiresAt/lastRefreshTime，只对确有更新的账号跑一次解密，不触网不轮换。
+pub(crate) fn reconcile_wb_token_store_from_snapshots(
+    state: &AppState,
+    app: Option<&AppHandle>,
+) -> usize {
+    let pool = load_pool(state);
+    let mut healed_ids: Vec<String> = Vec::new();
+    for acct in &pool.accounts {
+        if acct.id.trim().is_empty() || acct.uid.trim().is_empty() {
+            continue;
+        }
+        let slot_auth = state
+            .data_dir
+            .join("data")
+            .join("profiles_workbuddy")
+            .join(&acct.id)
+            .join("auth")
+            .join("workbuddy-desktop.info");
+        if !slot_auth.is_file() {
+            continue;
+        }
+        let mut raw = fs_utils::read_json::<serde_json::Value>(&slot_auth);
+        if !raw.is_object() {
+            continue;
+        }
+        let file_uid = as_str(fs_utils::dig(&raw, &["uid"])).unwrap_or_default();
+        if file_uid != acct.uid {
+            continue;
+        }
+        let store_rec = crate::tasks::wb_common::load_token_store(state)
+            .get("tokens")
+            .and_then(|t| t.get(&acct.id))
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let (exp_ms, last_ref) = plain_auth_exp_and_last_ref(&raw);
+        if !precheck_auth_newer(&store_rec, exp_ms, last_ref) {
+            continue;
+        }
+        let atrest = crate::workbuddy_atrest::decrypt_auth_file_fields(&mut raw);
+        log_atrest_if_imperfect(state, &atrest);
+        let hint = atrest.last_error.as_deref();
+        match sync_decrypted_with_hint(
+            state,
+            &raw,
+            Some(&acct.uid),
+            "快照 auth 文件（启动自愈）",
+            false,
+            hint,
+        ) {
+            Ok((_id, changed)) if changed => healed_ids.push(acct.id.clone()),
+            Ok(_) => {}
+            Err(e) => {
+                fs_utils::app_log(
+                    &state.data_dir,
+                    &format!("[wb-token-sync] 启动快照自愈跳过 {}（{}）: {e}", acct.id, acct.nickname),
+                );
+            }
+        }
+    }
+    if !healed_ids.is_empty() {
+        fs_utils::app_log(
+            &state.data_dir,
+            &format!(
+                "[wb-token-sync] 启动自愈完成：从较新快照补齐 {} 个账号凭证并清除误标红标: {}",
+                healed_ids.len(),
+                healed_ids.join(", ")
+            ),
+        );
+        reload_wb_gateway_if_running(app, state);
+    }
+    healed_ids.len()
+}
+
+/// 切号/恢复后延迟追平监听：客户端启动后常在 30~120s 才真正完成令牌刷新并回写 live auth，
+/// 而切后同步在刷新前就执行（采纳的只是恢复进去的旧快照）。此线程每 10s 读一次明文时间戳
+///（不解密、无开销），一旦发现 live auth 的 lastRefreshTime/expiresAt 超过切完时的基线且 uid
+/// 仍为本次目标，立即采纳进 token store 并热重载网关池。最长监听 180s，成功采纳一次即退出。
+pub(crate) fn spawn_wb_post_switch_token_watch(
+    state: &AppState,
+    app: &AppHandle,
+    expected_uid: Option<String>,
+) {
+    let path = auth_file_path_of(state);
+    let base_raw = fs_utils::read_json::<serde_json::Value>(&path);
+    let (base_exp, base_lref) = plain_auth_exp_and_last_ref(&base_raw);
+    let state_c = state.clone();
+    let app_c = app.clone();
+    std::thread::spawn(move || {
+        for _ in 0..18 {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let raw = fs_utils::read_json::<serde_json::Value>(&path);
+            if !raw.is_object() {
+                continue;
+            }
+            let uid = as_str(fs_utils::dig(&raw, &["uid"])).unwrap_or_default();
+            if let Some(exp_uid) = expected_uid.as_deref().filter(|s| !s.is_empty()) {
+                if uid != exp_uid {
+                    continue;
+                }
+            }
+            let (exp_ms, lref) = plain_auth_exp_and_last_ref(&raw);
+            let refreshed = match (lref, base_lref) {
+                (Some(l), Some(bl)) => l > bl,
+                (Some(l), None) => l > 0,
+                _ => false,
+            } || match (exp_ms, base_exp) {
+                (Some(e), Some(be)) => e > be,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if !refreshed {
+                continue;
+            }
+            match sync_token_store_from_live_auth_ex(&state_c, Some(&app_c), expected_uid.as_deref(), false) {
+                Ok((id, true)) => {
+                    fs_utils::app_log(
+                        &state_c.data_dir,
+                        &format!("[wb-token-sync] 客户端登录后令牌刷新已自动追平 token store 并热重载网关: {id}"),
+                    );
+                    return;
+                }
+                Ok(_) => return,
+                Err(e) => {
+                    fs_utils::app_log(
+                        &state_c.data_dir,
+                        &format!("[wb-token-sync] 客户端刷新后延迟追平暂未采纳: {e}"),
+                    );
+                }
+            }
+        }
+    });
+}
+
 // ── M3 凭证续期（F-09，Rust 侧手动触发；schtasks 每周兜底走 python --renew-only）──
 
 /// 刷新单账号凭证：读 token store（双源副本）→ POST plugin refresh → 回写。
@@ -702,6 +1227,7 @@ pub fn workbuddy_account_import_auth(state: State<AppState>, name: Option<String
 /// force=true 强制续期（手动按钮使用）。
 #[tauri::command(async)]
 pub fn workbuddy_refresh_token(
+    app: AppHandle,
     state: State<AppState>,
     user_id: String,
     force: Option<bool>,
@@ -731,6 +1257,7 @@ pub fn workbuddy_refresh_token(
             .ok_or_else(|| format!("账号不存在: {user_id}"))?
             .clone()
     };
+
 
     // 惰性续期门（force=false 时生效）：判定抽为纯函数 lazy_renew_skippable。
     // expires_at 缺失时放行（无法判定就续一次，顺带拿到准确的 expiresIn）。
@@ -822,14 +1349,28 @@ pub fn workbuddy_refresh_token(
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
         .build();
-    let resp = agent
-        .post(crate::tasks::wb_common::region_refresh_url(&domain))
-        .set("Authorization", "Bearer")
-        .set("User-Agent", crate::tasks::wb_common::WB_DESKTOP_UA)
-        .set("X-Refresh-Token", &refresh)
-        .set("X-Auth-Refresh-Source", "workbuddy")
-        .set("Content-Type", "application/json")
-        .send_string("{}");
+    let global_region = domain.contains(".workbuddy.ai");
+    let access_now = as_str(fs_utils::dig(&rec, &["access_token"]))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| as_str(fs_utils::dig(&auth_raw, &["accessToken", "access_token"])))
+        .unwrap_or_default();
+    let uid_now = as_str(fs_utils::dig(&rec, &["uid"]))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| acct.uid.clone());
+    let mut req = agent.post(crate::tasks::wb_common::region_refresh_url(&domain));
+    if global_region {
+        req = req
+            .set("Authorization", "Bearer")
+            .set("User-Agent", &crate::tasks::wb_common::REGION_GLOBAL.ua)
+            .set("X-Refresh-Token", &refresh)
+            .set("X-Auth-Refresh-Source", "workbuddy")
+            .set("Content-Type", "application/json");
+    } else {
+        for (k, v) in crate::tasks::wb_common::cn_refresh_headers(&uid_now, &access_now, &refresh) {
+            req = req.set(&k, &v);
+        }
+    }
+    let resp = req.send_string("{}");
     let body: serde_json::Value = match resp {
         Ok(r) => r.into_json().unwrap_or_default(),
         Err(ureq::Error::Status(code, r)) => {
@@ -859,6 +1400,9 @@ pub fn workbuddy_refresh_token(
         "refresh_token": new_refresh,
         "expires_at_ms": exp_ms,
         "refresh_expires_at_ms": rexp_ms,
+        "last_refresh_ms": now_ms,
+        "uid": acct.uid,
+        "domain": domain,
     });
     // 审查修复（M19）：上游未回发新 refreshToken（缺失/空串）时保留本次刷新成功
     // 所用的旧 rt——upsert_token_store 是「非 null 才覆盖」的合并语义，空串非 null
@@ -886,6 +1430,8 @@ pub fn workbuddy_refresh_token(
     fs_utils::app_log(&state.data_dir, &format!("WorkBuddy 凭证续期成功: {}", acct.id));
     // issue #298 P3：续期成功 = 凭证可用性重新建立，清除近期 401 可疑标记
     crate::tasks::wb_common::clear_wb_401(&acct.id);
+    // 池内 jwt 快照同步拨新 + 解除 disabled，运行中网关立即使用新 AT 无需等 401
+    reload_wb_gateway_if_running(Some(&app), &state);
     Ok("凭证已续期".into())
 }
 
@@ -1206,6 +1752,10 @@ mod tests {
     use super::{
         as_str, as_ts_seconds, extract_access_token_with_hint, is_intl_credential,
         lazy_renew_skippable, merge_auth_entry, AuthMerge, WorkBuddyAccount, WbPool,
+    };
+    use super::{
+        auth_token_fields, plain_auth_exp_and_last_ref, precheck_auth_newer, should_adopt_tokens,
+        ts_ms_loose,
     };
     // auth_key_names / extract_access_token 仅测试直用（非测试代码已改经
     // extract_access_token_with_hint 间接引用）
@@ -1663,6 +2213,203 @@ mod tests {
             )),
             Some(1_700_000_000)
         );
+    }
+    fn wb_sync_test_state(tag: &str) -> crate::state::AppState {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "aiwork_wb_sync_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        crate::state::AppState {
+            data_dir: dir,
+            jwt_refresh_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            qoder_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            codearts_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            wb_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            buddy_ai_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            doubao_pool_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            group_defs_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+
+    #[test]
+    fn wb_adopt_precheck_and_monotonic_rules() {
+        // 橡皮2 事故现场：store 停在 12-27（expires_at_ms=1800729447000），
+        // 快照是 23:50:35 客户端刚刷新的新一代（expiresAt=1800978633829）。
+        let store_old = serde_json::json!({
+            "access_token": "at-old-12-27",
+            "refresh_token": "rt-old-12-27",
+            "expires_at_ms": 1800729447000i64,
+            "updated_at": "2026-12-29T23:49:38+08:00"
+        });
+        let src = serde_json::json!({
+            "account": {"uid": "u-xp2"},
+            "auth": {
+                "accessToken": "at-new-2350",
+                "refreshToken": "rt-new-2350",
+                "expiresAt": 1800978633829i64,
+                "refreshExpiresAt": 1801151432829i64,
+                "lastRefreshTime": 1798559435139i64
+            }
+        });
+        let (exp_ms, lref) = plain_auth_exp_and_last_ref(&src);
+        assert!(precheck_auth_newer(&store_old, exp_ms, lref), "快照明显更新，应通过预检触发解密");
+
+        // 指纹一致（值相等）→ 不应重复写、不应借机洗掉红标
+        assert!(!should_adopt_tokens(&store_old, "at-old-12-27", "rt-old-12-27", exp_ms, lref));
+
+        let f = auth_token_fields(&src, None).unwrap();
+        assert_eq!(f.uid, "u-xp2");
+        assert_eq!(f.refresh, "rt-new-2350");
+        assert_eq!(f.exp_sec, Some(1800978633));
+        assert_eq!(f.rexp_sec, Some(1801151432));
+        assert_eq!(f.last_ref_ms, Some(1798559435139));
+        assert!(should_adopt_tokens(&store_old, &f.access, &f.refresh, exp_ms, f.last_ref_ms));
+
+        // 采纳后 store 记录：更老快照回写一律拦截（防切号恢复旧快照把刚刷新的 store 顶回旧值）
+        let store_after = serde_json::json!({
+            "access_token": "at-new-2350",
+            "refresh_token": "rt-new-2350",
+            "expires_at_ms": 1800978633000i64,
+            "last_refresh_ms": 1798559435139i64
+        });
+        let (old_e, old_l) = (Some(1800729447000i64), Some(1798559378000i64));
+        assert!(!precheck_auth_newer(&store_after, old_e, old_l), "旧快照预检即跳过，无需解密");
+        assert!(!should_adopt_tokens(&store_after, "at-old-12-27", "rt-old-12-27", old_e, old_l));
+
+        // 网关/任务链随后续期到更新一代：lastRefreshTime 更老、expires 更小的源不得回退
+        let store_newer_refresh = serde_json::json!({
+            "access_token": "at-gateway-refresh",
+            "refresh_token": "rt-gateway-refresh",
+            "expires_at_ms": 1800982000000i64,
+            "last_refresh_ms": 1798560000000i64
+        });
+        assert!(!should_adopt_tokens(
+            &store_newer_refresh,
+            "at-new-2350",
+            "rt-new-2350",
+            exp_ms,
+            f.last_ref_ms
+        ));
+
+        // expiresAt 缺失时回退 AT JWT exp；refreshToken 为未解出的加密包裹时拒绝（防 AT/RT 跨代拼装）
+        let jwt = {
+            use base64::Engine;
+            let p = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(br#"{"exp":1800999999}"#);
+            format!("h.{p}.s")
+        };
+        let no_exp = serde_json::json!({
+            "uid": "u-xp2",
+            "accessToken": jwt,
+            "refreshToken": "rt-plain"
+        });
+        let f2 = auth_token_fields(&no_exp, None).unwrap();
+        assert_eq!(f2.exp_sec, Some(1800999999));
+
+        let bad_rt = serde_json::json!({
+            "uid": "u-xp2",
+            "accessToken": "at-plain",
+            "refreshToken": {"$wbEncrypted": 1, "envelope": "opaque"}
+        });
+        assert!(auth_token_fields(&bad_rt, Some("key not found")).is_err());
+
+        assert_eq!(ts_ms_loose(Some(&serde_json::json!(1798559435))), Some(1798559435000));
+        assert_eq!(ts_ms_loose(Some(&serde_json::json!(1798559435139i64))), Some(1798559435139));
+        assert_eq!(
+            ts_ms_loose(Some(&serde_json::json!("2026-12-29T23:50:35+08:00"))),
+            Some(1798559435000)
+        );
+    }
+
+    #[test]
+    fn wb_reconcile_snapshot_heals_stale_store_without_washing_newer_store() {
+        let st = wb_sync_test_state("reconcile_xp2");
+        let pool = WbPool {
+            accounts: vec![WorkBuddyAccount {
+                id: "wb-xp2test0001".into(),
+                uid: "u-xiangpi-2".into(),
+                nickname: "橡皮 2".into(),
+                access_token_expires_at: Some(1800729447),
+                needs_relogin: true,
+                relogin_reason: "积分取数：refresh token 已被服务端拒绝（401），需重新登录".into(),
+                ..Default::default()
+            }],
+        };
+        super::save_pool(&st, &pool).unwrap();
+        super::upsert_token_store(
+            &st,
+            "wb-xp2test0001",
+            &serde_json::json!({
+                "access_token": "at-12-27-old",
+                "refresh_token": "rt-12-27-revoked",
+                "expires_at_ms": 1800729447000i64,
+                "uid": "u-xiangpi-2"
+            }),
+        )
+        .unwrap();
+
+        let slot_auth_dir = st
+            .data_dir
+            .join("data")
+            .join("profiles_workbuddy")
+            .join("wb-xp2test0001")
+            .join("auth");
+        std::fs::create_dir_all(&slot_auth_dir).unwrap();
+        let slot_auth = slot_auth_dir.join("workbuddy-desktop.info");
+        let snap_json = serde_json::json!({
+            "account": {"uid": "u-xiangpi-2"},
+            "auth": {
+                "accessToken": "at-2350-new",
+                "refreshToken": "rt-2350-valid",
+                "expiresAt": 1800978633829i64,
+                "refreshExpiresAt": 1801151432829i64,
+                "lastRefreshTime": 1798559435139i64
+            }
+        });
+        fs_utils::write_text_atomic(&slot_auth, &snap_json.to_string()).unwrap();
+
+        // 首次启动自愈：快照比 store 新 2.8 天 → 补齐 token store + 清误标红标
+        assert_eq!(super::reconcile_wb_token_store_from_snapshots(&st, None), 1);
+        let store = crate::tasks::wb_common::load_token_store(&st);
+        let rec = &store["tokens"]["wb-xp2test0001"];
+        assert_eq!(rec["access_token"], "at-2350-new");
+        assert_eq!(rec["refresh_token"], "rt-2350-valid");
+        assert_eq!(rec["expires_at_ms"], 1800978633000i64);
+        let p_after = super::load_pool(&st);
+        assert!(!p_after.accounts[0].needs_relogin, "采纳新凭证后应清除 needs_relogin");
+        assert!(p_after.accounts[0].relogin_reason.is_empty());
+
+        // 幂等：再跑一次不再重复写
+        assert_eq!(super::reconcile_wb_token_store_from_snapshots(&st, None), 0);
+
+        // 模拟 store 已被网关/任务链刷新到更新一代（expires 更大、last_refresh_ms 更晚），
+        // 同时被误置红标：旧快照不得回退覆盖新 token，也不得洗掉红标。
+        super::upsert_token_store(
+            &st,
+            "wb-xp2test0001",
+            &serde_json::json!({
+                "access_token": "at-gateway-even-newer",
+                "refresh_token": "rt-gateway-even-newer",
+                "expires_at_ms": 1800980000000i64,
+                "last_refresh_ms": 1798561000000i64
+            }),
+        )
+        .unwrap();
+        let mut p2 = super::load_pool(&st);
+        p2.accounts[0].needs_relogin = true;
+        p2.accounts[0].relogin_reason = "后续真实 401".into();
+        super::save_pool(&st, &p2).unwrap();
+
+        assert_eq!(super::reconcile_wb_token_store_from_snapshots(&st, None), 0);
+        let store2 = crate::tasks::wb_common::load_token_store(&st);
+        assert_eq!(store2["tokens"]["wb-xp2test0001"]["access_token"], "at-gateway-even-newer");
+        assert_eq!(store2["tokens"]["wb-xp2test0001"]["refresh_token"], "rt-gateway-even-newer");
+        assert!(super::load_pool(&st).accounts[0].needs_relogin, "旧快照不得洗掉更新凭证对应的红标");
     }
 }
 
