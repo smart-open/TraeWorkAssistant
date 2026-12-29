@@ -104,6 +104,32 @@ fn read_auth_file(state: &AppState) -> Creds {
     creds_of(&fs_utils::read_json::<Value>(&auth_file_path(state)))
 }
 
+/// 低频换源自愈路径专用：读取并解密指定 auth 文件（live 或快照）。
+/// 返回 (Creds, lastRefreshTime 毫秒或 0)。5.13.x 的 refreshToken 为 `$wbEncrypted`
+/// 包裹，不调用本函数而直接用 creds_of 会恒得空 RT（原换源重试形同虚设）。
+fn read_auth_file_decrypted(path: &std::path::Path) -> Option<(Creds, i64)> {
+    if !path.is_file() {
+        return None;
+    }
+    let mut raw = fs_utils::read_json::<Value>(path);
+    if !raw.is_object() {
+        return None;
+    }
+    crate::workbuddy_atrest::decrypt_auth_file_fields(&mut raw);
+    let mut c = creds_of(&raw);
+    if c.uid.is_empty() {
+        // creds_of 读 account.uid；部分 auth 形态 uid 只在根级
+        c.uid = s_of(fs_utils::dig(&raw, &["uid", "userId"]));
+    }
+    if c.domain.is_empty() {
+        c.domain = s_of(fs_utils::dig(&raw, &["domain"]));
+    }
+    let last_ref = i_of(fs_utils::dig(&raw, &["lastRefreshTime", "last_refresh_time"]))
+        .map(|v| if v < 1_000_000_000_000 { v * 1000 } else { v })
+        .unwrap_or(0);
+    Some((c, last_ref))
+}
+
 // ── token store 凭证 vault 收敛（审查 P0-1）────────────────────────────────
 //
 // wb_tokens 表中敏感字段（access_token / refresh_token）一律占位（空串）存储，
@@ -450,6 +476,58 @@ pub(crate) fn cross_refresh_lock(
 /// 非空字段合并 + updated_at（与 commands/workbuddy/common.rs upsert_token_store 同语义）。
 /// 凭证收敛（P0-1）：落库走 token_store_upsert_secure——敏感字段进 vault、DB 占位；
 /// vault 写失败时仅落占位并返回 Err（禁止明文落库）。
+/// 敏感凭证/身份字段空串不覆盖（save_token_store 序列化 Creds 时 uid/domain/rt 缺省为 ""，
+/// 直接 merge 会把 store 里已有的非空 RT/uid 抹成空串）
+const TOKEN_MERGE_NO_EMPTY_KEYS: [&str; 8] = [
+    "access_token",
+    "accessToken",
+    "refresh_token",
+    "refreshToken",
+    "uid",
+    "domain",
+    "enterprise_id",
+    "enterpriseId",
+];
+
+/// token store 单账号记录字段级合并（纯函数，commands 侧 upsert_token_store 共用）：
+/// null 与上述字段空串跳过；access/refresh token 值变化时拨新 `cred_updated_at_ms`
+///（区别于文件同步的 updated_at——后者每次回写都会刷新，不能代表凭证轮换时刻）。
+pub(crate) fn merge_token_store_rec(existing: &Value, incoming: &Value) -> Value {
+    let mut rm = existing.as_object().cloned().unwrap_or_default();
+    let pick_str = |m: &serde_json::Map<String, Value>, k1: &str, k2: &str| -> String {
+        m.get(k1)
+            .and_then(Value::as_str)
+            .or_else(|| m.get(k2).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string()
+    };
+    let old_at = pick_str(&rm, "access_token", "accessToken");
+    let old_rt = pick_str(&rm, "refresh_token", "refreshToken");
+    if let Some(im) = incoming.as_object() {
+        for (k, v) in im {
+            if v.is_null() {
+                continue;
+            }
+            if v.as_str() == Some("") && TOKEN_MERGE_NO_EMPTY_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            rm.insert(k.clone(), v.clone());
+        }
+    }
+    let new_at = pick_str(&rm, "access_token", "accessToken");
+    let new_rt = pick_str(&rm, "refresh_token", "refreshToken");
+    if new_at != old_at || new_rt != old_rt {
+        // last_refresh_ms 只记录客户端/上游报告的 lastRefreshTime（令牌代次时钟），
+        // 绝不用写库墙钟冒充——否则写入旧快照时会把旧令牌的代次时间伪装成「现在」
+        rm.insert(
+            "cred_updated_at_ms".into(),
+            serde_json::json!(chrono::Utc::now().timestamp_millis()),
+        );
+    }
+    rm.insert("updated_at".into(), serde_json::json!(fs_utils::now_iso()));
+    Value::Object(rm)
+}
+
 pub fn save_token_store(state: &AppState, id: &str, creds: &Creds) -> Result<(), String> {
     // H-1：表级读改写互斥（与 commands 侧 upsert_token_store 共锁）
     let _table = WB_TOKEN_STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -466,21 +544,9 @@ pub fn save_token_store(state: &AppState, id: &str, creds: &Creds) -> Result<(),
     }
     obj.insert("version".into(), serde_json::json!(1));
     let tokens = obj.entry("tokens").or_insert_with(|| serde_json::json!({}));
-    let mut rec = serde_json::json!({});
-    if let Some(t) = tokens.as_object() {
-        if let Some(r) = t.get(id) {
-            rec = r.clone();
-        }
-    }
-    if let Some(rm) = rec.as_object_mut() {
-        let val = serde_json::to_value(creds).map_err(|e| e.to_string())?;
-        for (k, v) in val.as_object().into_iter().flatten() {
-            if !v.is_null() {
-                rm.insert(k.clone(), v.clone());
-            }
-        }
-        rm.insert("updated_at".into(), serde_json::json!(fs_utils::now_iso()));
-    }
+    let existing = tokens.get(id).cloned().unwrap_or_else(|| serde_json::json!({}));
+    let val = serde_json::to_value(creds).map_err(|e| e.to_string())?;
+    let rec = merge_token_store_rec(&existing, &val);
     token_store_upsert_secure(&state.data_dir, id, &rec)?;
     // version 闸门语义不变（整库字段，单行 upsert 不携带 version——写入 kv 元数据）
     crate::store::docs::wb_token_store_save_version(&crate::store::db(&state.data_dir), 1)
@@ -488,11 +554,52 @@ pub fn save_token_store(state: &AppState, id: &str, creds: &Creds) -> Result<(),
 
 // ── 客户端指纹伪装（issue #48）─────────────────────────────────────────────
 
-/// billing/签到/刷新链路桌面端 UA 伪装：必须带版本号——裸 "WorkBuddy" 在
-/// 个人中心「请求明细」的客户端列识别为 "-"（issue #48 反馈的可检测特征）。
-/// 版本对齐当前真实桌面客户端（wb_upstream pe_version 实测 5.8.4）：
-/// 旧值 5.5.6 已是淘汰版本，与在网客户端主流版本偏离本身是弱风控特征（P4）。
-pub const WB_DESKTOP_UA: &str = "WorkBuddy/5.8.4";
+/// billing/签到/刷新链路桌面端 UA 兜底（动态解析失败时使用）：
+/// 必须带版本号——裸 "WorkBuddy" 在个人中心「请求明细」的客户端列识别为 "-"。
+/// 实际取值走 [`desktop_ua`]，跟随本机已安装客户端版本（避免 5.8.4 这类淘汰
+/// 版本号成为弱风控特征）。
+#[allow(dead_code)]
+pub const WB_DESKTOP_UA: &str = "WorkBuddy/5.13.2";
+
+/// 当前官方桌面客户端版本（与 chat 侧指纹同源，动态解析本机客户端并归一 3 段；
+/// 解析失败回退 5.13.2）。任务链/鉴权/刷新链的 UA 必须与之同步，否则非模型
+/// 请求会被上游视为旧版/非官方客户端，进而吊销整条账号会话。
+pub fn desktop_version() -> String {
+    let v = crate::api_server::wb_upstream::wb_client_fingerprint(false)
+        .version
+        .clone();
+    if v.trim().is_empty() {
+        "5.13.2".to_string()
+    } else {
+        v
+    }
+}
+
+/// 官方桌面 RPC 层 UA（`WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cli>` 三段式）：
+/// 5.13.2 真机 refresh / OAuth 三端点 / RPC 链路均为三段式（仅 billing axios 层用 axios/1.16.1）。
+pub fn desktop_ua() -> String {
+    let ua = crate::api_server::wb_upstream::wb_client_fingerprint(false).ua.clone();
+    if ua.trim().is_empty() {
+        "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0".to_string()
+    } else {
+        ua
+    }
+}
+
+/// 官方 5.13.2 RPC / billing / refresh 链通用身份头（不含 X-IDE-*——真机这些链不发 IDE 头）：
+/// `X-Client-Version/Platform/Product` + `x-device-token`（turing-sdk 真令牌可用时附带）。
+pub fn desktop_identity_headers() -> Vec<(String, String)> {
+    let ver = desktop_version();
+    let mut h = vec![
+        ("X-Client-Version".to_string(), ver),
+        ("X-Client-Platform".to_string(), "windows".to_string()),
+        ("X-Client-Product".to_string(), "WorkBuddy".to_string()),
+    ];
+    if let Some(tok) = crate::api_server::wb_device_token::current_token() {
+        h.push(("x-device-token".to_string(), tok));
+    }
+    h
+}
 
 /// 账号级稳定设备指纹：sha256("wb-fingerprint:{kind}:{uid}") 前 16 字节 →
 /// 32 位小写十六进制。同账号恒定（虚拟设备稳定）、跨账号隔离（防关联）；
@@ -522,35 +629,74 @@ pub fn rt_fp12(rt: &str) -> String {
 
 // ── 统一请求头（§5.3）───────────────────────────────────────────────────────
 
-/// Bearer + X-User-Id（缺省 X-No-* 占位）+ 客户端指纹（issue #48：UA 带版本、
-/// X-Machine-ID/X-Session-ID 账号级稳定派生、X-Domain 域标识）；web_platform=true
-/// 附加 X-Client-Platform: web（积分三件套必需）。
+/// Bearer + X-User-Id（缺省 X-No-* 占位）+ 官方 5.13.2 RPC 身份头（动态三段式 UA、
+/// X-Client-*、真设备令牌 x-device-token、X-Domain）；web_platform=true 附加
+/// X-Client-Platform: web（积分三件套必需）。
+/// 不再携带旧版 X-Machine-ID/X-Session-ID（按 uid 派生的伪设备指纹非官方 5.13.2
+/// 形态，且不同账号各不相同，属上游风控可识别异常）。
 pub fn build_auth_headers(creds: &Creds, web_platform: bool) -> Vec<(String, String)> {
     let mut h = vec![
         (
             "Authorization".to_string(),
             format!("Bearer {}", creds.access_token),
         ),
-        ("User-Agent".to_string(), WB_DESKTOP_UA.to_string()),
+        ("User-Agent".to_string(), desktop_ua()),
         ("Content-Type".to_string(), "application/json".to_string()),
     ];
+    h.extend(desktop_identity_headers());
     if creds.uid.is_empty() {
         h.push(("X-No-User-Id".to_string(), "1".to_string()));
     } else {
         h.push(("X-User-Id".to_string(), creds.uid.clone()));
-        // 客户端指纹（issue #48）：个人中心请求明细按设备/会话标识识别客户端
-        if let Some(mid) = derive_device_fingerprint(&creds.uid, "machine") {
-            h.push(("X-Machine-ID".to_string(), mid));
-        }
-        if let Some(sid) = derive_device_fingerprint(&creds.uid, "session") {
-            h.push(("X-Session-ID".to_string(), sid));
-        }
     }
     if !creds.domain.is_empty() {
         h.push(("X-Domain".to_string(), creds.domain.clone()));
     }
     if web_platform {
-        h.push(("X-Client-Platform".to_string(), "web".to_string()));
+        for (k, v) in h.iter_mut() {
+            if k.eq_ignore_ascii_case("X-Client-Platform") {
+                *v = "web".to_string();
+            }
+        }
+    }
+    h
+}
+
+/// CN token 刷新端点真机 17 头集合（5.13.2 抓包 official_refresh_cn_head 逐头核对）：
+/// - `X-Auth-Refresh-Source: plugin`（非 workbuddy）；
+/// - 同时携带 `Authorization: Bearer <旧 access>` 与 `X-Refresh-Token`（旧 access 为空才缺省）；
+/// - 带 `X-Client-*`、`X-Domain: www.workbuddy.cn`、`X-Product: SaaS`、`x-device-token`，
+///   **不带** `X-IDE-*` / `Origin` / `Referer` / `X-Requested-With`。
+pub fn cn_refresh_headers(
+    uid: &str,
+    access_token: &str,
+    refresh_token: &str,
+) -> Vec<(String, String)> {
+    let mut h = vec![
+        (
+            "Accept".to_string(),
+            "application/json, text/plain, */*".to_string(),
+        ),
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("X-Domain".to_string(), "www.workbuddy.cn".to_string()),
+        ("X-Refresh-Token".to_string(), refresh_token.to_string()),
+        ("X-Auth-Refresh-Source".to_string(), "plugin".to_string()),
+        (
+            "X-Request-ID".to_string(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        ),
+    ];
+    h.extend(desktop_identity_headers());
+    h.push(("User-Agent".to_string(), desktop_ua()));
+    h.push(("X-Product".to_string(), "SaaS".to_string()));
+    if !access_token.trim().is_empty() {
+        h.push((
+            "Authorization".to_string(),
+            format!("Bearer {}", access_token.trim()),
+        ));
+    }
+    if !uid.trim().is_empty() {
+        h.push(("X-User-Id".to_string(), uid.to_string()));
     }
     h
 }
@@ -650,7 +796,8 @@ pub const BILLING_BASE_GLOBAL: &str = "https://www.workbuddy.ai";
 /// 与 BILLING_BASE_CN=codebuddy.cn（token refresh）是**两个不同域**——
 /// credits.rs 三处散点收敛到此单点（§4.5 域名收敛，CN 行为保持不变）
 pub const ACTIVITY_BASE_CN: &str = "https://www.workbuddy.cn";
-pub const REFRESH_URL: &str = "https://www.codebuddy.cn/v2/plugin/auth/token/refresh";
+/// CN 刷新端点：官方 5.13.2 真机抓包 Host 为 `www.workbuddy.cn`（与 X-Domain 同域自洽）
+pub const REFRESH_URL: &str = "https://www.workbuddy.cn/v2/plugin/auth/token/refresh";
 
 /// 活动/积分网关 base 按区域取用（§4.5 域名收敛：Global=workbuddy.ai、
 /// CN=workbuddy.cn，消除 credits.rs 中「含 workbuddy.ai 判定 + 双域混用」散点）
@@ -950,12 +1097,7 @@ fn refresh_token_once_ex_impl(
     if creds.refresh_token.is_empty() {
         return (None, RefreshFail::NoRefreshToken, None);
     }
-    let mut h = build_auth_headers(creds, false);
-    h.push(("X-Refresh-Token".to_string(), creds.refresh_token.clone()));
-    h.push((
-        "X-Auth-Refresh-Source".to_string(),
-        "workbuddy".to_string(),
-    ));
+    let h = cn_refresh_headers(&creds.uid, &creds.access_token, &creds.refresh_token);
     let (status, parsed, raw) = post_json_raw(agent, REFRESH_URL, &h, &serde_json::json!({}));
     if status == 0 {
         return (None, RefreshFail::Network, None);
@@ -1024,12 +1166,6 @@ fn refresh_token_once_ex_impl(
 fn is_revoked_detail(detail: &str) -> bool {
     let d = detail.to_ascii_lowercase();
     d.contains("invalid_grant") && (d.contains("revoked") || d.contains("rotated"))
-}
-
-/// 取 uid 尾 6 位用于日志辨认（避免完整 uid 进日志；同 oauth.rs tail6 语义，此处
-/// 独立小函数防 tasks→commands 反向依赖）
-fn tail_uid(s: &str) -> String {
-    s.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
 /// reason 主干（「；上游: {detail}」之前的稳定部分；无该分隔符则原样）。
@@ -1491,92 +1627,83 @@ pub fn refresh_token_once_locked(
             let _ = &new;
             return (None, Some(RefreshFail::Auth), detail);
         };
-        let alt = read_auth_file(state);
-        let alt_usable = !alt.refresh_token.is_empty()
-            && alt.refresh_token != stale.refresh_token
-            && (alt.uid.is_empty() || alt.uid == acct_uid);
-        if alt_usable {
-            let (new2, fail2, _d2) = refresh_token_once_ex_logged(&state.data_dir, acct_id, agent, &alt);
+        // 候选源（解密后）：① 本账号槽位快照 auth（含 <slot>.bak）② live auth。
+        // 快照优先于 live：live 往往属当前正在使用的另一个账号（uid 过滤后多半不命中），
+        // 而切走回写后的本账号快照可能恰好留着客户端刚轮换出的新一代 RT（橡皮2 事故场景）。
+        let profiles_root = state.data_dir.join("data").join("profiles_workbuddy");
+        let snap_main = profiles_root
+            .join(acct_id)
+            .join("auth")
+            .join("workbuddy-desktop.info");
+        let snap_bak = profiles_root
+            .join(format!("{acct_id}.bak"))
+            .join("auth")
+            .join("workbuddy-desktop.info");
+        let mut sources: Vec<(Creds, i64, &str)> = Vec::new();
+        for (p, label) in [
+            (&snap_main, "本账号快照"),
+            (&snap_bak, "本账号.bak快照"),
+            (&auth_file_path(state), "live auth"),
+        ] {
+            if let Some((c, last_ref)) = read_auth_file_decrypted(p) {
+                if !c.refresh_token.is_empty()
+                    && c.refresh_token != stale.refresh_token
+                    && c.uid == acct_uid
+                    && !sources.iter().any(|(s, _, _)| s.refresh_token == c.refresh_token)
+                {
+                    sources.push((c, last_ref, label));
+                }
+            }
+        }
+        sources.sort_by(|a, b| b.1.cmp(&a.1));
+        let mut any_network_fail = false;
+        for (alt, _gen_ms, label) in sources.into_iter().take(2) {
+            let (new2, fail2, _d2) =
+                refresh_token_once_ex_logged(&state.data_dir, acct_id, agent, &alt);
             if let Some(n2) = &new2 {
-                // 自愈成功后补 uid 后检（2026-12 审查 c）：新凭证 uid（缺失时以
-                // access_token JWT 解析复核）与归属不一致即拒绝落库并留痕——
-                // alt RT 意外属他账号时不得把他人凭证刷进本账号
                 let new_uid = if n2.uid.is_empty() {
                     crate::jwt::parse(&n2.access_token).user_id.unwrap_or_default()
                 } else {
                     n2.uid.clone()
                 };
-                // new_uid 为空 = 归属不可验证（新凭证 uid 缺失且 JWT 解析失败），
-                // fail-closed 拒绝落库（docker 批审查修复）：原 `!new_uid.is_empty() &&`
-                // 守卫让空 uid 静默放行落库——跨账号污染防线在 JWT 异常形态下失效，
-                // 与「归属不一致 → 拒绝」处置不对称
-                if new_uid.is_empty() {
-                    fs_utils::app_log(
-                        &state.data_dir,
-                        &format!(
-                            "wb: 账号 {acct_id} 换 auth 文件源刷新成功，但新凭证归属不可验证（uid 缺失且 JWT 解析失败）——拒绝落库（放弃自愈，维持需重登结论）"
-                        ),
-                    );
-                    return (None, Some(RefreshFail::Auth), detail);
-                }
                 if new_uid != acct_uid {
                     fs_utils::app_log(
                         &state.data_dir,
                         &format!(
-                            "wb: 账号 {acct_id} 换 auth 文件源刷新成功，但新凭证 uid 尾号 {} 与归属 uid 尾号 {} 不一致——拒绝落库（放弃自愈，维持需重登结论）",
-                            tail_uid(&new_uid),
-                            tail_uid(&acct_uid),
+                            "wb: 账号 {acct_id} 换{label}源刷新成功，但新凭证归属 uid 与 {acct_uid} 不一致——拒绝落库（维持需重登结论）"
                         ),
                     );
                     return (None, Some(RefreshFail::Auth), detail);
                 }
                 match save_token_store(state, acct_id, n2) {
                     Ok(()) => {
+                        clear_wb_401(acct_id);
                         fs_utils::app_log(
                             &state.data_dir,
                             &format!(
-                                "wb: 账号 {acct_id} refresh token 被上游吊销，已换 auth 文件源重试成功（客户端侧新一代凭证仍有效，免重登）"
+                                "wb: 账号 {acct_id} refresh token 被上游吊销，已换{label}源重试成功（新一代凭证仍有效，免重登）"
                             ),
                         );
                         return (new2, None, None);
                     }
                     Err(e) => {
-                        // 自愈落库失败显式告警（2026-12 审查 b，对齐主路径
-                        // refreshed_unsaved 口径）：RT 一次性轮换，旧 RT 已作废，
-                        // 新凭证仅本轮内存有效，不得谎报「免重登」
                         fs_utils::app_log(
                             &state.data_dir,
                             &format!(
-                                "wb: 账号 {acct_id} 换 auth 文件源刷新成功但落库失败（{e}）——\
-                                 新凭证仅本轮内存有效，重启后需重新登录；不得视为免重登"
+                                "wb: 账号 {acct_id} 换{label}源刷新成功但落库失败（{e}）——\
+                                 新凭证仅本轮内存有效，不得视为免重登"
                             ),
                         );
-                        // 返回形态说明（审查 M 口径裁决，不引入 RefreshFail::Unsaved）：
-                        // (Some(new2), None, None) 让调用方按「刷新成功」继续本轮——
-                        // fail=None 在此确有「落库未成功」的残余语义，但不新增枚举
-                        // 变体：qoder 式 note=refreshed_unsaved 标记同样写 token
-                        // store（本分支正是 store 写失败），标记必然同步失败无处
-                        // 落盘；三个调用方（wb_checkin×2/wb_credits）均只读 new
-                        // 不再分流 fail_reason，新增变体无结构化消费者。可观测性
-                        // 由上方 app_log 承担，与本仓库「尽力而为写失败落日志」
-                        // 口径一致
                         return (new2, None, None);
                     }
                 }
             }
-            // 换源也失败：维持原 Auth 结论与原始 detail（alt 失败细节未必更可读）——
-            // 例外（docker 批审查修复）：alt 源失败原因是纯网络故障时透传 Network，
-            // 不维持 Auth 结论——网络失败被标重登会让账号跳过调度，下轮网络恢复本可
-            // 自愈（已核实 wb_checkin/wb_credits 全部消费方对 Network 均按可重试处理，
-            // 透传无副作用）。detail 置 None（第4轮审查 BM1）：原 `d2.or(detail)` 意图
-            // 透传 alt 失败细节，但 refresh_token_once_ex 的 Network 路径（status==0
-            // 与 5xx）detail 恒为 None，d2 必空、实际透传的是主路径 Auth 吊销
-            // detail——消费方「稍后自动重试」文案与 refresh_fail_hint（建议重登）
-            // 同框矛盾依旧。Network 结论下不携带上游细节，走干净的可重试文案
             if matches!(fail2, RefreshFail::Network) {
-                return (None, Some(RefreshFail::Network), None);
+                any_network_fail = true;
             }
-            let _ = fail2;
+        }
+        if any_network_fail {
+            return (None, Some(RefreshFail::Network), None);
         }
     }
     if let Some(n) = &new {
@@ -1654,26 +1781,53 @@ mod tests {
                 .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.clone())
         };
-        // UA 带版本（issue #48：裸 "WorkBuddy" 在个人中心明细识别为 "-"）
-        assert_eq!(get(&h, "User-Agent").as_deref(), Some(WB_DESKTOP_UA));
+        // UA 带版本且动态跟随本机客户端（不得回落淘汰常量）
+        let ua = get(&h, "User-Agent").expect("User-Agent 必须存在");
+        assert!(ua.starts_with("WorkBuddy/"));
+        assert_eq!(ua, desktop_ua());
         assert_eq!(get(&h, "X-User-Id").as_deref(), Some("u-1"));
         assert_eq!(get(&h, "X-Domain").as_deref(), Some("d1"));
-        // 设备/会话指纹：与派生函数一致、32 位 hex
-        let mid = get(&h, "X-Machine-ID").expect("X-Machine-ID 必须存在");
-        let sid = get(&h, "X-Session-ID").expect("X-Session-ID 必须存在");
-        assert_eq!(mid, derive_device_fingerprint("u-1", "machine").unwrap());
-        assert_eq!(sid, derive_device_fingerprint("u-1", "session").unwrap());
-        assert_eq!(mid.len(), 32);
+        // 官方 5.13.2 RPC 身份头（X-Client-*），不带 X-IDE-* 与旧版派生伪设备指纹
+        assert_eq!(get(&h, "X-Client-Version").as_deref(), Some(desktop_version().as_str()));
+        assert_eq!(get(&h, "X-Client-Platform").as_deref(), Some("windows"));
+        assert_eq!(get(&h, "X-Client-Product").as_deref(), Some("WorkBuddy"));
+        assert!(get(&h, "X-IDE-Type").is_none());
+        assert!(get(&h, "X-Machine-ID").is_none());
+        assert!(get(&h, "X-Session-ID").is_none());
         // web 平台附加
         let hw = build_auth_headers(&creds, true);
         assert!(hw.iter().any(|(k, v)| k == "X-Client-Platform" && v == "web"));
-        // uid/domain 缺失：X-No-* 占位、不带指纹与域标识
+        // uid/domain 缺失：X-No-* 占位、不带域标识
         let empty = build_auth_headers(&Creds::default(), false);
         assert_eq!(get(&empty, "X-No-User-Id").as_deref(), Some("1"));
         assert!(get(&empty, "X-User-Id").is_none());
-        assert!(get(&empty, "X-Machine-ID").is_none());
-        assert!(get(&empty, "X-Session-ID").is_none());
         assert!(get(&empty, "X-Domain").is_none());
+    }
+
+    #[test]
+    fn cn_refresh_headers_match_official_5132_shape() {
+        let h = cn_refresh_headers("u-1", "at-old", "rt-1");
+        let get = |k: &str| {
+            h.iter()
+                .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("X-Auth-Refresh-Source"), Some("plugin"));
+        assert_eq!(get("X-Refresh-Token"), Some("rt-1"));
+        assert_eq!(get("Authorization"), Some("Bearer at-old"));
+        assert_eq!(get("X-User-Id"), Some("u-1"));
+        assert_eq!(get("X-Domain"), Some("www.workbuddy.cn"));
+        assert_eq!(get("X-Product"), Some("SaaS"));
+        assert!(get("User-Agent").unwrap_or("").contains("CLI/"));
+        assert_eq!(get("X-Client-Platform"), Some("windows"));
+        assert!(get("X-IDE-Type").is_none());
+        assert!(get("Origin").is_none());
+        assert!(get("Referer").is_none());
+        assert!(get("X-Requested-With").is_none());
+        // 空 access / uid 时不带空头（真机缺省即省略）
+        let h2 = cn_refresh_headers("", "", "rt-1");
+        assert!(!h2.iter().any(|(k, _)| k.eq_ignore_ascii_case("Authorization")));
+        assert!(!h2.iter().any(|(k, _)| k.eq_ignore_ascii_case("X-User-Id")));
     }
 
     // ==================== refresh 4xx 透传（issue #118） ====================
@@ -1881,5 +2035,43 @@ mod tests {
         );
         assert_eq!(pool["accounts"][0]["needs_relogin"], serde_json::json!(true));
         let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    #[test]
+    fn merge_token_store_rec_skips_empty_tokens_and_stamps_cred_time_on_change() {
+        let existing = serde_json::json!({
+            "access_token": "at-keep",
+            "refresh_token": "rt-keep",
+            "uid": "u-keep",
+            "domain": "www.workbuddy.cn",
+            "expires_at_ms": 1000
+        });
+        // 空串 RT/uid/domain 不得抹掉已有值；到期更新但 token 未变时不拨 cred_updated_at_ms
+        let merged1 = merge_token_store_rec(
+            &existing,
+            &serde_json::json!({
+                "access_token": "",
+                "refresh_token": "",
+                "uid": "",
+                "domain": "",
+                "expires_at_ms": 2000
+            }),
+        );
+        assert_eq!(merged1["access_token"], "at-keep");
+        assert_eq!(merged1["refresh_token"], "rt-keep");
+        assert_eq!(merged1["uid"], "u-keep");
+        assert_eq!(merged1["domain"], "www.workbuddy.cn");
+        assert_eq!(merged1["expires_at_ms"], 2000);
+        assert!(merged1.get("cred_updated_at_ms").is_none());
+
+        // token 真正轮换时才拨 cred_updated_at_ms
+        let merged2 = merge_token_store_rec(
+            &merged1,
+            &serde_json::json!({"access_token": "at-new", "refresh_token": "rt-new"}),
+        );
+        assert_eq!(merged2["access_token"], "at-new");
+        assert_eq!(merged2["refresh_token"], "rt-new");
+        assert_eq!(merged2["uid"], "u-keep");
+        assert!(merged2["cred_updated_at_ms"].as_i64().unwrap_or(0) > 0);
     }
 }

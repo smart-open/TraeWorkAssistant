@@ -513,12 +513,61 @@ pub fn switch_account(
     } else {
         None
     };
-    run_in_background(app2, "switch-progress", "switch-done", args, migrate_job, qd_post_check, Some(Box::new(move |_app, dc_dir| {
+    let state_sync = state.inner().clone();
+    let target_is_wb = target_app.as_deref() == Some("WorkBuddy");
+    let state_pre_wb = state.inner().clone();
+    // WorkBuddy 切前必须在客户端现场还在 live auth 里时先把「当前登录账号的新 token」
+    // 采纳进 token store——否则切走回写只更新快照，客户端刚刷新的 RT 永远进不了 token store，
+    // 后续助手侧拿旧 RT 刷新会触发轮换互踢（两边会话双双被服务端吊销）。
+    let pre_job: Option<Box<dyn FnOnce(&AppHandle) + Send>> =
+        if target_is_wb || migrate_job.is_some() {
+            Some(Box::new(move |app: &AppHandle| {
+                if target_is_wb {
+                    if let Err(e) = crate::commands::workbuddy::sync_wb_live_auth_if_newer(
+                        &state_pre_wb,
+                        Some(app),
+                        None,
+                    ) {
+                        fs_utils::app_log(
+                            &state_pre_wb.data_dir,
+                            &format!("[wb-token-sync] 切号前现场回写跳过: {e}"),
+                        );
+                    }
+                }
+                if let Some(job) = migrate_job {
+                    job(app);
+                }
+            }))
+        } else {
+            None
+        };
+    run_in_background(app2, "switch-progress", "switch-done", args, pre_job, qd_post_check, Some(Box::new(move |app, dc_dir| {
         // 切换成功后补充该账号的账户中心（icube-dc）id 预留记录（只记录不展示）
         // 仅 icube 布局（Trae）有意义；豆包快照无 storage.json，跳过；
         // Qoder/QoderWork 无 icube-dc 通道（qoder_uid 另行回填），同样跳过
         if !is_doubao2 && !is_qoder2 && !is_qoder_work2 {
             let _ = crate::commands::trae_apps::backfill_dc_id_for(dc_dir, &uid_for_dc);
+        }
+        // WorkBuddy 切号成功后：即时采纳（带单调防倒退）+ 启动延迟追平监听，
+        // 覆盖客户端慢启动 30~120s 后才完成令牌刷新的窗口，不阻塞 done 终态。
+        if target_is_wb {
+            let expected_sync_uid =
+                crate::commands::workbuddy::pool_account_uid_by_id(&state_sync, &uid_for_dc);
+            if let Err(e) = crate::commands::workbuddy::sync_wb_live_auth_if_newer(
+                &state_sync,
+                Some(app),
+                expected_sync_uid.as_deref(),
+            ) {
+                fs_utils::app_log(
+                    &state_sync.data_dir,
+                    &format!("[wb-token-sync] 切号后回写跳过: {e}"),
+                );
+            }
+            crate::commands::workbuddy::spawn_wb_post_switch_token_watch(
+                &state_sync,
+                app,
+                expected_sync_uid,
+            );
         }
     })));
 
@@ -671,12 +720,31 @@ pub fn save_current_login(
     let is_qoder_work = target_app.as_deref() == Some("QoderWork");
     let app2 = app.clone();
     let uid_for_dc = user_id.clone();
-    run_in_background(app2, "save-login-progress", "save-login-done", args, None, None, Some(Box::new(move |_app, dc_dir| {
+    let state_sync = state.inner().clone();
+    let target_is_wb = target_app.as_deref() == Some("WorkBuddy");
+    run_in_background(app2, "save-login-progress", "save-login-done", args, None, None, Some(Box::new(move |app, dc_dir| {
         // 保存登录态成功后同样补充 dc id 预留记录（快照刚生成，来源最可靠）
         // 仅 icube 布局（Trae）有意义；豆包快照无 storage.json，跳过；
-        // Qoder/QoderWork 无 icube-dc 通道，同样跳过
+        // Qoder/QoderWork 无 icube-dc 通道（qoder_uid 另行回填），同样跳过
         if !is_doubao && !is_qoder && !is_qoder_work {
             let _ = crate::commands::trae_apps::backfill_dc_id_for(dc_dir, &uid_for_dc);
+        }
+        // WorkBuddy 保存登录态后：客户端 auth 文件就是当前生效凭证，立即采纳并热重载网关池
+        //（allow_clear_red_when_unchanged=true：用户显式保存当前有效会话，清除旧红标）。
+        if target_is_wb {
+            let expected_sync_uid =
+                crate::commands::workbuddy::pool_account_uid_by_id(&state_sync, &uid_for_dc);
+            if let Err(e) = crate::commands::workbuddy::sync_token_store_from_live_auth_ex(
+                &state_sync,
+                Some(app),
+                expected_sync_uid.as_deref(),
+                true,
+            ) {
+                fs_utils::app_log(
+                    &state_sync.data_dir,
+                    &format!("[wb-token-sync] 保存登录态后回写跳过: {e}"),
+                );
+            }
         }
     })));
 

@@ -299,6 +299,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // 客户端指纹解析需尽早注册 data_dir：早于 CLI 任务模式（--task-run）与任何后台
+    // 任务链发起模型/刷新请求，确保 UA 版本解析读得到 settings 自定义安装路径，
+    // 不因回落旧安装目录版本号而与真机客户端身份不一致。
+    crate::api_server::wb_upstream::set_fingerprint_data_dir(&state.data_dir);
 
     // CLI 任务模式（D2）：schtasks 计划任务直调主 exe（`--task-run <name>`），
     // 执行完任务即退出；分支在 Builder 之前，天然绕开单实例插件，不启动 GUI。
@@ -751,6 +755,39 @@ fn main() {
             // 凭证收敛（审查 P0-1）：WB/Qoder token store 与豆包账号池的明文凭证
             // → Stronghold vault，SQLite 行占位化（幂等，失败不阻断启动）
             vault::migrate_ns_on_startup(&state);
+
+            // WB token store 启动自愈（后台延迟执行，避免拖慢首屏与迁移）：
+            // 1) 对「快照 auth 比 token store 新」的账号（切走回写漏同步 token store）
+            //    从较新快照补齐 AT/RT 并清除误置的 needs_relogin；
+            // 2) 对当前 live auth 比库内新的池账号（上次退出前客户端刷新过 token）一并追平；
+            // 完成后热重载网关池，使网关无需重登即可拿到新一代凭证。
+            {
+                let st = state.inner().clone();
+                let app_h = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    let n = commands::workbuddy::reconcile_wb_token_store_from_snapshots(
+                        &st,
+                        Some(&app_h),
+                    );
+                    if let Err(e) = commands::workbuddy::sync_wb_live_auth_if_newer(
+                        &st,
+                        Some(&app_h),
+                        None,
+                    ) {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("[wb-token-sync] 启动 live auth 追平跳过: {e}"),
+                        );
+                    }
+                    if n > 0 {
+                        fs_utils::app_log(
+                            &st.data_dir,
+                            &format!("[wb-token-sync] 启动共补齐 {n} 个账号的较新快照凭证"),
+                        );
+                    }
+                });
+            }
 
             // issue #277 双模式：启动时从本地 Trae 客户端提取 Agent 通道 BASE_KEY，
             // 探针验证通过后写入自动提取槽（settings.trae_agent_base_key_auto）持久化；

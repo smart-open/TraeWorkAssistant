@@ -27,6 +27,12 @@ mod oauth;
 
 // 对外 API 与拆分前单文件模块完全一致（main.rs 的 commands::workbuddy::xxx 全部不变）。
 pub use accounts::*;
+// 跨模块凭证回写与追平（仅 crate 内使用，不暴露为 Tauri 命令）
+pub(crate) use accounts::{
+    pool_account_uid_by_id, reconcile_wb_token_store_from_snapshots,
+    spawn_wb_post_switch_token_watch, sync_token_store_from_live_auth_ex,
+    sync_wb_live_auth_if_newer,
+};
 pub use buddy_ai::*;
 pub use chatdata::*;
 pub use checkin::*;
