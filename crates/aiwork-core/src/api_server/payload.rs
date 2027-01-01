@@ -367,6 +367,29 @@ pub fn prepare_llm_chat_body_with_images(
         }
     }
 
+    let mut user_input_val = json!({
+        "id": &input_id[..24],
+        "messages": input_messages,
+    });
+    // 大 prompt 双写去重：按真实 JSON 序列化字节数（含 \n / " 等转义膨胀）判定，
+    // 超出阈值时将 text 分片收为非空占位 "prompt"（空串触发上游 4001），
+    // 完整正文仍由 render_context.variables.user_input 承载；image 分片不动
+    let user_input_bytes = serde_json::to_vec(&user_input_val)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    if user_input_bytes > TRAE_USER_INPUT_DEDUPE_MAX_BYTES {
+        if let Some(msgs) = user_input_val
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+        {
+            for msg in msgs.iter_mut() {
+                if msg.get("type").and_then(Value::as_str) == Some("text") {
+                    msg["text_content"] = json!("prompt");
+                }
+            }
+        }
+    }
+
     // 深度思考档位透传（字段名与 agent-v3 同名，值 light/high/extra_high；
     // inject_trae_outbound 在 prepare 之前注入——上游未知字段容忍性未逐档验证，
     // 透传失败形态为请求级错误不冷却账号）
@@ -386,10 +409,7 @@ pub fn prepare_llm_chat_body_with_images(
         "access_type": 1,
         "device_id": device_id,
         "ide_version": super::trae_agent::AGENT_V3_VERSION,
-        "user_input": {
-            "id": &input_id[..24],
-            "messages": input_messages,
-        },
+        "user_input": user_input_val,
         "render_context": {
             // variables 为字符串化 JSON（非对象）：服务端模板从 variables.user_input
             // 取提示词——与 user_input.messages 同源（扁平化结果复用，防两处漂移）
@@ -407,7 +427,65 @@ pub fn prepare_llm_chat_body_with_images(
     if let Some(effort) = obj.get(super::routes::TRAE_EFFORT_FIELD) {
         body["reasoning_effort_level"] = effort.clone();
     }
+    // issue #314：上游 2026-12-26 起校验 available_tool_list 数量（外部实证
+    // 阈值 10），空/过少即 403 4011 U002 前置拒绝——无真实工具时补占位槽。
+    // 此处为 agent-v3 create_agent_task 请求体唯一构造出口（主链路/换号重建/
+    // 对冲请求经 prepare_llm_chat_body 同收口于此）
+    pad_available_tool_list(&mut body);
     serde_json::to_vec(&body).unwrap_or_else(|_| src.to_vec())
+}
+
+/// Trae 上游对 `user_input` 对象有约 256 KiB（262,144 B）准入红线（超出即
+/// 403 4011 access_rejected [U002]）；取 200 KB 阈值给 JSON 转义留足余量，
+/// 小请求保持官方双写形态不变，大请求将正文收敛到
+/// `render_context.variables.user_input`（参考 PR #321 实证）
+const TRAE_USER_INPUT_DEDUPE_MAX_BYTES: usize = 200_000;
+
+// ==================== available_tool_list 占位槽补足（issue #314，2026-12-26） ====================
+
+/// Trae 上游 2026-12-26 起对 create_agent_task 增加请求准入校验（issue #314）：
+/// `available_tool_list` 为空或过少（外部实证阈值 10）即 403 + 4011
+/// access_rejected [U002]（官方客户端恒带内置工具名册）。纯对话请求无 MCP
+/// 工具时以唯一占位槽名补足至 16 项（traework2api-panel #45 实证恢复 200）；
+/// 真实工具名优先保留，占位槽仅保证数量达标
+pub const TRAE_MIN_TOOL_SLOTS: usize = 16;
+
+/// 第 `i` 个占位槽名（issue #314）：`__trae_client_tool_slot_{i}`
+pub fn trae_tool_slot_name(i: usize) -> String {
+    format!("__trae_client_tool_slot_{i}")
+}
+
+/// `available_tool_list` 补足至 [`TRAE_MIN_TOOL_SLOTS`]（issue #314）：已有名字（真实
+/// 工具与既有占位槽）一律保留在前，按序号递增补占位槽并跳过重名；幂等。
+/// 无该键/非数组（非 agent-v3 形态）或已达标则不动
+pub fn pad_available_tool_list(v: &mut Value) {
+    let Some(arr) = v.get_mut("available_tool_list").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if arr.len() >= TRAE_MIN_TOOL_SLOTS {
+        return;
+    }
+    let existing: std::collections::HashSet<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    let mut i = 0usize;
+    while arr.len() < TRAE_MIN_TOOL_SLOTS {
+        let name = trae_tool_slot_name(i);
+        i += 1;
+        if !existing.contains(name.as_str()) {
+            arr.push(Value::String(name));
+        }
+    }
+}
+
+/// 探针等无真实工具场景的整表占位槽（issue #314：探针空名册会被 U002 前置
+/// 拒绝，拿不到 8000001 判定形态）：恰 [`TRAE_MIN_TOOL_SLOTS`] 个唯一占位槽
+pub fn padded_tool_slots() -> Vec<Value> {
+    (0..TRAE_MIN_TOOL_SLOTS)
+        .map(|i| Value::String(trae_tool_slot_name(i)))
+        .collect()
 }
 
 /// 工具名安全净化（PR #303 移植）：仅保留 [A-Za-z0-9_-]，其余字符替换 `_`；
@@ -546,6 +624,8 @@ fn sanitize_dedupe_mcp_tool_names(
     }
     v["available_tool_list"] = Value::Array(avail);
     v["mcp_tool_name"] = Value::Object(by_server);
+    // issue #314：重建只收真实工具名，会把 prepare 阶段补的占位槽抹掉——重建后补回
+    pad_available_tool_list(v);
     Some(reverse)
 }
 
@@ -1960,11 +2040,15 @@ mod tests {
         assert_eq!(tools[0]["full_label"], "mcp__local__web_search");
         assert_eq!(tools[1]["name"], "web_search_2", "重名加 _2 后缀");
         assert_eq!(tools[2]["name"], "clean_name", "合法名不改写");
+        // issue #314：重建后补回占位槽——真实名保持在前，总数补足 16
+        let avail = out["available_tool_list"].as_array().unwrap();
+        assert_eq!(avail.len(), TRAE_MIN_TOOL_SLOTS);
         assert_eq!(
-            out["available_tool_list"],
-            json!(["mcp__local__web_search", "mcp__local__web_search_2", "mcp__local__clean_name"]),
+            &avail[..3],
+            ["mcp__local__web_search", "mcp__local__web_search_2", "mcp__local__clean_name"],
             "available_tool_list 重建同步"
         );
+        assert!(avail[3].as_str().unwrap().starts_with("__trae_client_tool_slot_"));
         assert_eq!(
             out["mcp_tool_name"]["local"],
             json!(["web_search", "web_search_2", "clean_name"]),
@@ -2047,7 +2131,8 @@ mod tests {
 
     /// 工具映射：OpenAI tools → mcp_tool_list（单 server 组）+ available_tool_list
     /// （full_label）+ mcp_tool_name（server→裸名）；input_schema 必须为 JSON 字符串；
-    /// tool_choice none/function 本地过滤；无 tools → 空三元组
+    /// tool_choice none/function 本地过滤；无 tools → mcp 三元组空，
+    /// available_tool_list 补占位槽保准入数量达标（issue #314）
     #[test]
     fn agent_body_tool_groups_mapping() {
         let mk = |choice: Value| -> Value {
@@ -2081,20 +2166,29 @@ mod tests {
         // input_schema 必须为 JSON 字符串（#277：对象形态上游 400 ideagent.McpInfo）
         let schema: Value = serde_json::from_str(group_tools[0]["input_schema"].as_str().unwrap()).unwrap();
         assert_eq!(schema["properties"]["city"]["type"], "string");
+        // issue #314：真实名保留在前，占位槽只补数量
+        let all_avail = all["available_tool_list"].as_array().unwrap();
+        assert_eq!(all_avail.len(), TRAE_MIN_TOOL_SLOTS);
         assert_eq!(
-            all["available_tool_list"],
-            json!(["mcp__local__get_weather", "mcp__local__run_cmd"])
+            &all_avail[..2],
+            ["mcp__local__get_weather", "mcp__local__run_cmd"]
         );
+        assert!(all_avail[2].as_str().unwrap().starts_with("__trae_client_tool_slot_"));
         assert_eq!(all["mcp_tool_name"], json!({"local": ["get_weather", "run_cmd"]}));
-        // tool_choice none → 工具全弃
+        // tool_choice none → 工具全弃（真实名册空，issue #314 补占位槽保数量达标）
         let none = mk(json!("none"));
         assert_eq!(none["mcp_tool_list"], json!([]));
-        assert_eq!(none["available_tool_list"], json!([]));
+        let none_avail = none["available_tool_list"].as_array().unwrap();
+        assert_eq!(none_avail.len(), TRAE_MIN_TOOL_SLOTS);
+        assert!(none_avail
+            .iter()
+            .all(|n| n.as_str().unwrap().starts_with("__trae_client_tool_slot_")));
         // tool_choice function 过滤 → 单工具
         let one = mk(json!({"type": "function", "function": {"name": "run_cmd"}}));
         assert_eq!(one["mcp_tool_list"][0]["tools"].as_array().unwrap().len(), 1);
         assert_eq!(one["mcp_tool_name"], json!({"local": ["run_cmd"]}));
-        // 无 tools → 空三元组（与探针 body 一致）
+        // 无 tools → mcp 三元组空（issue #314：available_tool_list 补占位槽保数量达标，
+        // 与探针 body 的 padded_tool_slots 一致）
         let bare = json!({
             "model": "glm-5.3",
             "messages": [{"role": "user", "content": "hi"}]
@@ -2105,8 +2199,80 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(out["mcp_tool_list"], json!([]));
-        assert_eq!(out["available_tool_list"], json!([]));
+        assert_eq!(
+            out["available_tool_list"],
+            Value::Array(padded_tool_slots()),
+            "无真实工具时与探针整表占位槽同形"
+        );
         assert_eq!(out["mcp_tool_name"], json!({"local": []}));
+    }
+
+    /// issue #314 回归：available_tool_list 占位槽补足——空表补足 16、真实名
+    /// 保留在前、已达标与无键/非数组形态不动、重名占位槽跳过不重复、幂等
+    #[test]
+    fn pad_available_tool_list_boundaries() {
+        // 空表 → 恰好 16 个唯一占位槽
+        let mut v = json!({"available_tool_list": []});
+        pad_available_tool_list(&mut v);
+        let arr = v["available_tool_list"].as_array().unwrap();
+        assert_eq!(arr.len(), TRAE_MIN_TOOL_SLOTS);
+        let uniq: std::collections::HashSet<&str> = arr.iter().filter_map(Value::as_str).collect();
+        assert_eq!(uniq.len(), TRAE_MIN_TOOL_SLOTS, "占位槽名唯一");
+        assert_eq!(arr[0], "__trae_client_tool_slot_0");
+        assert_eq!(*arr, padded_tool_slots(), "空表补足与探针整表同形");
+
+        // 真实工具保留在前，占位槽只补数量
+        let mut v2 = json!({"available_tool_list": ["mcp__local__real_tool"]});
+        pad_available_tool_list(&mut v2);
+        let arr2 = v2["available_tool_list"].as_array().unwrap();
+        assert_eq!(arr2.len(), TRAE_MIN_TOOL_SLOTS);
+        assert_eq!(arr2[0], "mcp__local__real_tool");
+        assert_eq!(arr2[1], "__trae_client_tool_slot_0");
+
+        // 已达标不动
+        let full: Vec<Value> = (0..TRAE_MIN_TOOL_SLOTS).map(|i| json!(i)).collect();
+        let mut v3 = json!({"available_tool_list": full.clone()});
+        pad_available_tool_list(&mut v3);
+        assert_eq!(v3["available_tool_list"], Value::Array(full));
+
+        // 无该键（非 agent-v3 形态）/非数组不动
+        let mut v4 = json!({"model": "x"});
+        pad_available_tool_list(&mut v4);
+        assert!(v4.get("available_tool_list").is_none());
+        let mut v4b = json!({"available_tool_list": "x"});
+        pad_available_tool_list(&mut v4b);
+        assert_eq!(v4b["available_tool_list"], "x");
+
+        // 既有占位槽跳过不重复 + 幂等二次 pad
+        let mut v5 = json!({"available_tool_list": [trae_tool_slot_name(5)]});
+        pad_available_tool_list(&mut v5);
+        let once = v5.clone();
+        pad_available_tool_list(&mut v5);
+        assert_eq!(v5, once, "二次 pad 幂等");
+        let arr5 = v5["available_tool_list"].as_array().unwrap();
+        assert_eq!(arr5.len(), TRAE_MIN_TOOL_SLOTS);
+        let uniq5: std::collections::HashSet<&str> = arr5.iter().filter_map(Value::as_str).collect();
+        assert_eq!(uniq5.len(), TRAE_MIN_TOOL_SLOTS, "占位槽不重复");
+        assert!(uniq5.contains(trae_tool_slot_name(5).as_str()));
+
+        // prepare → sanitize_dedupe 全链：真实工具因非法字符被改写时占位槽仍补回且不重复
+        let src = json!({
+            "model": "glm-5.3",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "bad name", "parameters": {}}}]
+        });
+        let mut body = prepare_llm_chat_body_with_images(
+            &serde_json::to_vec(&src).unwrap(),
+            "glm-5.3", "u", "d", "m", &[],
+            &std::collections::HashMap::new(), false, &[], 0, false,
+        );
+        assert!(sanitize_dedupe_tool_names(&mut body).is_some(), "非法名应触发重建");
+        let out: Value = serde_json::from_slice(&body).unwrap();
+        let avail = out["available_tool_list"].as_array().unwrap();
+        assert_eq!(avail.len(), TRAE_MIN_TOOL_SLOTS);
+        assert_eq!(avail[0], "mcp__local__bad_name");
+        let uniq: std::collections::HashSet<&str> = avail.iter().filter_map(Value::as_str).collect();
+        assert_eq!(uniq.len(), TRAE_MIN_TOOL_SLOTS);
     }
 
     /// 消息扁平化：system → [System Instructions]；历史（含工具调用/结果）→
@@ -2383,5 +2549,101 @@ mod tests {
         });
         let out2 = sanitize_openai_body(&bare, &templates, 0, false);
         assert!(out2.get("tools").is_none());
+    }
+
+    #[test]
+    fn trae_small_prompt_keeps_dual_write() {
+        let prompt = "你好，请回复 OK";
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let text_content = body["user_input"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap();
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let vars_user_input = vars["user_input"].as_str().unwrap();
+        assert_eq!(text_content, prompt);
+        assert_eq!(vars_user_input, prompt);
+    }
+
+    #[test]
+    fn trae_large_prompt_dedupes_text_content() {
+        let prompt = "a".repeat(250_000);
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(body["user_input"]["messages"][0]["text_content"], "prompt");
+        let input_id = body["user_input"]["id"].as_str().unwrap();
+        assert_eq!(input_id.len(), 24);
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let vars_user_input = vars["user_input"].as_str().unwrap();
+        assert_eq!(vars_user_input.len(), 250_000);
+        assert_eq!(vars_user_input, prompt);
+    }
+
+    #[test]
+    fn trae_escape_heavy_prompt_dedupes_by_serialized_size() {
+        // 原始长度 120,000 B（< 200,000），但 JSON 转义后 \n -> \\n、" -> \" 膨胀至 240,000+ B
+        let prompt = "\n\"".repeat(60_000);
+        assert!(prompt.len() < TRAE_USER_INPUT_DEDUPE_MAX_BYTES);
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(body["user_input"]["messages"][0]["text_content"], "prompt");
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let vars_user_input = vars["user_input"].as_str().unwrap();
+        assert_eq!(vars_user_input.len(), prompt.len());
+        assert_eq!(vars_user_input, prompt);
+    }
+
+    #[test]
+    fn trae_large_prompt_dedupe_preserves_image_fragments() {
+        let url = "https://example.com/large-session.png";
+        let hash = super::super::trae_images::url_hash(url);
+        let prompt = "a".repeat(250_000);
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]}],
+        });
+        let mut ids = std::collections::HashMap::new();
+        ids.insert(hash, "res_large_img".to_string());
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body_with_images(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], &ids, false, &[], 0, false,
+        ))
+        .unwrap();
+        let msgs = body["user_input"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["type"], "text");
+        assert_eq!(msgs[0]["text_content"], "prompt");
+        assert_eq!(msgs[1]["type"], "image");
+        assert_eq!(msgs[1]["image_id"], "res_large_img");
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        assert_eq!(vars["user_input"].as_str().unwrap(), prompt);
     }
 }

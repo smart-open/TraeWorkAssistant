@@ -43,8 +43,9 @@ fn log_cross_pool(
     ));
 }
 
-/// WB 池 body 预处理（对齐 handler 分派段：effort 提示注入）
-fn prepare_wb_body(
+/// WB 池 body 预处理（对齐 handler 分派段：effort 提示注入）。
+/// `pub(super)`：同时供 `routes::aggregate_chat` 非流式 U002 跨池移交复用
+pub(super) fn prepare_wb_body(
     shared: &std::sync::Arc<super::ApiSharedState>,
     head: &PoolCandidate,
     body_vec: &[u8],
@@ -55,6 +56,18 @@ fn prepare_wb_body(
         .is_some();
     let hint = super::routes::effective_effort_hint(shared, head.effort_hint.clone(), explicit);
     super::routes::apply_effort_hint(body_vec.to_vec(), hint)
+}
+
+/// 判断候选链中是否存在支持流式跨池移交的目标池（与 [`continue_stream_on_next_pool`]
+/// 的匹配/跳过逻辑严格一致：Buddy / BuddyAi / Qoder / CodeArts 支持，Trae / Custom 跳过）。
+/// 供 Trae U002 池级拒绝预审复用，避免对仅含不可移交目标的链误发起移交
+pub(super) fn has_transferable_stream_target(next: &[PoolCandidate]) -> bool {
+    next.iter().any(|cand| {
+        matches!(
+            cand.pool,
+            TargetPool::Buddy | TargetPool::BuddyAi | TargetPool::Qoder | TargetPool::CodeArts
+        )
+    })
 }
 
 /// 把剩余流生命周期移交给下一候选池。`from` 为移交发起方池标签（日志用）。

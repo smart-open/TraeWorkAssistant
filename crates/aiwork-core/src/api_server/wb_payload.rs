@@ -911,6 +911,9 @@ pub fn apply_mcp_tool_alias_forward_value(
     }
     v["available_tool_list"] = Value::Array(avail);
     v["mcp_tool_name"] = Value::Object(by_server);
+    // issue #314 防御性补齐（与 sanitize_dedupe_mcp_tool_names 同口径）：重建只收真实
+    // 工具名，防止未来调用顺序调整时把 prepare 阶段补齐的 16 槽位占位符抹掉
+    super::payload::pad_available_tool_list(v);
     Some(reverse)
 }
 
@@ -4547,7 +4550,23 @@ mod mcp_tool_alias_forward_tests {
         assert_eq!(tools[0]["name"], "tool_cache");
         assert_eq!(tools[0]["full_label"], "mcp__local__tool_cache");
         assert_eq!(tools[1]["name"], "plain_tool");
-        assert_eq!(v["available_tool_list"], serde_json::json!(["mcp__local__tool_cache", "mcp__local__plain_tool"]));
+        let avail = v["available_tool_list"]
+            .as_array()
+            .expect("available_tool_list 应为数组");
+        assert_eq!(
+            avail.len(),
+            super::super::payload::TRAE_MIN_TOOL_SLOTS,
+            "重建后须补齐至 16 槽位（issue #314 防御性补齐）"
+        );
+        assert_eq!(avail[0], "mcp__local__tool_cache");
+        assert_eq!(avail[1], "mcp__local__plain_tool");
+        for slot in &avail[2..] {
+            assert!(
+                slot.as_str()
+                    .is_some_and(|s| s.starts_with("__trae_client_tool_slot_")),
+                "占位槽前缀不符: {slot}"
+            );
+        }
         assert_eq!(v["mcp_tool_name"], serde_json::json!({"local": ["tool_cache", "plain_tool"]}));
         // 逆映射：裸名与 full_label 双键
         assert_eq!(reverse.get("tool_cache").map(String::as_str), Some("acp_cache"));

@@ -996,6 +996,57 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     }
 }
 
+/// Trae 上下文长度超限判定（T6a，实机复现 code=4026）：
+/// 上游在输入超出模型上下文窗口时通过 HTTP 200 SSE `event: error` 返回
+/// `code=4026`、`msg="We're sorry, your context length has exceeded the maximum limit."`。
+/// 该错误属于请求自身超窗，与账号质量无关：不得冷却账号、不得池内盲换号，
+/// 须直接向客户端返回明确的结构化 `context_length_exceeded` 错误。
+/// 短语集合严格收窄至明确上下文/输入长度语义，避免误伤普通 rate limit / quota exceeded。
+pub fn is_context_length_error(code: i64, msg: &str) -> bool {
+    if code == 4026 {
+        return true;
+    }
+    let lower = msg.to_lowercase();
+    lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("maximum input")
+        || lower.contains("context too long")
+        || lower.contains("context_too_long")
+        || lower.contains("prompt is too long")
+}
+
+/// `"code": "<code>"` 字符串值形态匹配（与 `retry::contains_code_value` 互补，
+/// 容忍键/冒号/值间空白差异，右引号边界防 `"40260"` 误撞）
+fn contains_quoted_code_value(body: &str, code: &str) -> bool {
+    const KEY: &str = "\"code\"";
+    let mut rest = body;
+    while let Some(pos) = rest.find(KEY) {
+        let after_key = rest[pos + KEY.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_open) = after_colon.strip_prefix('"') {
+                if let Some(tail) = after_open.strip_prefix(code) {
+                    if tail.starts_with('"') {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = &rest[pos + KEY.len()..];
+    }
+    false
+}
+
+/// 原始响应体（HTTP 4xx/非 SSE 形态）上下文长度超限判定，与 `is_context_length_error` 同源
+/// 兼容数字形态 `"code":4026` 与字符串形态 `"code":"4026"`（及空白差异）
+pub fn is_context_length_body(body: &str) -> bool {
+    retry::contains_code_value(body, "4026")
+        || contains_quoted_code_value(body, "4026")
+        || is_context_length_error(0, body)
+}
+
 /// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
 /// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
 /// 与 403 access_rejected [U002]（端点策略级拒绝，与账号质量无关，不冷却），
@@ -1013,6 +1064,10 @@ pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
     // status==403 门控兜底防误冷却——401/5xx 携带该短语仍走原口径
     //（SessionDead/Server 等冷却语义不丢失，审查修复 2026-12-24 二轮 M1）
     if status == 403 && retry::is_access_rejected_error(body) {
+        return ErrKind::None;
+    }
+    // T6a 防御性兜底：HTTP 400 形态携带 4026 / context length 也不冷却账号
+    if status == 400 && is_context_length_body(body) {
         return ErrKind::None;
     }
     classify_error(status, body)
@@ -1055,6 +1110,12 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     }
     // 4001: 模型配置不存在（model config is empty）→ 不冷却账号，是模型问题非账号问题
     if code == 4001 || msg_lower.contains("model config is empty") {
+        return ErrKind::None;
+    }
+    // 4026 / 上下文长度超限（T6a）：请求本身超过模型窗口，与账号质量无关——
+    // 必须位于 4008/contains("exceeded") 之前，否则 "context length has exceeded..."
+    // 会落入 SoftRate 冷却健康账号 60s 并把真实错误吞成 503 no_healthy_account
+    if is_context_length_error(code, msg) {
         return ErrKind::None;
     }
     // 积分耗尽（issue #67）：流内 message 短语 → 硬冷却（次日 04:00），
@@ -1699,5 +1760,87 @@ mod agent_v3_request_level_tests {
         );
         assert_eq!(classify_error(403, "access_rejected"), ErrKind::Client);
         assert_eq!(classify_trae_error(403, "forbidden"), ErrKind::Client);
+    }
+
+    /// T6a：Trae 上下文长度超限（code=4026 或明确 context length 短语）不冷却、
+    /// 不误落 SoftRate；普通 rate limit / 429 / quota exceeded 仍判 SoftRate
+    #[test]
+    fn t02_context_length_exceeded_not_soft_rate() {
+        // 实机捕获形态：code=4026 + 含 "exceeded" 的英文超限文案 → ErrKind::None
+        assert_eq!(
+            classify_solo_error(
+                4026,
+                "We're sorry, your context length has exceeded the maximum limit.",
+            ),
+            ErrKind::None
+        );
+        // 仅凭 code=4026（即使文案无关键词）也命中 ErrKind::None，不落 Server(c>=500)
+        assert_eq!(classify_solo_error(4026, "request failed"), ErrKind::None);
+        // 常见上下文超限短语（含 "exceeded"）均不误落 SoftRate
+        for msg in [
+            "context_length exceeded the model limit",
+            "This model's maximum context length is 200000 tokens, however you requested 250000",
+            "Input exceeds the maximum context window",
+            "maximum input length exceeded",
+            "Error: context_too_long",
+            "prompt is too long: 1050000 tokens > 1000000 maximum",
+        ] {
+            assert_eq!(
+                classify_solo_error(4000, msg),
+                ErrKind::None,
+                "上下文超限不得误判为冷却类: {msg}"
+            );
+            assert!(is_context_length_error(4000, msg), "{msg}");
+        }
+        // HTTP 400 形态兜底
+        assert_eq!(
+            classify_trae_error(
+                400,
+                r#"{"code":4026,"message":"your context length has exceeded the maximum limit."}"#,
+            ),
+            ErrKind::None
+        );
+        // 回归防护：普通限流 / 429 / quota exceeded / 4008 仍判 SoftRate
+        assert_eq!(classify_solo_error(4008, "quota exceeded"), ErrKind::SoftRate);
+        assert_eq!(classify_solo_error(429, "rate limit exceeded"), ErrKind::SoftRate);
+        assert_eq!(
+            classify_solo_error(4000, "tokens per minute limit exceeded"),
+            ErrKind::SoftRate
+        );
+        assert_eq!(classify_solo_error(4000, "too many rate limit hits"), ErrKind::SoftRate);
+        assert!(!is_context_length_error(4008, "quota exceeded"));
+        assert!(!is_context_length_error(429, "rate limit exceeded"));
+        // 回归防护：U002 (4011) / 4001 / 1005 语义不受影响
+        assert_eq!(classify_solo_error(4001, "model config is empty"), ErrKind::None);
+        assert_eq!(classify_solo_error(1005, "plan limit reached"), ErrKind::PlanLimit);
+        assert_eq!(
+            classify_trae_error(403, r#"{"code":4011,"message":"access_rejected [U002]"}"#),
+            ErrKind::None
+        );
+        assert!(!is_context_length_body(
+            r#"{"code":4011,"message":"access_rejected [U002]"}"#
+        ));
+        assert!(!is_context_length_body(r#"{"code":40260,"message":"other"}"#));
+        // P2-2：字符串形态 `"code":"4026"` / `"code": "4026"`（配非英文 msg）同样命中，
+        // 且带引号边界不误撞 `"40260"`
+        assert!(is_context_length_body(
+            r#"{"code": "4026", "message": "上下文长度超过上限"}"#
+        ));
+        assert!(is_context_length_body(
+            r#"{"code":"4026","message":"请求失败"}"#
+        ));
+        assert_eq!(
+            classify_trae_error(
+                400,
+                r#"{"code": "4026", "message": "上下文长度超过上限"}"#,
+            ),
+            ErrKind::None
+        );
+        assert!(!is_context_length_body(
+            r#"{"code": "40260", "message": "其他错误"}"#
+        ));
+        // ErrKind::None 冷却时长恒为 0 且不解绑粘性
+        assert_eq!(ErrKind::None.cooldown_duration(), std::time::Duration::ZERO);
+        assert!(!ErrKind::None.unbinds_sticky());
     }
 }

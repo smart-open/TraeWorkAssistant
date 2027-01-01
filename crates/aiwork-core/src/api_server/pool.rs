@@ -1570,8 +1570,8 @@ impl ApiPool {
     /// unfreeze 仅对账号级冷却类生效：
     /// - HardCredit → hard_until = unfreeze（缺省回退下个 04:00）；
     /// - PlanLimit/SoftRate/NotFound → until = unfreeze（缺省回退固定时长）；
-    /// - SessionDead/Forbidden（禁用）与 Server/Client/None（熔断/计数）忽略该值，
-    ///   维持既有行为。
+    /// - SessionDead/Forbidden（禁用）与 Server/Client（熔断/计数）忽略该值，
+    ///   维持既有行为；None 直接 no-op（绝不计数/冷却/熔断）。
     /// unfreeze 有效性钳制（防调用侧解析异常）：[now+60s, now+7d]；
     /// 秒级短让位走 [`Self::note_error_short`]（绕过 60s 下限）。
     /// 冷却/禁用标记发生时同步落一条 app.log（F-80 可观测）：
@@ -1584,6 +1584,10 @@ impl ApiPool {
     /// [`Self::note_error_until`] 内核：`clamp=false` 时 unfreeze 原样生效
     /// （秒级短让位通道，见 [`Self::note_error_short`]）
     fn note_error_until_inner(&self, uid: &str, kind: ErrKind, unfreeze: Option<i64>, clamp: bool) {
+        // 防御性不变量：ErrKind::None 属请求级错误，绝不计 failures / err_count / 冷却 / 熔断
+        if kind == ErrKind::None {
+            return;
+        }
         let now = now_ts();
         let mut entries = safe_lock(&self.entries);
         let mut cooldown_ev: Option<(String, String)> = None;
@@ -4947,6 +4951,27 @@ mod tests {
                 .unwrap()
                 .refresh_invalid,
             "落库同步侧禁用条目的 refresh_invalid 不在复位范围"
+        );
+    }
+
+    /// T6a 防御不变量：ErrKind::None（含 4026 上下文超限）即使被误传 note_error，
+    /// 也绝不计 err_count/failures、绝不触发冷却或熔断
+    #[test]
+    fn err_kind_none_never_cools_or_trips_breaker() {
+        let pool = build_pool(&[("uid_a", 100.0, 0)]);
+        for _ in 0..5 {
+            pool.note_error("uid_a", ErrKind::None);
+        }
+        let entries = safe_lock(&pool.entries);
+        let e = entries.get("uid_a").unwrap();
+        assert_eq!(e.failures, 0);
+        assert_eq!(e.err_count, 0);
+        assert_eq!(e.until, 0);
+        assert!(!e.sync_disabled);
+        drop(entries);
+        assert!(
+            pool.pick_by_uid("uid_a", false).is_some(),
+            "账号仍应完全健康可选"
         );
     }
 }

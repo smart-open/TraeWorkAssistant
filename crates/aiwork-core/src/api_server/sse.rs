@@ -724,16 +724,23 @@ fn stream_convert_src(
                     if saw_done {
                         continue;
                     }
-                    error_info = Some((ev.error_code.unwrap_or(0), ev.error_message.clone()));
+                    let code = ev.error_code.unwrap_or(0);
+                    error_info = Some((code, ev.error_message.clone()));
                     // 已有数据流出：就地透传错误并结束；否则延迟给调用方决策（可重试）
                     if sent_any {
                         // 空 message 兜底（issue #71）：inline 与延迟透传同防线
-                        let msg = stream_msg_or_fallback(&ev.error_message, ev.error_code.unwrap_or(0));
+                        let msg = stream_msg_or_fallback(&ev.error_message, code);
+                        let (err_type, err_code) =
+                            if super::is_context_length_error(code, &ev.error_message) {
+                                ("invalid_request_error", json!("context_length_exceeded"))
+                            } else {
+                                ("api_error", json!(code))
+                            };
                         let error_chunk = json!({
                             "error": {
                                 "message": msg,
-                                "type": "api_error",
-                                "code": ev.error_code.unwrap_or(0),
+                                "type": err_type,
+                                "code": err_code,
                             }
                         });
                         if sender.blocking_send(Ok(bytes::Bytes::from(format!(
@@ -931,16 +938,23 @@ fn stream_convert_text_src(
                     if saw_done {
                         continue;
                     }
-                    error_info = Some((ev.error_code.unwrap_or(0), ev.error_message.clone()));
+                    let code = ev.error_code.unwrap_or(0);
+                    error_info = Some((code, ev.error_message.clone()));
                     // 已有文本流出：就地透传错误并结束；否则延迟给调用方决策（可重试）
                     if sent_any {
                         // 空 message 兜底（issue #71）：inline 与延迟透传同防线
-                        let msg = stream_msg_or_fallback(&ev.error_message, ev.error_code.unwrap_or(0));
+                        let msg = stream_msg_or_fallback(&ev.error_message, code);
+                        let (err_type, err_code) =
+                            if super::is_context_length_error(code, &ev.error_message) {
+                                ("invalid_request_error", json!("context_length_exceeded"))
+                            } else {
+                                ("api_error", json!(code))
+                            };
                         let error_chunk = json!({
                             "error": {
                                 "message": msg,
-                                "type": "api_error",
-                                "code": ev.error_code.unwrap_or(0),
+                                "type": err_type,
+                                "code": err_code,
                             }
                         });
                         if sender.blocking_send(Ok(bytes::Bytes::from(format!(
@@ -1806,7 +1820,8 @@ fn stream_convert_anthropic_src(
                     if saw_done {
                         continue;
                     }
-                    error_info = Some((ev.error_code.unwrap_or(0), ev.error_message.clone()));
+                    let code = ev.error_code.unwrap_or(0);
+                    error_info = Some((code, ev.error_message.clone()));
                     // 已有内容发出：就地透传错误并结束；否则延迟给调用方决策（可重试）
                     if message_started || !tools.is_empty() {
                         // P2 修复8：先收口打开的 content_block，再发 event:error——
@@ -1815,13 +1830,18 @@ fn stream_convert_anthropic_src(
                         close_thinking_block!();
                         close_text_block!();
                         // 空 message 兜底（issue #71）：inline 与延迟透传同防线
-                        let msg = stream_msg_or_fallback(&ev.error_message, ev.error_code.unwrap_or(0));
+                        let msg = stream_msg_or_fallback(&ev.error_message, code);
+                        let err_type = if super::is_context_length_error(code, &ev.error_message) {
+                            "invalid_request_error"
+                        } else {
+                            "api_error"
+                        };
                         send_event!(
                             "error",
                             json!({
                                 "type": "error",
                                 "error": {
-                                    "type": "api_error",
+                                    "type": err_type,
                                     "message": msg,
                                 },
                             })
@@ -4084,5 +4104,87 @@ mod agent_v3_tool_call_tests {
             args["query"], "full",
             "同键冲突由 raw 覆盖，不得拼接为 parfull"
         );
+    }
+
+    /// P2-1：流式中途（已输出部分内容后）命中 4026 上下文超限时，OpenAI /
+    /// OpenAiText / Anthropic 三条内联错误分支统一按 invalid_request_error /
+    /// context_length_exceeded 格式化；非上下文错误保持 api_error + 原数字码不变
+    #[test]
+    fn t14_inline_context_length_error_frame_format() {
+        let ctx_sse = concat!(
+            "event: output\n",
+            "data: {\"response\":\"partial\"}\n",
+            "\n",
+            "event: error\n",
+            "data: {\"code\":4026,\"message\":\"We're sorry, your context length has exceeded the maximum limit.\"}\n",
+            "\n",
+        );
+        let non_ctx_sse = concat!(
+            "event: output\n",
+            "data: {\"response\":\"partial\"}\n",
+            "\n",
+            "event: error\n",
+            "data: {\"code\":5003,\"message\":\"upstream boom\"}\n",
+            "\n",
+        );
+
+        // 1. OpenAI chat completions
+        let (joined, err, sent) = convert_all(ctx_sse);
+        assert!(sent);
+        assert_eq!(err.as_ref().map(|(c, _)| *c), Some(4026));
+        let err_frame = joined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAI 流中途 4026 应产出内联 error 帧");
+        assert_eq!(err_frame["error"]["type"], "invalid_request_error");
+        assert_eq!(err_frame["error"]["code"], "context_length_exceeded");
+
+        let (joined_other, err_other, sent_other) = convert_all(non_ctx_sse);
+        assert!(sent_other);
+        assert_eq!(err_other.as_ref().map(|(c, _)| *c), Some(5003));
+        let other_frame = joined_other
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAI 流中途非上下文错误应产出内联 error 帧");
+        assert_eq!(other_frame["error"]["type"], "api_error");
+        assert_eq!(other_frame["error"]["code"], 5003);
+
+        // 2. OpenAI legacy text completions
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let owned: Vec<String> = ctx_sse.lines().map(|l| l.to_string()).collect();
+        let src = InterruptibleLines::from_iterator(Box::new(owned.into_iter()));
+        let (err_txt, sent_txt, _) = stream_convert_text_lines(src, tx, "cmpl-t", "m");
+        assert!(sent_txt);
+        assert_eq!(err_txt.as_ref().map(|(c, _)| *c), Some(4026));
+        let txt_joined = collect_rx(rx).join("\n");
+        let txt_frame = txt_joined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAiText 流中途 4026 应产出内联 error 帧");
+        assert_eq!(txt_frame["error"]["type"], "invalid_request_error");
+        assert_eq!(txt_frame["error"]["code"], "context_length_exceeded");
+
+        // 3. Anthropic messages
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let owned: Vec<String> = ctx_sse.lines().map(|l| l.to_string()).collect();
+        let src = InterruptibleLines::from_iterator(Box::new(owned.into_iter()));
+        let (err_anth, sent_anth, _) =
+            stream_convert_anthropic_lines(src, tx, "msg_t", "m", None);
+        assert!(sent_anth);
+        assert_eq!(err_anth.as_ref().map(|(c, _)| *c), Some(4026));
+        let anth_joined = collect_rx(rx).join("\n");
+        let anth_frame = anth_joined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v["type"] == "error")
+            .expect("Anthropic 流中途 4026 应产出内联 error 帧");
+        assert_eq!(anth_frame["error"]["type"], "invalid_request_error");
     }
 }
