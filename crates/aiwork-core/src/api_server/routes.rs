@@ -135,6 +135,10 @@ impl Drop for DoneSignal {
 enum AggregateFail {
     NoHealthy(String),
     Upstream(u16, String),
+    /// T6a：上下文长度超限（如 Trae SSE code=4026 / HTTP 400 context_length），
+    /// 须返回 HTTP 400 + OpenAI `context_length_exceeded` / Anthropic `invalid_request_error`，
+    /// 绝不冷却账号或落入 503 `no_healthy_account`
+    ContextLength(String),
     /// F-81 跨池移交已成功（仅 Sse 出口）：剩余流生命周期已移交接收池，
     /// 调用方无需任何收尾（错误帧/HTTP 错误均不再发）
     Transferred,
@@ -2999,6 +3003,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 break; // 退出重试循环 → 换号
                             }
                             let kind = classify_solo_error(code, &msg);
+                            let is_ctx_len = super::is_context_length_error(code, &msg);
                             if kind != ErrKind::None {
                                 state.pool.note_error(&win_uid, kind);
                                 *safe_lock(&state.last_error) =
@@ -3007,6 +3012,14 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 if kind.unbinds_sticky() {
                                     state.trae_sticky.unbind_uid(&win_uid);
                                 }
+                            } else if is_ctx_len {
+                                // T6a：上下文超限不冷却不换号，但保留 last_error 便于 /status 诊断
+                                *safe_lock(&state.last_error) = Some(format!(
+                                    "uid={} code={} msg={}",
+                                    win_uid,
+                                    code,
+                                    safe_slice(&msg, 300)
+                                ));
                             }
                             // issue #67：流未开始（零内容流出）的账号级错误 → 换号重试
                             // （对齐空完成分支：错误帧未下发，重试流可在同一连接续传；
@@ -3024,8 +3037,25 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 break; // 退出重试循环 → 换号
                             }
                             if !sent_any {
-                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）
-                                send_stream_error(&tx, proto, code, &msg);
+                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）；
+                                // T6a：上下文超限（4026 等）下发结构化 context_length_exceeded
+                                if is_ctx_len {
+                                    let err_msg = format!(
+                                        "upstream code={} msg={}",
+                                        code,
+                                        safe_slice(&msg, 300)
+                                    );
+                                    send_stream_error_typed(
+                                        &tx,
+                                        proto,
+                                        &model,
+                                        "invalid_request_error",
+                                        json!("context_length_exceeded"),
+                                        &err_msg,
+                                    );
+                                } else {
+                                    send_stream_error(&tx, proto, code, &msg);
+                                }
                             }
                             state.logger.log_request_ttfb(
                                 "trae", "POST", proto.log_path(), &model, stream,
@@ -3244,7 +3274,18 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
                                     state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&msg));
                                 }
-                                send_stream_error(&tx, proto, status as i64, &msg);
+                                if status == 400 && super::is_context_length_body(&resp_body) {
+                                    send_stream_error_typed(
+                                        &tx,
+                                        proto,
+                                        &model,
+                                        "invalid_request_error",
+                                        json!("context_length_exceeded"),
+                                        &msg,
+                                    );
+                                } else {
+                                    send_stream_error(&tx, proto, status as i64, &msg);
+                                }
                                 return;
                             }
                         }
@@ -3552,6 +3593,7 @@ async fn aggregate_chat(
                 _ => openai_error(sc, "upstream_error", &msg),
             }
         }
+        Err(AggregateFail::ContextLength(msg)) => context_length_http_response(proto, &msg),
         Err(AggregateFail::Upstream(status, msg)) => {
             // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
             //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
@@ -3955,25 +3997,35 @@ async fn run_trae_aggregate_inner(
                                     state.logger.log_debug(&picked.uid, &converted, None, 200, Some(&msg));
                                 }
                                 if kind == ErrKind::None {
-                                    // issue #38-2/T5：请求级错误（4001 param invalid /
-                                    // model config mismatch）与账号无关——换任何账号都会
-                                    // 复现同类错误，轮换只会打满整池后报 503（issue 实测
-                                    // 双账号被连打）。终止轮换，按 400 透传上游错误
-                                    //（不记 note_error，账号健康度不受影响）
+                                    // issue #38-2/T5 & T6a：请求级错误（4001 param invalid /
+                                    // model config mismatch / 4026 context length exceeded）
+                                    // 与账号无关——换任何账号都会复现同类错误，轮换只会打满整池
+                                    // 后报 503。终止轮换，按 400 透传上游错误（不记 note_error，
+                                    // 账号健康度不受影响）。
                                     // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧
                                     // 收尾防静默断流（口径同 wb_route Sse Fatal）
+                                    let fatal_msg = format!(
+                                        "upstream code={} msg={}",
+                                        code,
+                                        safe_slice(&msg, 300)
+                                    );
+                                    if super::is_context_length_error(code, &msg) {
+                                        if let TraeAggregateSink::Sse { tx } = &sink {
+                                            send_stream_error_typed(
+                                                &tx,
+                                                proto,
+                                                &model,
+                                                "invalid_request_error",
+                                                json!("context_length_exceeded"),
+                                                &fatal_msg,
+                                            );
+                                        }
+                                        return Err(AggregateFail::ContextLength(fatal_msg));
+                                    }
                                     if let TraeAggregateSink::Sse { tx } = &sink {
-                                        let fatal_msg = format!(
-                                            "upstream code={} msg={}",
-                                            code,
-                                            safe_slice(&msg, 300)
-                                        );
                                         send_trae_pseudo_error_frame(&tx, proto, 400, &fatal_msg);
                                     }
-                                    return Err(AggregateFail::Upstream(
-                                        400,
-                                        format!("upstream code={} msg={}", code, safe_slice(&msg, 300)),
-                                    ));
+                                    return Err(AggregateFail::Upstream(400, fatal_msg));
                                 }
                                 break; // 账号级错误：冷却换号
                             }
@@ -4162,6 +4214,19 @@ async fn run_trae_aggregate_inner(
                                 }
                                 // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧收尾
                                 // 防静默断流（口径同 wb_route Sse Fatal）
+                                if status == 400 && super::is_context_length_body(&resp_body) {
+                                    if let TraeAggregateSink::Sse { tx } = &sink {
+                                        send_stream_error_typed(
+                                            &tx,
+                                            proto,
+                                            &model,
+                                            "invalid_request_error",
+                                            json!("context_length_exceeded"),
+                                            &msg,
+                                        );
+                                    }
+                                    return Err(AggregateFail::ContextLength(msg));
+                                }
                                 if let TraeAggregateSink::Sse { tx } = &sink {
                                     send_trae_pseudo_error_frame(&tx, proto, i64::from(status), &msg);
                                 }
@@ -5169,13 +5234,18 @@ pub(crate) fn stream_msg_or_fallback(msg: &str, code: i64) -> Cow<'_, str> {
     ))
 }
 
-/// OpenAI 错误响应格式（wb_route 复用）
-pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Response {
+/// OpenAI 错误响应格式（指定 error.type，供 context_length_exceeded 等请求级错误复用）
+pub(crate) fn openai_error_typed(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    msg: &str,
+) -> Response {
     let msg = msg_or_fallback(msg, status.as_u16());
     let body = json!({
         "error": {
             "message": msg,
-            "type": "api_error",
+            "type": err_type,
             "code": code,
         }
     });
@@ -5189,6 +5259,28 @@ pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Respons
                 .body(Body::from("{\"error\":{\"message\":\"internal error\"}}"))
                 .unwrap()
         })
+}
+
+/// OpenAI 错误响应格式（wb_route 复用）
+pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Response {
+    openai_error_typed(status, "api_error", code, msg)
+}
+
+/// T6a：上下文长度超限非流式 HTTP 400 统一构造——OpenAI/Responses 家族返回
+/// `code="context_length_exceeded", type="invalid_request_error"`，Anthropic 返回
+/// `error.type="invalid_request_error"`
+fn context_length_http_response(proto: Protocol, msg: &str) -> Response {
+    match proto {
+        Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => openai_error_typed(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "context_length_exceeded",
+            msg,
+        ),
+        Protocol::Anthropic => {
+            anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+    }
 }
 
 /// Anthropic 错误响应格式：{"type":"error","error":{"type","message"}}（wb_route 复用）
@@ -5213,16 +5305,15 @@ pub(crate) fn anthropic_error(status: StatusCode, err_type: &str, msg: &str) -> 
         })
 }
 
-/// 流式错误统一下发：sse 层在流未开始时不透传错误（留待重试决策），
-/// 由此处按客户端协议格式化错误事件并收尾
-/// 统一流式错误帧下发核心（审查 #2 收敛：wb_route::send_stream_error_wb 与
-/// qoder_route::send_stream_error(_named) 均委托此实现，三池形态一致）
-pub(crate) fn send_stream_error_full(
+/// 统一流式错误帧下发核心（可指定 `error.type`，供 `invalid_request_error` 等
+/// 请求级错误与默认 `api_error` 共享三协议收尾逻辑）
+pub(crate) fn send_stream_error_typed(
     tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
     proto: Protocol,
     model: &str,
-    // 数字 HTTP 状态码（400/上游 status）或字符串业务码（no_healthy_account，
-    // 耗尽出口客户端兼容口径）——OpenAI 臂按原值透传不变形
+    err_type: &str,
+    // 数字 HTTP 状态码（400/上游 status）或字符串业务码（no_healthy_account /
+    // context_length_exceeded）——OpenAI 臂按原值透传不变形
     code: serde_json::Value,
     msg: &str,
 ) {
@@ -5231,7 +5322,7 @@ pub(crate) fn send_stream_error_full(
     let msg = stream_msg_or_fallback(msg, code.as_i64().unwrap_or(0));
     match proto {
         Protocol::Anthropic => {
-            let err = json!({"type":"error","error":{"type":"api_error","message":msg}});
+            let err = json!({"type":"error","error":{"type":err_type,"message":msg}});
             let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
                 "event: error\ndata: {}\n\n",
                 err
@@ -5274,11 +5365,25 @@ pub(crate) fn send_stream_error_full(
         _ => {
             // usage 门注释（审查 #2 同族）：本错误帧刻意不带 usage——错误帧的
             // usage 不是记账信号；计费链路只在流成功收口时聚合入账
-            let body = json!({"error": { "message": msg, "type": "api_error", "code": code }});
+            let body = json!({"error": { "message": msg, "type": err_type, "code": code }});
             let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {}\n\n", body))));
             let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
         }
     }
+}
+
+/// 流式错误统一下发：sse 层在流未开始时不透传错误（留待重试决策），
+/// 由此处按客户端协议格式化错误事件并收尾
+/// 统一流式错误帧下发核心（审查 #2 收敛：wb_route::send_stream_error_wb 与
+/// qoder_route::send_stream_error(_named) 均委托此实现，三池形态一致）
+pub(crate) fn send_stream_error_full(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    proto: Protocol,
+    model: &str,
+    code: serde_json::Value,
+    msg: &str,
+) {
+    send_stream_error_typed(tx, proto, model, "api_error", code, msg);
 }
 
 /// 流式错误帧下发（数字 code 便捷入口； Responses/Anthropic 收口加固统一在
@@ -6051,6 +6156,102 @@ mod tests {
             "收口应仅含 message_stop（严格 SDK 兼容）：{f2}"
         );
         assert!(rx2.try_recv().is_err(), "Anthropic 臂应恰好两包");
+    }
+
+    /// T6a：上下文超限（4026）非流式 HTTP 400 响应格式校验（OpenAI / Anthropic）
+    #[tokio::test]
+    async fn context_length_exceeded_http_400_formats() {
+        let orig = "upstream code=4026 msg=We're sorry, your context length has exceeded the maximum limit.";
+
+        // 1. 非流式 OpenAI：HTTP 400 + code=context_length_exceeded + type=invalid_request_error
+        let resp = context_length_http_response(Protocol::OpenAi, orig);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["message"].as_str().unwrap().contains("4026"));
+        assert!(v["error"]["message"].as_str().unwrap().contains("context length"));
+
+        // 2. 非流式 Anthropic：HTTP 400 + error.type=invalid_request_error
+        let resp_a = context_length_http_response(Protocol::Anthropic, orig);
+        assert_eq!(resp_a.status(), StatusCode::BAD_REQUEST);
+        let bytes_a = axum::body::to_bytes(resp_a.into_body(), usize::MAX).await.unwrap();
+        let va: serde_json::Value = serde_json::from_slice(&bytes_a).unwrap();
+        assert_eq!(va["type"], "error");
+        assert_eq!(va["error"]["type"], "invalid_request_error");
+        assert!(va["error"]["message"].as_str().unwrap().contains("context length"));
+    }
+
+    /// T6a：上下文超限（4026）流式 SSE error 帧结构校验
+    /// （OpenAI / Anthropic / Responses 三协议，不伪装成功也不落 503 no_healthy_account）
+    #[test]
+    fn context_length_exceeded_sse_error_formats() {
+        let orig = "upstream code=4026 msg=We're sorry, your context length has exceeded the maximum limit.";
+
+        // 1. 流式 OpenAI：SSE error 帧携带 context_length_exceeded + invalid_request_error，随后 [DONE]
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_stream_error_typed(
+            &tx,
+            Protocol::OpenAi,
+            "kimi-k3.2-flash",
+            "invalid_request_error",
+            json!("context_length_exceeded"),
+            orig,
+        );
+        drop(tx);
+        let frame1 = String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()).to_string();
+        let payload = frame1
+            .strip_prefix("data: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .expect("OpenAI SSE 应为 data: JSON 帧");
+        let vj: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(vj["error"]["code"], "context_length_exceeded");
+        assert_eq!(vj["error"]["type"], "invalid_request_error");
+        assert!(vj["error"]["message"].as_str().unwrap().contains("context length"));
+        let frame2 = String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()).to_string();
+        assert_eq!(frame2, "data: [DONE]\n\n");
+
+        // 2. 流式 Anthropic：event:error (invalid_request_error) + event:message_stop
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_stream_error_typed(
+            &tx_a,
+            Protocol::Anthropic,
+            "kimi-k3.2-flash",
+            "invalid_request_error",
+            json!("context_length_exceeded"),
+            orig,
+        );
+        drop(tx_a);
+        let af1 = String::from_utf8_lossy(&rx_a.try_recv().unwrap().unwrap()).to_string();
+        let ap = af1
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let av: serde_json::Value = serde_json::from_str(ap).unwrap();
+        assert_eq!(av["error"]["type"], "invalid_request_error");
+        let af2 = String::from_utf8_lossy(&rx_a.try_recv().unwrap().unwrap()).to_string();
+        assert!(af2.contains("event: message_stop"));
+
+        // 3. 流式 Responses：event: response.failed + error.code=context_length_exceeded
+        let (tx_r, mut rx_r) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_stream_error_typed(
+            &tx_r,
+            Protocol::Responses,
+            "kimi-k3.2-flash",
+            "invalid_request_error",
+            json!("context_length_exceeded"),
+            orig,
+        );
+        drop(tx_r);
+        let rf = String::from_utf8_lossy(&rx_r.try_recv().unwrap().unwrap()).to_string();
+        let rp = rf
+            .strip_prefix("event: response.failed\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let rv: serde_json::Value = serde_json::from_str(rp).unwrap();
+        assert_eq!(rv["response"]["error"]["code"], "context_length_exceeded");
+        assert_eq!(rv["response"]["model"], "kimi-k3.2-flash");
     }
 
     /// 审查 C1 + issue #90 修复③a：池前缀模型按裸名准入（与 /v1/models 别名
