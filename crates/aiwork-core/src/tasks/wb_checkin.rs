@@ -1554,6 +1554,14 @@ pub fn run_growth_round(state: &AppState, flags: &GrowthOpts, uids: &[String], e
 
 // ── token 每周兜底续期（F-09，schtasks / --task-run wb-renew）──────────────
 
+/// 判定账号在兜底续期（[`run_renew_only`]）中是否应跳过：
+/// 已标记 `needs_relogin` 的账号凭证已永久失效（refresh_token 被吊销/缺失），
+/// 继续调用 `ensure_fresh` 只会重复触发无效 refresh 请求并刷屏错误日志。
+/// 采用与同文件签到/成长轮一致的 [`py_truthy`] 真值口径。
+fn should_skip_renew(acct: &Value) -> bool {
+    py_truthy(acct.get("needs_relogin"))
+}
+
 /// 每周兜底：对全部账号执行惰性刷新（lazy_hours 传 0 = 每天无条件刷新全部，F-55）。
 /// 返回末行 JSON 摘要（零 token 输出）。
 pub fn run_renew_only(state: &AppState, lazy_hours: i64) -> Value {
@@ -1568,6 +1576,17 @@ pub fn run_renew_only(state: &AppState, lazy_hours: i64) -> Value {
     for acct in &accounts {
         let aid = s_of(acct.get("id"));
         if aid.is_empty() {
+            continue;
+        }
+        // 跳过已标 needs_relogin 的死号（对齐上方成长轮/签到轮跳过先例，防每轮
+        // 兜底续期重复发无效 refresh 请求刷屏）；item 保持 {user_id, refreshed, note}
+        // 同构字段，与外层汇总 JSON 消费契约完全兼容
+        if should_skip_renew(acct) {
+            items.push(json!({
+                "user_id": aid,
+                "refreshed": false,
+                "note": "skipped_needs_relogin",
+            }));
             continue;
         }
         let (creds, refreshed, note) = wb_common::ensure_fresh(state, &agent, acct, lazy_hours);
@@ -1834,5 +1853,19 @@ mod wb_checkin_tests {
         assert_eq!(backfill_diff(None, Some(15.0), None, Some(103.0)), None);
         // 差值四舍五入两位
         assert_eq!(backfill_diff(None, None, Some(0.1), Some(0.14)), Some(0.04));
+    }
+
+    #[test]
+    fn should_skip_renew_respects_needs_relogin_truthiness() {
+        // 布尔 true 及 py_truthy 真值形态 → 跳过
+        assert!(should_skip_renew(&json!({"id": "a1", "needs_relogin": true})));
+        assert!(should_skip_renew(&json!({"id": "a2", "needs_relogin": 1})));
+        assert!(should_skip_renew(&json!({"id": "a3", "needs_relogin": "true"})));
+        // false / 0 / "" / null / 缺失 → 不跳过
+        assert!(!should_skip_renew(&json!({"id": "b1", "needs_relogin": false})));
+        assert!(!should_skip_renew(&json!({"id": "b2", "needs_relogin": 0})));
+        assert!(!should_skip_renew(&json!({"id": "b3", "needs_relogin": ""})));
+        assert!(!should_skip_renew(&json!({"id": "b4", "needs_relogin": null})));
+        assert!(!should_skip_renew(&json!({"id": "b5"})));
     }
 }

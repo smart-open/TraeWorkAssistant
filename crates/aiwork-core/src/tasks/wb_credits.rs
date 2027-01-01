@@ -938,8 +938,36 @@ fn finalize_packages(pkgs: &mut [Value], now: i64) {
     }
 }
 
+/// JSON 真值语义（对齐 `wb_checkin::py_truthy`：0 / "" / null / false → false，其余 true），
+/// 用于识别池文档中已标记 `needs_relogin` 的失效账号。
+fn is_needs_relogin(acct: &Value) -> bool {
+    match acct.get("needs_relogin") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map_or(true, |f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(_)) => true,
+    }
+}
+
+/// 判定账号在积分批量拉取中是否应跳过网络请求与 401 refresh 自愈：
+/// - 批量自动/全池拉取（`is_single_account == false`）：对 `needs_relogin` 为真的账号直接跳过，
+///   避免每轮后台刷新重复触发 `refresh_token_once_locked` 并刷屏 `refresh token revoked`；
+/// - 用户手动单账号查询（`is_single_account == true`，即 `user_id.is_some()`）：不受此限制。
+fn should_skip_batch_credits(acct: &Value, is_single_account: bool) -> bool {
+    !is_single_account && is_needs_relogin(acct)
+}
+
 /// 单账号取数 → 输出行（字段契约与 python fetch_account 一致）。
-fn fetch_account(state: &AppState, agent: &ureq::Agent, acct: &Value) -> Value {
+/// `is_single_account == false`（批量拉取）时，对已标记 `needs_relogin` 的账号直接返回
+/// `auth_dead` 占位行，不发起云端查询或 401 refresh 自愈。
+fn fetch_account(
+    state: &AppState,
+    agent: &ureq::Agent,
+    acct: &Value,
+    is_single_account: bool,
+) -> Value {
     let aid = acct.get("id").and_then(Value::as_str).unwrap_or("").to_string();
     let uid = acct.get("uid").and_then(Value::as_str).unwrap_or("");
     // python: nickname or uid[:8] or id
@@ -951,6 +979,14 @@ fn fetch_account(state: &AppState, agent: &ureq::Agent, acct: &Value) -> Value {
     } else {
         aid.clone()
     };
+
+    if should_skip_batch_credits(acct, is_single_account) {
+        return json!({
+            "user_id": aid, "name": name, "ok": false,
+            "message": "需重新登录，已跳过后台刷新", "balance": Value::Null,
+            "packages": [], "source": "auth_dead",
+        });
+    }
 
     let creds = wb_common::effective_creds(state, &aid, uid);
     if creds.access_token.is_empty() {
@@ -1109,13 +1145,15 @@ where
 
 /// 全池取数（并发 ≤ MAX_FETCH_WORKERS），结果按账号原序返回；线程异常的账号占位为失败行，
 /// 不让后续账号结果错位（对齐原有「单账号失败不拖垮整轮」语义）。
+/// `is_single_account` 透传至 [`fetch_account`]：批量拉取时跳过 `needs_relogin` 账号的无效刷新。
 fn fetch_accounts_parallel(
     state: &AppState,
     agent: &ureq::Agent,
     accounts: &[Value],
+    is_single_account: bool,
 ) -> (Vec<Value>, Vec<u128>) {
     let (slots, durations) = parallel_ordered(accounts, MAX_FETCH_WORKERS, |acct| {
-        fetch_account(state, agent, acct)
+        fetch_account(state, agent, acct, is_single_account)
     });
     let rows = slots
         .into_iter()
@@ -1175,13 +1213,25 @@ pub fn fetch_credits(state: &AppState, user_id: Option<&str>, fresh: bool) -> Re
         accounts.retain(|a| a.get("id").and_then(Value::as_str) == Some(uid));
     }
 
+    let is_single_account = user_id.is_some();
+    let skipped_relogin = accounts
+        .iter()
+        .filter(|a| should_skip_batch_credits(a, is_single_account))
+        .count();
+
     let t_all = std::time::Instant::now();
-    let (results, durations) = fetch_accounts_parallel(state, &agent, &accounts);
+    let (results, durations) =
+        fetch_accounts_parallel(state, &agent, &accounts, is_single_account);
     if !accounts.is_empty() {
+        let skip_note = if skipped_relogin > 0 {
+            format!("；跳过 needs_relogin {} 个", skipped_relogin)
+        } else {
+            String::new()
+        };
         fs_utils::app_log(
             &state.data_dir,
             &format!(
-                "[wb-credits] 取数 {} 账号 共 {}ms（并发 {} 路；逐账号 {}ms）",
+                "[wb-credits] 取数 {} 账号 共 {}ms（并发 {} 路；逐账号 {}ms{}）",
                 accounts.len(),
                 t_all.elapsed().as_millis(),
                 accounts.len().min(MAX_FETCH_WORKERS),
@@ -1190,6 +1240,7 @@ pub fn fetch_credits(state: &AppState, user_id: Option<&str>, fresh: bool) -> Re
                     .map(|d| d.to_string())
                     .collect::<Vec<_>>()
                     .join("/"),
+                skip_note,
             ),
         );
     }
@@ -1862,5 +1913,49 @@ mod wb_credits_tests {
         );
         assert!(stale_reply(&st, None).is_none());
         let _ = std::fs::remove_dir_all(&st.data_dir);
+    }
+
+    #[test]
+    fn should_skip_batch_credits_respects_needs_relogin_and_single_account_override() {
+        // 批量拉取（is_single_account=false）：needs_relogin 真值均跳过
+        assert!(should_skip_batch_credits(
+            &json!({"id": "a1", "needs_relogin": true}),
+            false
+        ));
+        assert!(should_skip_batch_credits(
+            &json!({"id": "a2", "needs_relogin": 1}),
+            false
+        ));
+        assert!(should_skip_batch_credits(
+            &json!({"id": "a3", "needs_relogin": "true"}),
+            false
+        ));
+        // 批量拉取：正常账号（false / 0 / "" / null / 缺失）不跳过
+        assert!(!should_skip_batch_credits(
+            &json!({"id": "b1", "needs_relogin": false}),
+            false
+        ));
+        assert!(!should_skip_batch_credits(
+            &json!({"id": "b2", "needs_relogin": 0}),
+            false
+        ));
+        assert!(!should_skip_batch_credits(
+            &json!({"id": "b3", "needs_relogin": ""}),
+            false
+        ));
+        assert!(!should_skip_batch_credits(
+            &json!({"id": "b4", "needs_relogin": null}),
+            false
+        ));
+        assert!(!should_skip_batch_credits(&json!({"id": "b5"}), false));
+        // 手动单账号查询（is_single_account=true）：即使 needs_relogin=true 也不跳过
+        assert!(!should_skip_batch_credits(
+            &json!({"id": "a1", "needs_relogin": true}),
+            true
+        ));
+        assert!(!should_skip_batch_credits(
+            &json!({"id": "a2", "needs_relogin": 1}),
+            true
+        ));
     }
 }
