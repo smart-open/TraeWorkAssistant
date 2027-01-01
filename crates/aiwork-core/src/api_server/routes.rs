@@ -349,9 +349,10 @@ fn inject_trae_outbound(
     model: &str,
 ) -> Vec<u8> {
     // Trae 页「长上下文」开关（context_window::trae_wants_max）与 `-max` 入口为「或」关系：
-    // 开关只能开启、不关闭显式 -max；同受 Max Mode 支持表门控
-    let inject_max = (max_mode_hint || ctx_max)
-        && efforts::trae_max_mode_supported(&unified_catalog::canonical_id(model));
+    // 开关只能开启、不关闭显式 -max；同受 Max Mode 动态门控（上游目录 context_length_max，
+    // 缺失时回退 TRAE_MAX_MODE_REF）
+    let inject_max =
+        (max_mode_hint || ctx_max) && efforts::trae_max_mode_supported_for(data_dir, model);
     let rewrite_model = requested_model != model;
     if wire.is_none() && !inject_max && !rewrite_model {
         return body_vec;
@@ -5793,8 +5794,14 @@ mod tests {
     /// 激活原样返回；非对象/非 JSON body 原样返回
     #[test]
     fn inject_trae_outbound_variants() {
-        // 测试桩：注入函数现需 data_dir 落可观测性日志（issue #38-5），指向临时目录
-        let dir = std::env::temp_dir();
+        // 测试桩：注入函数现需 data_dir 落可观测性日志（issue #38-5）并读目录缓存（T6b），
+        // 使用独立临时目录避免污染系统 temp_dir
+        let dir = std::env::temp_dir().join(format!(
+            "aiwork_inject_variants_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let inject = |body: Vec<u8>, wire: Option<String>, mm: bool, requested: &str, model: &str| {
             inject_trae_outbound(&dir, body, wire, mm, false, requested, model)
         };
@@ -5849,12 +5856,18 @@ mod tests {
         // 非 JSON body → 原样
         let raw = b"not-json".to_vec();
         assert_eq!(inject(raw.clone(), Some("high".into()), true, "glm-5.3", "glm-5.3"), raw);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 长上下文开关（ctx_max）→ Trae 出站：生效 / 未设置零变化 / 表外模型不炸
+    /// 长上下文开关（ctx_max）→ Trae 出站：生效 / 未设置零变化 / 表外模型不炸 + T6b 动态目录放行
     #[test]
     fn inject_trae_outbound_ctx_max() {
-        let dir = std::env::temp_dir();
+        let dir = std::env::temp_dir().join(format!(
+            "aiwork_inject_ctx_max_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let body = br#"{"model":"glm-5.3","messages":[]}"#.to_vec();
         // 开关开启：无 -max 后缀也注入 is_max_mode
         let out = inject_trae_outbound(&dir, body.clone(), None, false, true, "glm-5.3", "glm-5.3");
@@ -5878,6 +5891,63 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["is_max_mode"], true);
         assert_eq!(v["model"], "glm-5.3");
+
+        // T6b：写入动态目录（kimi-k3.2-flash 200k/1M；Doubao-Seed-2.1-Turbo 256k/256k）
+        crate::store::db(&dir)
+            .kv_set(
+                "api_models",
+                &json!([
+                    {"id": "kimi-k3.2-flash", "label": "Kimi-K3.2-Flash", "context_length": 200000, "context_length_max": 1000000},
+                    {"id": "Doubao-Seed-2.1-Turbo", "label": "Seed-2.1-Turbo", "context_length": 256000, "context_length_max": 256000}
+                ]),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&dir, "api_models");
+
+        // 新模型走 UI 开关 (ctx_max) 与 -max 后缀均可注入 is_max_mode:true
+        let k_body = br#"{"model":"kimi-k3.2-flash","messages":[]}"#.to_vec();
+        let out_k = inject_trae_outbound(
+            &dir,
+            k_body,
+            None,
+            false,
+            true,
+            "kimi-k3.2-flash",
+            "kimi-k3.2-flash",
+        );
+        let vk: serde_json::Value = serde_json::from_slice(&out_k).unwrap();
+        assert_eq!(vk["is_max_mode"], true);
+        assert_eq!(vk["model"], "kimi-k3.2-flash");
+
+        let k_sfx = br#"{"model":"kimi-k3.2-flash-max","messages":[]}"#.to_vec();
+        let out_ks = inject_trae_outbound(
+            &dir,
+            k_sfx,
+            None,
+            true,
+            false,
+            "kimi-k3.2-flash-max",
+            "kimi-k3.2-flash",
+        );
+        let vks: serde_json::Value = serde_json::from_slice(&out_ks).unwrap();
+        assert_eq!(vks["is_max_mode"], true);
+        assert_eq!(vks["model"], "kimi-k3.2-flash");
+
+        // Seed 256k==256k 仍不注入 is_max_mode
+        let seed_body = br#"{"model":"Doubao-Seed-2.1-Turbo","messages":[]}"#.to_vec();
+        assert_eq!(
+            inject_trae_outbound(
+                &dir,
+                seed_body.clone(),
+                None,
+                true,
+                true,
+                "Doubao-Seed-2.1-Turbo",
+                "Doubao-Seed-2.1-Turbo",
+            ),
+            seed_body
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ==================== 请求体上限与 413 文案（issue #21/#138/#181） ====================

@@ -119,13 +119,14 @@ pub fn trae_list(data_dir: &Path) -> BTreeSet<String> {
 }
 
 /// 开启/关闭单模型长上下文；返回生效后的状态。
-/// 开启要求模型在 Max Mode 支持表内（表外开启无法执行，整体拒绝不落库）；
+/// 开启要求模型受 Max Mode 动态门控支持（按上游同步目录 `context_length_max` 判定，
+/// 缺失时回退 `TRAE_MAX_MODE_REF`；不支持的模型整体拒绝不落库）；
 /// 关闭任何模型都允许（含已下架/表外/超长 ID 的残留条目）
 pub fn trae_set(data_dir: &Path, model: &str, enabled: bool) -> Result<bool, String> {
     let id = non_empty_id(model)?;
     if enabled {
         check_id_len(&id)?;
-        if !super::efforts::trae_max_mode_supported(&id) {
+        if !super::efforts::trae_max_mode_supported_for(data_dir, &id) {
             return Err(format!("模型 {id} 不支持长上下文"));
         }
     }
@@ -141,13 +142,14 @@ pub fn trae_set(data_dir: &Path, model: &str, enabled: bool) -> Result<bool, Str
     Ok(enabled)
 }
 
-/// Trae 出站入口（routes 层调用）：该模型是否开启了长上下文（且仍在支持表内）。
-/// 未开启 → false 且无任何副作用
+/// Trae 出站入口（routes 层调用）：该模型是否开启了长上下文（且仍受动态门控支持）。
+/// 先查 `trae_long_context` 集合（未开启直接短路，零额外目录查表），再校验目录支持态；
+/// 均走 config_cache 内存缓存，热路径无 SQLite 查询开销。
 pub fn trae_wants_max(data_dir: &Path, model: &str) -> bool {
     let id = canonical_id(model);
     !id.is_empty()
-        && super::efforts::trae_max_mode_supported(&id)
         && trae_list(data_dir).contains(&id)
+        && super::efforts::trae_max_mode_supported_for(data_dir, &id)
 }
 
 // ==================== Qoder：parameters.context_length ====================
@@ -456,6 +458,35 @@ mod tests {
         go_tx.send(()).unwrap();
         assert_eq!(reader.join().unwrap(), Some(128_000), "挂起的读返回其读到的旧表");
         assert_eq!(qoder_target(&dir, "glm-5.3"), Some(1_000_000), "set 返回后不得再读到旧值");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T6b：Trae 长上下文开关（trae_set / trae_wants_max）按同步目录 context_length_max
+    /// 动态放行新模型（kimi-k3.2-flash），同时拒绝非扩容 Seed 模型（256k==256k）
+    #[test]
+    fn trae_dynamic_catalog_max_mode_gating() {
+        let dir = tmp_dir("trae_dynamic_max");
+        crate::store::db(&dir)
+            .kv_set(
+                "api_models",
+                &serde_json::json!([
+                    {"id": "kimi-k3.2-flash", "label": "Kimi-K3.2-Flash", "context_length": 200000, "context_length_max": 1000000},
+                    {"id": "Doubao-Seed-2.1-Turbo", "label": "Seed-2.1-Turbo", "context_length": 256000, "context_length_max": 256000}
+                ]),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&dir, "api_models");
+
+        // 新模型 200k/1M 允许开启并生效
+        assert_eq!(trae_set(&dir, "kimi-k3.2-flash", true).unwrap(), true);
+        assert!(trae_wants_max(&dir, "kimi-k3.2-flash"));
+        assert!(trae_wants_max(&dir, "Kimi-K3.2-Flash"));
+        // Seed 模型 256k==256k 拒绝开启
+        assert!(trae_set(&dir, "Doubao-Seed-2.1-Turbo", true).is_err());
+        assert!(!trae_wants_max(&dir, "Doubao-Seed-2.1-Turbo"));
+        // 关闭后失效
+        assert_eq!(trae_set(&dir, "kimi-k3.2-flash", false).unwrap(), false);
+        assert!(!trae_wants_max(&dir, "kimi-k3.2-flash"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

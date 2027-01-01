@@ -334,8 +334,9 @@ pub struct UnifiedModel {
     pub rate: Option<f64>,
     /// 思考档位（双语义合并展示，§3.1 注：仅 Buddy 池作为请求参数下发）
     pub efforts: Vec<String>,
-    /// Max Mode 支持（Trae 池 1M 上下文，efforts::TRAE_MAX_MODE_REF 查表）：
-    /// 含 Trae 源的条目按表标记；Buddy/自定义单源条目恒 false（Max Mode 仅 Trae 管线注入）
+    /// Max Mode 支持（Trae 池长上下文，优先按上游目录 `context_length_max` 动态判定，
+    /// 缺失时回退 `efforts::TRAE_MAX_MODE_REF`）：含 Trae 源的条目按判定结果标记；
+    /// Buddy/自定义单源条目恒 false（Max Mode 仅 Trae 管线注入）
     pub max_mode: bool,
     pub context_length: Option<u64>,
     pub max_tokens: Option<u64>,
@@ -514,7 +515,7 @@ pub fn unified_models_ex(
                 region: None,
                 rate: t.rate,
                 efforts: t.efforts.clone(),
-                max_mode: super::efforts::trae_max_mode_supported(&canonical),
+                max_mode: super::efforts::trae_max_mode_supported_for_option(m, &canonical),
                 context_length: t.context_length,
                 max_tokens: t.max_tokens,
                 supports_image: t.supports_image,
@@ -1969,5 +1970,29 @@ mod tests {
         assert_eq!(vendor_of("openpangu-2.1-pro"), "华为盘古");
         assert_eq!(vendor_of("openpangu"), "华为盘古");
         assert_eq!(vendor_of("unknown-model-x"), "");
+    }
+
+    /// T6b：unified_models 的 max_mode 按上游同步目录 context_length_max 动态判定
+    /// （新模型 200k/1M 自动为 true，Seed 256k/256k 为 false，缺失 max 回退静态表）
+    #[test]
+    fn t24_unified_models_dynamic_max_mode_from_catalog() {
+        let f = fixture(&[], &[], None);
+        crate::store::db(&f.dir)
+            .kv_set(
+                "api_models",
+                &json!([
+                    {"id": "kimi-k3.2-flash", "label": "Kimi-K3.2-Flash", "context_length": 200000, "context_length_max": 1000000},
+                    {"id": "glm-5.3", "label": "GLM-5.3", "context_length": 200000, "context_length_max": 1000000},
+                    {"id": "Doubao-Seed-2.1-Turbo", "label": "Seed-2.1-Turbo", "context_length": 256000, "context_length_max": 256000},
+                    {"id": "minimax-m3", "label": "MiniMax-M3", "context_length": 200000}
+                ]),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "api_models");
+        let list = unified_models(&f.dir, true, false, false);
+        assert!(find(&list, "kimi-k3.2-flash").max_mode, "200k/1M 新模型应动态支持 Max");
+        assert!(find(&list, "glm-5.3").max_mode, "200k/1M 模型应支持 Max");
+        assert!(!find(&list, "Doubao-Seed-2.1-Turbo").max_mode, "256k==256k 不支持 Max");
+        assert!(find(&list, "minimax-m3").max_mode, "缺失 context_length_max 回退静态表");
     }
 }

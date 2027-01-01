@@ -900,10 +900,9 @@ pub fn resolve_target(
         } else if let Some(base) =
             wb_model_route::strip_max_suffix(model).filter(|base| in_trae(base))
         {
-            // 可观测性：基名在 Trae 列表但不在 Max Mode 支持表（efforts::
-            // TRAE_MAX_MODE_REF）→ 注入层将静默跳过 is_max_mode，落日志避免
-            // 「请求带 -max 却无 1M 行为」无从排查（零行为变更）
-            if !super::efforts::trae_max_mode_supported(&canonical_id(&base)) {
+            // 可观测性：基名在 Trae 列表但动态门控（context_length_max + TRAE_MAX_MODE_REF
+            // 回退）判定不支持 Max Mode → 注入层将静默跳过 is_max_mode，落日志便于排查
+            if !super::efforts::trae_max_mode_supported_in(&base, &trae_list) {
                 crate::fs_utils::app_log(
                     &state.data_dir,
                     &format!(
@@ -3694,6 +3693,33 @@ mod tests {
         assert_eq!(r.pool, TargetPool::Trae);
         assert_eq!(r.model, "ghost-model-max");
         assert!(!r.max_mode_hint);
+    }
+
+    /// T6b：静态表外的新模型（如 kimi-k3.2-flash，目录声明 200k/1M）带 -max 后缀
+    /// 正常剥离基名、置 max_mode_hint，且不触发 dispatch max-mode unsupported 日志
+    #[test]
+    fn t48b_dynamic_catalog_model_max_suffix_supported() {
+        let f = fixture(&["glm-5.3"], Some(&["hy4"]), Some(&policy_default()));
+        catalog_only(&f.dir, "hy4");
+        crate::store::db(&f.dir)
+            .kv_set(
+                "api_models",
+                &serde_json::json!([
+                    {"id": "kimi-k3.2-flash", "label": "Kimi-K3.2-Flash", "context_length": 200000, "context_length_max": 1000000}
+                ]),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "api_models");
+        f.seed_healthy(true);
+        let r = f.resolve("kimi-k3.2-flash-max").unwrap();
+        assert_eq!(r.pool, TargetPool::Trae);
+        assert_eq!(r.model, "kimi-k3.2-flash");
+        assert!(r.max_mode_hint);
+        assert!(r.effort_hint.is_none());
+        assert!(
+            !f.app_log_contains("dispatch max-mode unsupported"),
+            "动态目录已声明 200k/1M 支持 Max Mode，不应落 unsupported 日志"
+        );
     }
 
     // ---------- 智能调度（DispatchStrategy::Smart） ----------
