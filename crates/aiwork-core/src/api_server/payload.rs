@@ -367,6 +367,29 @@ pub fn prepare_llm_chat_body_with_images(
         }
     }
 
+    let mut user_input_val = json!({
+        "id": &input_id[..24],
+        "messages": input_messages,
+    });
+    // 大 prompt 双写去重：按真实 JSON 序列化字节数（含 \n / " 等转义膨胀）判定，
+    // 超出阈值时将 text 分片收为非空占位 "prompt"（空串触发上游 4001），
+    // 完整正文仍由 render_context.variables.user_input 承载；image 分片不动
+    let user_input_bytes = serde_json::to_vec(&user_input_val)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    if user_input_bytes > TRAE_USER_INPUT_DEDUPE_MAX_BYTES {
+        if let Some(msgs) = user_input_val
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+        {
+            for msg in msgs.iter_mut() {
+                if msg.get("type").and_then(Value::as_str) == Some("text") {
+                    msg["text_content"] = json!("prompt");
+                }
+            }
+        }
+    }
+
     // 深度思考档位透传（字段名与 agent-v3 同名，值 light/high/extra_high；
     // inject_trae_outbound 在 prepare 之前注入——上游未知字段容忍性未逐档验证，
     // 透传失败形态为请求级错误不冷却账号）
@@ -386,10 +409,7 @@ pub fn prepare_llm_chat_body_with_images(
         "access_type": 1,
         "device_id": device_id,
         "ide_version": super::trae_agent::AGENT_V3_VERSION,
-        "user_input": {
-            "id": &input_id[..24],
-            "messages": input_messages,
-        },
+        "user_input": user_input_val,
         "render_context": {
             // variables 为字符串化 JSON（非对象）：服务端模板从 variables.user_input
             // 取提示词——与 user_input.messages 同源（扁平化结果复用，防两处漂移）
@@ -414,6 +434,12 @@ pub fn prepare_llm_chat_body_with_images(
     pad_available_tool_list(&mut body);
     serde_json::to_vec(&body).unwrap_or_else(|_| src.to_vec())
 }
+
+/// Trae 上游对 `user_input` 对象有约 256 KiB（262,144 B）准入红线（超出即
+/// 403 4011 access_rejected [U002]）；取 200 KB 阈值给 JSON 转义留足余量，
+/// 小请求保持官方双写形态不变，大请求将正文收敛到
+/// `render_context.variables.user_input`（参考 PR #321 实证）
+const TRAE_USER_INPUT_DEDUPE_MAX_BYTES: usize = 200_000;
 
 // ==================== available_tool_list 占位槽补足（issue #314，2026-12-26） ====================
 
@@ -2523,5 +2549,101 @@ mod tests {
         });
         let out2 = sanitize_openai_body(&bare, &templates, 0, false);
         assert!(out2.get("tools").is_none());
+    }
+
+    #[test]
+    fn trae_small_prompt_keeps_dual_write() {
+        let prompt = "你好，请回复 OK";
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        let text_content = body["user_input"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap();
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let vars_user_input = vars["user_input"].as_str().unwrap();
+        assert_eq!(text_content, prompt);
+        assert_eq!(vars_user_input, prompt);
+    }
+
+    #[test]
+    fn trae_large_prompt_dedupes_text_content() {
+        let prompt = "a".repeat(250_000);
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(body["user_input"]["messages"][0]["text_content"], "prompt");
+        let input_id = body["user_input"]["id"].as_str().unwrap();
+        assert_eq!(input_id.len(), 24);
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let vars_user_input = vars["user_input"].as_str().unwrap();
+        assert_eq!(vars_user_input.len(), 250_000);
+        assert_eq!(vars_user_input, prompt);
+    }
+
+    #[test]
+    fn trae_escape_heavy_prompt_dedupes_by_serialized_size() {
+        // 原始长度 120,000 B（< 200,000），但 JSON 转义后 \n -> \\n、" -> \" 膨胀至 240,000+ B
+        let prompt = "\n\"".repeat(60_000);
+        assert!(prompt.len() < TRAE_USER_INPUT_DEDUPE_MAX_BYTES);
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": prompt}],
+        });
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], false, &[], 0, false,
+        ))
+        .unwrap();
+        assert_eq!(body["user_input"]["messages"][0]["text_content"], "prompt");
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        let vars_user_input = vars["user_input"].as_str().unwrap();
+        assert_eq!(vars_user_input.len(), prompt.len());
+        assert_eq!(vars_user_input, prompt);
+    }
+
+    #[test]
+    fn trae_large_prompt_dedupe_preserves_image_fragments() {
+        let url = "https://example.com/large-session.png";
+        let hash = super::super::trae_images::url_hash(url);
+        let prompt = "a".repeat(250_000);
+        let src = json!({
+            "model": "kimi-k3.2-flash",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": url}},
+            ]}],
+        });
+        let mut ids = std::collections::HashMap::new();
+        ids.insert(hash, "res_large_img".to_string());
+        let body: Value = serde_json::from_slice(&prepare_llm_chat_body_with_images(
+            serde_json::to_vec(&src).unwrap().as_slice(),
+            "kimi-k3.2-flash", "u", "d", "m", &[], &ids, false, &[], 0, false,
+        ))
+        .unwrap();
+        let msgs = body["user_input"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["type"], "text");
+        assert_eq!(msgs[0]["text_content"], "prompt");
+        assert_eq!(msgs[1]["type"], "image");
+        assert_eq!(msgs[1]["image_id"], "res_large_img");
+        let vars: Value =
+            serde_json::from_str(body["render_context"]["variables"].as_str().unwrap()).unwrap();
+        assert_eq!(vars["user_input"].as_str().unwrap(), prompt);
     }
 }
