@@ -898,14 +898,21 @@ impl ApiPool {
     }
 
     /// 从 WorkBuddy 账号同步池（T2.1/F-28）：WB 上游账号进同一调度引擎，
-    /// 携带区域/企业域信息供上游 headers 使用
+    /// 携带区域/企业域信息供上游 headers 使用。
+    ///
+    /// 全量重建语义（与 sync_from_qoder/sync_from_codearts 对齐）：`accounts` 必须是
+    /// 当前全量账号表快照（非增量 delta），不在本次快照/白名单内的旧条目一律移除；
+    /// 存活 uid 的均耗估算经 take/restore_estimates 续存，消失 uid 的在途计数清理
     pub fn sync_from_wb(&self, accounts: &[WbSyncAccount], enabled: &[String]) {
         let mut entries = safe_lock(&self.entries);
         let prev_estimates = take_estimates(&entries);
-        // 仅替换 WB 形态的条目：以 domain/global_region 任一非空/true 识别。
-        // 实际部署中 SOLO 与 WB 不同时入池（api 服务单实例二选一上游），
-        // 但这里保持防御性：不清空非 WB 条目。
-        entries.retain(|_, e| e.domain.is_empty() && !e.global_region);
+        // 僵尸账号根治（T3）：原 `retain(domain 空 && !global_region)` 意在「只替换
+        // WB 形态条目、保留非 WB 条目」，但 CN WB 账号恰为 domain=="" 且
+        // global_region==false，全部命中 retain 被永久保留——已删除/重登换 uid
+        // 的旧账号残留池内继续被调度，巡检指纹（运行池实际 uid 集）亦永不收敛。
+        // 生产调用点（runtime::apply_pool_snapshot）均为专用池（wb_pool /
+        // buddy_ai_pool）+ 全量快照，无同池混入其他来源条目的用法，改全量重建
+        entries.clear();
         let enabled_set: HashSet<&str> = enabled.iter().map(|s| s.as_str()).collect();
         for a in accounts {
             if !enabled_set.contains(a.uid.as_str()) || a.token.is_empty() {
@@ -4039,6 +4046,116 @@ mod tests {
             &["wb-x".to_string()],
         );
         assert!(pool2.pick_excluding_constrained(&HashSet::new(), None, None).is_none());
+    }
+
+    /// T3 夹具：CN WB 形态账号（domain 空 + global_region=false——旧 retain 实现
+    /// 恰好把这类条目永久保留的形态）
+    fn cn_wb(uid: &str, token: &str, needs_relogin: bool) -> WbSyncAccount {
+        WbSyncAccount {
+            uid: uid.into(),
+            name: format!("CN{uid}"),
+            token: token.into(),
+            domain: String::new(),
+            enterprise_id: String::new(),
+            global_region: false,
+            credits: Some(100.0),
+            credits_expire_at: None,
+            credits_fetched_at: None,
+            needs_relogin,
+            group_id: String::new(),
+        }
+    }
+
+    fn pool_uids(pool: &ApiPool) -> HashSet<String> {
+        safe_lock(&pool.entries).keys().cloned().collect()
+    }
+
+    /// T3 回归（僵尸账号根治）：sync_from_wb 全量重建——已从账号表移除的 CN WB
+    /// 账号（domain 空 + 非国际区）必须随下一次快照出池；存活账号均耗估算续存，
+    /// 消失账号在途计数清理
+    #[test]
+    fn sync_from_wb_rebuild_removes_stale_cn_accounts() {
+        let pool = ApiPool::new();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        pool.sync_from_wb(&[cn_wb("A", "tk", false), cn_wb("B", "tk", false)], &s(&["A", "B"]));
+        assert_eq!(pool_uids(&pool), ["A", "B"].iter().map(|x| x.to_string()).collect());
+        assert_eq!(pool.count(), 2);
+        // 运行期记账：A 已校准均耗，B 有在途请求
+        safe_lock(&pool.entries).get_mut("A").unwrap().cost_per_req = 2.5;
+        pool.inflight_handle("B")
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+
+        // B 被删除/重登换 uid 为 C：新快照 [A, C]
+        pool.sync_from_wb(&[cn_wb("A", "tk", false), cn_wb("C", "tk", false)], &s(&["A", "C"]));
+        assert_eq!(
+            pool_uids(&pool),
+            ["A", "C"].iter().map(|x| x.to_string()).collect(),
+            "旧账号 B 必须出池（不得因 domain 空/非国际区被 retain 残留）"
+        );
+        assert_eq!(pool.count(), 2);
+        {
+            let entries = safe_lock(&pool.entries);
+            assert_eq!(entries["A"].cost_per_req, 2.5, "存活账号均耗估算续存");
+            assert_eq!(entries["C"].cost_per_req, 0.0, "新账号均耗从零起算");
+        }
+        assert!(
+            !safe_lock(&pool.inflight).contains_key("B"),
+            "消失账号在途计数清理（F-77）"
+        );
+        // 取号不得再命中已出池的 B
+        let mut tried = HashSet::new();
+        while let Some(p) = pool.pick_excluding_constrained(&tried, None, None) {
+            assert_ne!(p.uid, "B", "僵尸账号不得继续被调度");
+            tried.insert(p.uid.clone());
+        }
+        assert_eq!(tried.len(), 2);
+
+        // 全量快照为空 → 池清空
+        pool.sync_from_wb(&[], &[]);
+        assert_eq!(pool.count(), 0);
+    }
+
+    /// T3 回归：sync_from_wb 入池门槛与 needs_relogin——不在 enabled 白名单、空
+    /// token 不入池；needs_relogin 条目入池但 disabled=true（不参与取号），随后
+    /// 从 accounts 移除即出池
+    #[test]
+    fn sync_from_wb_respects_enabled_and_needs_relogin() {
+        let pool = ApiPool::new();
+        let accounts = vec![
+            cn_wb("ok", "tk", false),
+            cn_wb("not_enabled", "tk", false),
+            cn_wb("empty_token", "", false),
+            cn_wb("relogin", "tk", true),
+        ];
+        let enabled: Vec<String> = ["ok", "empty_token", "relogin"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        pool.sync_from_wb(&accounts, &enabled);
+        assert_eq!(
+            pool_uids(&pool),
+            ["ok", "relogin"].iter().map(|x| x.to_string()).collect(),
+            "不在白名单 / 空 token 不入池"
+        );
+        {
+            let entries = safe_lock(&pool.entries);
+            assert!(!entries["ok"].disabled);
+            assert!(entries["relogin"].disabled, "needs_relogin → disabled=true");
+        }
+        // needs_relogin 条目不参与取号
+        let picked = pool.pick_excluding_constrained(&HashSet::new(), None, None).unwrap();
+        assert_eq!(picked.uid, "ok");
+        let mut tried = HashSet::new();
+        tried.insert("ok".to_string());
+        assert!(pool.pick_excluding_constrained(&tried, None, None).is_none());
+
+        // relogin 账号从账号表移除（白名单仍残留其 uid）→ 条目消失
+        pool.sync_from_wb(&accounts[..3], &enabled);
+        assert_eq!(
+            pool_uids(&pool),
+            ["ok"].iter().map(|x| x.to_string()).collect(),
+            "needs_relogin 条目随账号表移除出池"
+        );
     }
 
     #[test]

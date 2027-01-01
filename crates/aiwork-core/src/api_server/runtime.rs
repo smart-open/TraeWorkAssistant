@@ -298,7 +298,7 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     // 启动期（无现有池态可保留）：读失败跳过装配得空池（apply_pool_snapshot
     // 内部已落日志），配置面按 Default 装配——唯一存留降级口径，落库无损、
     // pool_size=0 诊断日志可观测，下次凭据变更/巡检重载自愈
-    let (pool_count, wb_uids_len, wb_accounts_total, buddy_ai_count, codearts_count) =
+    let (pool_count, wb_count, wb_accounts_total, buddy_ai_count, codearts_count) =
         apply_pool_snapshot(state, &pool, &wb_pool, &qoder_pool, &buddy_ai_pool, &codearts_pool)
             .unwrap_or((0, 0, 0, 0, 0));
 
@@ -317,12 +317,11 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     fs_utils::app_log(
         &state.data_dir,
         &format!(
-            "API服务启动-WB上游池: enabled={} accounts={} healthy={} strategy={} whitelist={} (total_accounts={})",
+            "API服务启动-WB上游池: enabled={} accounts={} healthy={} strategy={} (total_accounts={})",
             pool_file.wb_enabled,
-            wb_pool.count(),
+            wb_count,
             wb_healthy,
             wb_strategy.as_str(),
-            wb_uids_len,
             wb_accounts_total,
         ),
     );
@@ -904,7 +903,7 @@ pub(crate) fn merge_pool_expire_times(rc: &crate::models::RemainingCreditsFile) 
 
 /// 池装配公共逻辑（build_shared 构建 / 凭据变更热重载共用）：
 /// 读取 vault 账号 + 池配置 + 分组 + 冷却 + 积分 + 设备映射，全量重建五池内条目
-///（Trae/WB/Qoder/BuddyAI/CodeArts）。返回 (trae 池条目数, wb 白名单长度,
+///（Trae/WB/Qoder/BuddyAI/CodeArts）。返回 (trae 池条目数, wb 池条目数,
 /// wb 账号总数, buddy-ai 池条目数, codearts 池条目数) 供调用方记日志。
 pub fn apply_pool_snapshot(
     state: &AppState,
@@ -1128,9 +1127,11 @@ pub fn apply_pool_snapshot(
         pool_file.codearts_enabled_uids.clone()
     };
     codearts_pool.sync_from_codearts(&codearts_sync, &codearts_uids);
+    // T3 入池数日志失真修复：返回 wb_pool.count()（sync_from_wb 后真实池大小），
+    // 不再返回 wb_uids.len()（白名单含陈旧 uid 或空 token 账号时会高于实际入池数）
     Ok((
         pool.count(),
-        wb_uids.len(),
+        wb_pool.count(),
         wb_accounts.len(),
         buddy_ai_pool.count(),
         codearts_pool.count(),
@@ -1336,11 +1337,11 @@ pub fn reload_pools_after_change(state: &AppState) {
         &shared.buddy_ai_pool,
         &shared.codearts_pool,
     ) {
-        Ok((n, wb_uids, wb_total, buddy_ai, codearts)) => {
+        Ok((n, wb_n, wb_total, buddy_ai, codearts)) => {
             fs_utils::app_log(
                 &state.data_dir,
                 &format!(
-                    "凭据变更热重载: trae_pool={n} wb_uids={wb_uids} wb_accounts={wb_total} buddy_ai_pool={buddy_ai} codearts_pool={codearts}"
+                    "凭据变更热重载: trae_pool={n} wb_pool={wb_n} wb_accounts={wb_total} buddy_ai_pool={buddy_ai} codearts_pool={codearts}"
                 ),
             );
         }
@@ -1535,6 +1536,67 @@ mod tests {
         // 损坏行：checked 必须 Err（拒绝以默认值整键覆写）
         s.kv_set_raw("api_pool", "not-json").expect("写入损坏行");
         assert!(load_pool_file_checked(&dir).is_err(), "损坏行必须 Err 上抛");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T3 回归（入池数日志失真修复）：apply_pool_snapshot 第 2 返回值必须取
+    /// sync_from_wb 完成后的真实 wb_pool.count()，不得返回白名单长度 wb_uids.len()
+    #[test]
+    fn apply_pool_snapshot_returns_actual_wb_pool_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "twa_apply_snapshot_wb_count_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let s = store::db(&dir);
+        let mut pf = ApiPoolFile::default();
+        // 白名单塞入 2 个不存在的陈旧 uid（模拟账号已删除但白名单未清理）
+        pf.wb_enabled_uids = vec!["wb-stale-1".into(), "wb-stale-2".into()];
+        s.kv_set_raw("api_pool", &serde_json::to_string(&pf).unwrap())
+            .expect("写入 api_pool");
+
+        let state = AppState::with_data_dir(dir.clone());
+        let pool = ApiPool::new();
+        let wb_pool = ApiPool::new();
+        let qoder_pool = ApiPool::new();
+        let buddy_ai_pool = ApiPool::new();
+        let codearts_pool = ApiPool::new();
+
+        // 预先种入一条旧 CN 账号（domain 空、global_region=false），验证重建清空且返回真实 0
+        wb_pool.sync_from_wb(
+            &[WbSyncAccount {
+                uid: "wb-zombie".into(),
+                name: "Z".into(),
+                token: "tk".into(),
+                domain: String::new(),
+                enterprise_id: String::new(),
+                global_region: false,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            }],
+            &["wb-zombie".to_string()],
+        );
+        assert_eq!(wb_pool.count(), 1);
+
+        let (_, wb_n, wb_total, _, _) = apply_pool_snapshot(
+            &state,
+            &pool,
+            &wb_pool,
+            &qoder_pool,
+            &buddy_ai_pool,
+            &codearts_pool,
+        )
+        .expect("装配应成功");
+        assert_eq!(wb_pool.count(), 0, "旧 CN 僵尸账号须随全量重建出池");
+        assert_eq!(wb_n, 0, "返回值须等于真实 wb_pool.count()，不得返回白名单长度 2");
+        assert_eq!(wb_total, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

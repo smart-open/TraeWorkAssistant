@@ -2068,23 +2068,28 @@ mod tests {
             );
         }
 
-        /// 再塞一个健康 WB 池账号（t206 用：单账号冷却后仍需有候选）
+        /// 再塞一个健康 WB 池账号（t206 用：单账号冷却后仍需有候选）。
+        /// T3 夹具修正：sync_from_wb 为全量快照重建语义（僵尸账号根治），只传
+        /// 新 uid 会把 seed_healthy 的 b1 一并移除（旧 retain 实现下 domain="d"
+        /// 的 b1 同样会被移除，测试意图「双账号」此前即静默失效）——此处传入
+        /// 完整期望账号表 [b1, uid]
         fn seed_healthy_extra_wb(&self, uid: &str) {
+            let mk = |id: &str, name: &str| super::super::pool::WbSyncAccount {
+                uid: id.into(),
+                name: name.into(),
+                token: "tk".into(),
+                domain: "d".into(),
+                enterprise_id: String::new(),
+                global_region: false,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            };
             self.state.wb_pool.sync_from_wb(
-                &[super::super::pool::WbSyncAccount {
-                    uid: uid.into(),
-                    name: "acc2".into(),
-                    token: "tk".into(),
-                    domain: "d".into(),
-                    enterprise_id: String::new(),
-                    global_region: false,
-                    credits: Some(10.0),
-                    credits_expire_at: None,
-                    credits_fetched_at: None,
-                    needs_relogin: false,
-                    group_id: String::new(),
-                }],
-                &[uid.to_string()],
+                &[mk("b1", "acc"), mk(uid, "acc2")],
+                &["b1".to_string(), uid.to_string()],
             );
         }
 
@@ -3145,6 +3150,7 @@ mod tests {
         let f = fixture(&[], Some(&["kimi", "deepseek"]), None);
         f.seed_healthy(false); // buddy 池健康账号 b1
         f.seed_healthy_extra_wb("b2"); // 第二个健康账号（单账号冷却后仍有候选）
+        assert_eq!(f.state.wb_pool.count(), 2, "夹具须保证双账号同时在池（b1 + b2）");
         let view = super::super::wb_route::WbView::wb(f.state.clone());
         let mk_sources = |m: &str| ModelSources {
             buddy: Some((m.to_string(), None)),
