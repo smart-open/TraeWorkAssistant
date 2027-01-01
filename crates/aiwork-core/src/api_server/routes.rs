@@ -130,14 +130,58 @@ impl Drop for DoneSignal {
     }
 }
 
-/// 聚合路径失败（P1 修复1）：区分「无健康账号」（维持原 503/格式）与
-/// 「Fatal 上游错误透传」（携带上游状态码与错误体摘要）
+/// 聚合路径失败（P1 修复1）：区分「无健康账号」（维持原 503/格式）、
+/// 「Fatal 上游错误透传」（携带上游状态码与错误体摘要）以及 Trae 池级拒绝移交
 enum AggregateFail {
     NoHealthy(String),
     Upstream(u16, String),
     /// F-81 跨池移交已成功（仅 Sse 出口）：剩余流生命周期已移交接收池，
     /// 调用方无需任何收尾（错误帧/HTTP 错误均不再发）
     Transferred,
+    /// issue #327：Trae 池级策略拒绝（403 access_rejected [U002]，仅 Json 出口且
+    /// 存在可同步移交的 WB 族候选时产出）——把请求体、候选链与 `guard` 原样归还给
+    /// `aggregate_chat` 外层移交至接收池（本池不落终态用量，防双记账）
+    PoolReject {
+        status: u16,
+        msg: String,
+        body_vec: Vec<u8>,
+        fallback: Vec<super::dispatch::PoolCandidate>,
+        guard: InflightGuard,
+    },
+}
+
+/// Trae 池级策略拒绝判定（issue #277 / #327）：HTTP 403 + `access_rejected`
+/// 属上游端点/通道策略级拒绝，与单账号质量无关——不冷却账号、不熔断、不在 Trae
+/// 池内换号轮烧；优先尝试跨池移交到后续可用候选池，无目标时再按 Fatal 透传。
+/// **仅限 Trae 池路径调用**（不进入共享 `retry_plan`）
+fn is_trae_pool_level_reject(status: u16, body: &str) -> bool {
+    status == 403 && is_access_rejected_error(body)
+}
+
+/// Trae 池级拒绝（U002）流式/伪流式跨池移交预审（issue #327）：
+/// 仅当命中池级拒绝且候选链中存在 `continue_stream_on_next_pool` 支持承接的目标池
+/// （Buddy / BuddyAi / Qoder / CodeArts；跳过 Trae / Custom）时返回 true。
+fn should_transfer_trae_pool_reject(
+    status: u16,
+    body: &str,
+    fallback: &[super::dispatch::PoolCandidate],
+) -> bool {
+    is_trae_pool_level_reject(status, body)
+        && super::cross_pool::has_transferable_stream_target(fallback)
+}
+
+/// 非流式 JSON 跨池移交候选挑选（issue #327）：从 `fallback` 中按序挑选首个
+/// 具备现成同步 JSON 内核（`wb_route::wb_aggregate_core`）的 WB 族候选
+/// （Buddy / BuddyAi）及其后续链切片；跳过 Qoder / CodeArts / Trae / Custom。
+fn pick_json_handoff_wb_candidate(
+    fallback: &[super::dispatch::PoolCandidate],
+) -> Option<(&super::dispatch::PoolCandidate, &[super::dispatch::PoolCandidate])> {
+    for (i, cand) in fallback.iter().enumerate() {
+        if matches!(cand.pool, TargetPool::Buddy | TargetPool::BuddyAi) {
+            return Some((cand, &fallback[i + 1..]));
+        }
+    }
+    None
 }
 
 // ==================== Handlers ====================
@@ -1688,7 +1732,7 @@ pub async fn chat_completions(
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain)
                 } else {
-                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await
+                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain).await
                 }
             }
             TargetPool::Custom => {
@@ -2109,7 +2153,7 @@ pub async fn messages(
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain)
                 } else {
-                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await
+                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain).await
                 }
             }
             TargetPool::Custom => {
@@ -2264,7 +2308,7 @@ pub async fn completions(
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain)
                 } else {
-                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await
+                    aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain).await
                 }
             }
             TargetPool::Custom => {
@@ -2647,7 +2691,12 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
             }
         };
 
-        for _ in 0..MAX_ROTATE {
+        // issue #327：Trae 池级策略拒绝（403 access_rejected [U002]）标志——
+        // 命中时不冷却账号、不换号轮烧，保存 (status, resp_body, uid) 跳出取号循环，
+        // 优先尝试跨池移交，无目标/移交失败时再按原 Fatal 透传收尾
+        let mut pool_level_reject: Option<(u16, String, String)> = None;
+
+        'rotate: for _ in 0..MAX_ROTATE {
             // 客户端断连检测：通道关闭即终止轮换/重试，不再占用账号并发槽。
             // 审查 M5：断连也是请求终局，补记一行失败用量（未取号 → "none"，
             // 与下方轮换耗尽收尾同口径），防用量页 requests 缺口
@@ -3070,24 +3119,37 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             }
                         }
                         // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）；
-                        // issue #277 U002 前置判别：403 + access_rejected 属上游端点
-                        // 策略级拒绝（与账号质量无关）——Fatal 快速失败复用下方 Fatal
-                        // 分支（不冷却、透传），不进共享 retry_plan（池专属短语不进
-                        // 共享判定路径，2026-12-24 C 同款纪律）；其余 403 换号口径不变
-                        let action = if status == 403 && is_access_rejected_error(&resp_body) {
-                            // 审查修复（2026-12-24 二轮 M2）：改判 Fatal 后 SwitchKey
-                            // 分支的 last_error 记录不再触达，诊断入口（/status）需在
-                            // 此补写——报告者正是靠该字段发现该形态
+                        // issue #277 / #327 U002 前置判别：403 + access_rejected 属上游
+                        // 端点策略级拒绝（与账号质量无关）——不冷却、不换号，跳出取号循环
+                        // 优先尝试跨池移交（建流前 HTTP 403 尚未向 tx 发送任何上游数据帧，
+                        // 移交安全），不进共享 retry_plan（池专属短语不进共享判定路径，
+                        // 2026-12-24 C 同款纪律）；其余 403 换号口径不变
+                        if is_trae_pool_level_reject(status, &resp_body) {
+                            // 审查修复（2026-12-24 二轮 M2）：补写 last_error 供 /status 诊断
                             *safe_lock(&state.last_error) = Some(format!(
                                 "uid={} status={} body={}",
                                 picked.uid,
                                 status,
                                 safe_slice(&resp_body, 200)
                             ));
-                            RetryAction::Fatal
-                        } else {
-                            retry_plan(status, &resp_body, same_attempt, retry_after)
-                        };
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                let dbg_msg = format!(
+                                    "upstream {} error: {}",
+                                    status,
+                                    safe_slice(&resp_body, 300)
+                                );
+                                state.logger.log_debug(
+                                    &picked.uid,
+                                    &converted,
+                                    Some(resp_body.as_bytes()),
+                                    status,
+                                    Some(&dbg_msg),
+                                );
+                            }
+                            pool_level_reject = Some((status, resp_body, picked.uid.clone()));
+                            break 'rotate;
+                        }
+                        let action = retry_plan(status, &resp_body, same_attempt, retry_after);
                         match action {
                             RetryAction::RetrySame { delay_ms } => {
                                 // 同账号重试：不 note_error 不冷却
@@ -3191,6 +3253,46 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
             }
         }
 
+        // issue #327：Trae 池级拒绝（U002）收尾——与普通池耗尽 503 隔离，避免先记 503
+        // 日志/诊断或重复下发错误帧。
+        // 安全前提：流式 U002 为建流前 HTTP 403，此时尚未向 tx 发送任何上游数据帧，
+        // 优先尝试跨池移交；移交成功由接收池接管流与终态记账（本池不落 record_usage，
+        // 杜绝双记账）；无目标或移交失败再按原 Fatal 403 透传收尾（不冷却账号）
+        if let Some((status, resp_body, reject_uid)) = pool_level_reject {
+            let duration_ms = start_ts.elapsed().as_millis() as u64;
+            let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+            let can_transfer =
+                should_transfer_trae_pool_reject(status, &resp_body, &fallback) && !tx.is_closed();
+            let log_msg = if can_transfer {
+                format!("{msg}（Trae 池级拒绝，准备跨池移交）")
+            } else {
+                msg.clone()
+            };
+            // 请求行先于移交落盘（M-2 口径：移交成功同样留一条本池 403 尝试记录）；
+            // 终态 usage 后置到移交失败之后（A-1 口径：避免与接收池双记账）
+            state.logger.log_request(
+                "trae", "POST", proto.log_path(), &model, stream,
+                status, &reject_uid, duration_ms,
+                &key_name, &state.pool.name_of(&reject_uid),
+                Some(&log_msg),
+            );
+            if can_transfer {
+                let ok = super::cross_pool::continue_stream_on_next_pool(
+                    &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id,
+                    &tx, guard, &std::collections::HashSet::new(), start_ts,
+                );
+                if ok {
+                    return;
+                }
+            }
+            state.record_usage(
+                false, &model, &reject_uid, &key_id, false, stream,
+                duration_ms, 0, 0,
+            );
+            send_stream_error(&tx, proto, status as i64, &msg);
+            return;
+        }
+
         // 所有账号不可用（空完成/传输掐断主导 → 明示对应归因，否则维持原文案）
         let duration_ms = start_ts.elapsed().as_millis() as u64;
         let (healthy_total, _) = state.pool.selectable_stats_in(None, false);
@@ -3269,10 +3371,30 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
 
 // ==================== Non-streaming ====================
 
-async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard) -> Response {
+/// 非流式 JSON 聚合入口（Trae 池）：支持 U002 池级拒绝时经 `fallback` 移交至
+/// WB 族同步 JSON 内核（`wb_route::wb_aggregate_core`），避免短路直接报错
+#[allow(clippy::too_many_arguments)]
+async fn aggregate_chat(
+    state: Arc<ApiSharedState>,
+    body_vec: Vec<u8>,
+    model: String,
+    stream: bool,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    fallback: Vec<super::dispatch::PoolCandidate>,
+) -> Response {
+    // 保留轻量句柄供非流式 U002 跨池移交分支使用
+    let state_handoff = state.clone();
+    let key_id_handoff = key_id.clone();
     // P2 修复：聚合含分级重试（RetrySame 退避 std::thread::sleep 最长 60s×N），
     // 长阻塞占主池会饿死鉴权等短任务，迁入 stream_runtime 专用阻塞池
-    let result = run_trae_aggregate_inner(state, body_vec, model, stream, start_ts, proto, key_id, guard, Vec::new(), TraeAggregateSink::Json).await;
+    let result = run_trae_aggregate_inner(
+        state, body_vec, model, stream, start_ts, proto, key_id, guard, fallback,
+        TraeAggregateSink::Json,
+    )
+    .await;
 
     match result {
         Ok(resp) => Response::builder()
@@ -3290,13 +3412,146 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
             }
             Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", &msg),
         },
-        // 聚合路径恒空链，不可达；对齐 trait 完备性兜底为 503
+        // 仅 Sse 出口会产出 Transferred；Json 出口不可达，对齐完备性兜底为 503
         Err(AggregateFail::Transferred) => match proto {
             Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
                 openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", "cross-pool transfer state leak")
             }
             Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", "cross-pool transfer state leak"),
         },
+        Err(AggregateFail::PoolReject {
+            status,
+            msg,
+            body_vec,
+            fallback,
+            guard,
+        }) => {
+            // 安全前提（issue #327）：非流式 JSON 在返回 Response 前尚未向客户端发送任何
+            // 响应体，可安全移交至候选链中首个支持同步 JSON 内核（wb_aggregate_core）的
+            // WB 族池（Buddy / BuddyAi；Qoder / CodeArts 无现成同步 JSON 内核，跳过）。
+            // guard 经 PoolReject 原样 move 进 wb_aggregate_core（不 clone、无 unsafe；
+            // wb 取号时 bind_account 自动解绑 Trae 旧账号计数并绑定 WB 新账号计数，
+            // 失败时 Drop 兜底释放）。Trae 侧未调用 record_usage，终态记账统一由
+            // wb_aggregate_core 落一次（杜绝双记账）
+            if let Some((cand, _rest)) = pick_json_handoff_wb_candidate(&fallback) {
+                let buddy_ai = cand.pool == TargetPool::BuddyAi;
+                let wb_model = cand.model.clone();
+                let target_pool = cand.pool.as_str();
+                state_handoff.logger.log_sched_event(&format!(
+                    "cross_pool_retry: from=trae to={} model={}（U002 非流式跨池移交）",
+                    target_pool, wb_model,
+                ));
+                let wb_body = super::cross_pool::prepare_wb_body(&state_handoff, cand, &body_vec);
+                let wb_model_core = wb_model.clone();
+                let wb_res = super::stream_runtime()
+                    .spawn_blocking(move || {
+                        wb_route::wb_aggregate_core(
+                            state_handoff,
+                            buddy_ai,
+                            wb_body,
+                            wb_model_core,
+                            stream,
+                            start_ts,
+                            key_id_handoff,
+                            guard,
+                            std::collections::HashSet::new(),
+                            // wb_aggregate_core 仅在 Sse 出口消费 fallback，Json 出口恒传空链
+                            Vec::new(),
+                            wb_route::AggregateSink::Json,
+                        )
+                    })
+                    .await;
+                return match wb_res {
+                    Ok(Ok(wb_route::AggregateOutcome::Completion(resp))) => {
+                        // 按客户端协议投影 JSON 响应（对齐 wb_aggregate_chat 投影口径）
+                        let body = match proto {
+                            Protocol::Anthropic => super::wb_sse::completion_to_anthropic(
+                                &resp,
+                                &format!("msg_{}", now_ts()),
+                                &wb_model,
+                                None,
+                            ),
+                            Protocol::OpenAiText => {
+                                super::wb_sse::completion_to_text(&resp, &wb_model)
+                            }
+                            Protocol::Responses => super::wb_responses::completion_to_responses(
+                                &resp,
+                                &format!("resp_{}", now_ts()),
+                                &wb_model,
+                                &std::collections::HashSet::new(),
+                            ),
+                            Protocol::OpenAi => resp,
+                        };
+                        Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap_or_else(|_| internal_error_response())
+                    }
+                    Ok(Err(wb_err)) => {
+                        let combined = format!(
+                            "{msg}; cross-pool handoff to {target_pool} failed: {wb_err}"
+                        );
+                        // 状态码派生对齐 wb_aggregate_chat：4xx（除 401/403/429）透传，其余 503
+                        let upstream_status = wb_err
+                            .strip_prefix("upstream ")
+                            .and_then(|rest| rest.split(' ').next())
+                            .and_then(|s| s.parse::<u16>().ok());
+                        let sc = match upstream_status {
+                            Some(s)
+                                if (400..500).contains(&s) && !matches!(s, 401 | 403 | 429) =>
+                            {
+                                StatusCode::from_u16(s).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
+                            }
+                            _ => StatusCode::SERVICE_UNAVAILABLE,
+                        };
+                        match proto {
+                            Protocol::Anthropic => anthropic_error(sc, "api_error", &combined),
+                            _ => openai_error(sc, "upstream_error", &combined),
+                        }
+                    }
+                    Ok(Ok(wb_route::AggregateOutcome::SseSent)) => {
+                        let combined = format!(
+                            "{msg}; cross-pool handoff to {target_pool} returned unexpected SseSent"
+                        );
+                        match proto {
+                            Protocol::Anthropic => anthropic_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "api_error",
+                                &combined,
+                            ),
+                            _ => openai_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal_error",
+                                &combined,
+                            ),
+                        }
+                    }
+                    Err(join_err) => {
+                        let combined = format!(
+                            "{msg}; cross-pool handoff task join error: {join_err}"
+                        );
+                        match proto {
+                            Protocol::Anthropic => anthropic_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "api_error",
+                                &combined,
+                            ),
+                            _ => openai_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal_error",
+                                &combined,
+                            ),
+                        }
+                    }
+                };
+            }
+            // 防御兜底（内核仅在存在可移交 WB 候选时才产出 PoolReject）
+            let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            match proto {
+                Protocol::Anthropic => anthropic_error(sc, "api_error", &msg),
+                _ => openai_error(sc, "upstream_error", &msg),
+            }
+        }
         Err(AggregateFail::Upstream(status, msg)) => {
             // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
             //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
@@ -3455,7 +3710,12 @@ async fn run_trae_aggregate_inner(
             }
         };
 
-        for _ in 0..MAX_ROTATE {
+        // issue #327：Trae 池级策略拒绝（403 access_rejected [U002]）标志——
+        // 命中时不冷却、不换号，保存 (status, resp_body, uid) 跳出取号循环，
+        // 按 Sse / Json 各自出口尝试跨池移交（无可用目标再回落原 Fatal 透传）
+        let mut pool_level_reject: Option<(u16, String, String)> = None;
+
+        'rotate: for _ in 0..MAX_ROTATE {
             // 取号：粘性命中优先（每请求仅首轮），否则按 Key 约束 + 调度策略；
             // 换号重试后仅走策略
             let mut picked = match first_pick.take() {
@@ -3784,24 +4044,37 @@ async fn run_trae_aggregate_inner(
                             }
                         }
                         // 分级重试策略表（T2.2/F-33 v1.2，与 wb_route 保持一致）；
-                        // issue #277 U002 前置判别：403 + access_rejected 属上游端点
-                        // 策略级拒绝（与账号质量无关）——Fatal 快速失败复用下方 Fatal
-                        // 分支（不冷却、透传），不进共享 retry_plan（池专属短语不进
-                        // 共享判定路径，2026-12-24 C 同款纪律）；其余 403 换号口径不变
-                        let action = if status == 403 && is_access_rejected_error(&resp_body) {
-                            // 审查修复（2026-12-24 二轮 M2）：改判 Fatal 后 SwitchKey
-                            // 分支的 last_error 记录不再触达，诊断入口（/status）需在
-                            // 此补写——报告者正是靠该字段发现该形态
+                        // issue #277 / #327 U002 前置判别：403 + access_rejected 属上游
+                        // 端点策略级拒绝（与账号质量无关）——不冷却、不换号，跳出取号循环
+                        // 优先尝试跨池移交（建流前 403 / 非流式未写响应体，移交安全），
+                        // 不进共享 retry_plan（池专属短语不进共享判定路径，2026-12-24 C
+                        // 同款纪律）；其余 403 换号口径不变
+                        if is_trae_pool_level_reject(status, &resp_body) {
+                            // 审查修复（2026-12-24 二轮 M2）：补写 last_error 供 /status 诊断
                             *safe_lock(&state.last_error) = Some(format!(
                                 "uid={} status={} body={}",
                                 picked.uid,
                                 status,
                                 safe_slice(&resp_body, 200)
                             ));
-                            RetryAction::Fatal
-                        } else {
-                            retry_plan(status, &resp_body, same_attempt, retry_after)
-                        };
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                let dbg_msg = format!(
+                                    "upstream {} error: {}",
+                                    status,
+                                    safe_slice(&resp_body, 300)
+                                );
+                                state.logger.log_debug(
+                                    &picked.uid,
+                                    &converted,
+                                    Some(resp_body.as_bytes()),
+                                    status,
+                                    Some(&dbg_msg),
+                                );
+                            }
+                            pool_level_reject = Some((status, resp_body, picked.uid.clone()));
+                            break 'rotate;
+                        }
+                        let action = retry_plan(status, &resp_body, same_attempt, retry_after);
                         match action {
                             RetryAction::RetrySame { delay_ms } => {
                                 // 同账号重试：不 note_error 不冷却
@@ -3896,6 +4169,89 @@ async fn run_trae_aggregate_inner(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 释放对 body_vec 的借用，便于 Json 出口移交时按值迁出 body_vec
+        drop(upstream_body);
+        // issue #327：Trae 池级拒绝（U002）跨池移交 / 透传收尾（与普通池耗尽 503 隔离）
+        if let Some((status, resp_body, reject_uid)) = pool_level_reject {
+            let duration_ms = start_ts.elapsed().as_millis() as u64;
+            let msg = format!("upstream {} error: {}", status, safe_slice(&resp_body, 300));
+            match sink {
+                TraeAggregateSink::Sse { tx } => {
+                    // 安全前提（issue #327）：伪流式 U002 为建流前 HTTP 403，尚未向 tx
+                    // 发送任何上游数据帧，优先尝试跨池移交；移交成功返 Transferred，
+                    // 由接收池接管流与终态记账（本池不落 record_usage，外层壳不补帧）
+                    let can_transfer = should_transfer_trae_pool_reject(
+                        status, &resp_body, &fallback,
+                    ) && !tx.is_closed();
+                    let log_msg = if can_transfer {
+                        format!("{msg}（Trae 池级拒绝，准备跨池移交）")
+                    } else {
+                        msg.clone()
+                    };
+                    state.logger.log_request(
+                        "trae", "POST", proto.log_path(), &model, stream,
+                        status, &reject_uid, duration_ms,
+                        &key_name, &state.pool.name_of(&reject_uid),
+                        Some(&log_msg),
+                    );
+                    if can_transfer {
+                        let chat_id = match proto {
+                            Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
+                            Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
+                            Protocol::Anthropic => format!("msg_{}", now_ts()),
+                            Protocol::Responses => format!("resp_{}", now_ts()),
+                        };
+                        let ok = super::cross_pool::continue_stream_on_next_pool(
+                            &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, &tx,
+                            guard, &std::collections::HashSet::new(), start_ts,
+                        );
+                        if ok {
+                            return Err(AggregateFail::Transferred);
+                        }
+                    }
+                    // 移交未发起或失败：回落原 U002 Fatal 透传（发错误帧 + 记终态用量，不冷却）
+                    state.record_usage(
+                        false, &model, &reject_uid, &key_id, false, stream,
+                        duration_ms, 0, 0,
+                    );
+                    send_trae_pseudo_error_frame(&tx, proto, i64::from(status), &msg);
+                    return Err(AggregateFail::Upstream(status, msg));
+                }
+                TraeAggregateSink::Json => {
+                    // 安全前提（issue #327）：非流式 JSON 在返回 Response 前尚未向客户端发送
+                    // 任何响应体；若存在可同步移交的 WB 族候选，仅留本池 403 尝试日志，
+                    // 不落终态 record_usage，把 guard/body_vec/fallback 归还外层 aggregate_chat 移交
+                    if pick_json_handoff_wb_candidate(&fallback).is_some() {
+                        state.logger.log_request(
+                            "trae", "POST", proto.log_path(), &model, stream,
+                            status, &reject_uid, duration_ms,
+                            &key_name, &state.pool.name_of(&reject_uid),
+                            Some(&format!("{msg}（Trae 池级拒绝，移交非流式候选池）")),
+                        );
+                        return Err(AggregateFail::PoolReject {
+                            status,
+                            msg,
+                            body_vec,
+                            fallback,
+                            guard,
+                        });
+                    }
+                    // 无可用同步移交候选：按原 U002 Fatal 透传收尾（不冷却账号）
+                    state.record_usage(
+                        false, &model, &reject_uid, &key_id, false, stream,
+                        duration_ms, 0, 0,
+                    );
+                    state.logger.log_request(
+                        "trae", "POST", proto.log_path(), &model, stream,
+                        status, &reject_uid, duration_ms,
+                        &key_name, &state.pool.name_of(&reject_uid),
+                        Some(&msg),
+                    );
+                    return Err(AggregateFail::Upstream(status, msg));
                 }
             }
         }
@@ -4420,12 +4776,34 @@ fn agent_request_builder(
         .set("x-lscbd-aid", "787976")
         .set("x-lscbd-platform", "windows")
         .set("x-ss-dp", "787976")
-        .set("x-custom-trace-id", &trace_id[..16])
-        .set("x-flow-traceparent", &format!("04-{}-{}-01", &trace_id[3..35], uuid_like_id()))
+        // trace_id 切片防御（issue #314 移植）：短 trace 形态不得切片越界 panic
+        .set("x-custom-trace-id", trace_id.get(..16).unwrap_or(trace_id))
+        .set(
+            "x-flow-traceparent",
+            &format!("04-{}-{}-01", trace_id.get(3..35).unwrap_or(trace_id), uuid_like_id()),
+        )
         .set("x-tt-trace-id", trace_id)
         .set("x-request-id", request_id)
         .set("x-trae-request-id", &uuid_like_id())
+        // X-Helios / X-Medusa（issue #314，2026-12-26 上游新增准入校验）：
+        // create_agent_task 缺任一头即 403 4011 access_rejected [U002]
+        //（magpie PR #3007 实证任意值可通过）——用请求自身 trace/request id 派生
+        .set("x-helios", &helios_header_value(trace_id))
+        .set("x-medusa", &medusa_header_value(request_id))
         .set("referer", referer)
+}
+
+/// X-Helios 头值派生（issue #314）：上游 2026-12-26 起对 create_agent_task
+/// 增加请求准入校验，缺任一准入头即 403 4011 access_rejected [U002]
+///（magpie PR #3007 实证任意值可通过）——值用请求自身 trace id 派生，形态
+/// 参照 magpie `1:<trace>`；trae_agent 探针同口径复用
+pub(crate) fn helios_header_value(trace_id: &str) -> String {
+    format!("1:{trace_id}")
+}
+
+/// X-Medusa 头值派生（issue #314，同上）：`m<request_id>` 形态；trae_agent 探针同口径复用
+pub(crate) fn medusa_header_value(request_id: &str) -> String {
+    format!("m{request_id}")
 }
 
 /// 发送并归一化响应：Ok = (SSE reader, 空完成取证 digest)；Err = (状态码, 错误体, Retry-After)
@@ -4530,7 +4908,7 @@ fn make_upstream_request(
                             let req = agent_request_builder(
                                 &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
                             );
-                            return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-breaker");
+                            return send_agent_request(req, body, trace_id.get(..16).unwrap_or(&trace_id), &request_id, "plaintext-breaker");
                         }
                     }
                 }
@@ -4546,7 +4924,7 @@ fn make_upstream_request(
                 let req = agent_request_builder(
                     &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
                 );
-                match send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext") {
+                match send_agent_request(req, body, trace_id.get(..16).unwrap_or(&trace_id), &request_id, "plaintext") {
                     Ok(v) => Ok(v),
                     Err((code, err_body, retry_after)) => {
                         if super::trae_agent::is_encryption_layer_failure(&err_body) {
@@ -4591,12 +4969,12 @@ fn make_upstream_request(
         let req = agent_request_builder(
             &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
         );
-        return send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-nokey");
+        return send_agent_request(req, body, trace_id.get(..16).unwrap_or(&trace_id), &request_id, "plaintext-nokey");
     }
     let req = agent_request_builder(
         &agent, &url, &referer, &trace_id, &request_id, jwt, uid, device_id, machine_id,
     );
-    match send_agent_request(req, body, &trace_id[..16], &request_id, "plaintext-probe") {
+    match send_agent_request(req, body, trace_id.get(..16).unwrap_or(&trace_id), &request_id, "plaintext-probe") {
         Ok(v) => {
             // 明文探路通过：记忆明文直达，后续请求免验证
             super::trae_agent::set_transport_decision(Some(None));
@@ -4685,7 +5063,7 @@ fn send_encrypted(
                     &format!("agent-v3 请求体加密失败（{e}），明文兜底重发"),
                 );
                 let req = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id);
-                return send_agent_request(req, body, &trace_id[..16], request_id, "plaintext-fallback");
+                return send_agent_request(req, body, trace_id.get(..16).unwrap_or(trace_id), request_id, "plaintext-fallback");
             }
         };
         let req = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id)
@@ -4695,7 +5073,7 @@ fn send_encrypted(
         match send_agent_request(
             req,
             enc.body_b64.as_bytes(),
-            &trace_id[..16],
+            trace_id.get(..16).unwrap_or(trace_id),
             request_id,
             &format!("encrypted({})", cur_source.as_str()),
         ) {
@@ -4754,7 +5132,7 @@ fn send_encrypted(
                             "agent-v3 加密 key 全部级已被上游加密层拒绝，明文兜底重发（下一请求重新探路）",
                         );
                         let req2 = agent_request_builder(agent, url, referer, trace_id, request_id, jwt, uid, device_id, machine_id);
-                        return send_agent_request(req2, body, &trace_id[..16], request_id, "plaintext-fallback");
+                        return send_agent_request(req2, body, trace_id.get(..16).unwrap_or(trace_id), request_id, "plaintext-fallback");
                     }
                 }
             }
@@ -4921,13 +5299,22 @@ fn now_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// uuid_like_id 进程内单调序号（issue #314 移植）：原实现仅取系统时钟，Windows
+/// 时钟粒度下同一 tick 连续调用会产出完全相同的 trace/request id，进而使派生的
+/// x-helios/x-medusa 准入头重复；叠加原子计数器——同 tick 内严格唯一，跨 tick
+/// 碰撞概率实际可忽略
+static UUID_LIKE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 生成类似 UUID 的十六进制字符串，用于 trace-id 等请求头
 fn uuid_like_id() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let nanos = now.as_nanos();
-    let seed = (nanos as u64).wrapping_mul(0x517cc1b727220a95);
+    let nanos = now.as_nanos() as u64;
+    let seq = UUID_LIKE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = nanos
+        .wrapping_mul(0x517cc1b727220a95)
+        .wrapping_add(seq.wrapping_mul(0x9e3779b97f4a7c15));
     let mut buf = [0u8; 16];
     buf[0..8].copy_from_slice(&seed.to_le_bytes());
     buf[8..16].copy_from_slice(&(seed.wrapping_add(0x9e3779b97f4a7c15)).to_le_bytes());
@@ -4951,6 +5338,71 @@ fn safe_slice(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ==================== Trae U002 准入头（issue #314） ====================
+
+    /// issue #314 回归：X-Helios / X-Medusa 准入头值派生——2026-12-26 上游对
+    /// create_agent_task 增加请求准入校验，缺任一头即 403 4011 access_rejected
+    /// [U002]（外部实证任意非空值可通过）；短 trace 形态不得切片越界 panic
+    #[test]
+    fn access_admission_headers_derived_from_trace() {
+        let trace = "00-0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef-01";
+        let req = "req_abc123";
+        let h = helios_header_value(trace);
+        let m = medusa_header_value(req);
+        assert!(!h.is_empty() && h.contains(trace), "X-Helios 值含 trace id");
+        assert!(!m.is_empty() && m.contains(req), "X-Medusa 值含 request id");
+        assert!(h.starts_with("1:"), "X-Helios 形态 1:<trace>");
+        assert!(m.starts_with('m'), "X-Medusa 形态 m<request>");
+
+        // 装配面断言：agent_request_builder 必须真实设置两准入头，且与 trace/request id 一致
+        //（仅构造 ureq::Request 不发送，无网络请求）
+        let agent = ureq::AgentBuilder::new().build();
+        let r = agent_request_builder(
+            &agent,
+            "https://example.invalid/api/agent/v3/create_agent_task",
+            "https://example.invalid",
+            trace,
+            req,
+            "jwt",
+            "uid",
+            "dev",
+            "mach",
+        );
+        assert_eq!(r.header("x-helios"), Some(h.as_str()));
+        assert_eq!(r.header("x-medusa"), Some(m.as_str()));
+        assert_eq!(r.header("x-tt-trace-id"), Some(trace));
+        assert_eq!(r.header("x-request-id"), Some(req));
+        assert_eq!(r.header("x-custom-trace-id"), Some(&trace[..16]));
+        // 短 trace 形态亦不得触发切片越界 panic（安全切片回退整串）
+        let short = agent_request_builder(
+            &agent,
+            "https://example.invalid/api/agent/v3/create_agent_task",
+            "https://example.invalid",
+            "00-short",
+            req,
+            "jwt",
+            "uid",
+            "dev",
+            "mach",
+        );
+        assert_eq!(short.header("x-helios"), Some("1:00-short"));
+        assert_eq!(short.header("x-medusa"), Some("mreq_abc123"));
+        assert_eq!(short.header("x-custom-trace-id"), Some("00-short"));
+        assert!(short
+            .header("x-flow-traceparent")
+            .is_some_and(|v| v.starts_with("04-00-short-")));
+    }
+
+    /// issue #314 回归：uuid_like_id 原子序数混入——同 tick 连续调用不重复
+    #[test]
+    fn uuid_like_id_unique_within_same_tick() {
+        let a = uuid_like_id();
+        let b = uuid_like_id();
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b, "相邻调用不得因时钟粒度产生重复 trace/request id");
+    }
 
     // ==================== Trae 模型多模态门控（审查修复 C） ====================
 
@@ -5894,5 +6346,77 @@ mod tests {
         assert_eq!(fmt_size_human(32 << 20), "32MB");
         assert_eq!(fmt_size_human((32 << 20) + 512), "32768KiB");
         assert_eq!(fmt_size_human(256 << 10), "256KiB");
+    }
+
+    // ==================== Trae U002 池级拒绝跨池移交判定（issue #327） ====================
+
+    #[test]
+    fn trae_u002_cross_pool_handoff_decision() {
+        use super::super::dispatch::{PoolCandidate, TargetPool};
+        let u002_body = r#"{"code":4011,"message":"access_rejected [U002]"}"#;
+        let cand = |pool: TargetPool, model: &str| PoolCandidate {
+            pool,
+            model: model.to_string(),
+            effort_hint: None,
+        };
+
+        // 1. 403 + access_rejected [U002] 且 fallback 含 Buddy / BuddyAi → 可移交
+        let fb_buddy = vec![cand(TargetPool::Buddy, "claude-4.5")];
+        let fb_buddy_ai = vec![cand(TargetPool::BuddyAi, "claude-4.5")];
+        assert!(should_transfer_trae_pool_reject(403, u002_body, &fb_buddy));
+        assert!(should_transfer_trae_pool_reject(403, "Access_Rejected [U002]", &fb_buddy_ai));
+        // 链首为不可移交的 Trae/Custom，后续含 Buddy → 仍判为可移交（与 continue_stream_on_next_pool 跳过逻辑一致）
+        let fb_mixed = vec![
+            cand(TargetPool::Trae, "m1"),
+            cand(TargetPool::Custom, "m2"),
+            cand(TargetPool::Buddy, "claude-4.5"),
+        ];
+        assert!(should_transfer_trae_pool_reject(403, u002_body, &fb_mixed));
+
+        // 2. 403 U002 但 fallback 为空 / 仅含不支持承接移交的 Trae 或 Custom → 不移交
+        assert!(!should_transfer_trae_pool_reject(403, u002_body, &[]));
+        assert!(!should_transfer_trae_pool_reject(
+            403,
+            u002_body,
+            &[cand(TargetPool::Trae, "m1")]
+        ));
+        assert!(!should_transfer_trae_pool_reject(
+            403,
+            u002_body,
+            &[cand(TargetPool::Custom, "m1"), cand(TargetPool::Trae, "m2")]
+        ));
+
+        // 3. 非 U002 的普通 403 / 400（即使 fallback 含 Buddy）→ 不触发池级移交
+        assert!(!should_transfer_trae_pool_reject(403, "forbidden", &fb_buddy));
+        assert!(!should_transfer_trae_pool_reject(
+            400,
+            r#"{"code":4001,"message":"We're sorry, the param is invalid."}"#,
+            &fb_buddy
+        ));
+        // 非 403 状态码即使报文含 access_rejected 也不触发
+        assert!(!should_transfer_trae_pool_reject(400, u002_body, &fb_buddy));
+        assert!(!should_transfer_trae_pool_reject(500, u002_body, &fb_buddy));
+
+        // 4. 非流式 JSON WB 候选挑选：跳过 Qoder / CodeArts / Trae / Custom，命中首个 Buddy/BuddyAi
+        let fb_json = vec![
+            cand(TargetPool::Trae, "m0"),
+            cand(TargetPool::Qoder, "m1"),
+            cand(TargetPool::CodeArts, "m2"),
+            cand(TargetPool::BuddyAi, "claude-intl"),
+            cand(TargetPool::Buddy, "claude-cn"),
+        ];
+        let (picked, rest) = pick_json_handoff_wb_candidate(&fb_json).expect("应命中首个 WB 族候选");
+        assert_eq!(picked.pool, TargetPool::BuddyAi);
+        assert_eq!(picked.model, "claude-intl");
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].pool, TargetPool::Buddy);
+
+        // 无 WB 族候选 → None
+        let fb_no_wb = vec![
+            cand(TargetPool::Qoder, "m1"),
+            cand(TargetPool::CodeArts, "m2"),
+            cand(TargetPool::Custom, "m3"),
+        ];
+        assert!(pick_json_handoff_wb_candidate(&fb_no_wb).is_none());
     }
 }
