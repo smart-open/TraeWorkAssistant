@@ -2756,5 +2756,25 @@ mod wb_fingerprint_pairing_tests {
                 "wb_strategy 输入 = {strat:?} 两侧装配指纹不一致"
             );
         }
+
+        // T3 回归（CN 账号删除/替换后巡检指纹收敛）：全量重建须移除已删 CN 账号
+        //（domain 空、global_region=false），重建后运行池指纹与 DB 侧指纹立即一致
+        let pool = ApiPool::new();
+        let effective = PoolStrategy::resolve_wb("expire_first", "");
+        pool.set_strategy(effective);
+        let init_accounts = vec![acc("cn1", "tok-1", false), acc("cn2", "tok-2", false)];
+        let init_enabled: Vec<String> = vec!["cn1".into(), "cn2".into()];
+        pool.sync_from_wb(&init_accounts, &init_enabled);
+        let next_accounts = vec![acc("cn1", "tok-1", false), acc("cn3", "tok-3", false)];
+        let next_enabled: Vec<String> = vec!["cn1".into(), "cn3".into()];
+        let next_enabled_set: std::collections::HashSet<String> =
+            next_enabled.iter().cloned().collect();
+        pool.sync_from_wb(&next_accounts, &next_enabled);
+        assert_eq!(pool.count(), 2);
+        assert_eq!(
+            pool.config_fingerprint(),
+            wb_pool_fingerprint(&next_accounts, &next_enabled_set, effective.as_str()),
+            "删除/替换 CN 账号后运行池指纹须与 DB 侧口径一致收敛"
+        );
     }
 }
