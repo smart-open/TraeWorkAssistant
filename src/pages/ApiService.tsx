@@ -1314,7 +1314,7 @@ export default function ApiService() {
                     </th>
                     <th
                       className="pb-2 pr-3 text-center font-medium"
-                      title="开启 = 该模型经 Trae 池的请求以长上下文模式发出；关闭 = 跟随上游。仅对 Trae 池生效，勾选即保存"
+                      title="开启 = 该模型经 Trae 池的请求以长上下文模式发出；关闭 = 跟随上游。仅对 Trae 池生效，勾选即保存。长上下文按实际输入 token 计费，超大上下文单次消耗积分较高，建议按需开启"
                     >
                       长上下文
                     </th>
@@ -1386,7 +1386,11 @@ export default function ApiService() {
                               className="h-3.5 w-3.5 cursor-pointer rounded border-slate-300 text-brand-600 focus:ring-brand-500 disabled:cursor-not-allowed"
                               checked={ctxOn}
                               disabled={longCtx === null || savingLongCtx !== null}
-                              title={ctxOn ? '已开启长上下文（取消勾选 = 跟随上游）' : '跟随上游（勾选开启长上下文）'}
+                              title={
+                                ctxOn
+                                  ? '已开启长上下文（取消勾选 = 跟随上游）。长上下文按实际输入 token 计费，超大上下文单次消耗积分较高，建议按需开启'
+                                  : '跟随上游（勾选开启长上下文）。长上下文按实际输入 token 计费，超大上下文单次消耗积分较高，建议按需开启'
+                              }
                               onChange={(e) => void toggleLongCtx(m.id, e.target.checked)}
                             />
                           )

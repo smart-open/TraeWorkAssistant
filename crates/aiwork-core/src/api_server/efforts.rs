@@ -82,18 +82,20 @@ pub fn trae_declared_unified(canonical: &str) -> Vec<String> {
     out
 }
 
-// ==================== L3 文档参考表（Trae Max Mode，issue #31 T4.1） ====================
+// ==================== L3 文档参考表（Trae Max Mode，issue #31 T4.1 + T6b 动态判定） ====================
 
-/// Trae Max Mode 支持表（2026-09 T0.3 客户端实证 + docs.trae.cn/ide_max-mode）：
-/// Max Mode 为请求级布尔字段 `is_max_mode:true` 注入（issue #38 实测：布尔 true
-/// 可用，数值 1 被上游 4001 拒绝；客户端 `isMaxMode?1:0` 疑为 UI 门控表达式），
-/// 非模型名变体；支持集取官方文档 Max Mode 1M 上下文档（原
-/// unified_catalog::MAX_MODE_1M 占位迁入，单一事实源）。
-/// 表外模型不注入（未知字段不冒进，与 effort 实证表同规）
-///
-/// glm-5.3-flash（issue #176，2026-11-03 实证补入）：官方客户端提供 Max 开关
-/// （用户截图，开启后 1M）+ 官网同步声明 `context_window_tokens.max = 1M`
-/// + 注入形态与 glm-5.3 同款（issue #38 矩阵 200），三证据闭环入表。
+/// Trae Max Mode 动态判定下限（T6b）：上游目录 `context_length_max` 至少达到
+/// 500k 且严格大于默认 `context_length` 才视为支持长上下文扩容档（覆盖 1M / 981k
+/// 扩容模型，同时自动排除 `Doubao-Seed-2.1-Turbo` / `Doubao-Seed-Code` 等
+/// `dev == max == 256_000` 的非扩容模型）
+pub const TRAE_MAX_MODE_MIN_CTX: u64 = 500_000;
+
+/// Trae Max Mode 静态回退参考表（2026-09 T0.3 客户端实证 + docs.trae.cn/ide_max-mode；
+/// glm-5.3-flash 2026-11-03 实证补入）：
+/// T6b 起**不再是唯一支持来源**——运行时优先读取上游同步目录 `ModelOption.context_length_max`
+/// 动态判定（见 [`trae_max_mode_supported_in`] / [`trae_max_mode_supported_for`]），
+/// 仅在目录查不到该模型或 `context_length_max` 缺失（如离线/未同步/内置默认列表）时
+/// 回退本表，保持向后兼容。
 pub const TRAE_MAX_MODE_REF: [&str; 12] = [
     "doubao-seed-evolving",
     "glm-5.3",
@@ -109,9 +111,58 @@ pub const TRAE_MAX_MODE_REF: [&str; 12] = [
     "qwen-3.7-plus",
 ];
 
-/// Trae 模型是否支持 Max Mode（canonical 查表；表外 → false 不注入）
+/// Trae 模型静态回退判定（canonical 查表；表外 → false）。
+/// 线上目录可用时应使用 [`trae_max_mode_supported_in`] / [`trae_max_mode_supported_for`]
 pub fn trae_max_mode_supported(canonical: &str) -> bool {
     TRAE_MAX_MODE_REF.contains(&canonical)
+}
+
+/// 从单条 Trae 目录元数据判定是否支持 Max Mode：
+/// - `context_length_max` 有值时：`ctx_max >= 500_000 && ctx_max > ctx_dev`
+///   （`context_length` 缺失按 `0` 计，即 `ctx_max >= 500_000`；已知上游实测 1M/981k
+///   扩容模型均满足此条件，Seed 类 `256k == 256k` 自动排除）；
+/// - `context_length_max` 为 `None` 时返回 `None`，指示调用方回退 `TRAE_MAX_MODE_REF`。
+pub fn trae_option_max_mode_supported(m: &super::models_sync::ModelOption) -> Option<bool> {
+    m.context_length_max.map(|ctx_max| {
+        let ctx_dev = m.context_length.unwrap_or(0);
+        ctx_max >= TRAE_MAX_MODE_MIN_CTX && ctx_max > ctx_dev
+    })
+}
+
+/// 单条 Trae 目录条目 + 静态表回退（`unified_catalog` 零额外 IO 入口）
+pub fn trae_max_mode_supported_for_option(
+    m: &super::models_sync::ModelOption,
+    canonical: &str,
+) -> bool {
+    trae_option_max_mode_supported(m).unwrap_or_else(|| trae_max_mode_supported(canonical))
+}
+
+/// 基于给定 Trae 目录动态判定模型是否支持 Max Mode（`dispatch` 等已持有列表的入口共用）。
+/// 目录查不到或该条目缺失 `context_length_max` 时自动回退 `TRAE_MAX_MODE_REF`。
+pub fn trae_max_mode_supported_in(
+    model: &str,
+    models: &[super::models_sync::ModelOption],
+) -> bool {
+    let canonical = super::unified_catalog::canonical_id(model);
+    if canonical.is_empty() {
+        return false;
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| super::unified_catalog::canonical_id(&m.id) == canonical)
+    {
+        if let Some(supported) = trae_option_max_mode_supported(m) {
+            return supported;
+        }
+    }
+    trae_max_mode_supported(&canonical)
+}
+
+/// 基于 `config_cache` 缓存的当前 Trae 目录动态判定模型是否支持 Max Mode
+/// （`context_window` / `routes` 热路径统一入口，无额外 SQLite 查询开销）
+pub fn trae_max_mode_supported_for(data_dir: &std::path::Path, model: &str) -> bool {
+    let models = super::models_sync::load_models(data_dir);
+    trae_max_mode_supported_in(model, &models)
 }
 
 // ==================== 降级与并集 ====================
@@ -278,7 +329,7 @@ mod tests {
         assert!(declared_union(&[vec![], vec![]]).is_empty());
     }
 
-    /// Max Mode 支持表：表内命中；表外/空串不命中
+    /// Max Mode 静态回退表：表内命中；表外/空串不命中
     #[test]
     fn t07_max_mode_supported() {
         assert!(trae_max_mode_supported("glm-5.3"));
@@ -288,5 +339,52 @@ mod tests {
         assert!(!trae_max_mode_supported("doubao-seed-code"));
         assert!(!trae_max_mode_supported("glm-5.3-flashx"));
         assert!(!trae_max_mode_supported(""));
+    }
+
+    /// T6b：基于上游同步目录 context_length_max 动态判定 Max Mode + 静态表回退
+    #[test]
+    fn t09_max_mode_dynamic_catalog_and_fallback() {
+        use super::super::models_sync::ModelOption;
+        let opt = |id: &str, dev: Option<u64>, max: Option<u64>| ModelOption {
+            id: id.to_string(),
+            label: id.to_string(),
+            rate: None,
+            context_length: dev,
+            context_length_max: max,
+            efforts: Vec::new(),
+            supports_image: None,
+            function: "solo_agent".to_string(),
+        };
+        let catalog = vec![
+            opt("kimi-k3.2-flash", Some(200_000), Some(1_000_000)),
+            opt("glm-5.3", Some(200_000), Some(1_000_000)),
+            opt("mimo-v2.6-flash", Some(200_000), Some(981_504)),
+            opt("Doubao-Seed-2.1-Turbo", Some(256_000), Some(256_000)),
+            opt("Doubao-Seed-Code", Some(256_000), Some(256_000)),
+            opt("already-1m-dev", Some(1_000_000), Some(1_000_000)),
+            opt("max-only-no-dev", None, Some(1_000_000)),
+            // 缺失 context_length_max（旧同步/内置默认）→ 回退静态表
+            opt("kimi-k3", Some(200_000), None),
+            opt("new-unsynced-model", Some(200_000), None),
+        ];
+
+        // 新模型（不在静态表内）凭 dev=200k / max=1M 动态判支持（大小写不敏感）
+        assert!(trae_max_mode_supported_in("kimi-k3.2-flash", &catalog));
+        assert!(trae_max_mode_supported_in("Kimi-K3.2-Flash", &catalog));
+        assert!(trae_max_mode_supported_in("glm-5.3", &catalog));
+        assert!(trae_max_mode_supported_in("mimo-v2.6-flash", &catalog));
+        // dev 缺失但 max >= 500k：按 dev=0 判支持
+        assert!(trae_max_mode_supported_in("max-only-no-dev", &catalog));
+        // Seed 类（dev==max==256k）与 dev==max==1M 均不判为 Max 扩容模型
+        assert!(!trae_max_mode_supported_in("Doubao-Seed-2.1-Turbo", &catalog));
+        assert!(!trae_max_mode_supported_in("doubao-seed-code", &catalog));
+        assert!(!trae_max_mode_supported_in("already-1m-dev", &catalog));
+        // 缺失 context_length_max 时回退静态表 TRAE_MAX_MODE_REF
+        assert!(trae_max_mode_supported_in("kimi-k3", &catalog));
+        assert!(!trae_max_mode_supported_in("new-unsynced-model", &catalog));
+        // 目录中完全查不到该模型 → 回退静态表（离线/旧模型兼容）
+        assert!(trae_max_mode_supported_in("qwen3.8-max", &catalog));
+        assert!(!trae_max_mode_supported_in("unknown-ghost", &catalog));
+        assert!(!trae_max_mode_supported_in("", &catalog));
     }
 }
