@@ -52,15 +52,60 @@ pub fn trae_to_unified(wire: &str) -> Option<&'static str> {
 
 // ==================== L3 实证表（Trae，替代名称推断） ====================
 
-/// Trae 思考档位实证表（issue #31，2026-09 客户端实测）：
-/// 所列模型 wire 档位均为 light / high / extra_high。表外模型 = 无实证 →
-/// 声明空数组、请求不下发，等抓包/官网披露补充（勿按名称推断，issue #31 教训）。
-pub const TRAE_EFFORTS_REF: [(&str, &[&str]); 4] = [
-    ("glm-5.3", &["light", "high", "extra_high"]),
+/// Trae 思考档位权威配置表（issue #31；2027-01-02 从本机 Trae CN 客户端 `state.vscdb`
+/// `model_list_map.solo_agent[].reasoning_effort_config` 提取，对应网关出站
+/// `function=solo_agent` 分组；`canonical_id` 仅 trim+lowercase 不剥版本后缀，故
+/// `deepseek-v4.1-flash-1214` 单列；保留历史兼容条目 `glm-5.2`，`kuka-t` /
+/// `doubao-seed-2.2-turbo` 提前入表无害）：
+/// - 3 档模型：`["light", "high", "extra_high"]`（统一空间 `["low", "high", "xhigh"]`）
+/// - 2 档模型：`["light", "high"]`（统一空间 `["low", "high"]`）
+/// 明确不支持思考的模型（`support_thinking=false`）见 [`TRAE_NO_THINKING_REF`]，不在本表；
+/// 表外未知模型 = 无实证 → 声明空数组、合成默认不下发（勿按名称推断，issue #31 教训）。
+pub const TRAE_EFFORTS_REF: [(&str, &[&str]); 23] = [
+    // 3 档（light / high / extra_high）
+    ("deepseek-v4-pro-official", &["light", "high", "extra_high"]),
+    ("deepseek-v4.1-flash", &["light", "high", "extra_high"]),
+    ("deepseek-v4.1-flash-1214", &["light", "high", "extra_high"]),
     ("glm-5.2", &["light", "high", "extra_high"]),
+    ("glm-5.3", &["light", "high", "extra_high"]),
+    ("glm-5.3-flash", &["light", "high", "extra_high"]),
+    ("glm-5.3-flashx", &["light", "high", "extra_high"]),
+    ("glm-5.4", &["light", "high", "extra_high"]),
     ("kimi-k3", &["light", "high", "extra_high"]),
+    ("kimi-k3.1-pro", &["light", "high", "extra_high"]),
+    ("kimi-k3.1-pro-highspeed", &["light", "high", "extra_high"]),
+    ("kimi-k3.2-flash", &["light", "high", "extra_high"]),
+    ("minimax-m3.1-flash", &["light", "high", "extra_high"]),
+    ("minimax-m4", &["light", "high", "extra_high"]),
+    ("minimax-m4-highspeed", &["light", "high", "extra_high"]),
+    ("qwen3.8-flash", &["light", "high", "extra_high"]),
     ("qwen3.8-max", &["light", "high", "extra_high"]),
+    ("qwen4-max", &["light", "high", "extra_high"]),
+    ("kuka-t", &["light", "high", "extra_high"]),
+    ("doubao-seed-2.2-turbo", &["light", "high", "extra_high"]),
+    // 2 档（light / high）
+    ("doubao-seed-2.1-turbo", &["light", "high"]),
+    ("doubao-seed-code", &["light", "high"]),
+    ("step-5-preview", &["light", "high"]),
 ];
+
+/// Trae 明确不支持思考的模型表（2027-01-02 从本机 Trae CN 客户端 `state.vscdb`
+/// `model_list_map.solo_agent` 提取：`support_thinking=false`，无档位选项）。
+/// 这些模型不在 [`TRAE_EFFORTS_REF`] 中（`trae_supported_wire` / `trae_declared_unified`
+/// 仍返回空数组），且出站不注入任何 `reasoning_effort_level`（含显式请求）。
+pub const TRAE_NO_THINKING_REF: [&str; 3] = [
+    "mimo-v2.6-flash",
+    "mimo-v2.6-pro",
+    "minimax-m3",
+];
+
+/// Trae 模型是否明确不支持思考（接受原始模型名，内部按 `canonical_id` 归一后查
+/// [`TRAE_NO_THINKING_REF`]；与 `trae_supported_wire`/`trae_declared_unified` 不同，
+/// 本函数不要求调用方预先归一）
+pub fn trae_thinking_disabled(model: &str) -> bool {
+    let id = super::unified_catalog::canonical_id(model);
+    TRAE_NO_THINKING_REF.contains(&id.as_str())
+}
 
 /// Trae 模型支持的 wire 档位（canonical 查表；无实证 → 空数组）
 pub fn trae_supported_wire(canonical: &str) -> Vec<String> {
@@ -209,18 +254,91 @@ mod tests {
         assert_eq!(trae_to_unified("bogus"), None);
     }
 
-    /// 实证表：4 个模型 → 统一档位 [low, high, xhigh]；表外 → 空
+    /// 权威配置表全量校验：20 个 3 档模型、3 个 2 档模型、3 个明确不支持思考模型，
+    /// 以及表外未知模型（仍返回空且 `trae_thinking_disabled` 为 false）
     #[test]
     fn t03_trae_declared() {
-        for id in ["glm-5.3", "glm-5.2", "kimi-k3", "qwen3.8-max"] {
+        let tier3 = [
+            "deepseek-v4-pro-official",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-1214",
+            "glm-5.2",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "glm-5.4",
+            "kimi-k3",
+            "kimi-k3.1-pro",
+            "kimi-k3.1-pro-highspeed",
+            "kimi-k3.2-flash",
+            "minimax-m3.1-flash",
+            "minimax-m4",
+            "minimax-m4-highspeed",
+            "qwen3.8-flash",
+            "qwen3.8-max",
+            "qwen4-max",
+            "kuka-t",
+            "doubao-seed-2.2-turbo",
+        ];
+        let tier2 = [
+            "doubao-seed-2.1-turbo",
+            "doubao-seed-code",
+            "step-5-preview",
+        ];
+        let no_thinking = [
+            "mimo-v2.6-flash",
+            "mimo-v2.6-pro",
+            "minimax-m3",
+        ];
+        assert_eq!(TRAE_EFFORTS_REF.len(), tier3.len() + tier2.len());
+        assert_eq!(TRAE_NO_THINKING_REF.len(), no_thinking.len());
+
+        for id in tier3 {
             assert_eq!(
                 trae_declared_unified(id),
                 vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],
                 "{id}"
             );
+            assert_eq!(
+                trae_supported_wire(id),
+                vec![
+                    "light".to_string(),
+                    "high".to_string(),
+                    "extra_high".to_string(),
+                ],
+                "{id}"
+            );
+            assert!(!trae_thinking_disabled(id), "{id}");
         }
-        assert!(trae_declared_unified("glm-5.3-flash").is_empty());
+
+        for id in tier2 {
+            assert_eq!(
+                trae_declared_unified(id),
+                vec!["low".to_string(), "high".to_string()],
+                "{id}"
+            );
+            assert_eq!(
+                trae_supported_wire(id),
+                vec!["light".to_string(), "high".to_string()],
+                "{id}"
+            );
+            assert!(!trae_thinking_disabled(id), "{id}");
+        }
+
+        for id in no_thinking {
+            assert!(trae_thinking_disabled(id), "{id}");
+            assert!(trae_declared_unified(id).is_empty(), "{id}");
+            assert!(trae_supported_wire(id).is_empty(), "{id}");
+        }
+        // canonical 归一：大小写/前后空白同样命中
+        assert!(trae_thinking_disabled(" MiMo-V2.6-Pro "));
+        assert!(trae_thinking_disabled("MiniMax-M3"));
+
+        // 表外未知模型：档位为空且不被判为 thinking_disabled
+        assert!(trae_declared_unified("unknown-model").is_empty());
         assert!(trae_supported_wire("unknown-model").is_empty());
+        assert!(!trae_thinking_disabled("unknown-model"));
+        assert!(!trae_thinking_disabled(""));
     }
 
     /// 降级链：≤ 请求值的最大支持档位，否则最低档（自 wb resolve_effort 泛化）
@@ -238,16 +356,27 @@ mod tests {
         assert_eq!(downgrade_by("high", &wire, trae_rank), "high");
     }
 
-    /// 出口转换：未请求 / 无实证 → None；支持 → 原值；medium 降级 light
+    /// 出口转换：未请求 / 无实证 → None；3 档精确命中 + medium 降级 light；
+    /// 2 档（light/high）下 xhigh/max 经 downgrade_by 降级到 high，medium/low → light
     #[test]
     fn t05_trae_request_wire() {
-        let sup: Vec<String> = ["light", "high", "extra_high"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(trae_request_wire(None, &sup), None);
-        assert_eq!(trae_request_wire(Some("  "), &sup), None);
-        assert_eq!(trae_request_wire(Some("high"), &sup), Some("high".into()));
-        assert_eq!(trae_request_wire(Some("xhigh"), &sup), Some("extra_high".into()));
-        assert_eq!(trae_request_wire(Some("medium"), &sup), Some("light".into()));
-        assert_eq!(trae_request_wire(Some("low"), &sup), Some("light".into()));
+        let sup3: Vec<String> = ["light", "high", "extra_high"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(trae_request_wire(None, &sup3), None);
+        assert_eq!(trae_request_wire(Some("  "), &sup3), None);
+        assert_eq!(trae_request_wire(Some("high"), &sup3), Some("high".into()));
+        assert_eq!(trae_request_wire(Some("xhigh"), &sup3), Some("extra_high".into()));
+        assert_eq!(trae_request_wire(Some("medium"), &sup3), Some("light".into()));
+        assert_eq!(trae_request_wire(Some("low"), &sup3), Some("light".into()));
+        // 2 档模型：xhigh/max 降到 high，medium/low 落 light
+        let sup2: Vec<String> = ["light", "high"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(trae_request_wire(Some("xhigh"), &sup2), Some("high".into()));
+        assert_eq!(trae_request_wire(Some("max"), &sup2), Some("high".into()));
+        assert_eq!(trae_request_wire(Some("high"), &sup2), Some("high".into()));
+        assert_eq!(trae_request_wire(Some("medium"), &sup2), Some("light".into()));
+        assert_eq!(trae_request_wire(Some("low"), &sup2), Some("light".into()));
         // 无实证模型不走降级链（合成默认不下发；显式源走 t08 填充默认）
         assert_eq!(trae_request_wire(Some("high"), &[]), None);
     }

@@ -557,13 +557,16 @@ export interface ApiLogRecentResult {
 // ---- 统一网关（unified-api-gateway-design §3.1/§8.1）----
 /** 统一模型目录来源池标记（enabled 为运行时派生，不落盘；
  *  disabled 为 L1 显式静态禁用（issue #145 渠道内单模型开关，meta.enabled=false），
- *  与运行时 enabled 徽章不同构：disabled 源不参与调度且不对外发布） */
+ *  与运行时 enabled 徽章不同构：disabled 源不参与调度且不对外发布；
+ *  efforts 为该来源池自身声明的思考档位（统一档位空间，去重排序；无声明为空数组）） */
 export interface UnifiedModelSource {
   pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts';
   rate: number | null;
   enabled: boolean;
   /** L1 显式禁用（issue #145）：true = 该源被管理端单模型开关停用 */
   disabled: boolean;
+  /** 该来源池自身声明的思考档位（统一档位空间，去重排序；无声明为空数组） */
+  efforts: string[];
 }
 
 /** 统一模型目录条目（api_unified_models 返回，实时聚合派生视图） */
@@ -574,7 +577,7 @@ export interface UnifiedModel {
   vendor: string;
   /** 实际生效倍率 = 当前调度策略命中的来源侧 */
   rate: number | null;
-  /** 思考档位（双语义合并展示，仅 Buddy 池作为请求参数下发） */
+  /** 思考档位（多池声明并集，管理端全量/帮助页用；单池页面按来源池 sources[].efforts 展示） */
   efforts: string[];
   /** Max Mode 支持（Trae 池 1M 上下文；Buddy/自定义单源恒 false） */
   max_mode: boolean;

@@ -221,6 +221,67 @@ pub fn resolve_with_intl(
     RouteResult::direct(req)
 }
 
+/// `builtin_series` 静默改写写入 `app.log` 的节流窗口（秒）：
+/// 对齐 `dispatch::FALLBACK_LOG_THROTTLE_SECS`，防止 Claude Code / Codex 等
+/// 100% 命中 `series` 的热路径在 Tokio worker 线程上逐请求同步写盘。
+const SERIES_REWRITE_LOG_THROTTLE_SECS: u64 = 60;
+const SERIES_REWRITE_LOG_MAX_KEYS: usize = 256;
+
+/// 构造 `builtin_series` 静默改写的可观测日志摘要（T7 P2）：
+/// 仅当命中 ③ 内置系列通配（`stage == "series"`）且改写结果与请求原名不同时返回 Some，
+/// 便于异步 `[SCHED]` 日志与节流 `app.log` 共用同一可读文案；纯计算零 IO。
+pub fn format_series_rewrite(requested: &str, result: &RouteResult) -> Option<String> {
+    let req = requested.trim();
+    if result.stage == "series" && !req.is_empty() && !result.model.eq_ignore_ascii_case(req) {
+        Some(format!("rewrite: {} -> {} (series)", req, result.model))
+    } else {
+        None
+    }
+}
+
+/// 节流判定：按 `(data_dir, msg)` 在 60s 窗口内仅允许首条写入 `app.log`；
+/// 锁内只做内存 Map 判定/插入，绝不持锁做磁盘 IO。
+fn should_emit_series_app_log(data_dir: &Path, msg: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = format!("{}\u{1}{}", data_dir.display(), msg);
+    let now = Instant::now();
+    let window = Duration::from_secs(SERIES_REWRITE_LOG_THROTTLE_SECS);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.get(&key) {
+        if now.duration_since(*prev) < window {
+            return false;
+        }
+    }
+    if guard.len() >= SERIES_REWRITE_LOG_MAX_KEYS {
+        guard.retain(|_, t| now.duration_since(*t) < window);
+        if guard.len() >= SERIES_REWRITE_LOG_MAX_KEYS {
+            return false;
+        }
+    }
+    guard.insert(key, now);
+    true
+}
+
+/// 记录已确认生效的 `builtin_series` 静默改写（P1-2 / P2-3）：
+/// - 逐请求可观测日志仅走异步队列 `logger.log_sched_event(msg)`（零阻塞 Tokio 线程）；
+/// - `app.log` 留痕按 `(data_dir, requested -> rewritten)` 60s 节流一次，避免热路径同步 IO。
+/// 调用方须先确认最终路由落入 Buddy CN 且未被降级/拒绝覆盖。
+pub fn record_series_rewrite(
+    data_dir: &Path,
+    logger: &super::api_logger::ApiLogger,
+    msg: &str,
+) {
+    logger.log_sched_event(msg);
+    if should_emit_series_app_log(data_dir, msg) {
+        crate::fs_utils::app_log(data_dir, &format!("[SCHED] wb_model_route {}", msg));
+    }
+}
+
 /// 大小写不敏感剥离后缀；剥离后为空返回 None。
 /// 按字符计数回推切分点（字节切片在多字节后缀 + 大小写转换改变字节长度时会
 /// 越过字符边界导致 panic——审查修复：改为纯字符级切分，任何输入不 panic）
@@ -773,5 +834,90 @@ mod tests {
             cheapest_catalog_model_filtered(&with_null, &|_| true).as_deref(),
             Some("glm-5.3-flash")
         );
+    }
+
+    /// T7 P2 / 审查 P2-3：命中 `builtin_series` 静默改写时：
+    /// 1. `format_series_rewrite` 仅对 `stage == "series"` 返回可读摘要（direct / Intl 直连返回 None）；
+    /// 2. `record_series_rewrite` 逐请求异步写入 `ApiLogger::log_sched_event`，而 `app.log` 按
+    ///    `(data_dir, requested -> rewritten)` 60s 节流一次，避免热路径逐请求同步磁盘 IO。
+    #[test]
+    fn series_rewrite_logs_only_on_builtin_series_hit() {
+        let dir = std::env::temp_dir().join(format!(
+            "aiwork_wb_route_series_log_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let logger = super::super::api_logger::ApiLogger::new(dir.join("logs"));
+        let cat = catalog();
+        let intl_cat: Vec<super::super::wb_catalog::WbModel> =
+            serde_json::from_value(json!([{"id": "gemini-3.8-flash", "rate": 0.1}])).unwrap();
+        let cfg = empty_cfg();
+
+        // 1. 命中 builtin_series：gemini-3.8-flash -> glm-5.3
+        let r = resolve(&cfg, &cat, "gemini-3.8-flash");
+        assert_eq!(r.stage, "series");
+        assert_eq!(r.model, "glm-5.3");
+        let summary = format_series_rewrite("gemini-3.8-flash", &r)
+            .expect("series 改写应返回摘要");
+        assert_eq!(summary, "rewrite: gemini-3.8-flash -> glm-5.3 (series)");
+
+        // 2. 直连命中（direct）与 Intl 直连命中均不产生 series 改写摘要
+        let r_direct = resolve(&cfg, &cat, "glm-5.3");
+        assert_eq!(r_direct.stage, "direct");
+        assert!(format_series_rewrite("glm-5.3", &r_direct).is_none());
+
+        let r_intl = resolve_with_intl(&cfg, &cat, Some(&intl_cat), "gemini-3.8-flash");
+        assert_eq!(r_intl.stage, "direct");
+        assert_eq!(r_intl.model, "gemini-3.8-flash");
+        assert!(format_series_rewrite("gemini-3.8-flash", &r_intl).is_none());
+
+        // 3. 连续 3 次记录同一改写：异步 sched 日志记 3 条，app.log 仅节流写 1 条
+        for _ in 0..3 {
+            record_series_rewrite(&dir, &logger, &summary);
+        }
+        // 另一对改写（gpt-6.2-sol -> deepseek-v4-pro）不受前一对节流影响，app.log 写 1 条
+        let r_gpt = resolve(&cfg, &cat, "gpt-6.2-sol");
+        let summary_gpt = format_series_rewrite("gpt-6.2-sol", &r_gpt).unwrap();
+        record_series_rewrite(&dir, &logger, &summary_gpt);
+
+        let sched_logs: String = logger
+            .list_dates(7)
+            .into_iter()
+            .filter_map(|d| logger.read_log(&d))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sched_hits = sched_logs
+            .matches("[SCHED] rewrite: gemini-3.8-flash -> glm-5.3 (series)")
+            .count();
+        assert_eq!(
+            sched_hits, 3,
+            "逐请求异步 [SCHED] 日志应完整保留每次命中: {sched_logs}"
+        );
+        assert!(
+            sched_logs.contains("[SCHED] rewrite: gpt-6.2-sol -> deepseek-v4-pro (series)"),
+            "第二对改写同样应进异步 [SCHED] 日志: {sched_logs}"
+        );
+
+        let app_log_text = std::fs::read_to_string(dir.join("logs").join("app.log"))
+            .unwrap_or_default();
+        let app_hits = app_log_text
+            .matches("[SCHED] wb_model_route rewrite: gemini-3.8-flash -> glm-5.3 (series)")
+            .count();
+        assert_eq!(
+            app_hits, 1,
+            "app.log 应按 (requested, rewritten) 60s 节流仅落 1 条: {app_log_text}"
+        );
+        let app_gpt_hits = app_log_text
+            .matches("[SCHED] wb_model_route rewrite: gpt-6.2-sol -> deepseek-v4-pro (series)")
+            .count();
+        assert_eq!(
+            app_gpt_hits, 1,
+            "不同改写对在 app.log 各自独立节流: {app_log_text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

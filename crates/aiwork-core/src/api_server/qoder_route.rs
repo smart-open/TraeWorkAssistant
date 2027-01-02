@@ -447,37 +447,15 @@ fn session_ctx_from_ids(
 /// qoder_upstream 未暴露分区分目录/兜底表的查询接口（他人文件不可改），判定
 /// 基于两路**确定性证据**，不依赖旧实现「resolve(Global) 结果与命中条目 Value
 /// 全等 ⟹ 两区同名条目声明必有差异」的脆弱值假设（同名同值场景会误判）：
-/// ① list() 并集按 id 去重、Global 侧先注册：标注 "cn" ⟺ Global 侧（远程目录
-///    + 静态兜底表）完全无此 id → CN resolve 的命中必来自 CN 侧 → 必非专属；
-/// ② 标注 "global" 时借 resolve 双区优先序差异取第二证据：resolve(Global) 序
-///    = [Global 目录, CN 目录, CN 兜底, Global 兜底]，resolve(Cn) 序 = [CN 目录,
-///    Global 目录, Global 兜底, CN 兜底]。两路命中**不同**条目时可逐源证明
-///    CN 侧必有此 id（CN 远程目录或 CN 兜底表至少其一声明）→ 必非专属；
-/// ③ 两路命中全等：既有 pub 接口无法区分「仅 Global 独持」与「两区同名同值」
-///    （后者仅可能来自远程目录动态刷新；静态兜底表两区同名条目倍率/档位全
-///    不同）。按 v1 恒 CN 执行的 fail-closed 策略判 Global 专属：Global 侧
-///    声明了此 id 而 CN 侧无任何确定性可得证据，放行只会把请求送进 CN 网关
-///    收上游诡异报错，拒绝则走明确的 404 提示通道。
-fn entry_is_global_only(model: &str, entry: &Value) -> bool {
-    let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
-    if id.is_empty() {
-        return false; // name/upstreamKey 命中且无 id 的边缘：保守放行
-    }
-    let Some(listed) = qoder_upstream::list()
-        .into_iter()
-        .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
-    else {
-        return false; // list 无此 id（按 name/upstreamKey 命中）：保守放行
-    };
-    if listed.get("region").and_then(Value::as_str) == Some("cn") {
-        return false; // 证据①：Global 侧确定无此 id
-    }
-    match qoder_upstream::resolve(model, qoder_upstream::QoderRegion::Global) {
-        // 证据②：两路命中不同 ⟹ CN 侧至少一源声明此 id（逐源可证，见上）
-        Some(g) if g != *entry => false,
-        // 全等：CN 侧确定性可得证据缺失，按 fail-closed 策略判专属（见③）
-        _ => true,
-    }
+/// 区域边界判定（v1 恒 CN 网关执行）：
+/// 通过 `qoder_upstream::resolve_in_region(model, QoderRegion::Cn)` 显式单区解析，
+/// 判断请求模型在 CN 区当前生效清单（已采纳 CN 远程目录，否则 CN 静态兜底表）中
+/// 是否不可得。`qoder_upstream::resolve(model, Cn)` 保留跨区回落语义以给出明确解析，
+/// 执行入口据此直接拦截所有 CN 不可得的 Global 独有模型（含未采纳 Global 时命中过时
+/// Global 静态兜底表的 `MiniMax-M2.7` / `Qwen3.7-Max` / `Qwen3.7-Plus` / `Kimi-K3`），
+/// 不再依赖 `list()` 存在性或双区 `resolve()` 条目相等性反推。
+fn entry_is_global_only(model: &str, _entry: &Value) -> bool {
+    qoder_upstream::resolve_in_region(model, qoder_upstream::QoderRegion::Cn).is_none()
 }
 
 /// 请求体是否携带图片输入（issue #154 门控）：三协议形态统一识别——
@@ -947,8 +925,8 @@ pub(crate) fn run_qoder_stream(
         .to_string();
     // issue #111：免费档模型（倍率 0）零消耗，取号豁免积分维度过滤
     //（零积分/保留阈值/积分过期），账号级状态过滤保持不变。
-    // 免费活动覆盖（资源调度页开关）：在地区专属判定之后应用——
-    // entry_is_global_only 比较原始条目相等性，提前改写会破坏判定
+    // 免费活动覆盖（资源调度页开关）：在地区专属判定之后应用（已被 404 拦截的
+    // Global 独有请求无需进入覆盖逻辑）
     let entry = {
         let mut e = entry;
         qoder_upstream::apply_flash_free_override(
@@ -3035,8 +3013,9 @@ mod tests {
             .expect("CN 远程目录应命中");
         assert!(!entry_is_global_only("TwaG4Same", &entry));
 
-        // ④ 两区同名且同值（旧「同名必异」假设被打破的场景）：确定性证据缺失
-        //    → 策略性判专属（fail-closed，行为与旧版一致、依据改为显式策略）
+        // ④ 两区同名且同值：显式单区解析 resolve_in_region(Cn) 可直接证实
+        //    CN 远程目录明确声明了该条目 → 确定非 Global 专属（不再受限于旧
+        //    双区条目相等性反推的歧义）
         qoder_upstream::adopt_remote(
             qoder_upstream::QoderRegion::Global,
             &json!({"statusCodeValue": 200,
@@ -3045,7 +3024,77 @@ mod tests {
         .unwrap();
         let entry = qoder_upstream::resolve("TwaG4Same", qoder_upstream::QoderRegion::Cn)
             .expect("CN 远程目录应命中");
-        assert!(entry_is_global_only("TwaG4Same", &entry));
+        assert!(!entry_is_global_only("TwaG4Same", &entry));
+    }
+
+    /// T7 审查 P1-1 回归：未采纳 Global 远程目录时，`list()` 已不再包含过时 Global
+    /// 静态兜底表，但 `resolve(..., Cn)` 仍会跨区回落 `fallback(Global)`；
+    /// `entry_is_global_only` 经 `resolve_in_region(..., Cn)` 直接判定，必须拦住
+    /// `MiniMax-M2.7` / `Qwen3.7-Max` / `Qwen3.7-Plus` / `Kimi-K3` 等 Global 兜底独有模型，
+    /// 放行 CN 正常模型，且已采纳 Global 时行为保持一致。
+    #[test]
+    fn entry_is_global_only_blocks_stale_global_fallback_without_adopted_global() {
+        let _catalog = qoder_upstream::catalog_test_guard();
+
+        // 1. 默认态（双区均未采纳远程）：Global 静态兜底独有模型必须判为 Global 专属（404 拦截）
+        for global_only in ["MiniMax-M2.7", "Qwen3.7-Max", "Qwen3.7-Plus", "Kimi-K3"] {
+            let entry = qoder_upstream::resolve(global_only, qoder_upstream::QoderRegion::Cn)
+                .unwrap_or_else(|| panic!("resolve 跨区兜底应命中 {global_only}"));
+            assert!(
+                entry_is_global_only(global_only, &entry),
+                "未采纳 Global 时 {global_only} 必须被判为 Global 专属并 404 拦截"
+            );
+        }
+        // CN 正常模型（双区共有 / CN 独有）均判非专属
+        for cn_model in ["Qwen3.8-Flash", "Qwen4-Max", "MiniMax-M3.1-Flash", "HungerG"] {
+            let entry = qoder_upstream::resolve(cn_model, qoder_upstream::QoderRegion::Cn)
+                .unwrap_or_else(|| panic!("CN 正常模型应命中 {cn_model}"));
+            assert!(
+                !entry_is_global_only(cn_model, &entry),
+                "CN 正常模型 {cn_model} 不得被误拦"
+            );
+        }
+
+        // 2. 仅采纳 CN 远程目录（线上常态，仍未采纳 Global）：同样拦住 Global 兜底独有模型
+        qoder_upstream::adopt_remote(
+            qoder_upstream::QoderRegion::Cn,
+            &json!({
+                "statusCodeValue": 200,
+                "chat": [remote_entry("qfmodel", "Qwen3.8-Flash", 0.04)]
+            }),
+        )
+        .unwrap();
+        for global_only in ["MiniMax-M2.7", "Qwen3.7-Max"] {
+            let entry = qoder_upstream::resolve(global_only, qoder_upstream::QoderRegion::Cn)
+                .expect("resolve 跨区兜底应命中");
+            assert!(
+                entry_is_global_only(global_only, &entry),
+                "仅采纳 CN 远程时 {global_only} 仍应被 404 拦截"
+            );
+        }
+        let cn_entry = qoder_upstream::resolve("Qwen3.8-Flash", qoder_upstream::QoderRegion::Cn)
+            .expect("CN 远程模型应命中");
+        assert!(!entry_is_global_only("Qwen3.8-Flash", &cn_entry));
+
+        // 3. 已采纳 Global 远程目录后：Global 独有模型仍拦截，CN 已有模型仍放行
+        qoder_upstream::adopt_remote(
+            qoder_upstream::QoderRegion::Global,
+            &json!({
+                "statusCodeValue": 200,
+                "chat": [
+                    remote_entry("qfmodel", "Qwen3.8-Flash", 0.08),
+                    remote_entry("g_only", "TwaP11GlobalOnly", 0.5)
+                ]
+            }),
+        )
+        .unwrap();
+        let g_entry = qoder_upstream::resolve("TwaP11GlobalOnly", qoder_upstream::QoderRegion::Cn)
+            .expect("已采纳 Global 独有模型应命中 resolve");
+        assert!(entry_is_global_only("TwaP11GlobalOnly", &g_entry));
+        let shared_entry =
+            qoder_upstream::resolve("Qwen3.8-Flash", qoder_upstream::QoderRegion::Cn)
+                .expect("双区共有模型应命中 resolve");
+        assert!(!entry_is_global_only("Qwen3.8-Flash", &shared_entry));
     }
 
     /// codex 审查【1】：HTTP 200 + 信封 statusCodeValue=400 走解码错误分支，

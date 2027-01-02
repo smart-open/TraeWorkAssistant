@@ -761,6 +761,9 @@ pub fn resolve_target(
         if buddy_ai_enabled { Some(&intl_catalog) } else { None },
         model,
     );
+    // T7 P2 / P1-2 可观测性（纯计算，零 IO）：仅暂存 series 改写摘要，待最终选池
+    // 确认落入 TargetPool::Buddy 且未被降级/拒绝覆盖后再落日志
+    let series_rewrite = wb_model_route::format_series_rewrite(model, &r);
     // Intl 目录并查（§4.4 Global 专属模型可路由）——deepseek-v4.1-flash / gpt-* 等
     // Intl 专属 id 不在 CN 目录，命中折入 buddy 源（final_model/effort/冷却链路复用），
     // buddy_intl_only 标记随源携带：Buddy(CN) 池不得服务 Intl 专属模型（available 门控）。
@@ -1089,6 +1092,17 @@ pub fn resolve_target(
         )
     };
 
+    // P1-2 / P2-3 统一落日志收口：仅在最终路由确认目标池为 Buddy CN、未被降级改写
+    // 且实际服务模型就是 series 改写目标时，异步记 [SCHED] 并 60s 节流留痕 app.log
+    let maybe_log_series_rewrite =
+        |pool: TargetPool, served: &str, degraded: Option<&'static str>| {
+            if pool == TargetPool::Buddy && degraded.is_none() && served == r.model {
+                if let Some(msg) = series_rewrite.as_deref() {
+                    wb_model_route::record_series_rewrite(&state.data_dir, &state.logger, msg);
+                }
+            }
+        };
+
     // 会话池粘性（§4.4 软粘，TTL 60s，内存态不落盘）：命中且池仍在当前有效链上
     // 可用 → 直接沿用。Key 绑定池优先于粘性：粘性池 ≠ 绑定池时不沿用（重新按
     // 候选序选池）
@@ -1170,6 +1184,7 @@ pub fn resolve_target(
                         ),
                     );
                 }
+                maybe_log_series_rewrite(pool, &sticky_served, degraded);
                 return Ok(Resolved {
                     pool,
                     model: sticky_served,
@@ -1374,6 +1389,7 @@ pub fn resolve_target(
                 ),
             );
         }
+        maybe_log_series_rewrite(pool, &win_model, degraded);
         return Ok(Resolved {
             pool,
             model: win_model,
@@ -4510,6 +4526,163 @@ mod tests {
         assert_eq!(
             r.model, "hy3",
             "国际档开启 + 双收录 → 降级候选限 CN∩Intl 交集最低价（hy4-preview 非 Intl 收录被排除）"
+        );
+    }
+
+    /// T7 P2 / 审查 P1-2 & P2-3：dispatch 入口仅在最终落入 Buddy CN 且未被降级/拒绝覆盖时
+    /// 记录 `builtin_series` 静默改写；`wb_enabled=false`、非 Buddy 池前缀（`custom/`/`trae/`/
+    /// `buddy-ai/`）、同名 custom 模型胜出、`buddy-ai` Intl 直连、后台降级覆盖均不得误报。
+    #[test]
+    fn t7_p2_builtin_series_rewrite_logs_sched_observability() {
+        let read_sched = |f: &Fixture| -> String {
+            f.state
+                .logger
+                .list_dates(7)
+                .into_iter()
+                .filter_map(|d| f.state.logger.read_log(&d))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. 正常命中 Buddy CN：写异步 [SCHED] 日志与节流 app.log
+        let f = fixture(&[], Some(&["glm-5.3", "deepseek-v4-pro"]), Some(&policy_default()));
+        f.seed_healthy(false);
+
+        let r1 = f.resolve("gemini-3.8-flash").unwrap();
+        assert_eq!(r1.pool, TargetPool::Buddy);
+        assert_eq!(r1.model, "glm-5.3");
+        assert!(
+            f.app_log_contains("rewrite: gemini-3.8-flash -> glm-5.3 (series)"),
+            "gemini-* 静默改写落 Buddy CN 时应落 app.log"
+        );
+        assert!(
+            read_sched(&f).contains("[SCHED] rewrite: gemini-3.8-flash -> glm-5.3 (series)"),
+            "gemini-* 静默改写落 Buddy CN 时应落异步 [SCHED] 日志"
+        );
+
+        let r2 = f.resolve("gpt-6.2-sol").unwrap();
+        assert_eq!(r2.pool, TargetPool::Buddy);
+        assert_eq!(r2.model, "deepseek-v4-pro");
+        assert!(
+            f.app_log_contains("rewrite: gpt-6.2-sol -> deepseek-v4-pro (series)"),
+            "gpt-* 静默改写落 Buddy CN 时应落 app.log"
+        );
+
+        // 2. wb_enabled=false（被拒 WbDisabled）：不得误记改写日志
+        let f_off = fixture(&[], Some(&["glm-5.3", "deepseek-v4-pro"]), Some(&policy_default()));
+        f_off.seed_healthy(false);
+        f_off
+            .state
+            .wb_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            f_off.resolve("gpt-6.2-sol"),
+            Err(DispatchError::WbDisabled)
+        ));
+        assert!(
+            !f_off.app_log_contains("rewrite:") && !read_sched(&f_off).contains("rewrite:"),
+            "wb_enabled=false 被拒时不得误记 series 改写日志"
+        );
+
+        // 3. 显式非 Buddy 前缀（trae/、custom/、buddy-ai/）：不得误记改写日志
+        let seed_custom = |f: &Fixture, name: &str| {
+            let cm: super::super::custom_models::CustomModel = serde_json::from_value(json!({
+                "name": name,
+                "base_url": "https://custom.example.invalid",
+                "enabled": true
+            }))
+            .unwrap();
+            super::super::custom_models::upsert(&f.dir, cm).unwrap();
+        };
+        let f_prefix = fixture(
+            &["gpt-5"],
+            Some(&["glm-5.3", "deepseek-v4-pro"]),
+            Some(&policy_default()),
+        );
+        f_prefix.seed_healthy(true);
+        seed_custom(&f_prefix, "gpt-5");
+        let r_trae = f_prefix.resolve_no_session("trae/gpt-5").unwrap();
+        assert_eq!(r_trae.pool, TargetPool::Trae);
+        let r_custom = f_prefix.resolve_no_session("custom/gpt-5").unwrap();
+        assert_eq!(r_custom.pool, TargetPool::Custom);
+        let _ = f_prefix.resolve_no_session("buddy-ai/gemini-3.8-flash");
+        assert!(
+            !f_prefix.app_log_contains("rewrite:") && !read_sched(&f_prefix).contains("rewrite:"),
+            "显式非 Buddy 前缀不得误记 series 改写日志"
+        );
+
+        // 4. 策略选中非 Buddy 池（如同名 custom / trae 优先）：不得误记改写日志
+        let mut p_custom_first = policy_default();
+        p_custom_first.priority = vec!["custom".into(), "trae".into(), "buddy".into()];
+        let f_other = fixture(
+            &["gpt-5"],
+            Some(&["glm-5.3", "deepseek-v4-pro"]),
+            Some(&p_custom_first),
+        );
+        f_other.seed_healthy(true);
+        seed_custom(&f_other, "gpt-5");
+        let r_other = f_other.resolve_no_session("gpt-5").unwrap();
+        assert_eq!(r_other.pool, TargetPool::Custom);
+        assert!(
+            !f_other.app_log_contains("rewrite:") && !read_sched(&f_other).contains("rewrite:"),
+            "最终选中 custom 池时不得误记 Buddy series 改写日志"
+        );
+
+        // 5. buddy-ai 国际档启用且命中 Intl 直连（gemini-3.5-flash ∈ builtin_buddy_ai）：非 series 改写，不得记录
+        let f_intl = fixture(&[], Some(&["glm-5.3"]), Some(&policy_default()));
+        f_intl.seed_healthy(false);
+        f_intl
+            .state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f_intl.state.buddy_ai_pool.sync_from_wb(
+            &[super::super::pool::WbSyncAccount {
+                uid: "bai-u1".into(),
+                name: "bai-u1".into(),
+                token: "tok-bai".into(),
+                domain: "d".into(),
+                enterprise_id: String::new(),
+                global_region: true,
+                credits: Some(10.0),
+                credits_expire_at: None,
+                credits_fetched_at: None,
+                needs_relogin: false,
+                group_id: String::new(),
+            }],
+            &["bai-u1".to_string()],
+        );
+        let r_intl = f_intl.resolve_no_session("gemini-3.5-flash").unwrap();
+        assert_eq!(r_intl.pool, TargetPool::BuddyAi);
+        assert_eq!(r_intl.model, "gemini-3.5-flash");
+        assert!(
+            !f_intl.app_log_contains("rewrite:") && !read_sched(&f_intl).contains("rewrite:"),
+            "buddy-ai Intl 直连命中不得记录 series 改写日志"
+        );
+
+        // 6. 命中 series 但被后台任务降级覆盖最终模型：不得误记原 series 目标
+        let f_deg = fixture(
+            &[],
+            Some(&["glm-5.3", "glm-5.3-flash"]),
+            Some(&policy_default()),
+        );
+        f_deg.seed_healthy(false);
+        f_deg
+            .state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        super::super::unified_catalog::save_whitelist(&f_deg.dir, &[]).unwrap();
+        let bg = json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "生成标题"}]
+        });
+        let r_deg = resolve_target(&f_deg.state, "claude-sonnet-4", &bg, None, false).unwrap();
+        assert_eq!(r_deg.pool, TargetPool::Buddy);
+        assert_ne!(r_deg.model, "glm-5.3", "后台降级应覆盖 series 目标");
+        assert!(r_deg.degraded.is_some());
+        assert!(
+            !f_deg.app_log_contains("rewrite:") && !read_sched(&f_deg).contains("rewrite:"),
+            "series 目标被降级覆盖后不得误记 series 改写日志"
         );
     }
 }

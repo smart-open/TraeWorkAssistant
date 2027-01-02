@@ -39,8 +39,8 @@ import type {
  * 全局 API 管理弹窗（左侧栏 KeyRound 图标），页内不再出现网关级内容。
  */
 
-/** 思考档位选项（编辑弹框多选，顺序固定） */
-const EFFORT_OPTIONS = ['low', 'medium', 'high'] as const;
+/** 思考档位选项（Trae 池编辑弹框多选，对应 wire light / high / extra_high，顺序固定） */
+const EFFORT_OPTIONS = ['low', 'high', 'xhigh'] as const;
 
 /** 表单数值解析：空串 → null（未设置）；非法数字或负数返回 NaN 由调用方拦截 */
 const numOrNull = (s: string) => {
@@ -535,11 +535,12 @@ export default function ApiService() {
       toast('error', '数值字段格式不正确，请检查倍率 / 上下文 / max_tokens');
       return;
     }
+    const selectedEfforts = EFFORT_OPTIONS.filter((e) => fEfforts.has(e));
     const meta: TraeModelMeta = {
       label: fLabel.trim() || null,
       rate,
-      // 未勾选任何档位 = 未设置（交由下层推断），不落空数组
-      efforts: fEfforts.size > 0 ? EFFORT_OPTIONS.filter((e) => fEfforts.has(e)) : null,
+      // 未勾选任何有效档位 = 未设置（交由下层推断），不落空数组
+      efforts: selectedEfforts.length > 0 ? selectedEfforts : null,
       context_length: context,
       max_tokens: maxTokens,
       supports_image: fImage === '' ? null : fImage === 'true',
@@ -1324,8 +1325,9 @@ export default function ApiService() {
                 </thead>
                 <tbody>
                   {models.map((m) => {
-                    const traeDisabled =
-                      m.sources.find((s) => s.pool === 'trae')?.disabled === true;
+                    const traeSource = m.sources.find((s) => s.pool === 'trae');
+                    const traeDisabled = traeSource?.disabled === true;
+                    const traeEfforts = traeSource?.efforts ?? [];
                     const ctxId = m.id.trim().toLowerCase();
                     const ctxOn = longCtx?.has(ctxId) === true;
                     return (
@@ -1371,7 +1373,7 @@ export default function ApiService() {
                         {m.rate != null ? m.rate.toFixed(2) : '—'}
                       </td>
                       <td className="py-2 pr-3 text-xs text-slate-500 dark:text-zinc-400">
-                        {m.efforts.length > 0 ? m.efforts.join(' / ') : '—'}
+                        {traeEfforts.length > 0 ? traeEfforts.join(' / ') : '—'}
                       </td>
                       <td className="py-2 pr-3 text-right tabular-nums text-xs text-slate-500 dark:text-zinc-400">
                         {m.context_length != null ? `${Math.round(m.context_length / 1000)}k` : '—'}
@@ -1528,6 +1530,16 @@ export default function ApiService() {
                 </label>
               ))}
             </div>
+            {(() => {
+              const legacyEfforts = Array.from(fEfforts).filter(
+                (e) => !(EFFORT_OPTIONS as readonly string[]).includes(e),
+              );
+              return legacyEfforts.length > 0 ? (
+                <p className="mt-1 text-[11px] leading-4 text-amber-600 dark:text-amber-400">
+                  已忽略非 Trae 档位（{legacyEfforts.join(' / ')}），保存后将清除
+                </p>
+              ) : null;
+            })()}
           </div>
           <div>
             <label
