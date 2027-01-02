@@ -1563,7 +1563,58 @@ fn build_v1_models_data(
     data
 }
 
-pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoResponse {
+/// T8：按请求 API Key 的 `bind_pool` 过滤 `/v1/models` 响应条目（纯函数，便于单测）。
+/// - `bind_pool` 为 `None` 或空串时原样返回全局列表（匿名/未绑定 Key 零变化）；
+/// - 基础条目（不含 `alias_of`/`source_pool`）：仅保留 `sources` 中存在 `pool == bind_pool` 的条目，
+///   并将其 `sources` 收敛为仅含本池的源；
+/// - 池前缀别名条目（含 `alias_of`/`source_pool`）：仅保留 `source_pool == bind_pool` 的别名，
+///   并将其 `sources` 收敛为仅含本池的源；
+/// - 保持其余字段与相对顺序不变；本过滤仅影响 `/v1/models` 展示，不改变 Key 的
+///   `bind_pool_strict`（非严格绑定 Key 实际请求仍可按原语义跨池回退）。
+fn filter_models_for_bind_pool(data: Vec<Value>, bind_pool: Option<&str>) -> Vec<Value> {
+    let Some(pool) = bind_pool.map(str::trim).filter(|p| !p.is_empty()) else {
+        return data;
+    };
+    data.into_iter()
+        .filter_map(|mut item| {
+            let obj = item.as_object_mut()?;
+            let is_alias = obj.contains_key("alias_of") || obj.contains_key("source_pool");
+            if is_alias {
+                if obj.get("source_pool").and_then(Value::as_str) != Some(pool) {
+                    return None;
+                }
+                if let Some(sources) = obj.get_mut("sources").and_then(Value::as_array_mut) {
+                    sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
+                }
+                return Some(item);
+            }
+            let sources = obj.get_mut("sources").and_then(Value::as_array_mut)?;
+            sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
+            if sources.is_empty() {
+                None
+            } else {
+                Some(item)
+            }
+        })
+        .collect()
+}
+
+/// 按请求鉴权上下文的 `KeyId` 解析 Key 绑定的目标池（T8）：
+/// 匿名、空 Key、不存在或未绑定池均兜底返回 `None`（展示全局模型列表，不影响可用性）。
+fn resolve_models_bind_pool(
+    data_dir: &std::path::Path,
+    key_id: Option<&str>,
+) -> Option<&'static str> {
+    let key_str = key_id
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "anonymous")?;
+    super::api_keys::constraints_for(data_dir, key_str).and_then(|rk| rk.bind_pool())
+}
+
+pub async fn models(
+    State(state): State<Arc<ApiSharedState>>,
+    key_id: Option<Extension<KeyId>>,
+) -> impl IntoResponse {
     // 统一模型目录（§3.4）：实时聚合 data/api_models.json（Trae，元数据四层链）
     // 与 data/wb_model_catalog.json（Buddy），纯派生不落盘。官网/目录同步后
     // 无需重启 API 服务即可通过 /v1/models 看到最新列表
@@ -1589,14 +1640,15 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let qoder_flash_free = state
         .qoder_flash_free_rate
         .load(std::sync::atomic::Ordering::Relaxed);
+    let key_str = key_id.as_ref().map(|Extension(k)| k.0.clone());
     let data_dir = state.data_dir.clone();
     // issue #90 修复③a：来源标识开关（dispatch_policy.model_source_labels）——
     // 开启后为多源同名模型附带池前缀别名条目（trae/xxx / buddy/xxx / buddy-ai/xxx
     // / qoder/xxx），客户端（如 CC Switch）可在同名模型间区分来源池（各池倍率与效果不同）
     let source_labels = dispatch::load_policy(&data_dir).model_source_labels;
-    let list = tokio::task::spawn_blocking(move || {
+    let (list, bind_pool) = tokio::task::spawn_blocking(move || {
         // issue #26：对外目录经全局白名单过滤（管理端 api_unified_models 不过滤）
-        unified_catalog::unified_models_whitelisted_ex(
+        let list = unified_catalog::unified_models_whitelisted_ex(
             &data_dir,
             wb_enabled,
             trae_ok,
@@ -1605,7 +1657,10 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             Some((buddy_ai_enabled, buddy_ai_ok)),
             qoder_flash_free,
             Some((codearts_enabled, codearts_ok)),
-        )
+        );
+        // T8：按 Key 绑定池过滤 /v1/models 展示（仅过滤展示列表，不改 bind_pool_strict）
+        let bind_pool = resolve_models_bind_pool(&data_dir, key_str.as_deref());
+        (list, bind_pool)
     })
     .await
     .unwrap_or_default();
@@ -1616,7 +1671,10 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
         qoder: qoder_enabled,
         codearts: codearts_enabled,
     };
-    let data = build_v1_models_data(&list, switches, source_labels);
+    let data = filter_models_for_bind_pool(
+        build_v1_models_data(&list, switches, source_labels),
+        bind_pool,
+    );
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -5790,6 +5848,220 @@ mod tests {
             .expect("kimi-k3.1-pro 应保留");
         assert_eq!(kimi["sources"].as_array().unwrap().len(), 1);
         assert_eq!(kimi["sources"][0]["pool"], "buddy");
+    }
+
+    /// T8：`/v1/models` 按 API Key `bind_pool` 过滤（基于 T7 53 条线上形态夹具，含双源
+    /// `glm-5.3`、trae 独有 `kimi-k3`、buddy 独有 `kimi-k2.8-preview`、trae L1 禁用
+    /// `qwen4-max` 与关池 `qoder`），验证 None/空串原样返回、buddy/trae 对称隔离、
+    /// `sources` 收敛、字段与相对顺序稳定、关池返回空列表
+    #[test]
+    fn filter_models_for_bind_pool_isolates_by_pool_and_preserves_order() {
+        let prod_switches = sw(true, true, false, false, false);
+        let mut catalog: Vec<unified_catalog::UnifiedModel> = Vec::new();
+        // 1a. 10 个真多源（含 glm-5.3；trae + buddy 均开且未禁，部分挂已关池）
+        catalog.push(um(
+            "glm-5.3",
+            vec![
+                src("trae", false),
+                src("buddy", false),
+                src("qoder", false),
+                src("buddy-ai", false),
+            ],
+        ));
+        for i in 1..10 {
+            let mut sources = vec![src("trae", false), src("buddy", false)];
+            if i < 6 {
+                sources.push(src("qoder", false));
+            }
+            if i < 5 {
+                sources.push(src("buddy-ai", false));
+            }
+            catalog.push(um(&format!("dual-{i}"), sources));
+        }
+        // 1b. 1 个单启用池 + 另一启用池 L1 禁用 + 挂关池（qwen4-max：trae L1 禁用，仅 buddy 可发布）
+        catalog.push(um(
+            "qwen4-max",
+            vec![
+                src("trae", true),
+                src("buddy", false),
+                src("buddy-ai", false),
+                src("qoder", false),
+            ],
+        ));
+        // 1c. 7 个单启用池 + 挂关池（4 buddy + 3 trae）
+        for i in 0..4 {
+            catalog.push(um(
+                &format!("buddy-plus-closed-{i}"),
+                vec![src("buddy", false), src("buddy-ai", false), src("qoder", false)],
+            ));
+        }
+        for i in 0..3 {
+            catalog.push(um(
+                &format!("trae-plus-closed-{i}"),
+                vec![src("trae", false), src("qoder", false)],
+            ));
+        }
+        // 1d. 13 个纯单启用池（8 trae 含 kimi-k3 + 5 buddy 含 kimi-k2.8-preview）
+        catalog.push(um("kimi-k3", vec![src("trae", false)]));
+        for i in 1..8 {
+            catalog.push(um(&format!("trae-only-{i}"), vec![src("trae", false)]));
+        }
+        catalog.push(um("kimi-k2.8-preview", vec![src("buddy", false)]));
+        for i in 1..5 {
+            catalog.push(um(&format!("buddy-only-{i}"), vec![src("buddy", false)]));
+        }
+        // 2a-2d. 已关闭池独有模型与幽灵条目（共 22 条，合计 53 条基础模型）
+        for i in 0..16 {
+            catalog.push(um(&format!("bai-only-{i}"), vec![src("buddy-ai", false)]));
+        }
+        for i in 0..5 {
+            catalog.push(um(&format!("qoder-only-{i}"), vec![src("qoder", false)]));
+        }
+        catalog.push(um(
+            "kimi-k3.1-pro-highspeed",
+            vec![src("trae", true), src("buddy-ai", false)],
+        ));
+        assert_eq!(catalog.len(), 53);
+
+        let global = build_v1_models_data(&catalog, prod_switches, true);
+        assert_eq!(global.len(), 51, "全局应为 31 基础 + 20 别名");
+        let global_ids: Vec<String> = global
+            .iter()
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect();
+
+        // ① None 与空串均原样返回全局列表
+        assert_eq!(filter_models_for_bind_pool(global.clone(), None), global);
+        assert_eq!(filter_models_for_bind_pool(global.clone(), Some("")), global);
+        assert_eq!(filter_models_for_bind_pool(global.clone(), Some("   ")), global);
+
+        // ② Some("buddy")：10 双源 + 1 qwen4-max + 4 buddy-plus-closed + 5 buddy-only = 20 基础 + 10 buddy/* 别名 = 30
+        let buddy = filter_models_for_bind_pool(global.clone(), Some("buddy"));
+        let buddy_ids: Vec<&str> = buddy.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(buddy.len(), 30, "buddy 应有 20 基础 + 10 buddy/* 别名");
+        assert!(buddy_ids.contains(&"glm-5.3"));
+        assert!(buddy_ids.contains(&"buddy/glm-5.3"));
+        assert!(buddy_ids.contains(&"kimi-k2.8-preview"), "buddy 独有模型应保留");
+        assert!(buddy_ids.contains(&"qwen4-max"), "qwen4-max 在 buddy 可发布，应保留");
+        assert!(!buddy_ids.contains(&"kimi-k3"), "trae 独有模型应被剔除");
+        assert!(!buddy_ids.contains(&"trae/glm-5.3"), "trae 别名应被剔除");
+        for item in &buddy {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.starts_with("trae/"), "buddy 列表不应含 trae/ 别名: {id}");
+            assert!(!id.starts_with("trae-only-"), "buddy 列表不应含 trae 独有: {id}");
+            assert!(!id.starts_with("trae-plus-closed-"), "buddy 列表不应含 trae 独有: {id}");
+            let sources = item["sources"].as_array().unwrap();
+            assert!(!sources.is_empty(), "条目 {id} 的 sources 不应为空");
+            assert!(
+                sources.iter().all(|s| s["pool"] == "buddy"),
+                "buddy 条目 {id} 的 sources 仅应含 buddy: {sources:?}"
+            );
+            if item.get("alias_of").is_some() {
+                assert_eq!(item["source_pool"], "buddy");
+            }
+        }
+        // 相对顺序与全局列表严格一致
+        let expected_buddy_order: Vec<&str> = global_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| buddy_ids.contains(id))
+            .collect();
+        assert_eq!(buddy_ids, expected_buddy_order, "buddy 过滤后应保持全局相对顺序");
+        // 除 sources 外其他字段原样保留
+        let buddy_glm_alias = buddy.iter().find(|x| x["id"] == "buddy/glm-5.3").unwrap();
+        assert_eq!(buddy_glm_alias["alias_of"], "glm-5.3");
+        assert_eq!(buddy_glm_alias["source_pool"], "buddy");
+        assert_eq!(buddy_glm_alias["display"], "[buddy] glm-5.3");
+        assert_eq!(buddy_glm_alias["owned_by"], "unified");
+
+        // ③ Some("trae")：10 双源 + 3 trae-plus-closed + 8 trae-only = 21 基础 + 10 trae/* 别名 = 31
+        //    注意：qwen4-max 的 trae 源被 L1 禁用，trae Key 不应看到 qwen4-max
+        let trae = filter_models_for_bind_pool(global.clone(), Some("trae"));
+        let trae_ids: Vec<&str> = trae.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(trae.len(), 31, "trae 应有 21 基础 + 10 trae/* 别名");
+        assert!(trae_ids.contains(&"glm-5.3"));
+        assert!(trae_ids.contains(&"trae/glm-5.3"));
+        assert!(trae_ids.contains(&"kimi-k3"), "trae 独有模型应保留");
+        assert!(!trae_ids.contains(&"kimi-k2.8-preview"), "buddy 独有模型应被剔除");
+        assert!(!trae_ids.contains(&"qwen4-max"), "trae 源 L1 禁用的 qwen4-max 不应出现");
+        assert!(!trae_ids.contains(&"buddy/glm-5.3"), "buddy 别名应被剔除");
+        for item in &trae {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.starts_with("buddy/"), "trae 列表不应含 buddy/ 别名: {id}");
+            assert!(!id.starts_with("buddy-only-"), "trae 列表不应含 buddy 独有: {id}");
+            assert!(!id.starts_with("buddy-plus-closed-"), "trae 列表不应含 buddy 独有: {id}");
+            let sources = item["sources"].as_array().unwrap();
+            assert!(!sources.is_empty(), "条目 {id} 的 sources 不应为空");
+            assert!(
+                sources.iter().all(|s| s["pool"] == "trae"),
+                "trae 条目 {id} 的 sources 仅应含 trae: {sources:?}"
+            );
+            if item.get("alias_of").is_some() {
+                assert_eq!(item["source_pool"], "trae");
+            }
+        }
+        let expected_trae_order: Vec<&str> = global_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| trae_ids.contains(id))
+            .collect();
+        assert_eq!(trae_ids, expected_trae_order, "trae 过滤后应保持全局相对顺序");
+
+        // ④ Some("qoder")（池关闭）：可发布源已过滤掉 qoder，应返回空列表
+        let qoder = filter_models_for_bind_pool(global, Some("qoder"));
+        assert!(qoder.is_empty(), "已关闭池 qoder 绑定的 Key 应返回空列表: {qoder:?}");
+    }
+
+    /// T8 集成断言：`resolve_models_bind_pool` 经 `api_keys::constraints_for` 解析各形态 Key
+    /// （buddy/trae 非严格绑定、未绑定、匿名、空串、未知 Key），且不改变 `bind_pool_strict`
+    #[test]
+    fn resolve_models_bind_pool_reads_constraints_and_fallbacks_safely() {
+        let fx = wl_fixture("models_bind_pool");
+        let make_key = |id: &str, bind_pool: &str| super::super::api_keys::ApiKeyEntry {
+            id: id.into(),
+            name: id.into(),
+            key: format!("ck_{id}"),
+            enabled: true,
+            daily_limit: 0,
+            created_at: 0,
+            used_date: String::new(),
+            used_today: 0,
+            allowed_accounts: vec![],
+            schedule_mode: String::new(),
+            dedicated_account: String::new(),
+            bind_pool: bind_pool.into(),
+            bind_pool_strict: false,
+            daily_stats: vec![],
+            allowed_groups: vec![],
+            allowed_tags: vec![],
+        };
+        let keys_file = super::super::api_keys::ApiKeysFile {
+            keys: vec![
+                make_key("k_buddy", "buddy"),
+                make_key("k_trae", "Trae"),
+                make_key("k_unbound", ""),
+                make_key("k_invalid_pool", "unknown_pool"),
+            ],
+            auth_disabled: false,
+        };
+        super::super::api_keys::save(&fx.dir, &keys_file).expect("save test keys");
+
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_buddy")), Some("buddy"));
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_trae")), Some("trae"));
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_unbound")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_invalid_pool")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("anonymous")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, None), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_nonexistent")), None);
+
+        // 确认非严格绑定配置未被修改
+        let rk_buddy = super::super::api_keys::constraints_for(&fx.dir, "k_buddy").unwrap();
+        assert_eq!(rk_buddy.bind_pool(), Some("buddy"));
+        assert!(!rk_buddy.bind_pool_strict);
+        let rk_trae = super::super::api_keys::constraints_for(&fx.dir, "k_trae").unwrap();
+        assert_eq!(rk_trae.bind_pool(), Some("trae"));
+        assert!(!rk_trae.bind_pool_strict);
     }
 
     // ==================== P2 修复6：safe_slice 字符边界截断 ====================
