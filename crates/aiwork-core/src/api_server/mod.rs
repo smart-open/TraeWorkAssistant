@@ -965,10 +965,11 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     if retry::is_account_restricted_error(body) {
         return ErrKind::Forbidden;
     }
-    // 1005：精确匹配 JSON 键 + plan limit 短语（避免任意 "1005"/"plan" 字样误判）
-    let lower_body = body.to_lowercase();
-    if (body.contains("\"code\":1005") || body.contains("\"code\": 1005"))
-        && (lower_body.contains("plan limit") || lower_body.contains("plan_limit"))
+    // 1005：与 `is_trae_plan_restricted_body` / `has_plan_quota_phrase` 同源判定——
+    // 精确匹配 JSON `"code"` 键（数字与字符串形态、容忍空白、防 10050 误撞）+
+    // 账号配额短语（避免任意 "1005"/"plan" 字样误判）
+    if (retry::contains_code_value(body, "1005") || plan_restricted_quoted_code(body, "1005"))
+        && has_plan_quota_phrase(body)
     {
         return ErrKind::PlanLimit;
     }
@@ -996,6 +997,68 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     }
 }
 
+/// `"code": "<code>"` 字符串值形态匹配（与 `retry::contains_code_value` 互补，
+/// 容忍键/冒号/值间空白差异，右引号边界防 `"10050"` 误撞）
+fn plan_restricted_quoted_code(body: &str, code: &str) -> bool {
+    const KEY: &str = "\"code\"";
+    let mut rest = body;
+    while let Some(pos) = rest.find(KEY) {
+        let after_key = rest[pos + KEY.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_open) = after_colon.strip_prefix('"') {
+                if let Some(tail) = after_open.strip_prefix(code) {
+                    if tail.starts_with('"') {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = &rest[pos + KEY.len()..];
+    }
+    false
+}
+
+/// 账号级 Plan 套餐配额耗尽短语（大小写不敏感）：
+/// 仅匹配明确配额短语（`"plan limit"` / `"plan_limit"` / `"plan quota"`），
+/// 避免宽泛 `"plan"` 误判 `"planned maintenance"` 等普通文案
+fn has_plan_quota_phrase(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("plan limit")
+        || lower.contains("plan_limit")
+        || lower.contains("plan quota")
+}
+
+/// T9：Trae 上游模型套餐受限判定（裸 code=1005，实机复现 `glm-5.4` / `qwen4-max` 在健康账号上
+/// 返回流内 `code=1005` 且 `msg` 为空，同秒同账号其他模型返回 200）。
+/// 只有携带明确账号配额短语（`"plan limit"` / `"plan_limit"` / `"plan quota"`）的 1005
+/// 才保留账号级 `ErrKind::PlanLimit` 12h 冷却；裸 1005 视为请求级「当前套餐不支持该模型」——
+/// 不冷却账号、不池内换号、返回结构化 403 `plan_limit_exceeded`
+pub fn is_trae_plan_restricted_error(code: i64, msg: &str) -> bool {
+    code == 1005 && !has_plan_quota_phrase(msg)
+}
+
+/// T9：原始响应体（HTTP 4xx/5xx/非 SSE 形态）Trae 模型套餐受限判定，与
+/// `is_trae_plan_restricted_error` 同源；兼容数字形态 `"code":1005` / `"code": 1005` 与
+/// 字符串形态 `"code":"1005"`（带边界防 `"10050"` 误撞），且 body 不含账号配额短语
+pub fn is_trae_plan_restricted_body(body: &str) -> bool {
+    (retry::contains_code_value(body, "1005") || plan_restricted_quoted_code(body, "1005"))
+        && !has_plan_quota_phrase(body)
+}
+
+/// T9：Trae 模型套餐受限（裸 code=1005）统一错误提示文案（供 routes.rs 与 sse.rs 复用）
+pub(crate) fn format_trae_plan_restricted_msg(code: i64, msg: &str) -> String {
+    let mut end = msg.len().min(300);
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "upstream code={} msg={}（该模型可能不在当前 Trae 套餐内；可换用其他模型或在管理面板禁用该模型）",
+        code,
+        &msg[..end]
+    )
+}
+
 /// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
 /// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
 /// 与 403 access_rejected [U002]（端点策略级拒绝，与账号质量无关，不冷却），
@@ -1013,6 +1076,11 @@ pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
     // status==403 门控兜底防误冷却——401/5xx 携带该短语仍走原口径
     //（SessionDead/Server 等冷却语义不丢失，审查修复 2026-12-24 二轮 M1）
     if status == 403 && retry::is_access_rejected_error(body) {
+        return ErrKind::None;
+    }
+    // T9 防御性兜底：裸 code=1005（不含账号配额短语）属模型套餐受限，不冷却账号；
+    // 含账号配额短语的 1005 不命中本分支，交下方 classify_error 保持 PlanLimit 语义
+    if is_trae_plan_restricted_body(body) {
         return ErrKind::None;
     }
     classify_error(status, body)
@@ -1034,15 +1102,16 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     if code == 4054 {
         return ErrKind::SoftRate;
     }
-    // 1005: Plan 套餐额度用尽 → 12 小时冷却
-    // 仅匹配 "plan limit/plan_limit/plan quota" 短语：宽泛 contains("plan") 会把
-    // "planned maintenance" 等消息误判为套餐耗尽、触发 12 小时冷却
-    if code == 1005
-        || msg_lower.contains("plan limit")
-        || msg_lower.contains("plan_limit")
-        || msg_lower.contains("plan quota")
-    {
+    // 1005 / PlanLimit 拆分（T9）：
+    // ① 仅带明确账号配额短语（"plan limit" / "plan_limit" / "plan quota"）保留
+    //   ErrKind::PlanLimit 12h 冷却（宽泛 contains("plan") 会误判 "planned maintenance"）；
+    // ② 裸 code=1005（无上述短语，如 msg 为空）归请求级模型套餐受限 → ErrKind::None，
+    //   不冷却账号、不池内换号（置于 4008/SoftRate 兜底之前防误伤）
+    if has_plan_quota_phrase(msg) {
         return ErrKind::PlanLimit;
+    }
+    if is_trae_plan_restricted_error(code, msg) {
+        return ErrKind::None;
     }
     // cloud_agent 请求级错误（issue #277）：8000001 prompt 渲染失败（agent_version
     // 非法等）、5100000 不支持的 agent——均为请求构造问题非账号问题，不冷却不换号
@@ -1699,5 +1768,117 @@ mod agent_v3_request_level_tests {
         );
         assert_eq!(classify_error(403, "access_rejected"), ErrKind::Client);
         assert_eq!(classify_trae_error(403, "forbidden"), ErrKind::Client);
+    }
+
+    /// T9：Trae 裸 code=1005（模型套餐受限）vs 账号级 PlanLimit 拆分回归：
+    /// - 裸 1005（msg 为空或不含账号配额短语）归请求级 `ErrKind::None`，不冷却账号；
+    /// - 带 `"plan limit"` / `"plan_limit"` / `"plan quota"` 的 1005 仍归 `ErrKind::PlanLimit`；
+    /// - `is_trae_plan_restricted_body` 覆盖数字/字符串形态与数字边界（防 10050 误撞）；
+    /// - `classify_trae_error` 对裸 1005 响应体返回 `ErrKind::None`（不落 Client/PlanLimit）
+    #[test]
+    fn t04_trae_bare_1005_plan_restricted_vs_plan_limit() {
+        // 1. 裸 1005（msg 为空）→ 请求级 ErrKind::None，非 PlanLimit
+        assert!(is_trae_plan_restricted_error(1005, ""));
+        assert_eq!(classify_solo_error(1005, ""), ErrKind::None);
+
+        // 2. 1005 + 无账号配额短语的普通消息（即使含 exceeded/rate 也不误落 SoftRate/PlanLimit）
+        assert!(is_trae_plan_restricted_error(1005, "some other message"));
+        assert_eq!(classify_solo_error(1005, "some other message"), ErrKind::None);
+        assert!(is_trae_plan_restricted_error(1005, "model quota exceeded"));
+        assert_eq!(classify_solo_error(1005, "model quota exceeded"), ErrKind::None);
+
+        // 3. 带账号配额短语的 1005 仍保留 ErrKind::PlanLimit（大小写不敏感）
+        for msg in [
+            "plan limit exceeded",
+            "PLAN LIMIT reached",
+            "plan_limit",
+            "PLAN_LIMIT_EXCEEDED",
+            "plan quota",
+            "Daily Plan Quota exhausted",
+        ] {
+            assert!(
+                !is_trae_plan_restricted_error(1005, msg),
+                "含账号配额短语不得判为模型套餐受限: {msg}"
+            );
+            assert_eq!(
+                classify_solo_error(1005, msg),
+                ErrKind::PlanLimit,
+                "含账号配额短语应保留 PlanLimit: {msg}"
+            );
+        }
+
+        // 非 1005 错误码不命中 is_trae_plan_restricted_error
+        assert!(!is_trae_plan_restricted_error(4008, ""));
+        assert!(!is_trae_plan_restricted_error(10050, ""));
+
+        // 4. is_trae_plan_restricted_body 形态与边界校验
+        assert!(is_trae_plan_restricted_body(r#"{"code":1005}"#));
+        assert!(is_trae_plan_restricted_body(r#"{"code": 1005, "message": ""}"#));
+        assert!(is_trae_plan_restricted_body(r#"{"code": "1005", "message": ""}"#));
+        assert!(is_trae_plan_restricted_body(r#"{"code":"1005","msg":"not available"}"#));
+        // 含账号配额短语 → false
+        assert!(!is_trae_plan_restricted_body(
+            r#"{"code":1005,"message":"plan limit exceeded"}"#
+        ));
+        assert!(!is_trae_plan_restricted_body(
+            r#"{"code":1005,"message":"PLAN_LIMIT"}"#
+        ));
+        assert!(!is_trae_plan_restricted_body(
+            r#"{"code":"1005","message":"plan quota reached"}"#
+        ));
+        // 数字边界防护：10050 不误撞 1005
+        assert!(!is_trae_plan_restricted_body(r#"{"code":10050,"message":""}"#));
+        assert!(!is_trae_plan_restricted_body(r#"{"code":"10050","message":""}"#));
+
+        // 5. classify_trae_error HTTP 路径：裸 1005 归请求级（非 PlanLimit/非 Client/Server）；
+        //    带账号配额短语的 1005（含 plan quota / 字符串 "1005" / 冒号空白）保持 PlanLimit；
+        //    10050 数字边界不得误判 PlanLimit
+        for status in [400u16, 403, 500] {
+            let kind = classify_trae_error(status, r#"{"code":1005,"message":""}"#);
+            assert_eq!(
+                kind,
+                ErrKind::None,
+                "status={status} 裸 1005 不得冷却账号"
+            );
+            assert_ne!(kind, ErrKind::PlanLimit);
+            assert_ne!(kind, ErrKind::Client);
+            assert_ne!(kind, ErrKind::Server);
+            assert_eq!(
+                classify_trae_error(status, r#"{"code":"1005","message":""}"#),
+                ErrKind::None
+            );
+        }
+        for (status, body) in [
+            (400u16, r#"{"code":1005,"message":"plan limit exceeded"}"#),
+            (403u16, r#"{"code":1005,"message":"plan quota reached"}"#),
+            (500u16, r#"{"code":1005,"message":"plan quota reached"}"#),
+            (400u16, r#"{"code":"1005","message":"plan limit exceeded"}"#),
+            (403u16, r#"{"code":"1005","message":"plan limit exceeded"}"#),
+            (400u16, r#"{"code" : 1005, "message": "plan limit exceeded"}"#),
+        ] {
+            assert_eq!(
+                classify_trae_error(status, body),
+                ErrKind::PlanLimit,
+                "classify_trae_error status={status} body={body} 应命中 PlanLimit"
+            );
+            assert_eq!(
+                classify_error(status, body),
+                ErrKind::PlanLimit,
+                "classify_error status={status} body={body} 应命中 PlanLimit"
+            );
+        }
+        for status in [400u16, 403, 500] {
+            let body = r#"{"code":10050,"message":"plan limit"}"#;
+            assert_ne!(
+                classify_trae_error(status, body),
+                ErrKind::PlanLimit,
+                "10050 不得误判 PlanLimit (classify_trae_error status={status})"
+            );
+            assert_ne!(
+                classify_error(status, body),
+                ErrKind::PlanLimit,
+                "10050 不得误判 PlanLimit (classify_error status={status})"
+            );
+        }
     }
 }
