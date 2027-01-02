@@ -376,7 +376,7 @@ mod tests {
         // 类测试并发时可能读到测试注入的临时目录——复位后 resolve 不命中会 unwrap
         // panic（flaky）。持锁令本测试与目录切换测试互斥，list/resolve 全程读同一
         // 份静态兜底目录（main 同源代码未加固，移植时补上）
-        let (_catalog_lock, _catalog_reset) = crate::tasks::qoder_upstream::catalog_test_guard();
+        let _catalog = crate::tasks::qoder_upstream::catalog_test_guard();
         let trae_ids: Vec<&str> = efforts_ref();
         let qoder_ids: Vec<String> = crate::tasks::qoder_upstream::list()
             .iter()

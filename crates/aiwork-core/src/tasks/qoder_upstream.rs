@@ -441,9 +441,13 @@ pub(crate) fn catalog_test_reset() {
     }
 }
 
-/// RAII 复位标记：丢弃时（含 panic 展开）调用 catalog_test_reset
+/// RAII 目录测试互斥与复位守卫：构造时加锁并先复位一次，丢弃时（含 panic 展开）
+/// Rust 保证先执行 `Drop::drop(&mut self)` 复位目录，再 drop 内部 `_lock` 释放互斥锁，
+/// 避免元组按字段声明顺序先解锁后复位造成的并行竞态窗口
 #[cfg(test)]
-pub(crate) struct CatalogTestGuard;
+pub(crate) struct CatalogTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
 
 #[cfg(test)]
 impl Drop for CatalogTestGuard {
@@ -452,12 +456,12 @@ impl Drop for CatalogTestGuard {
     }
 }
 
-/// 测试互斥入口：返回 (锁守卫, 复位守卫)，绑定到一个 let 即可
+/// 测试互斥入口：返回单一 RAII 守卫，绑定到一个 `let _catalog = catalog_test_guard();` 即可
 #[cfg(test)]
-pub(crate) fn catalog_test_guard(
-) -> (std::sync::MutexGuard<'static, ()>, CatalogTestGuard) {
+pub(crate) fn catalog_test_guard() -> CatalogTestGuard {
     let lock = catalog_test_lock().lock().unwrap_or_else(|p| p.into_inner());
-    (lock, CatalogTestGuard)
+    catalog_test_reset();
+    CatalogTestGuard { _lock: lock }
 }
 
 #[cfg(test)]

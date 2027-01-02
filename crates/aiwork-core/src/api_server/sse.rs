@@ -484,9 +484,13 @@ fn parse_solo_line(event: &str, data: &str) -> Option<SoloEvent> {
                 v.as_i64()
                     .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
             });
+            // T9 观测性修复：message 缺失、非字符串或空/纯空白串时回退读取 msg 字段，
+            // 便于确认上游是否通过 msg 携带配额/受限详情
             ev.error_message = err_obj
                 .get("message")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| err_obj.get("msg").and_then(|v| v.as_str()))
                 .unwrap_or("")
                 .to_string();
         }
@@ -724,16 +728,30 @@ fn stream_convert_src(
                     if saw_done {
                         continue;
                     }
-                    error_info = Some((ev.error_code.unwrap_or(0), ev.error_message.clone()));
+                    let code = ev.error_code.unwrap_or(0);
+                    error_info = Some((code, ev.error_message.clone()));
                     // 已有数据流出：就地透传错误并结束；否则延迟给调用方决策（可重试）
                     if sent_any {
                         // 空 message 兜底（issue #71）：inline 与延迟透传同防线
-                        let msg = stream_msg_or_fallback(&ev.error_message, ev.error_code.unwrap_or(0));
+                        let (err_type, err_code, msg) =
+                            if super::is_trae_plan_restricted_error(code, &ev.error_message) {
+                                (
+                                    "invalid_request_error",
+                                    json!("plan_limit_exceeded"),
+                                    super::format_trae_plan_restricted_msg(code, &ev.error_message),
+                                )
+                            } else {
+                                (
+                                    "api_error",
+                                    json!(code),
+                                    stream_msg_or_fallback(&ev.error_message, code).into_owned(),
+                                )
+                            };
                         let error_chunk = json!({
                             "error": {
                                 "message": msg,
-                                "type": "api_error",
-                                "code": ev.error_code.unwrap_or(0),
+                                "type": err_type,
+                                "code": err_code,
                             }
                         });
                         if sender.blocking_send(Ok(bytes::Bytes::from(format!(
@@ -931,16 +949,30 @@ fn stream_convert_text_src(
                     if saw_done {
                         continue;
                     }
-                    error_info = Some((ev.error_code.unwrap_or(0), ev.error_message.clone()));
+                    let code = ev.error_code.unwrap_or(0);
+                    error_info = Some((code, ev.error_message.clone()));
                     // 已有文本流出：就地透传错误并结束；否则延迟给调用方决策（可重试）
                     if sent_any {
                         // 空 message 兜底（issue #71）：inline 与延迟透传同防线
-                        let msg = stream_msg_or_fallback(&ev.error_message, ev.error_code.unwrap_or(0));
+                        let (err_type, err_code, msg) =
+                            if super::is_trae_plan_restricted_error(code, &ev.error_message) {
+                                (
+                                    "invalid_request_error",
+                                    json!("plan_limit_exceeded"),
+                                    super::format_trae_plan_restricted_msg(code, &ev.error_message),
+                                )
+                            } else {
+                                (
+                                    "api_error",
+                                    json!(code),
+                                    stream_msg_or_fallback(&ev.error_message, code).into_owned(),
+                                )
+                            };
                         let error_chunk = json!({
                             "error": {
                                 "message": msg,
-                                "type": "api_error",
-                                "code": ev.error_code.unwrap_or(0),
+                                "type": err_type,
+                                "code": err_code,
                             }
                         });
                         if sender.blocking_send(Ok(bytes::Bytes::from(format!(
@@ -1806,7 +1838,8 @@ fn stream_convert_anthropic_src(
                     if saw_done {
                         continue;
                     }
-                    error_info = Some((ev.error_code.unwrap_or(0), ev.error_message.clone()));
+                    let code = ev.error_code.unwrap_or(0);
+                    error_info = Some((code, ev.error_message.clone()));
                     // 已有内容发出：就地透传错误并结束；否则延迟给调用方决策（可重试）
                     if message_started || !tools.is_empty() {
                         // P2 修复8：先收口打开的 content_block，再发 event:error——
@@ -1815,13 +1848,24 @@ fn stream_convert_anthropic_src(
                         close_thinking_block!();
                         close_text_block!();
                         // 空 message 兜底（issue #71）：inline 与延迟透传同防线
-                        let msg = stream_msg_or_fallback(&ev.error_message, ev.error_code.unwrap_or(0));
+                        let (err_type, msg) =
+                            if super::is_trae_plan_restricted_error(code, &ev.error_message) {
+                                (
+                                    "permission_error",
+                                    super::format_trae_plan_restricted_msg(code, &ev.error_message),
+                                )
+                            } else {
+                                (
+                                    "api_error",
+                                    stream_msg_or_fallback(&ev.error_message, code).into_owned(),
+                                )
+                            };
                         send_event!(
                             "error",
                             json!({
                                 "type": "error",
                                 "error": {
-                                    "type": "api_error",
+                                    "type": err_type,
                                     "message": msg,
                                 },
                             })
@@ -4084,5 +4128,204 @@ mod agent_v3_tool_call_tests {
             args["query"], "full",
             "同键冲突由 raw 覆盖，不得拼接为 parfull"
         );
+    }
+
+    /// T9 观测性修复：`parse_solo_line` 的 error 事件在 `message` 缺失、非字符串或空串时
+    /// 回退读取 `msg` 字段（同时保留 `message` 优先与 `{"error":{...}}` 包装形态）
+    #[test]
+    fn t15_error_event_msg_fallback() {
+        // 1. 仅携带 msg（无 message）
+        let ev1 = parse_solo_line("error", r#"{"code":1005,"msg":"model not in plan"}"#).unwrap();
+        assert_eq!(ev1.error_code, Some(1005));
+        assert_eq!(ev1.error_message, "model not in plan");
+
+        // 2. message 非字符串（null / 数字）→ 回退 msg
+        let ev2 = parse_solo_line(
+            "error",
+            r#"{"code":1005,"message":null,"msg":"plan limit exceeded"}"#,
+        )
+        .unwrap();
+        assert_eq!(ev2.error_message, "plan limit exceeded");
+        let ev3 = parse_solo_line("error", r#"{"code":1005,"message":123,"msg":"from msg"}"#)
+            .unwrap();
+        assert_eq!(ev3.error_message, "from msg");
+
+        // 3. message 为空串或纯空白但 msg 非空 → 回退 msg
+        let ev4 = parse_solo_line("error", r#"{"code":1005,"message":"","msg":"real detail"}"#)
+            .unwrap();
+        assert_eq!(ev4.error_message, "real detail");
+        let ev4_ws = parse_solo_line(
+            "error",
+            r#"{"code":1005,"message":"  \t ","msg":"plan limit exceeded"}"#,
+        )
+        .unwrap();
+        assert_eq!(ev4_ws.error_message, "plan limit exceeded");
+
+        // 4. message 非空时优先于 msg
+        let ev5 = parse_solo_line(
+            "error",
+            r#"{"code":1005,"message":"primary message","msg":"secondary msg"}"#,
+        )
+        .unwrap();
+        assert_eq!(ev5.error_message, "primary message");
+
+        // 5. {"error":{...}} 包装形态同样支持 msg 回退
+        let ev6 = parse_solo_line(
+            "error",
+            r#"{"error":{"code":1005,"msg":"wrapped msg"}}"#,
+        )
+        .unwrap();
+        assert_eq!(ev6.error_code, Some(1005));
+        assert_eq!(ev6.error_message, "wrapped msg");
+
+        // 6. 两者均缺失时仍为空串
+        let ev7 = parse_solo_line("error", r#"{"code":1005}"#).unwrap();
+        assert_eq!(ev7.error_code, Some(1005));
+        assert_eq!(ev7.error_message, "");
+    }
+
+    /// T9：流式中途（已输出部分内容后）命中裸 1005 时，OpenAI / OpenAiText / Anthropic
+    /// 三条内联错误分支按 plan_limit_exceeded（而非 api_error）格式化
+    #[test]
+    fn t16_inline_plan_restricted_error_frame_format() {
+        let plan_sse = concat!(
+            "event: output\n",
+            "data: {\"response\":\"partial\"}\n",
+            "\n",
+            "event: error\n",
+            "data: {\"code\":1005,\"message\":\"\"}\n",
+            "\n",
+        );
+
+        // 1. OpenAI chat completions
+        let (joined, err, sent) = convert_all(plan_sse);
+        assert!(sent);
+        assert_eq!(err, Some((1005, String::new())));
+        let err_frame = joined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAI 流中途裸 1005 应产出内联 error 帧");
+        assert_eq!(err_frame["error"]["type"], "invalid_request_error");
+        assert_eq!(err_frame["error"]["code"], "plan_limit_exceeded");
+        assert!(err_frame["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("upstream code=1005 msg="));
+        assert!(
+            joined.contains("data: [DONE]"),
+            "OpenAI 流中途错误帧后应包含 data: [DONE] 收尾"
+        );
+
+        // 2. OpenAI legacy text completions
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let owned: Vec<String> = plan_sse.lines().map(|l| l.to_string()).collect();
+        let src = InterruptibleLines::from_iterator(Box::new(owned.into_iter()));
+        let (err_txt, sent_txt, _) = stream_convert_text_lines(src, tx, "cmpl-t", "m");
+        assert!(sent_txt);
+        assert_eq!(err_txt, Some((1005, String::new())));
+        let txt_joined = collect_rx(rx).join("\n");
+        let txt_frame = txt_joined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAiText 流中途裸 1005 应产出内联 error 帧");
+        assert_eq!(txt_frame["error"]["type"], "invalid_request_error");
+        assert_eq!(txt_frame["error"]["code"], "plan_limit_exceeded");
+        assert!(
+            txt_joined.contains("data: [DONE]"),
+            "OpenAiText 流中途错误帧后应包含 data: [DONE] 收尾"
+        );
+
+        // 3. Anthropic messages
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let owned: Vec<String> = plan_sse.lines().map(|l| l.to_string()).collect();
+        let src = InterruptibleLines::from_iterator(Box::new(owned.into_iter()));
+        let (err_anth, sent_anth, _) =
+            stream_convert_anthropic_lines(src, tx, "msg_t", "m", None);
+        assert!(sent_anth);
+        assert_eq!(err_anth, Some((1005, String::new())));
+        let anth_joined = collect_rx(rx).join("\n");
+        let anth_frame = anth_joined
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v["type"] == "error")
+            .expect("Anthropic 流中途裸 1005 应产出内联 error 帧");
+        assert_eq!(anth_frame["error"]["type"], "permission_error");
+        assert!(anth_frame["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("upstream code=1005 msg="));
+
+        // 4. 对照组：流中途 1005 携带账号配额短语（"plan limit exceeded"）时，
+        //    保持 api_error + code=1005（不得被改写成 plan_limit_exceeded / permission_error）
+        let quota_sse = concat!(
+            "event: output\n",
+            "data: {\"response\":\"partial\"}\n",
+            "\n",
+            "event: error\n",
+            "data: {\"code\":1005,\"message\":\"plan limit exceeded\"}\n",
+            "\n",
+        );
+
+        // 4a. OpenAI chat completions 对照
+        let (joined_q, err_q, sent_q) = convert_all(quota_sse);
+        assert!(sent_q);
+        assert_eq!(err_q, Some((1005, "plan limit exceeded".to_string())));
+        let err_frame_q = joined_q
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAI 流中途含配额短语 1005 应产出内联 error 帧");
+        assert_eq!(err_frame_q["error"]["type"], "api_error");
+        assert_eq!(err_frame_q["error"]["code"], 1005);
+        assert_eq!(err_frame_q["error"]["message"], "plan limit exceeded");
+        assert!(
+            joined_q.contains("data: [DONE]"),
+            "OpenAI 对照组错误帧后应包含 data: [DONE] 收尾"
+        );
+
+        // 4b. OpenAI legacy text completions 对照
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let owned: Vec<String> = quota_sse.lines().map(|l| l.to_string()).collect();
+        let src = InterruptibleLines::from_iterator(Box::new(owned.into_iter()));
+        let (err_txt_q, sent_txt_q, _) = stream_convert_text_lines(src, tx, "cmpl-t", "m");
+        assert!(sent_txt_q);
+        assert_eq!(err_txt_q, Some((1005, "plan limit exceeded".to_string())));
+        let txt_joined_q = collect_rx(rx).join("\n");
+        let txt_frame_q = txt_joined_q
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v.get("error").is_some())
+            .expect("OpenAiText 流中途含配额短语 1005 应产出内联 error 帧");
+        assert_eq!(txt_frame_q["error"]["type"], "api_error");
+        assert_eq!(txt_frame_q["error"]["code"], 1005);
+        assert!(
+            txt_joined_q.contains("data: [DONE]"),
+            "OpenAiText 对照组错误帧后应包含 data: [DONE] 收尾"
+        );
+
+        // 4c. Anthropic messages 对照
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let owned: Vec<String> = quota_sse.lines().map(|l| l.to_string()).collect();
+        let src = InterruptibleLines::from_iterator(Box::new(owned.into_iter()));
+        let (err_anth_q, sent_anth_q, _) =
+            stream_convert_anthropic_lines(src, tx, "msg_t", "m", None);
+        assert!(sent_anth_q);
+        assert_eq!(err_anth_q, Some((1005, "plan limit exceeded".to_string())));
+        let anth_joined_q = collect_rx(rx).join("\n");
+        let anth_frame_q = anth_joined_q
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+            .find(|v| v["type"] == "error")
+            .expect("Anthropic 流中途含配额短语 1005 应产出内联 error 帧");
+        assert_eq!(anth_frame_q["error"]["type"], "api_error");
+        assert_eq!(anth_frame_q["error"]["message"], "plan limit exceeded");
     }
 }

@@ -135,6 +135,10 @@ impl Drop for DoneSignal {
 enum AggregateFail {
     NoHealthy(String),
     Upstream(u16, String),
+    /// T9：Trae 上游裸 code=1005（无账号配额短语，如 msg 为空），属模型套餐受限（请求级），
+    /// 须直接早退返回 HTTP 403 + OpenAI `plan_limit_exceeded` / Anthropic `permission_error`，
+    /// 绝不冷却账号、绝不池内换号或落入 503 `no_healthy_account`
+    PlanRestricted(String),
     /// F-81 跨池移交已成功（仅 Sse 出口）：剩余流生命周期已移交接收池，
     /// 调用方无需任何收尾（错误帧/HTTP 错误均不再发）
     Transferred,
@@ -2950,6 +2954,8 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 break; // 退出重试循环 → 换号
                             }
                             let kind = classify_solo_error(code, &msg);
+                            let is_plan_restricted =
+                                super::is_trae_plan_restricted_error(code, &msg);
                             if kind != ErrKind::None {
                                 state.pool.note_error(&win_uid, kind);
                                 *safe_lock(&state.last_error) =
@@ -2958,6 +2964,14 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 if kind.unbinds_sticky() {
                                     state.trae_sticky.unbind_uid(&win_uid);
                                 }
+                            } else if is_plan_restricted {
+                                // T9：裸 1005 模型套餐受限不冷却不换号，但保留 last_error 便于 /status 诊断
+                                *safe_lock(&state.last_error) = Some(format!(
+                                    "uid={} code={} msg={}",
+                                    win_uid,
+                                    code,
+                                    safe_slice(&msg, 300)
+                                ));
                             }
                             // issue #67：流未开始（零内容流出）的账号级错误 → 换号重试
                             // （对齐空完成分支：错误帧未下发，重试流可在同一连接续传；
@@ -2975,8 +2989,14 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 break; // 退出重试循环 → 换号
                             }
                             if !sent_any {
-                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）
-                                send_stream_error(&tx, proto, code, &msg);
+                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）；
+                                // T9：裸 code=1005 模型套餐受限下发结构化 plan_limit_exceeded
+                                if is_plan_restricted {
+                                    let err_msg = super::format_trae_plan_restricted_msg(code, &msg);
+                                    send_plan_restricted_stream_error(&tx, proto, &model, &err_msg);
+                                } else {
+                                    send_stream_error(&tx, proto, code, &msg);
+                                }
                             }
                             state.logger.log_request_ttfb(
                                 "trae", "POST", proto.log_path(), &model, stream,
@@ -3085,6 +3105,37 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 safe_slice(&resp_body, 200)
                             ));
                             RetryAction::Fatal
+                        } else if super::is_trae_plan_restricted_body(&resp_body) {
+                            // T9：Trae 上游返回裸 code=1005（无账号配额短语）属请求级模型套餐受限——
+                            // 不冷却账号、不池内轮换换号，直接早退下发结构化 `plan_limit_exceeded`
+                            // 错误帧（位于 U002 之后、retry_plan 之前，防止 HTTP 403/5xx 形态落入
+                            // SwitchKey 误轮烧整池后报 503）
+                            let duration_ms = start_ts.elapsed().as_millis() as u64;
+                            let msg = format_trae_plan_restricted_http_msg(&resp_body);
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&resp_body, 200)
+                            ));
+                            state.record_usage(
+                                false, &model, &picked.uid, &key_id, false, stream,
+                                duration_ms, 0, 0,
+                            );
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), &model, stream,
+                                status, &picked.uid, duration_ms,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some(&msg),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(
+                                    &picked.uid, &converted, Some(resp_body.as_bytes()),
+                                    status, Some(&msg),
+                                );
+                            }
+                            send_plan_restricted_stream_error(&tx, proto, &model, &msg);
+                            return;
                         } else {
                             retry_plan(status, &resp_body, same_attempt, retry_after)
                         };
@@ -3297,6 +3348,7 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
             }
             Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", "cross-pool transfer state leak"),
         },
+        Err(AggregateFail::PlanRestricted(msg)) => plan_restricted_http_response(proto, &msg),
         Err(AggregateFail::Upstream(status, msg)) => {
             // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
             //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
@@ -3702,6 +3754,16 @@ async fn run_trae_aggregate_inner(
                                     //（不记 note_error，账号健康度不受影响）
                                     // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧
                                     // 收尾防静默断流（口径同 wb_route Sse Fatal）
+                                    if super::is_trae_plan_restricted_error(code, &msg) {
+                                        let plan_msg =
+                                            super::format_trae_plan_restricted_msg(code, &msg);
+                                        if let TraeAggregateSink::Sse { tx } = &sink {
+                                            send_plan_restricted_stream_error(
+                                                &tx, proto, &model, &plan_msg,
+                                            );
+                                        }
+                                        return Err(AggregateFail::PlanRestricted(plan_msg));
+                                    }
                                     if let TraeAggregateSink::Sse { tx } = &sink {
                                         let fatal_msg = format!(
                                             "upstream code={} msg={}",
@@ -3799,6 +3861,38 @@ async fn run_trae_aggregate_inner(
                                 safe_slice(&resp_body, 200)
                             ));
                             RetryAction::Fatal
+                        } else if super::is_trae_plan_restricted_body(&resp_body) {
+                            // T9：Trae 上游返回裸 code=1005（无账号配额短语）属请求级模型套餐受限——
+                            // 不冷却账号、不池内轮换换号，直接早退返回 403 `plan_limit_exceeded`
+                            //（伪流式 Sse 出口下发结构化错误帧）
+                            let duration_ms = start_ts.elapsed().as_millis() as u64;
+                            let msg = format_trae_plan_restricted_http_msg(&resp_body);
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&resp_body, 200)
+                            ));
+                            state.record_usage(
+                                false, &model, &picked.uid, &key_id, false, stream,
+                                duration_ms, 0, 0,
+                            );
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), &model, stream,
+                                status, &picked.uid, duration_ms,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some(&msg),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(
+                                    &picked.uid, &converted, Some(resp_body.as_bytes()),
+                                    status, Some(&msg),
+                                );
+                            }
+                            if let TraeAggregateSink::Sse { tx } = &sink {
+                                send_plan_restricted_stream_error(&tx, proto, &model, &msg);
+                            }
+                            return Err(AggregateFail::PlanRestricted(msg));
                         } else {
                             retry_plan(status, &resp_body, same_attempt, retry_after)
                         };
@@ -4813,6 +4907,112 @@ pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Respons
         })
 }
 
+/// T9：从 HTTP 错误体中提取原始 message/msg 字段并格式化为模型套餐受限提示文案
+fn format_trae_plan_restricted_http_msg(resp_body: &str) -> String {
+    let extracted_msg = serde_json::from_str::<serde_json::Value>(resp_body)
+        .ok()
+        .and_then(|v| {
+            let obj = v
+                .get("error")
+                .and_then(|e| e.as_object())
+                .filter(|_| v.get("code").is_none())
+                .or_else(|| v.as_object())?;
+            let msg = obj
+                .get("message")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| obj.get("msg").and_then(|m| m.as_str()))
+                .or_else(|| obj.get("message").and_then(|m| m.as_str()))
+                .unwrap_or("");
+            Some(msg.to_string())
+        });
+    match extracted_msg {
+        Some(m) => super::format_trae_plan_restricted_msg(1005, &m),
+        None => super::format_trae_plan_restricted_msg(1005, safe_slice(resp_body, 300)),
+    }
+}
+
+/// T9：Trae 模型套餐受限（裸 code=1005）非流式 HTTP 403 统一构造——OpenAI/Responses 家族返回
+/// `code="plan_limit_exceeded", type="invalid_request_error"`，Anthropic 返回
+/// `error.type="permission_error"`
+fn plan_restricted_http_response(proto: Protocol, msg: &str) -> Response {
+    match proto {
+        Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
+            let msg = msg_or_fallback(msg, StatusCode::FORBIDDEN.as_u16());
+            let body = json!({
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "code": "plan_limit_exceeded",
+                }
+            });
+            Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap_or_else(|_| {
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from("{\"error\":{\"message\":\"internal error\"}}"))
+                        .unwrap()
+                })
+        }
+        Protocol::Anthropic => anthropic_error(StatusCode::FORBIDDEN, "permission_error", msg),
+    }
+}
+
+/// T9：Trae 模型套餐受限（裸 code=1005）流式/伪流式 SSE 错误帧统一构造（按协议匹配 error.type + code）
+fn send_plan_restricted_stream_error(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    proto: Protocol,
+    model: &str,
+    msg: &str,
+) {
+    let msg = stream_msg_or_fallback(msg, 0);
+    match proto {
+        Protocol::Anthropic => {
+            let err = json!({"type":"error","error":{"type":"permission_error","message":msg}});
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: error\ndata: {}\n\n",
+                err
+            ))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(concat!(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ))));
+        }
+        Protocol::Responses => {
+            let ts = now_ts();
+            let mut resp = super::wb_sse::responses_object(
+                &format!("resp_{}", ts),
+                model,
+                "failed",
+                vec![],
+                None,
+            );
+            resp["error"] = json!({
+                "code": "plan_limit_exceeded",
+                "message": msg
+            });
+            let body = json!({"type": "response.failed", "response": resp});
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: response.failed\ndata: {}\n\n",
+                body
+            ))));
+        }
+        _ => {
+            let body = json!({
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "code": "plan_limit_exceeded"
+                }
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {}\n\n", body))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+        }
+    }
+}
+
 /// Anthropic 错误响应格式：{"type":"error","error":{"type","message"}}（wb_route 复用）
 pub(crate) fn anthropic_error(status: StatusCode, err_type: &str, msg: &str) -> Response {
     let msg = msg_or_fallback(msg, status.as_u16());
@@ -5599,6 +5799,113 @@ mod tests {
             "收口应仅含 message_stop（严格 SDK 兼容）：{f2}"
         );
         assert!(rx2.try_recv().is_err(), "Anthropic 臂应恰好两包");
+    }
+
+    /// T9：Trae 裸 code=1005（模型套餐受限）非流式 HTTP 403 格式校验
+    /// （OpenAI / Responses / Anthropic，绝不落 503 no_healthy_account）
+    #[tokio::test]
+    async fn trae_plan_restricted_http_403_formats() {
+        let orig = super::super::format_trae_plan_restricted_msg(1005, "");
+        assert_eq!(
+            orig,
+            "upstream code=1005 msg=（该模型可能不在当前 Trae 套餐内；可换用其他模型或在管理面板禁用该模型）"
+        );
+
+        // 1. 非流式 OpenAI：HTTP 403 + code=plan_limit_exceeded + type=invalid_request_error
+        let resp = plan_restricted_http_response(Protocol::OpenAi, &orig);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["code"], "plan_limit_exceeded");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["message"], orig);
+
+        // 2. 非流式 Responses：同 OpenAI 壳（HTTP 403 + plan_limit_exceeded）
+        let resp_r = plan_restricted_http_response(Protocol::Responses, &orig);
+        assert_eq!(resp_r.status(), StatusCode::FORBIDDEN);
+        let bytes_r = axum::body::to_bytes(resp_r.into_body(), usize::MAX).await.unwrap();
+        let vr: serde_json::Value = serde_json::from_slice(&bytes_r).unwrap();
+        assert_eq!(vr["error"]["code"], "plan_limit_exceeded");
+        assert_eq!(vr["error"]["type"], "invalid_request_error");
+
+        // 3. 非流式 Anthropic：HTTP 403 + type=error + error.type=permission_error
+        let resp_a = plan_restricted_http_response(Protocol::Anthropic, &orig);
+        assert_eq!(resp_a.status(), StatusCode::FORBIDDEN);
+        let bytes_a = axum::body::to_bytes(resp_a.into_body(), usize::MAX).await.unwrap();
+        let va: serde_json::Value = serde_json::from_slice(&bytes_a).unwrap();
+        assert_eq!(va["type"], "error");
+        assert_eq!(va["error"]["type"], "permission_error");
+        assert_eq!(va["error"]["message"], orig);
+
+        // 4. HTTP body 提取辅助：空/纯空白 message / 带 msg 字段均按统一文案格式化
+        assert_eq!(
+            format_trae_plan_restricted_http_msg(r#"{"code":1005,"message":""}"#),
+            orig
+        );
+        assert_eq!(
+            format_trae_plan_restricted_http_msg(r#"{"code":1005,"msg":"model restricted"}"#),
+            "upstream code=1005 msg=model restricted（该模型可能不在当前 Trae 套餐内；可换用其他模型或在管理面板禁用该模型）"
+        );
+        assert_eq!(
+            format_trae_plan_restricted_http_msg(
+                r#"{"code":1005,"message":"  \t ","msg":"model restricted"}"#
+            ),
+            "upstream code=1005 msg=model restricted（该模型可能不在当前 Trae 套餐内；可换用其他模型或在管理面板禁用该模型）"
+        );
+    }
+
+    /// T9：Trae 裸 code=1005（模型套餐受限）流式 SSE 错误帧格式校验
+    /// （OpenAI / Anthropic / Responses 三协议，含正常结束帧 [DONE] / message_stop）
+    #[test]
+    fn trae_plan_restricted_sse_error_formats() {
+        let orig = super::super::format_trae_plan_restricted_msg(1005, "");
+
+        // 1. 流式 OpenAI：SSE error 帧带 plan_limit_exceeded + invalid_request_error，随后 [DONE]
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_plan_restricted_stream_error(&tx, Protocol::OpenAi, "glm-5.4", &orig);
+        drop(tx);
+        let frame1 = String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()).to_string();
+        let payload = frame1
+            .strip_prefix("data: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let vj: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(vj["error"]["code"], "plan_limit_exceeded");
+        assert_eq!(vj["error"]["type"], "invalid_request_error");
+        assert_eq!(vj["error"]["message"], orig);
+        assert_eq!(
+            String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()),
+            "data: [DONE]\n\n"
+        );
+
+        // 2. 流式 Anthropic：event:error (permission_error) + event:message_stop
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_plan_restricted_stream_error(&tx_a, Protocol::Anthropic, "glm-5.4", &orig);
+        drop(tx_a);
+        let af1 = String::from_utf8_lossy(&rx_a.try_recv().unwrap().unwrap()).to_string();
+        let ap = af1
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let av: serde_json::Value = serde_json::from_str(ap).unwrap();
+        assert_eq!(av["type"], "error");
+        assert_eq!(av["error"]["type"], "permission_error");
+        assert_eq!(av["error"]["message"], orig);
+        assert!(String::from_utf8_lossy(&rx_a.try_recv().unwrap().unwrap()).contains("message_stop"));
+
+        // 3. 流式 Responses：event: response.failed + error.code=plan_limit_exceeded
+        let (tx_r, mut rx_r) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_plan_restricted_stream_error(&tx_r, Protocol::Responses, "glm-5.4", &orig);
+        drop(tx_r);
+        let rf = String::from_utf8_lossy(&rx_r.try_recv().unwrap().unwrap()).to_string();
+        let rp = rf
+            .strip_prefix("event: response.failed\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let rv: serde_json::Value = serde_json::from_str(rp).unwrap();
+        assert_eq!(rv["response"]["error"]["code"], "plan_limit_exceeded");
+        assert_eq!(rv["response"]["error"]["message"], orig);
+        assert_eq!(rv["response"]["model"], "glm-5.4");
     }
 
     /// 审查 C1 + issue #90 修复③a：池前缀模型按裸名准入（与 /v1/models 别名
