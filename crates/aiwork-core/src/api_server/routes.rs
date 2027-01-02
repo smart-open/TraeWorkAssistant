@@ -307,8 +307,10 @@ pub const TRAE_EFFORT_FIELD: &str = "reasoning_effort_level";
 
 /// Trae 池 effort 解析（issue #31 T3.2/T3.3）：显式请求 > 路由级提示（后缀剥离
 /// 所得）> 默认深度思考，三源合成为统一档位后转 Trae wire（efforts::trae_request_wire：
-/// 实证表内精确命中或按降级链取兼容值）。
-/// 实证表外模型（如档位仅 Buddy 侧声明、Trae 无实证）：显式客户端请求按统一→
+/// 权威表内 3 档/2 档精确命中或按降级链取兼容值）。
+/// 明确不支持思考的模型（`efforts::trae_thinking_disabled`，官方 `support_thinking=false`）：
+/// 一律返回 None，不注入任何 `reasoning_effort_level`（含显式请求）。
+/// 其余表外未知模型（如档位仅 Buddy 侧声明、Trae 无实证）：显式客户端请求按统一→
 /// Trae 映射填充默认下发（efforts::trae_request_wire_fill）；合成默认（路由提示/
 /// 默认深度思考）不下发，保守走上游默认。
 /// 显式关闭以空串编码（Anthropic thinking disabled）：短路默认思考与路由提示
@@ -318,7 +320,18 @@ fn trae_effort_wire(
     explicit: Option<String>,
     model: &str,
 ) -> Option<String> {
-    let supported = efforts::trae_supported_wire(&unified_catalog::canonical_id(model));
+    let canonical = unified_catalog::canonical_id(model);
+    if efforts::trae_thinking_disabled(&canonical) {
+        crate::fs_utils::app_log(
+            &state.data_dir,
+            &format!(
+                "trae effort: model={} requested=None wire=None (thinking_disabled explicit={:?} route_hint={:?})",
+                model, explicit, route_hint
+            ),
+        );
+        return None;
+    }
+    let supported = efforts::trae_supported_wire(&canonical);
     // 合成请求侧档位：显式 > 路由提示 > 全局默认思考（表外模型仅显式参与填充）。
     // 日志需记合成后的 requested 而非仅 explicit，否则 route_hint/默认思考生效时
     // 日志与实际出站不符
@@ -6118,17 +6131,53 @@ mod tests {
         );
         trae_l1_disabled.efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
 
-        // Trae 未实证（空）+ Buddy 声明 3 档：全局 3 档、trae Key 空数组、buddy Key 3 档
-        let mut unverified_trae = um(
+        // glm-5.3-flash：Trae 权威 3 档 [low, high, xhigh] + Buddy 声明 3 档 [low, medium, high]
+        let mut glm_flash = um(
             "glm-5.3-flash",
+            vec![
+                src_efforts("trae", false, &["low", "high", "xhigh"]),
+                src_efforts("buddy", false, &["low", "medium", "high"]),
+            ],
+        );
+        glm_flash.efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+
+        // doubao-seed-code：Trae 权威 2 档 [low, high] + Buddy 声明 3 档 [low, medium, high]
+        let mut seed_code = um(
+            "doubao-seed-code",
+            vec![
+                src_efforts("trae", false, &["low", "high"]),
+                src_efforts("buddy", false, &["low", "medium", "high"]),
+            ],
+        );
+        seed_code.efforts = vec!["low".into(), "medium".into(), "high".into()];
+
+        // step-5-preview：Trae 权威 2 档 [low, high]（仅 Trae 源）
+        let mut step5 = um(
+            "step-5-preview",
+            vec![src_efforts("trae", false, &["low", "high"])],
+        );
+        step5.efforts = vec!["low".into(), "high".into()];
+
+        // mimo-v2.6-pro：Trae 明确不支持思考（空）+ Buddy 声明 3 档：
+        // 全局 3 档、trae Key 空数组、buddy Key 3 档
+        let mut mimo_no_think = um(
+            "mimo-v2.6-pro",
             vec![
                 src_efforts("trae", false, &[]),
                 src_efforts("buddy", false, &["low", "medium", "high"]),
             ],
         );
-        unverified_trae.efforts = vec!["low".into(), "medium".into(), "high".into()];
+        mimo_no_think.efforts = vec!["low".into(), "medium".into(), "high".into()];
 
-        let catalog = vec![kimi, trae_plus_closed_qoder, trae_l1_disabled, unverified_trae];
+        let catalog = vec![
+            kimi,
+            trae_plus_closed_qoder,
+            trae_l1_disabled,
+            glm_flash,
+            seed_code,
+            step5,
+            mimo_no_think,
+        ];
         let global = build_v1_models_data(&catalog, switches, true);
 
         // 1. 全局：kimi-k3.2-flash 顶层为 trae ∪ buddy 5 档（不含已关闭 qoder 的 minimal），
@@ -6162,17 +6211,53 @@ mod tests {
             g_kimi_buddy_alias["supported_efforts"],
             json!(["low", "medium", "high", "xhigh", "max"])
         );
+        let g_flash = global.iter().find(|x| x["id"] == "glm-5.3-flash").unwrap();
+        assert_eq!(
+            g_flash["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh"])
+        );
         let g_flash_trae_alias = global
             .iter()
             .find(|x| x["id"] == "trae/glm-5.3-flash")
             .unwrap();
-        assert_eq!(g_flash_trae_alias["supported_efforts"], json!([]));
+        assert_eq!(
+            g_flash_trae_alias["supported_efforts"],
+            json!(["low", "high", "xhigh"])
+        );
         let g_flash_buddy_alias = global
             .iter()
             .find(|x| x["id"] == "buddy/glm-5.3-flash")
             .unwrap();
         assert_eq!(
             g_flash_buddy_alias["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
+        let g_seed_trae_alias = global
+            .iter()
+            .find(|x| x["id"] == "trae/doubao-seed-code")
+            .unwrap();
+        assert_eq!(g_seed_trae_alias["supported_efforts"], json!(["low", "high"]));
+        let g_seed_buddy_alias = global
+            .iter()
+            .find(|x| x["id"] == "buddy/doubao-seed-code")
+            .unwrap();
+        assert_eq!(
+            g_seed_buddy_alias["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
+        let g_step5 = global.iter().find(|x| x["id"] == "step-5-preview").unwrap();
+        assert_eq!(g_step5["supported_efforts"], json!(["low", "high"]));
+        let g_mimo_trae_alias = global
+            .iter()
+            .find(|x| x["id"] == "trae/mimo-v2.6-pro")
+            .unwrap();
+        assert_eq!(g_mimo_trae_alias["supported_efforts"], json!([]));
+        let g_mimo_buddy_alias = global
+            .iter()
+            .find(|x| x["id"] == "buddy/mimo-v2.6-pro")
+            .unwrap();
+        assert_eq!(
+            g_mimo_buddy_alias["supported_efforts"],
             json!(["low", "medium", "high"])
         );
 
@@ -6193,8 +6278,9 @@ mod tests {
             .unwrap();
         assert_eq!(g_l1_dis["supported_efforts"], json!(["low", "medium", "high"]));
 
-        // 2. Trae Key：kimi-k3.2-flash 与 trae/kimi-k3.2-flash 均收敛为 Trae 三档；
-        //    glm-5.3-flash（Trae 未实证）收敛为空数组
+        // 2. Trae Key：kimi-k3.2-flash / glm-5.3-flash 及其 trae/ 别名均收敛为 Trae 三档；
+        //    doubao-seed-code / step-5-preview 收敛为 Trae 二档 [low, high]；
+        //    mimo-v2.6-pro（Trae 不支持思考）收敛为空数组
         let trae = filter_models_for_bind_pool(global.clone(), Some("trae"));
         let t_kimi = trae.iter().find(|x| x["id"] == "kimi-k3.2-flash").unwrap();
         assert_eq!(t_kimi["supported_efforts"], json!(["low", "high", "xhigh"]));
@@ -6217,17 +6303,47 @@ mod tests {
         assert!(!trae.iter().any(|x| x["id"] == "buddy/kimi-k3.2-flash"));
 
         let t_flash = trae.iter().find(|x| x["id"] == "glm-5.3-flash").unwrap();
-        assert_eq!(t_flash["supported_efforts"], json!([]));
-        assert_eq!(t_flash["sources"][0]["efforts"], json!([]));
+        assert_eq!(t_flash["supported_efforts"], json!(["low", "high", "xhigh"]));
+        assert_eq!(t_flash["sources"][0]["efforts"], json!(["low", "high", "xhigh"]));
         let t_flash_alias = trae
             .iter()
             .find(|x| x["id"] == "trae/glm-5.3-flash")
             .unwrap();
-        assert_eq!(t_flash_alias["supported_efforts"], json!([]));
+        assert_eq!(
+            t_flash_alias["supported_efforts"],
+            json!(["low", "high", "xhigh"])
+        );
         assert_eq!(t_flash_alias["sources"].as_array().unwrap().len(), 1);
         assert!(!trae.iter().any(|x| x["id"] == "buddy/glm-5.3-flash"));
 
-        // 3. Buddy Key：kimi-k3.2-flash 与 buddy/kimi-k3.2-flash 均为 Buddy 5 档
+        let t_seed = trae.iter().find(|x| x["id"] == "doubao-seed-code").unwrap();
+        assert_eq!(t_seed["supported_efforts"], json!(["low", "high"]));
+        assert_eq!(t_seed["sources"][0]["efforts"], json!(["low", "high"]));
+        let t_seed_alias = trae
+            .iter()
+            .find(|x| x["id"] == "trae/doubao-seed-code")
+            .unwrap();
+        assert_eq!(t_seed_alias["supported_efforts"], json!(["low", "high"]));
+        assert_eq!(t_seed_alias["sources"].as_array().unwrap().len(), 1);
+        assert!(!trae.iter().any(|x| x["id"] == "buddy/doubao-seed-code"));
+
+        let t_step5 = trae.iter().find(|x| x["id"] == "step-5-preview").unwrap();
+        assert_eq!(t_step5["supported_efforts"], json!(["low", "high"]));
+        assert_eq!(t_step5["sources"][0]["efforts"], json!(["low", "high"]));
+
+        let t_mimo = trae.iter().find(|x| x["id"] == "mimo-v2.6-pro").unwrap();
+        assert_eq!(t_mimo["supported_efforts"], json!([]));
+        assert_eq!(t_mimo["sources"][0]["efforts"], json!([]));
+        let t_mimo_alias = trae
+            .iter()
+            .find(|x| x["id"] == "trae/mimo-v2.6-pro")
+            .unwrap();
+        assert_eq!(t_mimo_alias["supported_efforts"], json!([]));
+        assert_eq!(t_mimo_alias["sources"].as_array().unwrap().len(), 1);
+        assert!(!trae.iter().any(|x| x["id"] == "buddy/mimo-v2.6-pro"));
+
+        // 3. Buddy Key：kimi-k3.2-flash 为 Buddy 5 档，glm-5.3-flash / doubao-seed-code /
+        //    mimo-v2.6-pro 均保持 Buddy 3 档不变
         let buddy = filter_models_for_bind_pool(global, Some("buddy"));
         let b_kimi = buddy.iter().find(|x| x["id"] == "kimi-k3.2-flash").unwrap();
         assert_eq!(
@@ -6249,6 +6365,64 @@ mod tests {
         );
         assert_eq!(b_kimi_alias["sources"].as_array().unwrap().len(), 1);
         assert!(!buddy.iter().any(|x| x["id"] == "trae/kimi-k3.2-flash"));
+
+        let b_flash = buddy.iter().find(|x| x["id"] == "glm-5.3-flash").unwrap();
+        assert_eq!(
+            b_flash["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
+        assert_eq!(
+            b_flash["sources"][0]["efforts"],
+            json!(["low", "medium", "high"])
+        );
+        let b_flash_alias = buddy
+            .iter()
+            .find(|x| x["id"] == "buddy/glm-5.3-flash")
+            .unwrap();
+        assert_eq!(
+            b_flash_alias["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
+        assert_eq!(b_flash_alias["sources"].as_array().unwrap().len(), 1);
+        assert!(!buddy.iter().any(|x| x["id"] == "trae/glm-5.3-flash"));
+
+        let b_seed = buddy.iter().find(|x| x["id"] == "doubao-seed-code").unwrap();
+        assert_eq!(b_seed["supported_efforts"], json!(["low", "medium", "high"]));
+        let b_mimo = buddy.iter().find(|x| x["id"] == "mimo-v2.6-pro").unwrap();
+        assert_eq!(b_mimo["supported_efforts"], json!(["low", "medium", "high"]));
+        assert!(!buddy.iter().any(|x| x["id"] == "step-5-preview"));
+
+        // 4. 端到端校验：直接经 `unified_models` + `build_v1_models_data` + `filter_models_for_bind_pool`
+        //    确认权威档位表在 Trae Key /v1/models 输出下与预期完全一致
+        let fx = wl_fixture("v1_models_trae_efforts_e2e");
+        crate::store::db(&fx.dir)
+            .kv_set(
+                "api_models",
+                &json!([
+                    {"id": "glm-5.3-flash", "label": "GLM-5.3-Flash"},
+                    {"id": "step-5-preview", "label": "Step-5-Preview"},
+                    {"id": "doubao-seed-code", "label": "Doubao-Seed-Code"},
+                    {"id": "mimo-v2.6-pro", "label": "MiMo-V2.6-Pro"}
+                ]),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&fx.dir, "api_models");
+        let e2e_list = unified_catalog::unified_models(&fx.dir, false, true, false);
+        let e2e_trae = filter_models_for_bind_pool(
+            build_v1_models_data(&e2e_list, sw(true, false, false, false, false), true),
+            Some("trae"),
+        );
+        let e2e_eff = |id: &str| {
+            e2e_trae
+                .iter()
+                .find(|x| x["id"] == id)
+                .unwrap()["supported_efforts"]
+                .clone()
+        };
+        assert_eq!(e2e_eff("glm-5.3-flash"), json!(["low", "high", "xhigh"]));
+        assert_eq!(e2e_eff("step-5-preview"), json!(["low", "high"]));
+        assert_eq!(e2e_eff("doubao-seed-code"), json!(["low", "high"]));
+        assert_eq!(e2e_eff("mimo-v2.6-pro"), json!([]));
     }
 
     /// T8 集成断言：`resolve_models_bind_pool` 经 `api_keys::constraints_for` 解析各形态 Key
@@ -6868,6 +7042,66 @@ mod tests {
         // canonical 归一：大小写变体同样命中实证表
         assert_eq!(
             trae_effort_wire(&f.state, None, Some("high".into()), "GLM-5.3").as_deref(),
+            Some("high")
+        );
+
+        // 明确不支持思考的模型（support_thinking=false）：显式/路由提示/默认思考一律不下发
+        assert!(
+            trae_effort_wire(&f.state, None, Some("high".into()), "mimo-v2.6-pro").is_none()
+        );
+        assert!(
+            trae_effort_wire(&f.state, None, Some("xhigh".into()), "MiMo-V2.6-Pro").is_none()
+        );
+        assert!(
+            trae_effort_wire(&f.state, Some("high".into()), None, "mimo-v2.6-flash").is_none()
+        );
+        assert!(
+            trae_effort_wire(&f.state, None, Some("high".into()), "minimax-m3").is_none()
+        );
+        assert!(trae_effort_wire(&f.state, None, None, "mimo-v2.6-pro").is_none());
+
+        // 2 档模型（light / high）：xhigh/max 降级到 high，medium/low → light
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("xhigh".into()), "step-5-preview").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("max".into()), "step-5-preview").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("low".into()), "step-5-preview").as_deref(),
+            Some("light")
+        );
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("medium".into()), "doubao-seed-code").as_deref(),
+            Some("light")
+        );
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("xhigh".into()), "doubao-seed-code").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("xhigh".into()), "doubao-seed-2.1-turbo")
+                .as_deref(),
+            Some("high")
+        );
+
+        // 2 档模型边界：默认思考开着时 (None, None) → high（合法直达）；显式关闭空串
+        // 短路默认思考 → None；大小写变体经 canonical 归一命中同一 2 档表
+        assert_eq!(
+            trae_effort_wire(&f.state, None, None, "step-5-preview").as_deref(),
+            Some("high")
+        );
+        assert!(trae_effort_wire(
+            &f.state,
+            None,
+            Some(String::new()),
+            "Doubao-Seed-Code"
+        )
+        .is_none());
+        assert_eq!(
+            trae_effort_wire(&f.state, None, Some("xhigh".into()), "Doubao-Seed-Code").as_deref(),
             Some("high")
         );
     }

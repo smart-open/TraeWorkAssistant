@@ -2002,8 +2002,10 @@ mod tests {
     }
 
     /// T10：思考档位按来源池隔离存储（sources[].efforts），顶层 efforts 保持多池并集：
-    /// kimi-k3.2-flash Trae 实证三档 [low, high, xhigh]，Buddy 声明五档
-    /// [low, medium, high, xhigh, max]，顶层仍为 5 档并集；未实证模型 Trae 源为空数组
+    /// kimi-k3.2-flash 与 glm-5.3-flash Trae 权威 3 档 [low, high, xhigh]，
+    /// doubao-seed-code / step-5-preview Trae 权威 2 档 [low, high]，
+    /// mimo-v2.6-pro / minimax-m3（明确不支持思考）与表外未知模型 Trae 源均为空数组，
+    /// 顶层仍保留多池并集
     #[test]
     fn t25_source_efforts_isolated_per_pool() {
         let f = fixture(&[], &[], None);
@@ -2012,7 +2014,12 @@ mod tests {
                 "api_models",
                 &json!([
                     {"id": "kimi-k3.2-flash", "label": "Kimi-K3.2-Flash"},
-                    {"id": "glm-5.3-flash", "label": "GLM-5.3-Flash"}
+                    {"id": "glm-5.3-flash", "label": "GLM-5.3-Flash"},
+                    {"id": "doubao-seed-code", "label": "Doubao-Seed-Code"},
+                    {"id": "step-5-preview", "label": "Step-5-Preview"},
+                    {"id": "mimo-v2.6-pro", "label": "MiMo-V2.6-Pro"},
+                    {"id": "minimax-m3", "label": "MiniMax-M3"},
+                    {"id": "unverified-trae-model", "label": "Unverified-Trae-Model"}
                 ]),
             )
             .unwrap();
@@ -2038,6 +2045,33 @@ mod tests {
                             "supports_image": false,
                             "supported_efforts": ["low", "medium", "high"],
                             "rate": 0.1
+                        },
+                        {
+                            "id": "doubao-seed-code",
+                            "display": "Doubao Seed Code",
+                            "context_length": 256000,
+                            "max_tokens": 64000,
+                            "supports_image": false,
+                            "supported_efforts": ["low", "medium", "high"],
+                            "rate": 0.1
+                        },
+                        {
+                            "id": "mimo-v2.6-pro",
+                            "display": "MiMo V2.6 Pro",
+                            "context_length": 200000,
+                            "max_tokens": 64000,
+                            "supports_image": false,
+                            "supported_efforts": ["low", "medium", "high"],
+                            "rate": 0.1
+                        },
+                        {
+                            "id": "unverified-trae-model",
+                            "display": "Unverified Trae Model",
+                            "context_length": 200000,
+                            "max_tokens": 64000,
+                            "supports_image": false,
+                            "supported_efforts": ["low", "medium", "high"],
+                            "rate": 0.1
                         }
                     ],
                     "builtin_rev": crate::api_server::wb_catalog::BUILTIN_REV
@@ -2054,7 +2088,7 @@ mod tests {
         assert_eq!(
             trae_src.efforts,
             vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],
-            "Trae 源按实证表仅声明 3 档"
+            "Trae 源按权威表仅声明 3 档"
         );
         assert_eq!(
             buddy_src.efforts,
@@ -2079,17 +2113,86 @@ mod tests {
             "顶层 efforts 保持多池并集"
         );
 
-        // 未实证模型：Trae 源诚实为空，不混入 Buddy 侧声明；顶层仍保留多池并集
+        // glm-5.3-flash：Trae 3 档 [low, high, xhigh]，Buddy 保持 [low, medium, high]，顶层 4 档并集
         let flash = find(&list, "glm-5.3-flash");
         let flash_trae = flash.sources.iter().find(|s| s.pool == "trae").unwrap();
         let flash_buddy = flash.sources.iter().find(|s| s.pool == "buddy").unwrap();
-        assert!(flash_trae.efforts.is_empty(), "未实证模型 Trae 源应为空数组");
+        assert_eq!(
+            flash_trae.efforts,
+            vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],
+            "glm-5.3-flash Trae 源按权威表声明 3 档"
+        );
         assert_eq!(
             flash_buddy.efforts,
             vec!["low".to_string(), "medium".to_string(), "high".to_string()]
         );
         assert_eq!(
             flash.efforts,
+            vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+            ]
+        );
+
+        // 2 档模型：doubao-seed-code / step-5-preview Trae 源均为 [low, high]
+        let seed_code = find(&list, "doubao-seed-code");
+        let seed_trae = seed_code.sources.iter().find(|s| s.pool == "trae").unwrap();
+        let seed_buddy = seed_code.sources.iter().find(|s| s.pool == "buddy").unwrap();
+        assert_eq!(
+            seed_trae.efforts,
+            vec!["low".to_string(), "high".to_string()],
+            "doubao-seed-code Trae 源按权威表声明 2 档"
+        );
+        assert_eq!(
+            seed_buddy.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+        assert_eq!(
+            seed_code.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+
+        let step5 = find(&list, "step-5-preview");
+        let step5_trae = step5.sources.iter().find(|s| s.pool == "trae").unwrap();
+        assert_eq!(
+            step5_trae.efforts,
+            vec!["low".to_string(), "high".to_string()],
+            "step-5-preview Trae 源按权威表声明 2 档"
+        );
+        assert_eq!(step5.efforts, vec!["low".to_string(), "high".to_string()]);
+
+        // 明确不支持思考的模型（mimo-v2.6-pro / minimax-m3）：Trae 源为空数组，不混入 Buddy 声明
+        let mimo = find(&list, "mimo-v2.6-pro");
+        let mimo_trae = mimo.sources.iter().find(|s| s.pool == "trae").unwrap();
+        let mimo_buddy = mimo.sources.iter().find(|s| s.pool == "buddy").unwrap();
+        assert!(mimo_trae.efforts.is_empty(), "mimo-v2.6-pro Trae 源不支持思考应为空");
+        assert_eq!(
+            mimo_buddy.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+        assert_eq!(
+            mimo.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+
+        let mm3 = find(&list, "minimax-m3");
+        let mm3_trae = mm3.sources.iter().find(|s| s.pool == "trae").unwrap();
+        assert!(mm3_trae.efforts.is_empty(), "minimax-m3 Trae 源不支持思考应为空");
+        assert!(mm3.efforts.is_empty());
+
+        // 表外真正未知模型：Trae 源诚实为空，不混入 Buddy 侧声明；顶层仍保留多池并集
+        let unverified = find(&list, "unverified-trae-model");
+        let unverified_trae = unverified.sources.iter().find(|s| s.pool == "trae").unwrap();
+        let unverified_buddy = unverified.sources.iter().find(|s| s.pool == "buddy").unwrap();
+        assert!(unverified_trae.efforts.is_empty(), "表外未知模型 Trae 源应为空数组");
+        assert_eq!(
+            unverified_buddy.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+        assert_eq!(
+            unverified.efforts,
             vec!["low".to_string(), "medium".to_string(), "high".to_string()]
         );
     }
