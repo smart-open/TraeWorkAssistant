@@ -1484,11 +1484,38 @@ fn models_entry_visible(
     m.sources.iter().any(|s| source_publishable(s, switches))
 }
 
+/// 按来源切片汇总统一思考档位并集（去空去重，按统一档位序升序）
+fn sources_efforts_union(sources: &[&unified_catalog::UnifiedSource]) -> Vec<String> {
+    let lists: Vec<Vec<String>> = sources.iter().map(|s| s.efforts.clone()).collect();
+    efforts::declared_union(&lists)
+}
+
+/// 从已序列化的 `/v1/models` `sources` JSON 数组汇总统一思考档位并集（供 `filter_models_for_bind_pool` 重算）
+fn json_sources_efforts_union(sources: &[Value]) -> Vec<String> {
+    let lists: Vec<Vec<String>> = sources
+        .iter()
+        .map(|s| {
+            s.get("efforts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    efforts::declared_union(&lists)
+}
+
 /// 构造 `/v1/models` 响应中的 `data` 数组（纯函数便于单测锁定可见性、源净化与多源别名收敛）。
 /// - 基础条目：仅保留 `models_entry_visible` 为真的条目，且其 `sources` 收敛为可发布源
-///   （同步净化消费 `/v1/models` 的内置 `/status` 页，不再展示已关闭/L1 禁用池）；
+///   （同步净化消费 `/v1/models` 的内置 `/status` 页，不再展示已关闭/L1 禁用池），
+///   `supported_efforts` 由 `pub_sources` 各源的 `efforts` 并集计算（已关闭池/L1 禁用源不混入）；
 /// - 池前缀别名（`source_labels == true`）：仅当可发布源数 `>= 2` 时才为每个可发布源生成
-///   `{pool}/{id}` 别名，禁止已关闭池/L1 禁用源参与凑数或生成必败别名。
+///   `{pool}/{id}` 别名，禁止已关闭池/L1 禁用源参与凑数或生成必败别名；其 `supported_efforts`
+///   取锁定池（`source_pool`）自身档位（`s.efforts`），而非全 `pub_sources` 并集。
 fn build_v1_models_data(
     list: &[unified_catalog::UnifiedModel],
     switches: PoolSwitches,
@@ -1503,6 +1530,7 @@ fn build_v1_models_data(
                 .iter()
                 .filter(|s| source_publishable(s, switches))
                 .collect();
+            let supported_efforts = sources_efforts_union(&pub_sources);
             json!({
                 "id": m.id,
                 "object": "model",
@@ -1513,7 +1541,7 @@ fn build_v1_models_data(
                 "context_length": m.context_length,
                 "max_tokens": m.max_tokens,
                 "supports_image": m.supports_image,
-                "supported_efforts": m.efforts,
+                "supported_efforts": supported_efforts,
                 // Max Mode 支持（issue #38-1：UnifiedModel 已按支持表计算，
                 // 此前手工序列化遗漏导致 release notes/手册声明的字段从未出现在响应中）
                 "max_mode": m.max_mode,
@@ -1549,7 +1577,7 @@ fn build_v1_models_data(
                     "context_length": m.context_length,
                     "max_tokens": m.max_tokens,
                     "supports_image": m.supports_image,
-                    "supported_efforts": m.efforts,
+                    "supported_efforts": s.efforts.clone(),
                     "max_mode": m.max_mode,
                     "sources": pub_sources,
                     // 别名标记：客户端可据此折叠展示；source_pool = 该 id 实际锁定的池
@@ -1563,12 +1591,12 @@ fn build_v1_models_data(
     data
 }
 
-/// T8：按请求 API Key 的 `bind_pool` 过滤 `/v1/models` 响应条目（纯函数，便于单测）。
+/// T8 / T10：按请求 API Key 的 `bind_pool` 过滤 `/v1/models` 响应条目（纯函数，便于单测）。
 /// - `bind_pool` 为 `None` 或空串时原样返回全局列表（匿名/未绑定 Key 零变化）；
 /// - 基础条目（不含 `alias_of`/`source_pool`）：仅保留 `sources` 中存在 `pool == bind_pool` 的条目，
-///   并将其 `sources` 收敛为仅含本池的源；
+///   并将其 `sources` 收敛为仅含本池的源，同时重算 `supported_efforts` 为收敛后 `sources` 档位并集；
 /// - 池前缀别名条目（含 `alias_of`/`source_pool`）：仅保留 `source_pool == bind_pool` 的别名，
-///   并将其 `sources` 收敛为仅含本池的源；
+///   并将其 `sources` 收敛为仅含本池的源，同时重算 `supported_efforts` 为收敛后 `sources` 档位并集；
 /// - 保持其余字段与相对顺序不变；本过滤仅影响 `/v1/models` 展示，不改变 Key 的
 ///   `bind_pool_strict`（非严格绑定 Key 实际请求仍可按原语义跨池回退）。
 fn filter_models_for_bind_pool(data: Vec<Value>, bind_pool: Option<&str>) -> Vec<Value> {
@@ -1583,18 +1611,29 @@ fn filter_models_for_bind_pool(data: Vec<Value>, bind_pool: Option<&str>) -> Vec
                 if obj.get("source_pool").and_then(Value::as_str) != Some(pool) {
                     return None;
                 }
-                if let Some(sources) = obj.get_mut("sources").and_then(Value::as_array_mut) {
+                let recomputed = if let Some(sources) =
+                    obj.get_mut("sources").and_then(Value::as_array_mut)
+                {
                     sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
+                    Some(json_sources_efforts_union(sources))
+                } else {
+                    None
+                };
+                if let Some(effs) = recomputed {
+                    obj.insert("supported_efforts".to_string(), json!(effs));
                 }
                 return Some(item);
             }
-            let sources = obj.get_mut("sources").and_then(Value::as_array_mut)?;
-            sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
-            if sources.is_empty() {
-                None
-            } else {
-                Some(item)
-            }
+            let recomputed = {
+                let sources = obj.get_mut("sources").and_then(Value::as_array_mut)?;
+                sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
+                if sources.is_empty() {
+                    return None;
+                }
+                json_sources_efforts_union(sources)
+            };
+            obj.insert("supported_efforts".to_string(), json!(recomputed));
+            Some(item)
         })
         .collect()
 }
@@ -5664,6 +5703,21 @@ mod tests {
             rate: None,
             enabled: false,
             disabled,
+            efforts: vec![],
+        }
+    }
+
+    fn src_efforts(
+        pool: &'static str,
+        disabled: bool,
+        efforts: &[&str],
+    ) -> unified_catalog::UnifiedSource {
+        unified_catalog::UnifiedSource {
+            pool,
+            rate: None,
+            enabled: true,
+            disabled,
+            efforts: efforts.iter().map(|s| s.to_string()).collect(),
         }
     }
 
@@ -5673,6 +5727,7 @@ mod tests {
             rate: None,
             enabled,
             disabled,
+            efforts: vec![],
         }
     }
 
@@ -6010,6 +6065,190 @@ mod tests {
         // ④ Some("qoder")（池关闭）：可发布源已过滤掉 qoder，应返回空列表
         let qoder = filter_models_for_bind_pool(global, Some("qoder"));
         assert!(qoder.is_empty(), "已关闭池 qoder 绑定的 Key 应返回空列表: {qoder:?}");
+    }
+
+    /// T10：`build_v1_models_data` 的 `supported_efforts` 由可发布源（`pub_sources`）并集计算，
+    /// 禁用/关闭源（qoder 关池 / trae L1 禁用）的档位不混入；每个 `sources[]` 透出各自 `efforts`；
+    /// `filter_models_for_bind_pool` 收敛 `sources` 后同步重算基础条目与别名条目的 `supported_efforts`
+    #[test]
+    fn v1_models_efforts_isolated_by_publishable_and_bind_pool() {
+        let switches = sw(true, true, false, false, false);
+        let mut kimi = um(
+            "kimi-k3.2-flash",
+            vec![
+                src_efforts("trae", false, &["low", "high", "xhigh"]),
+                src_efforts("buddy", false, &["low", "medium", "high", "xhigh", "max"]),
+                // qoder 池已关闭，即使声明了 minimal 也不得混入全局或绑定池结果
+                src_efforts("qoder", false, &["minimal"]),
+            ],
+        );
+        // 即使 UnifiedModel 顶层带了已关闭池的 minimal，/v1/models 也应按 pub_sources 重算
+        kimi.efforts = vec![
+            "minimal".into(),
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+            "xhigh".into(),
+            "max".into(),
+        ];
+
+        // 仅 trae 可发布 + qoder 已关闭：qoder 的 max 不得混入
+        let mut trae_plus_closed_qoder = um(
+            "trae-only-efforts",
+            vec![
+                src_efforts("trae", false, &["low", "high", "xhigh"]),
+                src_efforts("qoder", false, &["medium", "max"]),
+            ],
+        );
+        trae_plus_closed_qoder.efforts = vec![
+            "low".into(),
+            "medium".into(),
+            "high".into(),
+            "xhigh".into(),
+            "max".into(),
+        ];
+
+        // trae L1 禁用 + buddy 可发布：被禁用的 trae 源 xhigh 不得混入
+        let mut trae_l1_disabled = um(
+            "l1-disabled-trae",
+            vec![
+                src_efforts("trae", true, &["low", "high", "xhigh"]),
+                src_efforts("buddy", false, &["low", "medium", "high"]),
+            ],
+        );
+        trae_l1_disabled.efforts = vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()];
+
+        // Trae 未实证（空）+ Buddy 声明 3 档：全局 3 档、trae Key 空数组、buddy Key 3 档
+        let mut unverified_trae = um(
+            "glm-5.3-flash",
+            vec![
+                src_efforts("trae", false, &[]),
+                src_efforts("buddy", false, &["low", "medium", "high"]),
+            ],
+        );
+        unverified_trae.efforts = vec!["low".into(), "medium".into(), "high".into()];
+
+        let catalog = vec![kimi, trae_plus_closed_qoder, trae_l1_disabled, unverified_trae];
+        let global = build_v1_models_data(&catalog, switches, true);
+
+        // 1. 全局：kimi-k3.2-flash 顶层为 trae ∪ buddy 5 档（不含已关闭 qoder 的 minimal），
+        //    每个 sources[] 保留各自档位
+        let g_kimi = global.iter().find(|x| x["id"] == "kimi-k3.2-flash").unwrap();
+        assert_eq!(
+            g_kimi["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(g_kimi["sources"][0]["pool"], "trae");
+        assert_eq!(g_kimi["sources"][0]["efforts"], json!(["low", "high", "xhigh"]));
+        assert_eq!(g_kimi["sources"][1]["pool"], "buddy");
+        assert_eq!(
+            g_kimi["sources"][1]["efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        // 别名条目在全局下直接取锁定池（source_pool）自身档位，而非全 pub_sources 并集
+        let g_kimi_trae_alias = global
+            .iter()
+            .find(|x| x["id"] == "trae/kimi-k3.2-flash")
+            .unwrap();
+        assert_eq!(
+            g_kimi_trae_alias["supported_efforts"],
+            json!(["low", "high", "xhigh"])
+        );
+        let g_kimi_buddy_alias = global
+            .iter()
+            .find(|x| x["id"] == "buddy/kimi-k3.2-flash")
+            .unwrap();
+        assert_eq!(
+            g_kimi_buddy_alias["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        let g_flash_trae_alias = global
+            .iter()
+            .find(|x| x["id"] == "trae/glm-5.3-flash")
+            .unwrap();
+        assert_eq!(g_flash_trae_alias["supported_efforts"], json!([]));
+        let g_flash_buddy_alias = global
+            .iter()
+            .find(|x| x["id"] == "buddy/glm-5.3-flash")
+            .unwrap();
+        assert_eq!(
+            g_flash_buddy_alias["supported_efforts"],
+            json!(["low", "medium", "high"])
+        );
+
+        // 已关闭 qoder 源的档位不进 supported_efforts
+        let g_trae_only = global
+            .iter()
+            .find(|x| x["id"] == "trae-only-efforts")
+            .unwrap();
+        assert_eq!(
+            g_trae_only["supported_efforts"],
+            json!(["low", "high", "xhigh"])
+        );
+
+        // L1 禁用 trae 源的 xhigh 不进 supported_efforts
+        let g_l1_dis = global
+            .iter()
+            .find(|x| x["id"] == "l1-disabled-trae")
+            .unwrap();
+        assert_eq!(g_l1_dis["supported_efforts"], json!(["low", "medium", "high"]));
+
+        // 2. Trae Key：kimi-k3.2-flash 与 trae/kimi-k3.2-flash 均收敛为 Trae 三档；
+        //    glm-5.3-flash（Trae 未实证）收敛为空数组
+        let trae = filter_models_for_bind_pool(global.clone(), Some("trae"));
+        let t_kimi = trae.iter().find(|x| x["id"] == "kimi-k3.2-flash").unwrap();
+        assert_eq!(t_kimi["supported_efforts"], json!(["low", "high", "xhigh"]));
+        assert_eq!(t_kimi["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(t_kimi["sources"][0]["efforts"], json!(["low", "high", "xhigh"]));
+
+        let t_kimi_alias = trae
+            .iter()
+            .find(|x| x["id"] == "trae/kimi-k3.2-flash")
+            .unwrap();
+        assert_eq!(
+            t_kimi_alias["supported_efforts"],
+            json!(["low", "high", "xhigh"])
+        );
+        assert_eq!(t_kimi_alias["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            t_kimi_alias["sources"][0]["efforts"],
+            json!(["low", "high", "xhigh"])
+        );
+        assert!(!trae.iter().any(|x| x["id"] == "buddy/kimi-k3.2-flash"));
+
+        let t_flash = trae.iter().find(|x| x["id"] == "glm-5.3-flash").unwrap();
+        assert_eq!(t_flash["supported_efforts"], json!([]));
+        assert_eq!(t_flash["sources"][0]["efforts"], json!([]));
+        let t_flash_alias = trae
+            .iter()
+            .find(|x| x["id"] == "trae/glm-5.3-flash")
+            .unwrap();
+        assert_eq!(t_flash_alias["supported_efforts"], json!([]));
+        assert_eq!(t_flash_alias["sources"].as_array().unwrap().len(), 1);
+        assert!(!trae.iter().any(|x| x["id"] == "buddy/glm-5.3-flash"));
+
+        // 3. Buddy Key：kimi-k3.2-flash 与 buddy/kimi-k3.2-flash 均为 Buddy 5 档
+        let buddy = filter_models_for_bind_pool(global, Some("buddy"));
+        let b_kimi = buddy.iter().find(|x| x["id"] == "kimi-k3.2-flash").unwrap();
+        assert_eq!(
+            b_kimi["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(
+            b_kimi["sources"][0]["efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+
+        let b_kimi_alias = buddy
+            .iter()
+            .find(|x| x["id"] == "buddy/kimi-k3.2-flash")
+            .unwrap();
+        assert_eq!(
+            b_kimi_alias["supported_efforts"],
+            json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(b_kimi_alias["sources"].as_array().unwrap().len(), 1);
+        assert!(!buddy.iter().any(|x| x["id"] == "trae/kimi-k3.2-flash"));
     }
 
     /// T8 集成断言：`resolve_models_bind_pool` 经 `api_keys::constraints_for` 解析各形态 Key

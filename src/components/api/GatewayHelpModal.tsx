@@ -261,7 +261,9 @@ export default function GatewayHelpModal({ open, onClose }: { open: boolean; onC
                 Buddy / BuddyAI 国际 按上游声明下发，
                 Qoder 暂不支持档位透传（目录思考档位仅展示），
                 CodeArts 上游兼容 OpenAI reasoning_effort，显式传入时随请求体透传（未传入走上游默认）；
-                档位列取多池声明并集（统一档位值）。Trae 侧未实证的模型显式请求档位时按
+                右表为全池总览，档位列取多池声明并集（统一档位值）；Trae 资源调度页与绑定池 Key 的{' '}
+                <code>/v1/models</code> 仅显示对应池自身声明档位（Trae 为 low / high / xhigh，对应 wire light / high / extra_high）。
+                Trae 侧未实证的模型显式请求档位时按
                 统一映射填充默认下发，未显式请求时走上游默认（默认深度思考 high 仅对已实证模型生效）。
               </p>
               <p>

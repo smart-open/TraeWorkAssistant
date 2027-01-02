@@ -52,13 +52,15 @@ pub fn trae_to_unified(wire: &str) -> Option<&'static str> {
 
 // ==================== L3 实证表（Trae，替代名称推断） ====================
 
-/// Trae 思考档位实证表（issue #31，2026-09 客户端实测）：
+/// Trae 思考档位实证表（issue #31，2026-09 客户端实测；kimi-k3.2-flash 2027-01-02
+/// 官方 Trae 客户端截图实证：Thinking Effort = low / high / xhigh）：
 /// 所列模型 wire 档位均为 light / high / extra_high。表外模型 = 无实证 →
 /// 声明空数组、请求不下发，等抓包/官网披露补充（勿按名称推断，issue #31 教训）。
-pub const TRAE_EFFORTS_REF: [(&str, &[&str]); 4] = [
+pub const TRAE_EFFORTS_REF: [(&str, &[&str]); 5] = [
     ("glm-5.3", &["light", "high", "extra_high"]),
     ("glm-5.2", &["light", "high", "extra_high"]),
     ("kimi-k3", &["light", "high", "extra_high"]),
+    ("kimi-k3.2-flash", &["light", "high", "extra_high"]),
     ("qwen3.8-max", &["light", "high", "extra_high"]),
 ];
 
@@ -209,10 +211,16 @@ mod tests {
         assert_eq!(trae_to_unified("bogus"), None);
     }
 
-    /// 实证表：4 个模型 → 统一档位 [low, high, xhigh]；表外 → 空
+    /// 实证表：5 个模型 → 统一档位 [low, high, xhigh]；表外 → 空
     #[test]
     fn t03_trae_declared() {
-        for id in ["glm-5.3", "glm-5.2", "kimi-k3", "qwen3.8-max"] {
+        for id in [
+            "glm-5.3",
+            "glm-5.2",
+            "kimi-k3",
+            "kimi-k3.2-flash",
+            "qwen3.8-max",
+        ] {
             assert_eq!(
                 trae_declared_unified(id),
                 vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],

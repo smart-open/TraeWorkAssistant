@@ -305,6 +305,9 @@ pub struct UnifiedSource {
     pub rate: Option<f64>,
     pub enabled: bool,
     pub disabled: bool,
+    /// 该来源池自身声明的思考档位（统一档位空间，去重排序）；无声明 = 空数组
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 /// 自定义模型上游组的目录聚合中间态（P1：同 canonical 多条合并为单行）——
@@ -524,6 +527,7 @@ pub fn unified_models_ex(
                     enabled: enabled_of(TargetPool::Trae),
                     // issue #145：L1 meta.enabled=false → 源级静态禁用
                     disabled: t_meta.and_then(|l| l.enabled).map_or(false, |e| !e),
+                    efforts: t.efforts.clone(),
                 }],
                 manual: l1.contains_key(&canonical),
             },
@@ -539,6 +543,7 @@ pub fn unified_models_ex(
         let wrate = wb_rate(m);
         let wctx = if m.context_length > 0 { Some(m.context_length) } else { None };
         let wmt = if m.max_tokens > 0 { Some(m.max_tokens) } else { None };
+        let wefforts = normalize_unified_efforts(m.supported_efforts.clone());
         match acc.get_mut(&canonical) {
             Some(u) => {
                 u.sources.push(UnifiedSource {
@@ -546,6 +551,7 @@ pub fn unified_models_ex(
                     rate: wrate,
                     enabled: enabled_of(TargetPool::Buddy),
                     disabled: false,
+                    efforts: wefforts.clone(),
                 });
                 // display / supports_image 保留 Trae 侧现值，候选记入 buddy_disp/img，
                 // 由末段按策略命中侧选定（L1 label 绝对优先，§3.2）
@@ -558,10 +564,10 @@ pub fn unified_models_ex(
                 }
                 // issue #31：双源档位声明 = 各池映射统一空间后取并集
                 //（原实现 WB 无条件覆盖 Trae 侧，丢掉 Trae 档位声明）
-                if !m.supported_efforts.is_empty() {
+                if !wefforts.is_empty() {
                     u.efforts = super::efforts::declared_union(&[
                         std::mem::take(&mut u.efforts),
-                        m.supported_efforts.clone(),
+                        wefforts,
                     ]);
                 }
                 // issue #38-4：上下文候选记入 buddy_ctx，由末段按命中侧选定。
@@ -588,7 +594,7 @@ pub fn unified_models_ex(
                         vendor: String::new(),
                         region: None,
                         rate: wrate,
-                        efforts: m.supported_efforts.clone(),
+                        efforts: wefforts.clone(),
                         max_mode: false,
                         context_length: wctx,
                         max_tokens: wmt,
@@ -598,6 +604,7 @@ pub fn unified_models_ex(
                             rate: wrate,
                             enabled: enabled_of(TargetPool::Buddy),
                             disabled: false,
+                            efforts: wefforts,
                         }],
                         manual: false,
                     },
@@ -682,6 +689,7 @@ pub fn unified_models_ex(
                     rate: crate_rate,
                     enabled: g.enabled,
                     disabled: false,
+                    efforts: Vec::new(),
                 });
                 // 审查修复（P2）：合并臂不再无条件覆盖 ctx/mt/supports_image——
                 // v3 起 custom 未必命中（候选序尾部兜底），声明改由末段按 hit
@@ -716,6 +724,7 @@ pub fn unified_models_ex(
                             rate: crate_rate,
                             enabled: g.enabled,
                             disabled: false,
+                            efforts: Vec::new(),
                         }],
                         manual: false,
                     },
@@ -753,6 +762,7 @@ pub fn unified_models_ex(
                 continue;
             }
             let bai_enabled = enabled_of(TargetPool::BuddyAi);
+            let bai_efforts = normalize_unified_efforts(m.supported_efforts.clone());
             match acc.get_mut(&canonical) {
                 Some(u) => {
                     if u.sources.iter().any(|s| s.pool == "buddy-ai") {
@@ -763,7 +773,14 @@ pub fn unified_models_ex(
                         rate: None,
                         enabled: bai_enabled,
                         disabled: false,
+                        efforts: bai_efforts.clone(),
                     });
+                    if !bai_efforts.is_empty() {
+                        u.efforts = super::efforts::declared_union(&[
+                            std::mem::take(&mut u.efforts),
+                            bai_efforts,
+                        ]);
+                    }
                 }
                 None => {
                     order.push(canonical.clone());
@@ -781,7 +798,7 @@ pub fn unified_models_ex(
                             // 动态目录自带真实倍率（credits "x1.39" 解析；NaN=元数据缺失
                             // 哨兵与 builtin 回落均保持 None 防假定价）
                             rate: rate_of(&m),
-                            efforts: m.supported_efforts.clone(),
+                            efforts: bai_efforts.clone(),
                             max_mode: false,
                             context_length: (m.context_length > 0).then_some(m.context_length),
                             max_tokens: (m.max_tokens > 0).then_some(m.max_tokens),
@@ -791,6 +808,7 @@ pub fn unified_models_ex(
                                 rate: rate_of(&m),
                                 enabled: bai_enabled,
                                 disabled: false,
+                                efforts: bai_efforts,
                             }],
                             manual: false,
                         },
@@ -836,16 +854,17 @@ pub fn unified_models_ex(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id)
                 .to_string();
-            let qefforts: Vec<String> = m
-                .get("efforts")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let qefforts: Vec<String> = normalize_unified_efforts(
+                m.get("efforts")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            );
             // 地区归属（cn|global）：qoder_upstream::list 为每条目注入 region 键；
             // Global 仅远程采纳后并入并按 id 去重，多源条目同样带 Qoder 侧 region
             let qregion = m.get("region").and_then(Value::as_str).map(str::to_string);
@@ -857,6 +876,7 @@ pub fn unified_models_ex(
                         rate: qrate,
                         enabled: enabled_of(TargetPool::Qoder),
                         disabled: false,
+                        efforts: qefforts.clone(),
                     });
                     if let Some(r) = qrate {
                         u.rate = Some(r);
@@ -897,7 +917,7 @@ pub fn unified_models_ex(
                             vendor: qvendor.to_string(),
                             region: qregion,
                             rate: qrate,
-                            efforts: qefforts,
+                            efforts: qefforts.clone(),
                             max_mode: false,
                             context_length: qctx,
                             max_tokens: qmt,
@@ -907,6 +927,7 @@ pub fn unified_models_ex(
                                 rate: qrate,
                                 enabled: enabled_of(TargetPool::Qoder),
                                 disabled: false,
+                                efforts: qefforts,
                             }],
                             manual: false,
                         },
@@ -937,11 +958,12 @@ pub fn unified_models_ex(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(id)
                 .to_string();
-            let crate_efforts: Vec<String> = m
-                .get("efforts")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
+            let crate_efforts: Vec<String> = normalize_unified_efforts(
+                m.get("efforts")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default(),
+            );
             match acc.get_mut(&canonical) {
                 Some(u) => {
                     u.sources.push(UnifiedSource {
@@ -949,6 +971,7 @@ pub fn unified_models_ex(
                         rate: crate_rate,
                         enabled: enabled_of(TargetPool::CodeArts),
                         disabled: false,
+                        efforts: crate_efforts.clone(),
                     });
                     if let Some(r) = crate_rate {
                         u.rate = Some(r);
@@ -978,7 +1001,7 @@ pub fn unified_models_ex(
                             vendor: "CodeArts".to_string(),
                             region: None,
                             rate: crate_rate,
-                            efforts: crate_efforts,
+                            efforts: crate_efforts.clone(),
                             max_mode: false,
                             context_length: crate_ctx,
                             max_tokens: None,
@@ -988,6 +1011,7 @@ pub fn unified_models_ex(
                                 rate: crate_rate,
                                 enabled: enabled_of(TargetPool::CodeArts),
                                 disabled: false,
+                                efforts: crate_efforts,
                             }],
                             manual: false,
                         },
@@ -1131,7 +1155,10 @@ pub fn unified_models_ex(
                     u.rate = l.rate;
                 }
                 if let Some(e) = l.efforts.as_ref().filter(|e| !e.is_empty()) {
-                    u.efforts = e.clone();
+                    let norm = normalize_unified_efforts(e.clone());
+                    if !norm.is_empty() {
+                        u.efforts = norm;
+                    }
                 }
                 if l.context_length.is_some() {
                     u.context_length = l.context_length;
@@ -1149,6 +1176,7 @@ pub fn unified_models_ex(
                     .and_then(|l| l.enabled)
                     .map_or(false, |e| !e);
                 src.rate = u.rate;
+                src.efforts = u.efforts.clone();
             }
         }
         // 供应商：自定义模型用户填写值优先，否则按模型名系列推断（未知空串 → 前端显示 —）
@@ -1971,5 +1999,98 @@ mod tests {
         assert_eq!(vendor_of("openpangu-2.1-pro"), "华为盘古");
         assert_eq!(vendor_of("openpangu"), "华为盘古");
         assert_eq!(vendor_of("unknown-model-x"), "");
+    }
+
+    /// T10：思考档位按来源池隔离存储（sources[].efforts），顶层 efforts 保持多池并集：
+    /// kimi-k3.2-flash Trae 实证三档 [low, high, xhigh]，Buddy 声明五档
+    /// [low, medium, high, xhigh, max]，顶层仍为 5 档并集；未实证模型 Trae 源为空数组
+    #[test]
+    fn t25_source_efforts_isolated_per_pool() {
+        let f = fixture(&[], &[], None);
+        crate::store::db(&f.dir)
+            .kv_set(
+                "api_models",
+                &json!([
+                    {"id": "kimi-k3.2-flash", "label": "Kimi-K3.2-Flash"},
+                    {"id": "glm-5.3-flash", "label": "GLM-5.3-Flash"}
+                ]),
+            )
+            .unwrap();
+        crate::store::db(&f.dir)
+            .kv_set(
+                "wb_model_catalog",
+                &json!({
+                    "models": [
+                        {
+                            "id": "kimi-k3.2-flash",
+                            "display": "Kimi K3.2 Flash",
+                            "context_length": 200000,
+                            "max_tokens": 64000,
+                            "supports_image": false,
+                            "supported_efforts": ["max", "low", "high", "medium", "xhigh"],
+                            "rate": 0.2
+                        },
+                        {
+                            "id": "glm-5.3-flash",
+                            "display": "GLM 5.3 Flash",
+                            "context_length": 200000,
+                            "max_tokens": 64000,
+                            "supports_image": false,
+                            "supported_efforts": ["low", "medium", "high"],
+                            "rate": 0.1
+                        }
+                    ],
+                    "builtin_rev": crate::api_server::wb_catalog::BUILTIN_REV
+                }),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "api_models");
+        super::super::config_cache::invalidate(&f.dir, "wb_model_catalog");
+
+        let list = unified_models(&f.dir, true, true, true);
+        let kimi = find(&list, "kimi-k3.2-flash");
+        let trae_src = kimi.sources.iter().find(|s| s.pool == "trae").unwrap();
+        let buddy_src = kimi.sources.iter().find(|s| s.pool == "buddy").unwrap();
+        assert_eq!(
+            trae_src.efforts,
+            vec!["low".to_string(), "high".to_string(), "xhigh".to_string()],
+            "Trae 源按实证表仅声明 3 档"
+        );
+        assert_eq!(
+            buddy_src.efforts,
+            vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string(),
+            ],
+            "Buddy 源按统一档位序归一为 5 档"
+        );
+        assert_eq!(
+            kimi.efforts,
+            vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string(),
+            ],
+            "顶层 efforts 保持多池并集"
+        );
+
+        // 未实证模型：Trae 源诚实为空，不混入 Buddy 侧声明；顶层仍保留多池并集
+        let flash = find(&list, "glm-5.3-flash");
+        let flash_trae = flash.sources.iter().find(|s| s.pool == "trae").unwrap();
+        let flash_buddy = flash.sources.iter().find(|s| s.pool == "buddy").unwrap();
+        assert!(flash_trae.efforts.is_empty(), "未实证模型 Trae 源应为空数组");
+        assert_eq!(
+            flash_buddy.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
+        assert_eq!(
+            flash.efforts,
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()]
+        );
     }
 }
