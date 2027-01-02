@@ -512,17 +512,21 @@ pub fn adopt_remote(region: QoderRegion, payload: &Value) -> Result<usize, Strin
     Ok(count)
 }
 
-/// 当前清单（两个地区的**并集**，按 id 去重、global 优先，附 region 键）。
+/// 当前清单（按 id 去重，附 `region` 键）：
+/// - Global 区**仅在显式采纳过远程目录（`!state.global.is_empty()`）时并入**（已采纳
+///   Global 优先去重），不再无条件拼接 2026-10-01 过时 Global 静态兜底表（避免
+///   `MiniMax-M2.7` / `Qwen3.7-Max` / `Qwen3.7-Plus` 等已下线模型在无 Global 账号时
+///   污染目录）；区域边界门控由 [`resolve_in_region`] 直接提供，不再依赖本函数反推；
+/// - CN 区为当前同步与执行区，优先用已采纳的远程目录，缺失回落 CN 静态兜底表。
 ///
-/// 聚合目录与路由判定读这里——它们只有「这个模型名认不认识」一个问题；
-/// 账号在哪一边由请求时的 `resolve` 收窄。
+/// 聚合目录与路由判定读这里；账号在哪一边由请求时的 `resolve` 收窄。
 #[allow(dead_code)] // p3-3-wire（unified_catalog）消费
 pub fn list() -> Vec<Value> {
     let state = read_state();
     let mut out: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
-    for region in [QoderRegion::Global, QoderRegion::Cn] {
-        for model in catalog_for(&state, region) {
+    let mut push_region = |region: QoderRegion, models: Vec<Value>| {
+        for model in models {
             let id = text_of(&model, "id");
             if id.is_empty() {
                 continue;
@@ -538,7 +542,11 @@ pub fn list() -> Vec<Value> {
             }
             out.push(model);
         }
+    };
+    if !state.global.is_empty() {
+        push_region(QoderRegion::Global, state.global.clone());
     }
+    push_region(QoderRegion::Cn, catalog_for(&state, QoderRegion::Cn));
     out
 }
 
@@ -586,6 +594,29 @@ pub fn resolve(model_id: &str, region: QoderRegion) -> Option<Value> {
         }
     }
     None
+}
+
+/// 仅在指定单区的生效清单里解析模型条目（不跨区回落）。
+///
+/// 匹配序同 [`resolve`]（id → name → upstreamKey，trim lowercase 全等）；
+/// 生效清单口径与 `catalog_for` 一致：该区已采纳远程目录时查远程目录，未采纳时查该区
+/// 静态兜底表。供 `qoder_route::entry_is_global_only` 直接判定 CN 区可得性，
+/// 不再借道 `list()` 存在性或双区 `resolve()` 相等性反推。
+pub fn resolve_in_region(model_id: &str, region: QoderRegion) -> Option<Value> {
+    let wanted = model_id.trim().to_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let guard = catalog().read().unwrap_or_else(|p| p.into_inner());
+    let remote = match region {
+        QoderRegion::Global => &guard.global,
+        QoderRegion::Cn => &guard.cn,
+    };
+    if remote.is_empty() {
+        find_in(&fallback(region), &wanted)
+    } else {
+        find_in(remote, &wanted)
+    }
 }
 
 /// 免费活动模型集合（norm_model_id 归一比较，容忍命名漂移）。
@@ -3059,18 +3090,57 @@ mod tests {
     }
 
     #[test]
-    fn list_union_dedups_global_first() {
+    fn list_defaults_to_cn_without_stale_global_fallback_and_unions_adopted_global() {
         // list() 在远程目录非空时替换兜底表：持测试锁避免读到并行
         // adopt_remote 测试注入的瞬时状态（resolve 类测试有兜底回退不受影响）
         let _catalog = catalog_test_guard();
         let items = list();
+        // 未采纳 Global 远程目录时，不再拼接 2026-10-01 过时 Global 静态兜底表
+        assert!(
+            items.iter().all(|m| m["region"] == "cn"),
+            "未同步 Global 时 list() 应仅输出 CN 区条目"
+        );
+        for stale in ["MiniMax-M2.7", "Qwen3.7-Max", "Qwen3.7-Plus"] {
+            assert!(
+                items.iter().all(|m| text_of(m, "id") != stale),
+                "过时 Global 静态兜底模型不应出现在 list() 中: {stale}"
+            );
+        }
         let flash: Vec<&Value> = items.iter().filter(|m| m["id"] == "Qwen3.8-Flash").collect();
         assert_eq!(flash.len(), 1, "并集必须按 id 去重");
-        assert_eq!(flash[0]["region"], "global", "去重时 global 优先");
-        assert_eq!(flash[0]["credits"], "x0.08 credits");
+        assert_eq!(flash[0]["region"], "cn");
+        assert_eq!(flash[0]["credits"], "x0.04 credits");
         assert_eq!(flash[0]["config"]["key"], "qfmodel");
         assert_eq!(flash[0]["maxOutputTokens"], MAX_OUTPUT_TOKENS);
         assert_eq!(flash[0]["supportsToolCall"], true);
+
+        // 显式采纳 Global 远程目录后：并集按 id 去重（已采纳 Global 优先，保持既有契约），
+        // Global 独有条目以 region="global" 并入，CN 独有条目保留 region="cn"
+        let global_payload = json!({
+            "statusCodeValue": 200,
+            "chat": [
+                { "key": "qfmodel", "display_name": "Qwen3.8-Flash", "enable": true,
+                  "is_vl": true, "is_reasoning": true, "price_factor": 0.08 },
+                { "key": "g_only", "display_name": "Global-Exclusive-Model", "enable": true,
+                  "is_vl": true, "is_reasoning": false, "price_factor": 0.3 }
+            ]
+        });
+        adopt_remote(QoderRegion::Global, &global_payload).expect("Global 远程采纳应成功");
+        let merged = list();
+        let flash_merged: Vec<&Value> =
+            merged.iter().filter(|m| m["id"] == "Qwen3.8-Flash").collect();
+        assert_eq!(flash_merged.len(), 1, "双区同名条目须去重");
+        assert_eq!(flash_merged[0]["region"], "global", "Global 远程已采纳时去重 global 优先");
+        let g_only = merged
+            .iter()
+            .find(|m| m["id"] == "Global-Exclusive-Model")
+            .expect("已采纳的 Global 独有模型应并入 list()");
+        assert_eq!(g_only["region"], "global");
+        let cn_only = merged
+            .iter()
+            .find(|m| m["id"] == "HungerG")
+            .expect("CN 独有模型应保留");
+        assert_eq!(cn_only["region"], "cn");
     }
 
     // ── issue #111：免费档判定（零积分豁免的判定依据） ──
@@ -3222,7 +3292,7 @@ mod tests {
             .iter()
             .find(|m| m.get("id").and_then(Value::as_str) == Some("Qwen3.8-Max"))
             .expect("list 应含 max");
-        assert_eq!(mx["credits"], "x0.5 credits");
+        assert_eq!(mx["credits"], "x0.2 credits");
         // issue #156：DeepSeek-Flash 纳入免费活动集合——两区目录均被覆盖改写 0，
         // 取号豁免联动为真；关闭时保持官方倍率（CN 0.1 / Global 0.2）
         for region in [QoderRegion::Cn, QoderRegion::Global] {

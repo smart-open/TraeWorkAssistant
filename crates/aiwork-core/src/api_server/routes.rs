@@ -135,6 +135,10 @@ impl Drop for DoneSignal {
 enum AggregateFail {
     NoHealthy(String),
     Upstream(u16, String),
+    /// T7 P2：Trae 上游模型不存在（如 `model config not found for grok-4.7` / code=4023），
+    /// 须直接早退返回 HTTP 404 + OpenAI `model_not_found` / Anthropic `not_found_error`，
+    /// 绝不冷却账号、绝不池内换号或落入 503 `no_healthy_account`
+    ModelNotFound(String),
     /// F-81 跨池移交已成功（仅 Sse 出口）：剩余流生命周期已移交接收池，
     /// 调用方无需任何收尾（错误帧/HTTP 错误均不再发）
     Transferred,
@@ -156,7 +160,10 @@ fn internal_error_response() -> Response {
 }
 
 /// T5.2/F-61 四段模型路由解析（别名→规则→系列通配→后缀）+ T5.6③ 后台任务降级。
-/// 返回 (最终模型, 路由级 effort 注入提示)；全未命中目录 → None（走 SOLO 上游）。
+/// 返回 `(最终模型, 路由级 effort 注入提示, 可选 series 改写日志摘要)`；
+/// 全未命中目录 → None（走 SOLO 上游）。
+/// `series_rewrite` 仅作纯计算随结果返回，不在此处写日志（由调用方确认走 Buddy CN
+/// 且未被禁用/冷却/降级覆盖后再落日志，避免误报）。
 /// `model_lock`：issue #239 请求级逃生口（header/body 均在 responses_api 调用点
 /// 解析后传入；responses_to_chat 投影会丢未知字段，锁判定不得依赖 chat_body）。
 /// 锁定后跳过两个降档分支，指定模型刚性透传。
@@ -165,7 +172,7 @@ fn resolve_wb_target(
     model: &str,
     body: &Value,
     model_lock: bool,
-) -> Option<(String, Option<String>)> {
+) -> Option<(String, Option<String>, Option<String>)> {
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
     // Intl 目录动态化（2026-10-15）：动态抓取结果优先，缺失回落内置静态表
@@ -243,7 +250,28 @@ fn resolve_wb_target(
             ),
         );
     }
-    Some((final_model, r.effort_hint))
+    // 仅当未走 Intl 专属且未被降级改写覆盖时，保留 series 改写摘要供调用方确认落 Buddy CN 后记录
+    let series_rewrite = if !intl_only && final_model == r.model {
+        wb_model_route::format_series_rewrite(model, &r)
+    } else {
+        None
+    };
+    Some((final_model, r.effort_hint, series_rewrite))
+}
+
+/// 确认 `/v1/responses` 请求走 Buddy CN 链路（非 `wb_upstream_disabled`、非 `buddy-ai` 池）
+/// 后再记录 `builtin_series` 改写日志（P1-2 / P2-3）。
+fn maybe_log_responses_series_rewrite(
+    state: &ApiSharedState,
+    wb_enabled: bool,
+    buddy_ai: bool,
+    series_rewrite: Option<&str>,
+) {
+    if wb_enabled && !buddy_ai {
+        if let Some(msg) = series_rewrite {
+            wb_model_route::record_series_rewrite(&state.data_dir, &state.logger, msg);
+        }
+    }
 }
 
 /// T5.3/F-62 默认深度思考：客户端未显式请求 effort 且无路由级提示时默认 high。
@@ -1410,28 +1438,183 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     }))
 }
 
-/// 对外 /v1/models 条目可见性（issue #145）：
-/// ① WB 准入口径——wb_enabled=false 时仅 WB 系源（buddy / buddy-ai）的条目不发布，
-///    多源模型保留（仍可由 Trae 源服务 §3.4；buddy-ai 开启时 CN 目录模型经 buddy-ai
-///    池仍可路由，不得在准入目录层被滤掉——与 dispatch available 门控同口径）。
-///    判定将 s.disabled 视同源不存在，防「WB 关 + 仅剩 Trae 源被 L1 禁用」组合
-///    产生幽灵条目（目录列出但任何请求都 400 wb_upstream_disabled）；
-/// ② issue #145：全部源被 L1 显式禁用的条目不对外发布（管理端 api_unified_models
-///    不受此限，仍可见以便重新启用）
-fn models_entry_visible(
-    m: &unified_catalog::UnifiedModel,
-    wb_enabled: bool,
-    buddy_ai_enabled: bool,
-) -> bool {
-    (wb_enabled
-        || buddy_ai_enabled
-        || !m.sources
-            .iter()
-            .all(|s| s.pool == "buddy" || s.pool == "buddy-ai" || s.disabled))
-        && !m.sources.iter().all(|s| s.disabled)
+/// `/v1/models` 出口使用的稳定池级开关快照（仅反映 `kv.api_pool` 配置态，
+/// **不依赖瞬时账号冷却 `has_selectable()`**，严格遵守 issue #38-4 防 `/v1/models` 抖动原则）。
+#[derive(Debug, Clone, Copy)]
+struct PoolSwitches {
+    trae: bool,
+    wb: bool,
+    buddy_ai: bool,
+    qoder: bool,
+    codearts: bool,
 }
 
-pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoResponse {
+/// 判断单个目录源在当前配置态下是否可对外发布到 `/v1/models`：
+/// - L1 显式禁用（`s.disabled == true`）一律不可发布；
+/// - 五大内置池（`trae` / `buddy` / `buddy-ai` / `qoder` / `codearts`）严格看对应池级总开关；
+/// - `custom` 无池级总开关，沿用组内配置态开关 `s.enabled`。
+/// 注意：不读五大内置池的瞬时 `s.enabled`（其中包含 `has_selectable()`），避免账号短冷却
+/// 导致 `/v1/models` 列表抖动。
+fn source_publishable(
+    s: &unified_catalog::UnifiedSource,
+    switches: PoolSwitches,
+) -> bool {
+    if s.disabled {
+        return false;
+    }
+    match s.pool {
+        "trae" => switches.trae,
+        "buddy" => switches.wb,
+        "buddy-ai" => switches.buddy_ai,
+        "qoder" => switches.qoder,
+        "codearts" => switches.codearts,
+        "custom" => s.enabled,
+        _ => false,
+    }
+}
+
+/// 对外 `/v1/models` 条目可见性（T7 P0 + issue #145）：
+/// 至少存在一个「所属池开关开启 且 未被 L1 禁用」的可发布来源时对外发布；
+/// 否则过滤（避免关闭池独有模型、以及「L1 禁用 + 关池」零可用源幽灵条目泄露；
+/// 管理端 `api_unified_models` 不受此限，仍保留全量以便配置与重新启用）。
+fn models_entry_visible(
+    m: &unified_catalog::UnifiedModel,
+    switches: PoolSwitches,
+) -> bool {
+    m.sources.iter().any(|s| source_publishable(s, switches))
+}
+
+/// 构造 `/v1/models` 响应中的 `data` 数组（纯函数便于单测锁定可见性、源净化与多源别名收敛）。
+/// - 基础条目：仅保留 `models_entry_visible` 为真的条目，且其 `sources` 收敛为可发布源
+///   （同步净化消费 `/v1/models` 的内置 `/status` 页，不再展示已关闭/L1 禁用池）；
+/// - 池前缀别名（`source_labels == true`）：仅当可发布源数 `>= 2` 时才为每个可发布源生成
+///   `{pool}/{id}` 别名，禁止已关闭池/L1 禁用源参与凑数或生成必败别名。
+fn build_v1_models_data(
+    list: &[unified_catalog::UnifiedModel],
+    switches: PoolSwitches,
+    source_labels: bool,
+) -> Vec<Value> {
+    let mut data: Vec<Value> = list
+        .iter()
+        .filter(|m| models_entry_visible(m, switches))
+        .map(|m| {
+            let pub_sources: Vec<&unified_catalog::UnifiedSource> = m
+                .sources
+                .iter()
+                .filter(|s| source_publishable(s, switches))
+                .collect();
+            json!({
+                "id": m.id,
+                "object": "model",
+                "created": 1753600000,
+                "owned_by": "unified",
+                "display": m.display,
+                "rate": m.rate,
+                "context_length": m.context_length,
+                "max_tokens": m.max_tokens,
+                "supports_image": m.supports_image,
+                "supported_efforts": m.efforts,
+                // Max Mode 支持（issue #38-1：UnifiedModel 已按支持表计算，
+                // 此前手工序列化遗漏导致 release notes/手册声明的字段从未出现在响应中）
+                "max_mode": m.max_mode,
+                // 仅透出当前配置态可发布源（收敛 /v1/models 与 /status 页展示，
+                // 不再泄露已关闭池或 L1 禁用源）
+                "sources": pub_sources,
+                "manual": m.manual,
+            })
+        })
+        .collect();
+    // issue #90 修复③a + T7 P0：多源同名模型的池前缀别名条目（开关开启时追加，不改写
+    // 原有 id——已有客户端零影响）。带前缀 id 请求经 resolve_target 锁定该池，
+    // 白名单按裸名放行（whitelist_check 同步剥离）；别名条目随可发布源集合派生：
+    // 仅当可发布源 >= 2 时才为这些可发布源生成前缀别名（消除已关池必败别名与伪多源冗余别名）
+    if source_labels {
+        for m in list {
+            let pub_sources: Vec<&unified_catalog::UnifiedSource> = m
+                .sources
+                .iter()
+                .filter(|s| source_publishable(s, switches))
+                .collect();
+            if pub_sources.len() < 2 {
+                continue;
+            }
+            for s in &pub_sources {
+                data.push(json!({
+                    "id": format!("{}/{}", s.pool, m.id),
+                    "object": "model",
+                    "created": 1753600000,
+                    "owned_by": "unified",
+                    "display": format!("[{}] {}", s.pool, m.display),
+                    "rate": s.rate,
+                    "context_length": m.context_length,
+                    "max_tokens": m.max_tokens,
+                    "supports_image": m.supports_image,
+                    "supported_efforts": m.efforts,
+                    "max_mode": m.max_mode,
+                    "sources": pub_sources,
+                    // 别名标记：客户端可据此折叠展示；source_pool = 该 id 实际锁定的池
+                    "alias_of": m.id,
+                    "source_pool": s.pool,
+                    "manual": m.manual,
+                }));
+            }
+        }
+    }
+    data
+}
+
+/// T8：按请求 API Key 的 `bind_pool` 过滤 `/v1/models` 响应条目（纯函数，便于单测）。
+/// - `bind_pool` 为 `None` 或空串时原样返回全局列表（匿名/未绑定 Key 零变化）；
+/// - 基础条目（不含 `alias_of`/`source_pool`）：仅保留 `sources` 中存在 `pool == bind_pool` 的条目，
+///   并将其 `sources` 收敛为仅含本池的源；
+/// - 池前缀别名条目（含 `alias_of`/`source_pool`）：仅保留 `source_pool == bind_pool` 的别名，
+///   并将其 `sources` 收敛为仅含本池的源；
+/// - 保持其余字段与相对顺序不变；本过滤仅影响 `/v1/models` 展示，不改变 Key 的
+///   `bind_pool_strict`（非严格绑定 Key 实际请求仍可按原语义跨池回退）。
+fn filter_models_for_bind_pool(data: Vec<Value>, bind_pool: Option<&str>) -> Vec<Value> {
+    let Some(pool) = bind_pool.map(str::trim).filter(|p| !p.is_empty()) else {
+        return data;
+    };
+    data.into_iter()
+        .filter_map(|mut item| {
+            let obj = item.as_object_mut()?;
+            let is_alias = obj.contains_key("alias_of") || obj.contains_key("source_pool");
+            if is_alias {
+                if obj.get("source_pool").and_then(Value::as_str) != Some(pool) {
+                    return None;
+                }
+                if let Some(sources) = obj.get_mut("sources").and_then(Value::as_array_mut) {
+                    sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
+                }
+                return Some(item);
+            }
+            let sources = obj.get_mut("sources").and_then(Value::as_array_mut)?;
+            sources.retain(|s| s.get("pool").and_then(Value::as_str) == Some(pool));
+            if sources.is_empty() {
+                None
+            } else {
+                Some(item)
+            }
+        })
+        .collect()
+}
+
+/// 按请求鉴权上下文的 `KeyId` 解析 Key 绑定的目标池（T8）：
+/// 匿名、空 Key、不存在或未绑定池均兜底返回 `None`（展示全局模型列表，不影响可用性）。
+fn resolve_models_bind_pool(
+    data_dir: &std::path::Path,
+    key_id: Option<&str>,
+) -> Option<&'static str> {
+    let key_str = key_id
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "anonymous")?;
+    super::api_keys::constraints_for(data_dir, key_str).and_then(|rk| rk.bind_pool())
+}
+
+pub async fn models(
+    State(state): State<Arc<ApiSharedState>>,
+    key_id: Option<Extension<KeyId>>,
+) -> impl IntoResponse {
     // 统一模型目录（§3.4）：实时聚合 data/api_models.json（Trae，元数据四层链）
     // 与 data/wb_model_catalog.json（Buddy），纯派生不落盘。官网/目录同步后
     // 无需重启 API 服务即可通过 /v1/models 看到最新列表
@@ -1457,14 +1640,15 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     let qoder_flash_free = state
         .qoder_flash_free_rate
         .load(std::sync::atomic::Ordering::Relaxed);
+    let key_str = key_id.as_ref().map(|Extension(k)| k.0.clone());
     let data_dir = state.data_dir.clone();
     // issue #90 修复③a：来源标识开关（dispatch_policy.model_source_labels）——
     // 开启后为多源同名模型附带池前缀别名条目（trae/xxx / buddy/xxx / buddy-ai/xxx
     // / qoder/xxx），客户端（如 CC Switch）可在同名模型间区分来源池（各池倍率与效果不同）
     let source_labels = dispatch::load_policy(&data_dir).model_source_labels;
-    let list = tokio::task::spawn_blocking(move || {
+    let (list, bind_pool) = tokio::task::spawn_blocking(move || {
         // issue #26：对外目录经全局白名单过滤（管理端 api_unified_models 不过滤）
-        unified_catalog::unified_models_whitelisted_ex(
+        let list = unified_catalog::unified_models_whitelisted_ex(
             &data_dir,
             wb_enabled,
             trae_ok,
@@ -1473,73 +1657,24 @@ pub async fn models(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
             Some((buddy_ai_enabled, buddy_ai_ok)),
             qoder_flash_free,
             Some((codearts_enabled, codearts_ok)),
-        )
+        );
+        // T8：按 Key 绑定池过滤 /v1/models 展示（仅过滤展示列表，不改 bind_pool_strict）
+        let bind_pool = resolve_models_bind_pool(&data_dir, key_str.as_deref());
+        (list, bind_pool)
     })
     .await
     .unwrap_or_default();
-    // wb_enabled=false：仅 WB 系源（buddy / buddy-ai）的模型过滤，多源模型保留
-    //（仍可由 Trae 源服务 §3.4；buddy-ai 开启时 CN 目录模型经 buddy-ai 池仍可路由，
-    // 不得在准入目录层被滤掉——与 dispatch available 门控同口径）
-    // issue #145：全部源被 L1 显式禁用的条目不对外发布（管理端 api_unified_models
-    // 不受此限，仍可见以便重新启用）
-    let entry_visible =
-        |m: &unified_catalog::UnifiedModel| models_entry_visible(m, wb_enabled, buddy_ai_enabled);
-    let mut data: Vec<Value> = list
-        .iter()
-        .filter(|m| entry_visible(m))
-        .map(|m| {
-            json!({
-                "id": m.id,
-                "object": "model",
-                "created": 1753600000,
-                "owned_by": "unified",
-                "display": m.display,
-                "rate": m.rate,
-                "context_length": m.context_length,
-                "max_tokens": m.max_tokens,
-                "supports_image": m.supports_image,
-                "supported_efforts": m.efforts,
-                // Max Mode 支持（issue #38-1：UnifiedModel 已按支持表计算，
-                // 此前手工序列化遗漏导致 release notes/手册声明的字段从未出现在响应中）
-                "max_mode": m.max_mode,
-                // 来源池集合：[{pool: "trae"|"buddy", rate, enabled}]（徽章/降级判定
-                // 由客户端按元数据自决，勿硬编码 §3.4）
-                "sources": m.sources,
-                "manual": m.manual,
-            })
-        })
-        .collect();
-    // issue #90 修复③a：多源同名模型的池前缀别名条目（开关开启时追加，不改写
-    // 原有 id——已有客户端零影响）。带前缀 id 请求经 resolve_target 锁定该池，
-    // 白名单按裸名放行（whitelist_check 同步剥离）；别名条目随基础条目白名单
-    // 过滤结果派生，不重复过滤
-    if source_labels {
-        // 别名随基础条目可见性派生（issue #145：全禁条目不生成别名）；
-        // 被禁单源不发布前缀别名（trae/xxx 指向不可路由源无意义）
-        for m in list.iter().filter(|m| entry_visible(m) && m.sources.len() >= 2) {
-            // v3：custom 入别名列表（custom/xxx 前缀锁池直达与其他池同语义）
-            for s in m.sources.iter().filter(|s| !s.disabled) {
-                data.push(json!({
-                    "id": format!("{}/{}", s.pool, m.id),
-                    "object": "model",
-                    "created": 1753600000,
-                    "owned_by": "unified",
-                    "display": format!("[{}] {}", s.pool, m.display),
-                    "rate": s.rate,
-                    "context_length": m.context_length,
-                    "max_tokens": m.max_tokens,
-                    "supports_image": m.supports_image,
-                    "supported_efforts": m.efforts,
-                    "max_mode": m.max_mode,
-                    "sources": m.sources,
-                    // 别名标记：客户端可据此折叠展示；source_pool = 该 id 实际锁定的池
-                    "alias_of": m.id,
-                    "source_pool": s.pool,
-                    "manual": m.manual,
-                }));
-            }
-        }
-    }
+    let switches = PoolSwitches {
+        trae: trae_enabled,
+        wb: wb_enabled,
+        buddy_ai: buddy_ai_enabled,
+        qoder: qoder_enabled,
+        codearts: codearts_enabled,
+    };
+    let data = filter_models_for_bind_pool(
+        build_v1_models_data(&list, switches, source_labels),
+        bind_pool,
+    );
     Json(json!({ "object": "list", "data": data }))
 }
 
@@ -1780,7 +1915,8 @@ pub async fn responses_api(
             .get("aiwork_model_lock")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-    let (resolved_model, route_hint) = match resolve_wb_target(&state, &model, &chat_body, model_lock) {
+    let (resolved_model, route_hint, series_rewrite) =
+        match resolve_wb_target(&state, &model, &chat_body, model_lock) {
         Some(t) => t,
         None => {
             return openai_error(
@@ -1821,6 +1957,7 @@ pub async fn responses_api(
             return model_cooling_response(&view, &resolved_model, Protocol::Responses);
         }
     }
+    maybe_log_responses_series_rewrite(&state, wb_enabled, buddy_ai, series_rewrite.as_deref());
 
     let mut chat_body = chat_body;
     // T5.5/F-64 工具代执行：客户端声明 web_search 类工具且开关开启 → 代理侧代执行编排
@@ -2950,6 +3087,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 break; // 退出重试循环 → 换号
                             }
                             let kind = classify_solo_error(code, &msg);
+                            let is_model_missing = super::is_trae_model_not_found_error(code, &msg);
                             if kind != ErrKind::None {
                                 state.pool.note_error(&win_uid, kind);
                                 *safe_lock(&state.last_error) =
@@ -2958,6 +3096,14 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 if kind.unbinds_sticky() {
                                     state.trae_sticky.unbind_uid(&win_uid);
                                 }
+                            } else if is_model_missing {
+                                // T7 P2：模型不存在不冷却不换号，但保留 last_error 便于 /status 诊断
+                                *safe_lock(&state.last_error) = Some(format!(
+                                    "uid={} code={} msg={}",
+                                    win_uid,
+                                    code,
+                                    safe_slice(&msg, 300)
+                                ));
                             }
                             // issue #67：流未开始（零内容流出）的账号级错误 → 换号重试
                             // （对齐空完成分支：错误帧未下发，重试流可在同一连接续传；
@@ -2975,8 +3121,18 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 break; // 退出重试循环 → 换号
                             }
                             if !sent_any {
-                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）
-                                send_stream_error(&tx, proto, code, &msg);
+                                // 流未开始：错误延迟下发（sse 层未透传，由这里统一发）；
+                                // T7 P2：模型不存在（model config not found / 4023）下发结构化 model_not_found
+                                if is_model_missing {
+                                    let err_msg = format!(
+                                        "upstream code={} msg={}",
+                                        code,
+                                        safe_slice(&msg, 300)
+                                    );
+                                    send_model_not_found_stream_error(&tx, proto, &model, &err_msg);
+                                } else {
+                                    send_stream_error(&tx, proto, code, &msg);
+                                }
                             }
                             state.logger.log_request_ttfb(
                                 "trae", "POST", proto.log_path(), &model, stream,
@@ -3085,6 +3241,41 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                                 safe_slice(&resp_body, 200)
                             ));
                             RetryAction::Fatal
+                        } else if super::is_trae_model_not_found_body(&resp_body) {
+                            // T7 P2：Trae 上游明确返回 `model config not found` / 4023 属请求级
+                            // 模型不存在错误——不冷却账号、不池内轮换换号，直接早退下发结构化
+                            // `model_not_found` 错误帧（位于 U002 判别之后、retry_plan 之前，
+                            // 防止 HTTP 5xx 形态落入 SwitchKey 白打整池后误报 503）
+                            let duration_ms = start_ts.elapsed().as_millis() as u64;
+                            let msg = format!(
+                                "upstream {} error: {}",
+                                status,
+                                safe_slice(&resp_body, 300)
+                            );
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&resp_body, 200)
+                            ));
+                            state.record_usage(
+                                false, &model, &picked.uid, &key_id, false, stream,
+                                duration_ms, 0, 0,
+                            );
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), &model, stream,
+                                status, &picked.uid, duration_ms,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some(&msg),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(
+                                    &picked.uid, &converted, Some(resp_body.as_bytes()),
+                                    status, Some(&msg),
+                                );
+                            }
+                            send_model_not_found_stream_error(&tx, proto, &model, &msg);
+                            return;
                         } else {
                             retry_plan(status, &resp_body, same_attempt, retry_after)
                         };
@@ -3297,6 +3488,7 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
             }
             Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", "cross-pool transfer state leak"),
         },
+        Err(AggregateFail::ModelNotFound(msg)) => model_not_found_http_response(proto, &msg),
         Err(AggregateFail::Upstream(status, msg)) => {
             // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
             //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
@@ -3702,18 +3894,23 @@ async fn run_trae_aggregate_inner(
                                     //（不记 note_error，账号健康度不受影响）
                                     // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧
                                     // 收尾防静默断流（口径同 wb_route Sse Fatal）
+                                    let fatal_msg = format!(
+                                        "upstream code={} msg={}",
+                                        code,
+                                        safe_slice(&msg, 300)
+                                    );
+                                    if super::is_trae_model_not_found_error(code, &msg) {
+                                        if let TraeAggregateSink::Sse { tx } = &sink {
+                                            send_model_not_found_stream_error(
+                                                &tx, proto, &model, &fatal_msg,
+                                            );
+                                        }
+                                        return Err(AggregateFail::ModelNotFound(fatal_msg));
+                                    }
                                     if let TraeAggregateSink::Sse { tx } = &sink {
-                                        let fatal_msg = format!(
-                                            "upstream code={} msg={}",
-                                            code,
-                                            safe_slice(&msg, 300)
-                                        );
                                         send_trae_pseudo_error_frame(&tx, proto, 400, &fatal_msg);
                                     }
-                                    return Err(AggregateFail::Upstream(
-                                        400,
-                                        format!("upstream code={} msg={}", code, safe_slice(&msg, 300)),
-                                    ));
+                                    return Err(AggregateFail::Upstream(400, fatal_msg));
                                 }
                                 break; // 账号级错误：冷却换号
                             }
@@ -3799,6 +3996,42 @@ async fn run_trae_aggregate_inner(
                                 safe_slice(&resp_body, 200)
                             ));
                             RetryAction::Fatal
+                        } else if super::is_trae_model_not_found_body(&resp_body) {
+                            // T7 P2：Trae 上游明确返回 `model config not found` / 4023 属请求级
+                            // 模型不存在错误——不冷却账号、不池内轮换换号，直接早退返回 404
+                            // `model_not_found`（伪流式 Sse 出口下发结构化错误帧）
+                            let duration_ms = start_ts.elapsed().as_millis() as u64;
+                            let msg = format!(
+                                "upstream {} error: {}",
+                                status,
+                                safe_slice(&resp_body, 300)
+                            );
+                            *safe_lock(&state.last_error) = Some(format!(
+                                "uid={} status={} body={}",
+                                picked.uid,
+                                status,
+                                safe_slice(&resp_body, 200)
+                            ));
+                            state.record_usage(
+                                false, &model, &picked.uid, &key_id, false, stream,
+                                duration_ms, 0, 0,
+                            );
+                            state.logger.log_request(
+                                "trae", "POST", proto.log_path(), &model, stream,
+                                status, &picked.uid, duration_ms,
+                                &key_name, &state.pool.name_of(&picked.uid),
+                                Some(&msg),
+                            );
+                            if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                                state.logger.log_debug(
+                                    &picked.uid, &converted, Some(resp_body.as_bytes()),
+                                    status, Some(&msg),
+                                );
+                            }
+                            if let TraeAggregateSink::Sse { tx } = &sink {
+                                send_model_not_found_stream_error(&tx, proto, &model, &msg);
+                            }
+                            return Err(AggregateFail::ModelNotFound(msg));
                         } else {
                             retry_plan(status, &resp_body, same_attempt, retry_after)
                         };
@@ -4813,6 +5046,87 @@ pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Respons
         })
 }
 
+/// T7 P2：Trae 上游模型不存在非流式 HTTP 404 统一构造——OpenAI/Responses 家族返回
+/// `code="model_not_found", type="invalid_request_error"`，Anthropic 返回
+/// `error.type="not_found_error"`
+fn model_not_found_http_response(proto: Protocol, msg: &str) -> Response {
+    match proto {
+        Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
+            let msg = msg_or_fallback(msg, StatusCode::NOT_FOUND.as_u16());
+            let body = json!({
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            });
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap_or_else(|_| {
+                    Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from("{\"error\":{\"message\":\"internal error\"}}"))
+                        .unwrap()
+                })
+        }
+        Protocol::Anthropic => anthropic_error(StatusCode::NOT_FOUND, "not_found_error", msg),
+    }
+}
+
+/// T7 P2：Trae 上游模型不存在流式/伪流式 SSE 错误帧统一构造（按协议匹配 error.type + code）
+fn send_model_not_found_stream_error(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    proto: Protocol,
+    model: &str,
+    msg: &str,
+) {
+    let msg = stream_msg_or_fallback(msg, 404);
+    match proto {
+        Protocol::Anthropic => {
+            let err = json!({"type":"error","error":{"type":"not_found_error","message":msg}});
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: error\ndata: {}\n\n",
+                err
+            ))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(concat!(
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ))));
+        }
+        Protocol::Responses => {
+            let ts = now_ts();
+            let mut resp = super::wb_sse::responses_object(
+                &format!("resp_{}", ts),
+                model,
+                "failed",
+                vec![],
+                None,
+            );
+            resp["error"] = json!({
+                "code": "model_not_found",
+                "message": msg
+            });
+            let body = json!({"type": "response.failed", "response": resp});
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: response.failed\ndata: {}\n\n",
+                body
+            ))));
+        }
+        _ => {
+            let body = json!({
+                "error": {
+                    "message": msg,
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {}\n\n", body))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+        }
+    }
+}
+
 /// Anthropic 错误响应格式：{"type":"error","error":{"type","message"}}（wb_route 复用）
 pub(crate) fn anthropic_error(status: StatusCode, err_type: &str, msg: &str) -> Response {
     let msg = msg_or_fallback(msg, status.as_u16());
@@ -5089,6 +5403,92 @@ mod tests {
         assert_eq!(r.0, "glm-5.3", "model_lock → 跳过后台任务降级");
     }
 
+    /// T7 审查 P1-2 & P2-3：`/v1/responses` 的 `resolve_wb_target` 不提前落日志；
+    /// 仅在确认走 Buddy CN（`wb_enabled=true && !buddy_ai`）且非 Intl 直连、非降级覆盖时才记录。
+    #[test]
+    fn resolve_wb_target_series_rewrite_defers_logging_until_buddy_cn_confirmed() {
+        let f = wl_fixture("t7_resp_series");
+        let body = serde_json::json!({"model": "gemini-3.8-flash", "messages": [{"role": "user", "content": "hi"}]});
+        let read_sched = || -> String {
+            f.state
+                .logger
+                .list_dates(7)
+                .into_iter()
+                .filter_map(|d| f.state.logger.read_log(&d))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let app_log = || -> String {
+            std::fs::read_to_string(f.dir.join("logs").join("app.log")).unwrap_or_default()
+        };
+
+        // 1. buddy-ai 关闭时命中 series：resolve_wb_target 只返回摘要，不提前写日志
+        let (target, _, rewrite) = resolve_wb_target(&f.state, "gemini-3.8-flash", &body, false)
+            .expect("CN series 应命中");
+        assert_eq!(target, "glm-5.3");
+        assert_eq!(
+            rewrite.as_deref(),
+            Some("rewrite: gemini-3.8-flash -> glm-5.3 (series)")
+        );
+        assert!(
+            !app_log().contains("rewrite:") && !read_sched().contains("rewrite:"),
+            "resolve_wb_target 纯解析阶段不得提前写日志"
+        );
+
+        // 2. wb_enabled=false（wb_upstream_disabled）或 buddy_ai=true（走国际池）：均不落日志
+        maybe_log_responses_series_rewrite(&f.state, false, false, rewrite.as_deref());
+        maybe_log_responses_series_rewrite(&f.state, false, true, rewrite.as_deref());
+        assert!(
+            !app_log().contains("rewrite:") && !read_sched().contains("rewrite:"),
+            "wb 关闭或走 buddy-ai 时不得记录 Buddy CN series 改写日志"
+        );
+
+        // 3. 确认走 Buddy CN（wb_enabled=true && !buddy_ai）：异步记 [SCHED] + 节流写 app.log
+        maybe_log_responses_series_rewrite(&f.state, true, false, rewrite.as_deref());
+        assert!(
+            read_sched().contains("[SCHED] rewrite: gemini-3.8-flash -> glm-5.3 (series)"),
+            "确认走 Buddy CN 时应记异步 [SCHED] 日志"
+        );
+        assert!(
+            app_log().contains("[SCHED] wb_model_route rewrite: gemini-3.8-flash -> glm-5.3 (series)"),
+            "确认走 Buddy CN 时应节流留痕 app.log"
+        );
+
+        // 4. buddy-ai 启用且命中 Intl 直连（gemini-3.5-flash ∈ builtin_buddy_ai）：不产生 series 改写摘要
+        f.state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (intl_target, _, intl_rewrite) =
+            resolve_wb_target(&f.state, "gemini-3.5-flash", &body, false)
+                .expect("Intl 直连应命中");
+        assert_eq!(intl_target, "gemini-3.5-flash");
+        assert!(
+            intl_rewrite.is_none(),
+            "Intl 直连命中不是 series 改写，不得产出改写摘要"
+        );
+
+        // 5. 命中 series 但被后台降级覆盖：不产生原 series 改写摘要
+        f.state
+            .buddy_ai_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
+        let bg = serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "生成标题"}]
+        });
+        let (deg_target, _, deg_rewrite) =
+            resolve_wb_target(&f.state, "claude-sonnet-4", &bg, false).expect("CN series 应命中");
+        assert_ne!(deg_target, "glm-5.3");
+        assert!(
+            deg_rewrite.is_none(),
+            "series 目标被降级覆盖后不得产出原 series 改写摘要"
+        );
+    }
+
     // ==================== 空 message 兜底（issue #71） ====================
 
     #[test]
@@ -5267,29 +5667,401 @@ mod tests {
         }
     }
 
+    fn src_enabled(pool: &'static str, enabled: bool, disabled: bool) -> unified_catalog::UnifiedSource {
+        unified_catalog::UnifiedSource {
+            pool,
+            rate: None,
+            enabled,
+            disabled,
+        }
+    }
+
+    fn sw(trae: bool, wb: bool, buddy_ai: bool, qoder: bool, codearts: bool) -> PoolSwitches {
+        PoolSwitches { trae, wb, buddy_ai, qoder, codearts }
+    }
+
     #[test]
     fn models_entry_visible_filters_ghost_and_all_disabled() {
         // 幽灵条目（issue #145 审查修复）：WB 关 + buddy-ai 关 + 多源模型仅剩的
         // Trae 源被 L1 禁用 → buddy 源不可路由、trae 源被禁，条目不得对外发布
-        //（旧行为两子句均放行，发布后任何请求都 400 wb_upstream_disabled）
         let ghost = um("m1", vec![src("buddy", false), src("trae", true)]);
-        assert!(!models_entry_visible(&ghost, false, false));
-        // 同条目 WB 开启 → buddy 源可路由，正常发布
-        assert!(models_entry_visible(&ghost, true, false));
-        // 对照：trae 未禁时 WB 关仍保留条目（由 Trae 源服务，§3.4 既有口径）
+        assert!(!models_entry_visible(&ghost, sw(true, false, false, false, false)));
+        // 同条目 WB 开启 → buddy 源可路由，正常发布（即使 s.enabled=false 瞬时冷却也保留）
+        assert!(models_entry_visible(&ghost, sw(true, true, false, false, false)));
+        // 对照：trae 未禁且 trae 开关开启时 WB 关仍保留条目（由 Trae 源服务，§3.4 既有口径）
         let multi = um("m2", vec![src("buddy", false), src("trae", false)]);
-        assert!(models_entry_visible(&multi, false, false));
-        // 唯一 Trae 源被 L1 全禁 → 不发布（无论 WB 开关，全禁条款 ②）
+        assert!(models_entry_visible(&multi, sw(true, false, false, false, false)));
+        // 唯一 Trae 源被 L1 全禁 → 不发布（无论池开关，全禁条款 ②）
         let trae_only = um("m3", vec![src("trae", true)]);
-        assert!(!models_entry_visible(&trae_only, false, false));
-        assert!(!models_entry_visible(&trae_only, true, false));
+        assert!(!models_entry_visible(&trae_only, sw(true, false, false, false, false)));
+        assert!(!models_entry_visible(&trae_only, sw(true, true, false, false, false)));
         // 仅 WB 系源 + WB 关 → 准入口径过滤（既有行为不回退）
         let buddy_only = um("m4", vec![src("buddy", false)]);
-        assert!(!models_entry_visible(&buddy_only, false, false));
-        assert!(models_entry_visible(&buddy_only, true, false));
-        // 纯 Trae 源未禁 + WB 关 → 保留（trae 不受 WB 准入约束）
+        assert!(!models_entry_visible(&buddy_only, sw(true, false, false, false, false)));
+        assert!(models_entry_visible(&buddy_only, sw(true, true, false, false, false)));
+        // 纯 Trae 源未禁 + WB 关 → trae_enabled=true 时保留，trae_enabled=false 时过滤
         let trae_ok = um("m5", vec![src("trae", false)]);
-        assert!(models_entry_visible(&trae_ok, false, false));
+        assert!(models_entry_visible(&trae_ok, sw(true, false, false, false, false)));
+        assert!(!models_entry_visible(&trae_ok, sw(false, true, false, false, false)));
+
+        // T7 P0 新增语义：
+        // ① wb_enabled=true && buddy_ai_enabled=false 时 buddy-ai 独有模型不可见
+        //   （不再被 wb_enabled || buddy_ai_enabled 短路放行）
+        let bai_only = um("gpt-6.2-sol", vec![src("buddy-ai", false)]);
+        assert!(!models_entry_visible(&bai_only, sw(true, true, false, false, false)));
+        assert!(models_entry_visible(&bai_only, sw(true, true, true, false, false)));
+
+        // ② qoder / codearts 关池时独有模型不可见，开池后恢复可见
+        let qoder_only = um("HungerG", vec![src("qoder", false)]);
+        assert!(!models_entry_visible(&qoder_only, sw(true, true, false, false, false)));
+        assert!(models_entry_visible(&qoder_only, sw(true, true, false, true, false)));
+        let ca_only = um("ca-only", vec![src("codearts", false)]);
+        assert!(!models_entry_visible(&ca_only, sw(true, true, false, false, false)));
+        assert!(models_entry_visible(&ca_only, sw(true, true, false, false, true)));
+
+        // ③ L1 禁用 + 关池幽灵（kimi-k3.1-pro-highspeed: trae L1 禁 + buddy-ai 关）不可见
+        let kimi_ghost = um(
+            "kimi-k3.1-pro-highspeed",
+            vec![src("trae", true), src("buddy-ai", false)],
+        );
+        assert!(!models_entry_visible(&kimi_ghost, sw(true, true, false, false, false)));
+        assert!(models_entry_visible(&kimi_ghost, sw(true, true, true, false, false)));
+
+        // ④ custom 源看条目配置态 s.enabled（无池级总开关）
+        let custom_on = um("my-custom", vec![src_enabled("custom", true, false)]);
+        let custom_off = um("my-custom-off", vec![src_enabled("custom", false, false)]);
+        assert!(models_entry_visible(&custom_on, sw(false, false, false, false, false)));
+        assert!(!models_entry_visible(&custom_off, sw(true, true, true, true, true)));
+    }
+
+    /// T7 P0：`/v1/models` 出口收敛（基础条目 + `sources` 净化 + 多源别名仅看可发布源 >= 2），
+    /// 并按调查报告线上实测配置（53 基础 + 53 别名 = 106 条）回归验证精确收敛为 51 条（31 基础 + 20 真多源别名）
+    #[test]
+    fn build_v1_models_data_converges_aliases_sources_and_prod_shape() {
+        let prod_switches = sw(true, true, false, false, false);
+        let mut catalog: Vec<unified_catalog::UnifiedModel> = Vec::new();
+        // 1a. 10 个真多源（trae + buddy 均开且未禁，部分挂已关池 qoder / buddy-ai）
+        for i in 0..10 {
+            let mut sources = vec![src("trae", false), src("buddy", false)];
+            if i < 6 {
+                sources.push(src("qoder", false));
+            }
+            if i < 5 {
+                sources.push(src("buddy-ai", false));
+            }
+            catalog.push(um(&format!("dual-{i}"), sources));
+        }
+        // 1b. 1 个单启用池 + 另一启用池 L1 禁用 + 挂关池（kimi-k3.1-pro 形态）
+        catalog.push(um(
+            "kimi-k3.1-pro",
+            vec![
+                src("trae", true),
+                src("buddy", false),
+                src("buddy-ai", false),
+                src("qoder", false),
+            ],
+        ));
+        // 1c. 7 个单启用池 + 挂关池（4 buddy + 3 trae）
+        for i in 0..4 {
+            catalog.push(um(
+                &format!("buddy-plus-closed-{i}"),
+                vec![src("buddy", false), src("buddy-ai", false), src("qoder", false)],
+            ));
+        }
+        for i in 0..3 {
+            catalog.push(um(
+                &format!("trae-plus-closed-{i}"),
+                vec![src("trae", false), src("qoder", false)],
+            ));
+        }
+        // 1d. 13 个纯单启用池（8 trae + 5 buddy）
+        for i in 0..8 {
+            catalog.push(um(&format!("trae-only-{i}"), vec![src("trae", false)]));
+        }
+        for i in 0..5 {
+            catalog.push(um(&format!("buddy-only-{i}"), vec![src("buddy", false)]));
+        }
+        // 2a + 2b. 16 个 buddy-ai 独有（关池）
+        for i in 0..16 {
+            catalog.push(um(&format!("bai-only-{i}"), vec![src("buddy-ai", false)]));
+        }
+        // 2c. 5 个 qoder 独有（关池）
+        for i in 0..5 {
+            catalog.push(um(&format!("qoder-only-{i}"), vec![src("qoder", false)]));
+        }
+        // 2d. 1 个 L1 禁 + 关池幽灵（kimi-k3.1-pro-highspeed）
+        catalog.push(um(
+            "kimi-k3.1-pro-highspeed",
+            vec![src("trae", true), src("buddy-ai", false)],
+        ));
+        assert_eq!(catalog.len(), 53, "测试夹具对齐线上 53 条基础模型");
+
+        let data = build_v1_models_data(&catalog, prod_switches, true);
+        let base: Vec<&Value> = data.iter().filter(|x| x.get("alias_of").is_none()).collect();
+        let aliases: Vec<&Value> = data.iter().filter(|x| x.get("alias_of").is_some()).collect();
+
+        assert_eq!(base.len(), 31, "基础条目收敛为 31 条真实可用模型");
+        assert_eq!(aliases.len(), 20, "仅 10 个真多源模型生成 20 条 trae/ + buddy/ 别名");
+        assert_eq!(data.len(), 51, "总条数从 106 收敛为 51");
+
+        // 严禁任何关闭池模型/别名/幽灵条目泄露
+        for item in &data {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.starts_with("bai-only-"), "buddy-ai 独有模型不应发布: {id}");
+            assert!(!id.starts_with("qoder-only-"), "qoder 独有模型不应发布: {id}");
+            assert!(!id.starts_with("buddy-ai/"), "已关池 buddy-ai 别名不应发布: {id}");
+            assert!(!id.starts_with("qoder/"), "已关池 qoder 别名不应发布: {id}");
+            assert_ne!(id, "kimi-k3.1-pro-highspeed", "幽灵条目不应发布");
+            // sources 数组净化：对外条目及 /status 页不露出关闭池或 L1 禁用源
+            let pools: Vec<&str> = item["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["pool"].as_str().unwrap())
+                .collect();
+            assert!(
+                pools.iter().all(|p| *p == "trae" || *p == "buddy"),
+                "条目 {id} 的 sources 含未开启池: {pools:?}"
+            );
+            assert!(
+                item["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s["disabled"] == false),
+                "条目 {id} 的 sources 含 L1 禁用源"
+            );
+        }
+
+        // 伪多源单池模型（1b / 1c）不得生成任何别名
+        for alias in &aliases {
+            let of = alias["alias_of"].as_str().unwrap();
+            assert!(
+                of.starts_with("dual-"),
+                "仅真双源模型应生成别名，不应出现伪多源别名: {alias}"
+            );
+        }
+        // kimi-k3.1-pro 的 sources 仅剩 buddy（trae L1 禁用 + buddy-ai/qoder 关池均已净化）
+        let kimi = base
+            .iter()
+            .find(|x| x["id"] == "kimi-k3.1-pro")
+            .expect("kimi-k3.1-pro 应保留");
+        assert_eq!(kimi["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(kimi["sources"][0]["pool"], "buddy");
+    }
+
+    /// T8：`/v1/models` 按 API Key `bind_pool` 过滤（基于 T7 53 条线上形态夹具，含双源
+    /// `glm-5.3`、trae 独有 `kimi-k3`、buddy 独有 `kimi-k2.8-preview`、trae L1 禁用
+    /// `qwen4-max` 与关池 `qoder`），验证 None/空串原样返回、buddy/trae 对称隔离、
+    /// `sources` 收敛、字段与相对顺序稳定、关池返回空列表
+    #[test]
+    fn filter_models_for_bind_pool_isolates_by_pool_and_preserves_order() {
+        let prod_switches = sw(true, true, false, false, false);
+        let mut catalog: Vec<unified_catalog::UnifiedModel> = Vec::new();
+        // 1a. 10 个真多源（含 glm-5.3；trae + buddy 均开且未禁，部分挂已关池）
+        catalog.push(um(
+            "glm-5.3",
+            vec![
+                src("trae", false),
+                src("buddy", false),
+                src("qoder", false),
+                src("buddy-ai", false),
+            ],
+        ));
+        for i in 1..10 {
+            let mut sources = vec![src("trae", false), src("buddy", false)];
+            if i < 6 {
+                sources.push(src("qoder", false));
+            }
+            if i < 5 {
+                sources.push(src("buddy-ai", false));
+            }
+            catalog.push(um(&format!("dual-{i}"), sources));
+        }
+        // 1b. 1 个单启用池 + 另一启用池 L1 禁用 + 挂关池（qwen4-max：trae L1 禁用，仅 buddy 可发布）
+        catalog.push(um(
+            "qwen4-max",
+            vec![
+                src("trae", true),
+                src("buddy", false),
+                src("buddy-ai", false),
+                src("qoder", false),
+            ],
+        ));
+        // 1c. 7 个单启用池 + 挂关池（4 buddy + 3 trae）
+        for i in 0..4 {
+            catalog.push(um(
+                &format!("buddy-plus-closed-{i}"),
+                vec![src("buddy", false), src("buddy-ai", false), src("qoder", false)],
+            ));
+        }
+        for i in 0..3 {
+            catalog.push(um(
+                &format!("trae-plus-closed-{i}"),
+                vec![src("trae", false), src("qoder", false)],
+            ));
+        }
+        // 1d. 13 个纯单启用池（8 trae 含 kimi-k3 + 5 buddy 含 kimi-k2.8-preview）
+        catalog.push(um("kimi-k3", vec![src("trae", false)]));
+        for i in 1..8 {
+            catalog.push(um(&format!("trae-only-{i}"), vec![src("trae", false)]));
+        }
+        catalog.push(um("kimi-k2.8-preview", vec![src("buddy", false)]));
+        for i in 1..5 {
+            catalog.push(um(&format!("buddy-only-{i}"), vec![src("buddy", false)]));
+        }
+        // 2a-2d. 已关闭池独有模型与幽灵条目（共 22 条，合计 53 条基础模型）
+        for i in 0..16 {
+            catalog.push(um(&format!("bai-only-{i}"), vec![src("buddy-ai", false)]));
+        }
+        for i in 0..5 {
+            catalog.push(um(&format!("qoder-only-{i}"), vec![src("qoder", false)]));
+        }
+        catalog.push(um(
+            "kimi-k3.1-pro-highspeed",
+            vec![src("trae", true), src("buddy-ai", false)],
+        ));
+        assert_eq!(catalog.len(), 53);
+
+        let global = build_v1_models_data(&catalog, prod_switches, true);
+        assert_eq!(global.len(), 51, "全局应为 31 基础 + 20 别名");
+        let global_ids: Vec<String> = global
+            .iter()
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect();
+
+        // ① None 与空串均原样返回全局列表
+        assert_eq!(filter_models_for_bind_pool(global.clone(), None), global);
+        assert_eq!(filter_models_for_bind_pool(global.clone(), Some("")), global);
+        assert_eq!(filter_models_for_bind_pool(global.clone(), Some("   ")), global);
+
+        // ② Some("buddy")：10 双源 + 1 qwen4-max + 4 buddy-plus-closed + 5 buddy-only = 20 基础 + 10 buddy/* 别名 = 30
+        let buddy = filter_models_for_bind_pool(global.clone(), Some("buddy"));
+        let buddy_ids: Vec<&str> = buddy.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(buddy.len(), 30, "buddy 应有 20 基础 + 10 buddy/* 别名");
+        assert!(buddy_ids.contains(&"glm-5.3"));
+        assert!(buddy_ids.contains(&"buddy/glm-5.3"));
+        assert!(buddy_ids.contains(&"kimi-k2.8-preview"), "buddy 独有模型应保留");
+        assert!(buddy_ids.contains(&"qwen4-max"), "qwen4-max 在 buddy 可发布，应保留");
+        assert!(!buddy_ids.contains(&"kimi-k3"), "trae 独有模型应被剔除");
+        assert!(!buddy_ids.contains(&"trae/glm-5.3"), "trae 别名应被剔除");
+        for item in &buddy {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.starts_with("trae/"), "buddy 列表不应含 trae/ 别名: {id}");
+            assert!(!id.starts_with("trae-only-"), "buddy 列表不应含 trae 独有: {id}");
+            assert!(!id.starts_with("trae-plus-closed-"), "buddy 列表不应含 trae 独有: {id}");
+            let sources = item["sources"].as_array().unwrap();
+            assert!(!sources.is_empty(), "条目 {id} 的 sources 不应为空");
+            assert!(
+                sources.iter().all(|s| s["pool"] == "buddy"),
+                "buddy 条目 {id} 的 sources 仅应含 buddy: {sources:?}"
+            );
+            if item.get("alias_of").is_some() {
+                assert_eq!(item["source_pool"], "buddy");
+            }
+        }
+        // 相对顺序与全局列表严格一致
+        let expected_buddy_order: Vec<&str> = global_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| buddy_ids.contains(id))
+            .collect();
+        assert_eq!(buddy_ids, expected_buddy_order, "buddy 过滤后应保持全局相对顺序");
+        // 除 sources 外其他字段原样保留
+        let buddy_glm_alias = buddy.iter().find(|x| x["id"] == "buddy/glm-5.3").unwrap();
+        assert_eq!(buddy_glm_alias["alias_of"], "glm-5.3");
+        assert_eq!(buddy_glm_alias["source_pool"], "buddy");
+        assert_eq!(buddy_glm_alias["display"], "[buddy] glm-5.3");
+        assert_eq!(buddy_glm_alias["owned_by"], "unified");
+
+        // ③ Some("trae")：10 双源 + 3 trae-plus-closed + 8 trae-only = 21 基础 + 10 trae/* 别名 = 31
+        //    注意：qwen4-max 的 trae 源被 L1 禁用，trae Key 不应看到 qwen4-max
+        let trae = filter_models_for_bind_pool(global.clone(), Some("trae"));
+        let trae_ids: Vec<&str> = trae.iter().map(|x| x["id"].as_str().unwrap()).collect();
+        assert_eq!(trae.len(), 31, "trae 应有 21 基础 + 10 trae/* 别名");
+        assert!(trae_ids.contains(&"glm-5.3"));
+        assert!(trae_ids.contains(&"trae/glm-5.3"));
+        assert!(trae_ids.contains(&"kimi-k3"), "trae 独有模型应保留");
+        assert!(!trae_ids.contains(&"kimi-k2.8-preview"), "buddy 独有模型应被剔除");
+        assert!(!trae_ids.contains(&"qwen4-max"), "trae 源 L1 禁用的 qwen4-max 不应出现");
+        assert!(!trae_ids.contains(&"buddy/glm-5.3"), "buddy 别名应被剔除");
+        for item in &trae {
+            let id = item["id"].as_str().unwrap();
+            assert!(!id.starts_with("buddy/"), "trae 列表不应含 buddy/ 别名: {id}");
+            assert!(!id.starts_with("buddy-only-"), "trae 列表不应含 buddy 独有: {id}");
+            assert!(!id.starts_with("buddy-plus-closed-"), "trae 列表不应含 buddy 独有: {id}");
+            let sources = item["sources"].as_array().unwrap();
+            assert!(!sources.is_empty(), "条目 {id} 的 sources 不应为空");
+            assert!(
+                sources.iter().all(|s| s["pool"] == "trae"),
+                "trae 条目 {id} 的 sources 仅应含 trae: {sources:?}"
+            );
+            if item.get("alias_of").is_some() {
+                assert_eq!(item["source_pool"], "trae");
+            }
+        }
+        let expected_trae_order: Vec<&str> = global_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| trae_ids.contains(id))
+            .collect();
+        assert_eq!(trae_ids, expected_trae_order, "trae 过滤后应保持全局相对顺序");
+
+        // ④ Some("qoder")（池关闭）：可发布源已过滤掉 qoder，应返回空列表
+        let qoder = filter_models_for_bind_pool(global, Some("qoder"));
+        assert!(qoder.is_empty(), "已关闭池 qoder 绑定的 Key 应返回空列表: {qoder:?}");
+    }
+
+    /// T8 集成断言：`resolve_models_bind_pool` 经 `api_keys::constraints_for` 解析各形态 Key
+    /// （buddy/trae 非严格绑定、未绑定、匿名、空串、未知 Key），且不改变 `bind_pool_strict`
+    #[test]
+    fn resolve_models_bind_pool_reads_constraints_and_fallbacks_safely() {
+        let fx = wl_fixture("models_bind_pool");
+        let make_key = |id: &str, bind_pool: &str| super::super::api_keys::ApiKeyEntry {
+            id: id.into(),
+            name: id.into(),
+            key: format!("ck_{id}"),
+            enabled: true,
+            daily_limit: 0,
+            created_at: 0,
+            used_date: String::new(),
+            used_today: 0,
+            allowed_accounts: vec![],
+            schedule_mode: String::new(),
+            dedicated_account: String::new(),
+            bind_pool: bind_pool.into(),
+            bind_pool_strict: false,
+            daily_stats: vec![],
+            allowed_groups: vec![],
+            allowed_tags: vec![],
+        };
+        let keys_file = super::super::api_keys::ApiKeysFile {
+            keys: vec![
+                make_key("k_buddy", "buddy"),
+                make_key("k_trae", "Trae"),
+                make_key("k_unbound", ""),
+                make_key("k_invalid_pool", "unknown_pool"),
+            ],
+            auth_disabled: false,
+        };
+        super::super::api_keys::save(&fx.dir, &keys_file).expect("save test keys");
+
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_buddy")), Some("buddy"));
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_trae")), Some("trae"));
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_unbound")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_invalid_pool")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("anonymous")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("")), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, None), None);
+        assert_eq!(resolve_models_bind_pool(&fx.dir, Some("k_nonexistent")), None);
+
+        // 确认非严格绑定配置未被修改
+        let rk_buddy = super::super::api_keys::constraints_for(&fx.dir, "k_buddy").unwrap();
+        assert_eq!(rk_buddy.bind_pool(), Some("buddy"));
+        assert!(!rk_buddy.bind_pool_strict);
+        let rk_trae = super::super::api_keys::constraints_for(&fx.dir, "k_trae").unwrap();
+        assert_eq!(rk_trae.bind_pool(), Some("trae"));
+        assert!(!rk_trae.bind_pool_strict);
     }
 
     // ==================== P2 修复6：safe_slice 字符边界截断 ====================
@@ -5599,6 +6371,81 @@ mod tests {
             "收口应仅含 message_stop（严格 SDK 兼容）：{f2}"
         );
         assert!(rx2.try_recv().is_err(), "Anthropic 臂应恰好两包");
+    }
+
+    /// T7 P2：Trae 上游模型不存在（`model config not found` / 4023）非流式 HTTP 404 格式校验
+    /// （OpenAI / Anthropic，绝不落 503 no_healthy_account）
+    #[tokio::test]
+    async fn trae_model_not_found_http_404_formats() {
+        let orig = "upstream code=4023 msg=model config not found for grok-4.7";
+
+        // 1. 非流式 OpenAI：HTTP 404 + code=model_not_found + type=invalid_request_error
+        let resp = model_not_found_http_response(Protocol::OpenAi, orig);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"]["code"], "model_not_found");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["message"].as_str().unwrap().contains("grok-4.7"));
+
+        // 2. 非流式 Anthropic：HTTP 404 + error.type=not_found_error
+        let resp_a = model_not_found_http_response(Protocol::Anthropic, orig);
+        assert_eq!(resp_a.status(), StatusCode::NOT_FOUND);
+        let bytes_a = axum::body::to_bytes(resp_a.into_body(), usize::MAX).await.unwrap();
+        let va: serde_json::Value = serde_json::from_slice(&bytes_a).unwrap();
+        assert_eq!(va["type"], "error");
+        assert_eq!(va["error"]["type"], "not_found_error");
+        assert!(va["error"]["message"].as_str().unwrap().contains("grok-4.7"));
+    }
+
+    /// T7 P2：Trae 上游模型不存在（`model config not found` / 4023）流式 SSE 错误帧格式校验
+    /// （OpenAI / Anthropic / Responses 三协议，blocking_send 须在同步测试线程中执行）
+    #[test]
+    fn trae_model_not_found_sse_error_formats() {
+        let orig = "upstream code=4023 msg=model config not found for grok-4.7";
+
+        // 1. 流式 OpenAI：SSE error 帧带 model_not_found + invalid_request_error，随后 [DONE]
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_model_not_found_stream_error(&tx, Protocol::OpenAi, "grok-4.7", orig);
+        drop(tx);
+        let frame1 = String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()).to_string();
+        let payload = frame1
+            .strip_prefix("data: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let vj: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(vj["error"]["code"], "model_not_found");
+        assert_eq!(vj["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            String::from_utf8_lossy(&rx.try_recv().unwrap().unwrap()),
+            "data: [DONE]\n\n"
+        );
+
+        // 2. 流式 Anthropic：event:error (not_found_error) + event:message_stop
+        let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_model_not_found_stream_error(&tx_a, Protocol::Anthropic, "grok-4.7", orig);
+        drop(tx_a);
+        let af1 = String::from_utf8_lossy(&rx_a.try_recv().unwrap().unwrap()).to_string();
+        let ap = af1
+            .strip_prefix("event: error\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let av: serde_json::Value = serde_json::from_str(ap).unwrap();
+        assert_eq!(av["error"]["type"], "not_found_error");
+        assert!(String::from_utf8_lossy(&rx_a.try_recv().unwrap().unwrap()).contains("message_stop"));
+
+        // 3. 流式 Responses：event: response.failed + error.code=model_not_found
+        let (tx_r, mut rx_r) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+        send_model_not_found_stream_error(&tx_r, Protocol::Responses, "grok-4.7", orig);
+        drop(tx_r);
+        let rf = String::from_utf8_lossy(&rx_r.try_recv().unwrap().unwrap()).to_string();
+        let rp = rf
+            .strip_prefix("event: response.failed\ndata: ")
+            .and_then(|s| s.strip_suffix("\n\n"))
+            .unwrap();
+        let rv: serde_json::Value = serde_json::from_str(rp).unwrap();
+        assert_eq!(rv["response"]["error"]["code"], "model_not_found");
+        assert_eq!(rv["response"]["model"], "grok-4.7");
     }
 
     /// 审查 C1 + issue #90 修复③a：池前缀模型按裸名准入（与 /v1/models 别名

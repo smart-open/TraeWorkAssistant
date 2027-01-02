@@ -801,10 +801,12 @@ pub fn unified_models_ex(
     }
 
     // 源4：Qoder（p3-3，qoder_upstream 进程目录；对外标识 qoder）——
-    // 远程清单 + 静态兜底并集。开关关闭或调用方未提供旗标时不合并
-    //（旧签名包装传 None：测试面与既有调用方零变化）。双源/三源同 canonical
-    // 条目仅追加来源标记（倍率取 credits 文本解析值）
-    if let Some((_qoder_enabled, _qoder_ok)) = qoder {
+    // 仅在调用方未提供旗标（None，旧签名包装/测试面零变化）时跳过；提供 Some((enabled, ok))
+    // 时聚合层有意全量保留（镜像 buddy_ai / codearts），以供管理端 api_unified_models
+    // 展示目录、编辑白名单及池配置；各源可用徽章由 enabled_of(TargetPool::Qoder) 反映，
+    // 对外 /v1/models 可见性由 routes::models_entry_visible / source_publishable 按池开关统一门控。
+    // 双源/三源同 canonical 条目仅追加来源标记（倍率取 credits 文本解析值）
+    if qoder.is_some() {
         // 免费活动覆盖（issue #111）：与取号/排序同口径，开关开启时
         // Qwen3.8-Flash 目录倍率展示为 0×
         for m in crate::tasks::qoder_upstream::list_overridden(qoder_flash_free) {
@@ -845,7 +847,7 @@ pub fn unified_models_ex(
                 })
                 .unwrap_or_default();
             // 地区归属（cn|global）：qoder_upstream::list 为每条目注入 region 键；
-            // 双区同名去重（global 优先）后单条目单 region，多源条目同样带 Qoder 侧 region
+            // Global 仅远程采纳后并入并按 id 去重，多源条目同样带 Qoder 侧 region
             let qregion = m.get("region").and_then(Value::as_str).map(str::to_string);
             match acc.get_mut(&canonical) {
                 Some(u) => {

@@ -996,6 +996,48 @@ pub fn classify_error(status: u16, body: &str) -> ErrKind {
     }
 }
 
+/// `"code": "<code>"` 字符串值形态匹配（与 `retry::contains_code_value` 互补，
+/// 容忍键/冒号/值间空白差异，右引号边界防 `"40230"` 误撞）
+fn model_not_found_code_match(body: &str, code: &str) -> bool {
+    const KEY: &str = "\"code\"";
+    let mut rest = body;
+    while let Some(pos) = rest.find(KEY) {
+        let after_key = rest[pos + KEY.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let after_colon = after_colon.trim_start();
+            if let Some(after_open) = after_colon.strip_prefix('"') {
+                if let Some(tail) = after_open.strip_prefix(code) {
+                    if tail.starts_with('"') {
+                        return true;
+                    }
+                }
+            }
+        }
+        rest = &rest[pos + KEY.len()..];
+    }
+    false
+}
+
+/// Trae 上游模型不存在判定（T7 P2，实机复现 `model config not found for grok-4.7` / 4023）：
+/// 当上游明确返回 `model config not found`（或 Trae 未知模型码 4023）时，属于请求级模型
+/// 不存在错误，与账号健康度无关——不冷却账号、不池内轮换换号，直接早退返回 404 `model_not_found`。
+/// 注意：刻意不吞并 `4001`（`4001` 可能是 `param is invalid` 或 `model config is empty`，保留既有口径）。
+pub fn is_trae_model_not_found_error(code: i64, msg: &str) -> bool {
+    if code == 4023 {
+        return true;
+    }
+    let lower = msg.to_lowercase();
+    lower.contains("model config not found") || lower.contains("model_config_not_found")
+}
+
+/// 原始响应体（HTTP 4xx/5xx/非 SSE 形态）Trae 模型不存在判定，与 `is_trae_model_not_found_error` 同源；
+/// 兼容数字形态 `"code":4023` 与字符串形态 `"code":"4023"`（带边界防 `"40230"` 误撞）
+pub fn is_trae_model_not_found_body(body: &str) -> bool {
+    retry::contains_code_value(body, "4023")
+        || model_not_found_code_match(body, "4023")
+        || is_trae_model_not_found_error(0, body)
+}
+
 /// Trae cloud_agent 通道专用错误分类（issue #277，审查修复 2026-12-24 C）：
 /// 先显式识别 agent-v3 请求级错误（加密层/key/模板/agent 形态问题，不冷却账号）
 /// 与 403 access_rejected [U002]（端点策略级拒绝，与账号质量无关，不冷却），
@@ -1013,6 +1055,11 @@ pub fn classify_trae_error(status: u16, body: &str) -> ErrKind {
     // status==403 门控兜底防误冷却——401/5xx 携带该短语仍走原口径
     //（SessionDead/Server 等冷却语义不丢失，审查修复 2026-12-24 二轮 M1）
     if status == 403 && retry::is_access_rejected_error(body) {
+        return ErrKind::None;
+    }
+    // T7 P2 防御性兜底：上游明确报 `model config not found` / 4023 属模型不存在，
+    // 无论 HTTP 状态码（400/404/500）均不冷却账号
+    if is_trae_model_not_found_body(body) {
         return ErrKind::None;
     }
     classify_error(status, body)
@@ -1055,6 +1102,11 @@ pub fn classify_solo_error(code: i64, msg: &str) -> ErrKind {
     }
     // 4001: 模型配置不存在（model config is empty）→ 不冷却账号，是模型问题非账号问题
     if code == 4001 || msg_lower.contains("model config is empty") {
+        return ErrKind::None;
+    }
+    // T7 P2：Trae 上游明确返回 `model config not found`（如 `model config not found for grok-4.7`）
+    // 或 4023 → 请求级模型不存在，不冷却账号、不换号，须位于 4008 / 5xx 兜底之前
+    if is_trae_model_not_found_error(code, msg) {
         return ErrKind::None;
     }
     // 积分耗尽（issue #67）：流内 message 短语 → 硬冷却（次日 04:00），
@@ -1699,5 +1751,71 @@ mod agent_v3_request_level_tests {
         );
         assert_eq!(classify_error(403, "access_rejected"), ErrKind::Client);
         assert_eq!(classify_trae_error(403, "forbidden"), ErrKind::Client);
+    }
+
+    /// T7 P2：Trae 上游模型不存在（`model config not found` / code=4023）分类与先后顺序回归：
+    /// 无论 SSE 还是 HTTP 4xx/5xx 形态均归 `ErrKind::None`（不冷却账号、不换号），
+    /// 且不破坏既有 U002(4011) / 4001 / 4008 / 1005 判定语义
+    #[test]
+    fn t03_trae_model_not_found_classification_and_precedence() {
+        // 实机捕获形态：SSE / HTTP 500 携 `model config not found for grok-4.7`
+        assert_eq!(
+            classify_solo_error(500, "model config not found for grok-4.7"),
+            ErrKind::None
+        );
+        assert_eq!(
+            classify_solo_error(4023, "model unknown"),
+            ErrKind::None
+        );
+        assert!(is_trae_model_not_found_error(
+            500,
+            "model config not found for grok-4.7"
+        ));
+        assert!(is_trae_model_not_found_error(4023, "unknown model"));
+        assert!(is_trae_model_not_found_error(0, "MODEL_CONFIG_NOT_FOUND"));
+
+        // HTTP 500 / 404 / 400 形态均不冷却账号
+        for status in [400u16, 404, 500] {
+            assert_eq!(
+                classify_trae_error(
+                    status,
+                    r#"{"code":500,"message":"model config not found for grok-4.7"}"#,
+                ),
+                ErrKind::None,
+                "status={status} 携带 model config not found 不得冷却账号"
+            );
+            assert_eq!(
+                classify_trae_error(
+                    status,
+                    r#"{"code":4023,"message":"model unknown"}"#,
+                ),
+                ErrKind::None
+            );
+            assert_eq!(
+                classify_trae_error(
+                    status,
+                    r#"{"code":"4023","message":"model unknown"}"#,
+                ),
+                ErrKind::None
+            );
+        }
+
+        // 数字边界防护：40230 不误撞 4023
+        assert!(!is_trae_model_not_found_body(r#"{"code":40230,"message":"other"}"#));
+        assert!(!is_trae_model_not_found_body(r#"{"code":"40230","message":"other"}"#));
+
+        // 先后顺序与既有错误语义回归：4001 / U002(4011) / 4008 / 1005 互不串扰
+        assert!(!is_trae_model_not_found_error(4001, "model config is empty"));
+        assert!(!is_trae_model_not_found_error(4001, "We're sorry, the param is invalid."));
+        assert_eq!(classify_solo_error(4001, "model config is empty"), ErrKind::None);
+        assert_eq!(
+            classify_trae_error(403, r#"{"code":4011,"message":"access_rejected [U002]"}"#),
+            ErrKind::None
+        );
+        assert_eq!(classify_solo_error(4008, "quota exceeded"), ErrKind::SoftRate);
+        assert_eq!(classify_solo_error(1005, "plan limit"), ErrKind::PlanLimit);
+        // ErrKind::None 冷却时长恒为 0 且不解绑粘性
+        assert_eq!(ErrKind::None.cooldown_duration(), std::time::Duration::ZERO);
+        assert!(!ErrKind::None.unbinds_sticky());
     }
 }

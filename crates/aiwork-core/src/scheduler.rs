@@ -1623,15 +1623,8 @@ pub(crate) fn run_task(key: &str, st: &AppState) -> Result<Value, String> {
             }))
         }
         // Buddy 国际版模型目录同步（移植 main，/v3/config 直连 → 动态替换）：
-        // 空池/无凭证静默跳过不计失败
-        "buddy-ai-catalog-sync" => {
-            if crate::commands::workbuddy::buddy_ai_pool_size(st) == 0 {
-                Ok(json!({ "ok": true, "skipped": "无 buddy-ai 账号" }))
-            } else {
-                crate::commands::workbuddy::buddy_ai_catalog_sync_impl(st)
-                    .map(|n| json!({ "ok": true, "models": n }))
-            }
-        }
+        // 池开关关闭 / 空池 / 无可用凭证（含全停用/需重登）均静默 skipped，不计失败重试
+        "buddy-ai-catalog-sync" => crate::commands::workbuddy::buddy_ai_catalog_sync_task(st),
         other => Err(format!("未知调度任务: {other}")),
     }
 }

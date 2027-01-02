@@ -481,8 +481,7 @@ pub fn run_cli_task(name: &str, state: &AppState) -> i32 {
         "buddy-ai-credits-sync" => crate::commands::workbuddy::buddy_ai_credits_sync_impl(state)
             .map(|v| serde_json::json!({ "ok": true, "accounts": v.len() })),
         "buddy-ai-renew" => crate::commands::workbuddy::buddy_ai_renew_task(state),
-        "buddy-ai-catalog-sync" => crate::commands::workbuddy::buddy_ai_catalog_sync_impl(state)
-            .map(|n| serde_json::json!({ "ok": true, "models": n })),
+        "buddy-ai-catalog-sync" => crate::commands::workbuddy::buddy_ai_catalog_sync_task(state),
         // Buddy 国际版每日活跃打卡（T4 审查修复：调度器有 buddy-ai-checkin 分支，
         // run_cli_task 却无对应分发——`--task-run buddy-ai-checkin` 落入未知任务
         // 报错退出）。口径对齐 scheduler.rs 同名分支：抢轮次锁与 UI 路径互斥

@@ -893,6 +893,38 @@ pub fn buddy_ai_catalog_sync(state: &AppState) -> Result<usize, String> {
     buddy_ai_catalog_sync_impl(&state)
 }
 
+/// 调度器 / CLI 共用入口：buddy-ai 模型目录同步（对齐 codearts_catalog / qoder_catalog
+/// skipped 语义）。池开关关闭、空池、或池内无可用凭证（全停用 / 需重登 / 缺 access_token）
+/// 时返回 `Ok({ok: true, skipped: ...})` 静默跳过，避免调度器每 2 小时记失败重试；
+/// 有可用凭证但网络/上游失败时仍返 Err 交调度器冷却重试。
+pub fn buddy_ai_catalog_sync_task(state: &AppState) -> Result<Value, String> {
+    if !crate::api_server::runtime::load_pool_file(&state.data_dir).buddy_ai_enabled {
+        return Ok(json!({ "ok": true, "skipped": "buddy-ai 池未启用" }));
+    }
+    let pool = load_buddy_pool(state);
+    if pool.accounts.is_empty() {
+        return Ok(json!({ "ok": true, "skipped": "无 buddy-ai 账号" }));
+    }
+    let tokens = crate::tasks::wb_common::buddy_ai_token_store_load(&state.data_dir)
+        .get("tokens")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let has_usable = pool.accounts.iter().any(|a| {
+        if a.disabled || a.needs_relogin {
+            return false;
+        }
+        let rec = tokens.get(&a.id).cloned().unwrap_or_default();
+        !as_str(fs_utils::dig(&rec, &["access_token"]))
+            .unwrap_or_default()
+            .is_empty()
+    });
+    if !has_usable {
+        return Ok(json!({ "ok": true, "skipped": "无可用 buddy-ai 账号凭证" }));
+    }
+    buddy_ai_catalog_sync_impl(state).map(|n| json!({ "ok": true, "models": n }))
+}
+
 // ── 存量迁移（§4.7）：wb 池混居的 global_region=true 账号一次性迁入 buddy-ai 池 ──
 
 const MIGRATION_MARKER: &str = "buddy_ai_pool_migrated_v1";
@@ -1101,11 +1133,6 @@ pub fn buddy_ai_credits_sync_impl(state: &AppState) -> Result<Vec<Value>, String
 /// buddy-ai 打卡调度开关（scheduler enabled 分支用）
 pub(crate) fn buddy_ai_checkin_enabled(state: &AppState) -> bool {
     state.settings().buddy_ai_checkin_enabled
-}
-
-/// buddy-ai 池账号数（调度器 models 类任务空池静默跳过判定用）
-pub(crate) fn buddy_ai_pool_size(state: &AppState) -> usize {
-    load_buddy_pool(state).accounts.len()
 }
 
 // ── OAuth 重登打卡补跑（issue #220 P2，对齐国内 wb 补签形态）────────────────
@@ -2374,5 +2401,123 @@ mod tests {
         assert_eq!(parse_reward_plus("加号后非数字 +abc"), None);
         assert_eq!(parse_reward_plus("零值 +0"), None);
         assert_eq!(parse_reward_plus("负数 -3"), None);
+    }
+
+    /// T7 P1：buddy-ai 目录同步任务在池关闭、空池或全账号不可用（disabled/needs_relogin/无凭证）
+    /// 时静默返回 Ok({ok: true, skipped: ...})，不再每 2 小时记失败重试
+    #[test]
+    fn buddy_ai_catalog_sync_task_skips_when_disabled_or_no_usable_accounts() {
+        let st = tmp_state("catalog_sync_skip");
+        let db = crate::store::db(&st.data_dir);
+
+        // 1. 默认 api_pool.buddy_ai_enabled=false → 即使池内有账号也直接 skipped
+        let pool_disabled = WbPool {
+            accounts: vec![WorkBuddyAccount {
+                id: "wb-bai-1".into(),
+                nickname: "intl1".into(),
+                disabled: false,
+                ..Default::default()
+            }],
+        };
+        crate::store::docs::buddy_ai_pool_save(&db, &serde_json::to_value(&pool_disabled).unwrap())
+            .unwrap();
+        let out_off = buddy_ai_catalog_sync_task(&st).expect("池关闭时应 Ok skipped");
+        assert_eq!(out_off["ok"], true);
+        assert!(
+            out_off["skipped"].as_str().unwrap_or_default().contains("未启用"),
+            "池关闭应注明未启用: {out_off}"
+        );
+
+        // 2. 开启 buddy_ai_enabled=true 但池空 → skipped（无账号）
+        let mut pf = crate::models::ApiPoolFile::default();
+        pf.buddy_ai_enabled = true;
+        db.kv_set("api_pool", &pf).unwrap();
+        crate::store::docs::buddy_ai_pool_save(
+            &db,
+            &serde_json::to_value(&WbPool { accounts: vec![] }).unwrap(),
+        )
+        .unwrap();
+        let out_empty = buddy_ai_catalog_sync_task(&st).expect("空池时应 Ok skipped");
+        assert_eq!(out_empty["ok"], true);
+        assert!(
+            out_empty["skipped"].as_str().unwrap_or_default().contains("无 buddy-ai 账号"),
+            "空池应注明无账号: {out_empty}"
+        );
+
+        // 3. 开启 buddy_ai_enabled=true，池内 2 账号但均 disabled / needs_relogin（对齐线上路由器现状）→ skipped
+        let pool_all_unusable = WbPool {
+            accounts: vec![
+                WorkBuddyAccount {
+                    id: "wb-bai-d1".into(),
+                    nickname: "d1".into(),
+                    disabled: true,
+                    ..Default::default()
+                },
+                WorkBuddyAccount {
+                    id: "wb-bai-d2".into(),
+                    nickname: "d2".into(),
+                    disabled: false,
+                    needs_relogin: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        crate::store::docs::buddy_ai_pool_save(
+            &db,
+            &serde_json::to_value(&pool_all_unusable).unwrap(),
+        )
+        .unwrap();
+        let out_unusable = buddy_ai_catalog_sync_task(&st).expect("无可用账号凭证时应 Ok skipped");
+        assert_eq!(out_unusable["ok"], true);
+        assert!(
+            out_unusable["skipped"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("无可用 buddy-ai 账号凭证"),
+            "全不可用账号应静默 skipped: {out_unusable}"
+        );
+
+        // 4. P2-4：账号 disabled=false, needs_relogin=false 但 access_token 缺失/为空 → 也应 skipped
+        let pool_missing_token = WbPool {
+            accounts: vec![
+                WorkBuddyAccount {
+                    id: "wb-bai-notoken".into(),
+                    nickname: "notoken".into(),
+                    disabled: false,
+                    needs_relogin: false,
+                    ..Default::default()
+                },
+                WorkBuddyAccount {
+                    id: "wb-bai-emptytoken".into(),
+                    nickname: "emptytoken".into(),
+                    disabled: false,
+                    needs_relogin: false,
+                    ..Default::default()
+                },
+            ],
+        };
+        crate::store::docs::buddy_ai_pool_save(
+            &db,
+            &serde_json::to_value(&pool_missing_token).unwrap(),
+        )
+        .unwrap();
+        crate::tasks::wb_common::buddy_ai_token_store_upsert(
+            &st.data_dir,
+            "wb-bai-emptytoken",
+            &serde_json::json!({ "access_token": "" }),
+        )
+        .unwrap();
+        let out_no_token =
+            buddy_ai_catalog_sync_task(&st).expect("access_token 缺失/为空时应 Ok skipped");
+        assert_eq!(out_no_token["ok"], true);
+        assert!(
+            out_no_token["skipped"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("无可用 buddy-ai 账号凭证"),
+            "正常状态账号但无 access_token 应静默 skipped: {out_no_token}"
+        );
+
+        let _ = std::fs::remove_dir_all(&st.data_dir);
     }
 }
